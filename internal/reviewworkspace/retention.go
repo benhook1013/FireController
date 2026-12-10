@@ -147,7 +147,9 @@ func pruneCheckouts(ctx context.Context, root *os.Root, c *pruneCursor, disposab
 				continue
 			}
 			if err := ctx.Err(); err != nil {
-				scan.pending = entry
+				if !retrying {
+					scan.pending = entry
+				}
 				return removed, withCleanupErr(err)
 			}
 			// Selection never carries forward journal authorization.
@@ -179,7 +181,9 @@ func pruneCheckouts(ctx context.Context, root *os.Root, c *pruneCursor, disposab
 					return removed, withCleanupErr(err)
 				}
 				if err := ctx.Err(); err != nil {
-					scan.pending = entry
+					if !retrying {
+						scan.pending = entry
+					}
 					return removed, withCleanupErr(err)
 				}
 				if err := root.Rename(name, retired); err != nil {
@@ -321,6 +325,9 @@ func (m *Manager) StartPruningWithMaintenance(ctx context.Context, disposable fu
 			_, err := m.pruneWithCursor(pass, &cursor, disposable)
 			if err == nil && pass.Err() == nil && maintenance != nil {
 				err = maintenance(pass)
+			}
+			if err == nil && pass.Err() == nil {
+				err = m.pruneRetainedFetchScratch(pass)
 			}
 			cancel()
 			if err != nil && ctx.Err() == nil && report != nil {

@@ -184,8 +184,13 @@ fi
 ) >> %s
 case "$*" in
   *"fetch --no-tags"*) %s
-    for arg do case "$arg" in --git-dir=*) gitdir="$arg"; break;; esac; done
-    exec %s -c protocol.file.allow=always -c fetch.unpackLimit=1 -c pack.writeReverseIndex=false "$gitdir" fetch --no-tags --no-recurse-submodules --no-write-fetch-head -- %s %q %q ;;
+    argc=$#
+    for arg do
+      [ "$arg" != fetch ] || break
+      set -- "$@" "$arg"
+    done
+    shift "$argc"
+    exec %s -c protocol.file.allow=always -c fetch.unpackLimit=1 -c pack.writeReverseIndex=false "$@" fetch --no-tags --no-recurse-submodules --no-write-fetch-head -- %s %q %q ;;
   *) exec %s "$@" ;;
 esac
 `, wantAuth, syntheticFetchToken, shellQuoteFetchFixture(log), behavior, shellQuoteFetchFixture(stock), shellQuoteFetchFixture(source), candidate, base, shellQuoteFetchFixture(stock))
@@ -465,6 +470,26 @@ func TestFetchRejectsNonBareAndSymlinkCacheWithoutReplacing(t *testing.T) {
 	}
 }
 
+func TestFetchFixtureForwardsBothGitDirectoryForms(t *testing.T) {
+	f := newFetchFixture(t, "")
+	for _, split := range []bool{false, true} {
+		bare := filepath.Join(t.TempDir(), "fixture.git")
+		fetchFixtureGit(t, filepath.Dir(bare), "init", "--quiet", "--bare", "--template=", "--", bare)
+		args := []string{"--git-dir=" + bare}
+		if split {
+			args = []string{"--git-dir", bare}
+		}
+		args = append(args, "fetch", "--no-tags", "--", "https://github.com/owner/repo.git", f.candidate, f.base)
+		// The wrapper substitutes its local fixture source: no network call.
+		if _, err := f.manager.fetchOutput(t.Context(), filepath.Dir(bare), "", args...); err != nil {
+			t.Fatalf("wrapper refused split=%v: %v", split, err)
+		}
+		if got := fetchFixtureGit(t, filepath.Dir(bare), "--git-dir="+bare, "rev-parse", f.candidate+"^{commit}"); got != f.candidate {
+			t.Fatal("fixture fetch used the wrong destination")
+		}
+	}
+}
+
 func TestFetchVerifiesExactFetchedCommitsWithoutFallback(t *testing.T) {
 	executable, err := exec.LookPath("git")
 	if err != nil {
@@ -515,6 +540,15 @@ func TestFetchVerifiesExactFetchedCommitsWithoutFallback(t *testing.T) {
 	}
 	if !reflect.DeepEqual(observed, want) {
 		t.Fatalf("expected exact candidate verification after successful setup and fetch, got %v", observed)
+	}
+	wrongCandidate := func(args ...string) (string, error) {
+		if reflect.DeepEqual(args, want[2]) {
+			return base, nil
+		}
+		return output(args...)
+	}
+	if err := checkFetchObjectClosure(wrongCandidate, checkout, candidate, base); !errors.Is(err, errMaterialize) {
+		t.Fatalf("post-fetch validator accepted a different successful rev-parse result: %v", err)
 	}
 	fetch(candidate)
 	observed = nil

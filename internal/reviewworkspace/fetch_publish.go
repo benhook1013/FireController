@@ -119,6 +119,9 @@ func publishSealedPackWithLink(ctx context.Context, packDir, packSource, indexSo
 			// Another link may already have completed; never silently select
 			// same-name bytes unless they are identical to the validated copy.
 			if !errors.Is(err, os.ErrExist) {
+				if stop := ctx.Err(); stop != nil {
+					return errors.Join(errMaterialize, stop)
+				}
 				return errMaterialize
 			}
 			same, err := sameSealedPackBytes(ctx, source[i], destination[i], sizes[i])

@@ -183,6 +183,36 @@ func TestFetchCachedCompleteClosureSkipsNetworkAndPinsExactObjects(t *testing.T)
 	}
 }
 
+func TestFetchLeavesRetainedResidueToLeaseProtectedMaintenance(t *testing.T) {
+	f := realFetch(t, false, false)
+	quarantine := filepath.Join(f.manager.root, "fetch-scratch")
+	residue := filepath.Join(quarantine, "fetch-retained")
+	if err := os.MkdirAll(residue, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.manager.Fetch(t.Context(), 77, "owner/repo", f.candidate, f.base, ""); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := lockFetchScratch(t.Context(), quarantine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.manager.pruneRetainedFetchScratch(t.Context())
+	closeErr := lease.Close()
+	if err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+	if _, err := os.Stat(residue); err != nil {
+		t.Fatal("foreground fetch or busy maintenance removed prior residue:", err)
+	}
+	if err := f.manager.pruneRetainedFetchScratch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(residue); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("idle maintenance did not remove prior residue:", err)
+	}
+}
+
 func TestFetchCachedClosureRetriesAfterSharedLeaseRelease(t *testing.T) {
 	f := realFetch(t, true, true)
 	quarantine := filepath.Join(f.manager.root, "fetch-scratch")

@@ -6,6 +6,12 @@ The service stores project-scoped review observations and serves queue, PR histo
 
 This slice provides the read model for the [review engine](reviews.md). Optional native execution and revision-bound policy admission are described in the [execution boundary](review-execution.md); [automatic provider observation](github-observation.md) separately updates existing enrolled PRs and retained external Hosted history. Fresh-source aggregate policy and merge-readiness assessment remain separate contracts. Explicit [captured-comparison policy assessment](review-controls.md#captured-comparison-assessment) is a separate provider-free read. Historical counts, a completed attempt, CI success and a matching head are separate facts. This API never returns a merge-ready verdict or authorizes a merge. Projects without observations return an explicitly unconfigured workspace.
 
+## Local source cache recovery
+
+Native review source fetch requires its private `fetch-scratch` directory and each Git cache's `objects/pack` directory to be on the same hard-link-capable filesystem. Mount the entire review data root together, not just the cache. Publication checks the actual paths before downloading new objects.
+
+Unindexed pack files can remain after interrupted publication. A verified exact retry can complete the matching pair; the service refuses new pack names once four unindexed packs remain and does not delete them automatically. If normal retry cannot recover, stop all controller processes using the review root and move the affected repository's derived bare cache (`repositories/<repository-id>.git` under the review root) out of the managed directory for inspection. Restart with that cache path empty and retry the exact comparison to rebuild it from GitHub. Do not move the evidence store, remove the scratch lease file, or try to repair an individual pack in the live cache.
+
 ## API and scope
 
 All paths below are relative to `/api/v1/projects/{project_id}`. Existing instance authentication, current project grants, bounded transactions and safe error envelopes apply.

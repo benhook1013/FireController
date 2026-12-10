@@ -86,3 +86,45 @@ func TestPruneContinuationRetriesExactInterruptedRetiredTree(t *testing.T) {
 		t.Fatalf("resumed pass retried the wrong candidates: visited=%v want=%v removed=%d err=%v", second, first[1:], removed, err)
 	}
 }
+
+func TestPruneContinuationRepeatedPreRenameCancellationYields(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, item := range []string{"a", "b"} {
+		if err := root.Mkdir("review_attempt_"+strings.Repeat(item, 32), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var cursor pruneCursor
+	defer cursor.close()
+	var repeated string
+	for range 2 {
+		ctx, cancel := context.WithCancel(t.Context())
+		removed, err := pruneCheckouts(ctx, root, &cursor, func(_ context.Context, id string) (bool, error) {
+			if repeated != "" && id != repeated {
+				t.Fatal("first retry was not for the original checkout")
+			}
+			repeated = id
+			cancel()
+			return true, nil
+		})
+		cancel()
+		if removed != 0 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-rename cancellation: removed=%d, %v", removed, err)
+		}
+	}
+	var next []string
+	_, err = pruneCheckouts(t.Context(), root, &cursor, func(_ context.Context, id string) (bool, error) {
+		next = append(next, id)
+		return false, nil
+	})
+	if err != nil || len(next) != 1 || next[0] == repeated {
+		t.Fatalf("later checkout did not get a turn: %v, %v", next, err)
+	}
+	if _, err := root.Stat(repeated); err != nil {
+		t.Fatal("canceled checkout was modified:", err)
+	}
+}

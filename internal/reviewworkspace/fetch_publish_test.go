@@ -176,7 +176,7 @@ func TestPublishSealedPackNeverOverwritesOrAcceptsDivergentExistingBytes(t *test
 }
 
 func TestPublishSealedPackCancellationAndUnsupportedLinkDoNotExposeIndex(t *testing.T) {
-	for _, kind := range []string{"cancel-at-verification", "cancel-after-pack", "link-unsupported", "index-link-unsupported"} {
+	for _, kind := range []string{"cancel-at-verification", "cancel-after-pack", "cancel-during-link-error", "link-unsupported", "index-link-unsupported"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newSealedPackFixture(t)
 			ctx, cancel := context.WithCancel(t.Context())
@@ -191,6 +191,10 @@ func TestPublishSealedPackCancellationAndUnsupportedLinkDoNotExposeIndex(t *test
 				},
 				func(from, to string) error {
 					links++
+					if kind == "cancel-during-link-error" {
+						cancel()
+						return errors.New("synthetic failed link after cancellation")
+					}
 					if kind == "link-unsupported" || (kind == "index-link-unsupported" && links == 2) {
 						return errors.New("synthetic unsupported hard link")
 					}
@@ -200,7 +204,10 @@ func TestPublishSealedPackCancellationAndUnsupportedLinkDoNotExposeIndex(t *test
 					}
 					return err
 				})
-			if kind == "cancel-at-verification" || kind == "cancel-after-pack" {
+			if kind == "cancel-during-link-error" && !errors.Is(err, errMaterialize) {
+				t.Fatalf("failed link lost materialization error: %v", err)
+			}
+			if kind == "cancel-at-verification" || kind == "cancel-after-pack" || kind == "cancel-during-link-error" {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("publication did not preserve caller cancellation: %v", err)
 				}

@@ -8,6 +8,34 @@ import (
 	"path/filepath"
 )
 
+// Retained residue is maintenance, not part of a successful source request.
+// Never wait for an active fetch; the cross-process lease is also held by
+// Fetch while using any of these paths.
+func (m *Manager) pruneRetainedFetchScratch(ctx context.Context) (result error) {
+	quarantine := filepath.Join(m.root, "fetch-scratch")
+	if err := privateDirectory(quarantine, false); err != nil {
+		if _, statErr := os.Lstat(quarantine); errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	lease, err := lockFetchScratch(ctx, quarantine)
+	if errors.Is(err, errFetchScratchLeaseBusy) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, lease.Close()) }()
+	dirs, err := fetchScratchDirs(quarantine)
+	if err != nil {
+		return err
+	}
+	return cleanFetchScratchDirs(ctx, quarantine, dirs, func(path string) error {
+		return removeFetchScratch(ctx, path)
+	})
+}
+
 // removeFetchScratch cooperatively removes one owned, uniquely named scratch
 // tree. Keep work in the lease holder and leave any unfinished tree for a
 // later owner; the lease file is outside this subtree. Individual filesystem

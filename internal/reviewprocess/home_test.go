@@ -189,7 +189,7 @@ func TestIsolatedHomeRetainsNewMachineIDWithoutReplacingNewerFile(t *testing.T) 
 
 func TestIsolatedHomeWritebackDiagnosticDoesNotChangeReviewCapture(t *testing.T) {
 	f := newIsolatedHomeFixture(t)
-	shared := filepath.Join(f.dir, "private-shared-home")
+	shared := filepath.Join(f.dir, "private-$fixture'home")
 	if err := os.Mkdir(shared, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -200,10 +200,10 @@ if [ "$1" = usage ]; then printf '%%s' %q; exit 0; fi
 mkdir "$HOME/.coderabbit"
 printf '{"token":"private-refreshed-token"}' > "$HOME/.coderabbit/auth.json"
 printf 'private-machine-id' > "$HOME/.coderabbit/machine-id"
-printf 'occupied' > %q
+printf 'occupied' > %s
 printf 'retained stdout'
 printf 'retained stderr' >&2
-exit 0`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), filepath.Join(shared, ".coderabbit"))
+exit 0`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), shellPath(filepath.Join(shared, ".coderabbit")))
 	root := filepath.Join(f.dir, "homes")
 	r, err := New(f.manager, f.executable(t, script), map[string]string{"HOME": shared}, WithIsolatedHomes(root))
 	if err != nil {

@@ -106,31 +106,16 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 	}
 
 	if !m.completeFetchObjects(operationCtx, cache, gitDir, candidateSHA, baseSHA) {
-		cleanRetained := func() error {
-			return cleanFetchScratchDirs(operationCtx, quarantine, dirs, func(path string) error {
-				return removeFetchScratch(operationCtx, path)
-			})
-		}
 		if len(dirs) >= maxQuarantinedFetches {
 			// Free only the slot provisioning needs. Retrying the rest now
 			// could exhaust the operation budget after space is available.
 			var err error
-			dirs, err = freeFetchScratchSlot(operationCtx, quarantine, dirs, func(path string) error {
+			_, err = freeFetchScratchSlot(operationCtx, quarantine, dirs, func(path string) error {
 				return removeFetchScratch(operationCtx, path)
 			})
 			if err != nil {
 				return err
 			}
-		}
-		if len(dirs) != 0 {
-			// Existing residue does not compete with a new fetch for its
-			// deadline when a slot is available. Use only time left over
-			// after provisioning, still inside the same ownership lease.
-			defer func() {
-				if operationCtx.Err() == nil {
-					_ = cleanRetained()
-				}
-			}()
 		}
 		root, err := os.MkdirTemp(quarantine, "fetch-")
 		if err != nil {
@@ -149,9 +134,9 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 			candidateSHA: candidateSHA, baseSHA: baseSHA, maxPackBytes: math.MaxInt64,
 		}
 		// Qualify the actual publication destination before downloading.
-		// The cache can be on a mount separate from the layout roots.
+		// Scratch and pack destination must share a hard-link-capable filesystem.
 		if err := qualifyFetchLinks(root, plan.packDir); err != nil {
-			return err
+			return fmt.Errorf("%w: review fetch scratch and cache packs must support hard links between them", err)
 		}
 		if !m.setProvenFetchNegotiation(operationCtx, cache, &plan) {
 			// Start from an empty local view: dropping refs alone would
