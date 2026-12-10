@@ -189,6 +189,9 @@ func replaceSummary(store *core.Store) http.HandlerFunc {
 			if current.Title == req.Title && current.Body == req.Body {
 				return receipt, nil
 			}
+			if !validPrimaryID(scope.PrincipalID) {
+				return nil, core.Fail("validation_failed", "The authenticated principal identity cannot be recorded in job-summary history.", 400)
+			}
 			if !ValidSummaryWorkerID(scope.WorkerID) {
 				return nil, core.Fail("validation_failed", "The selected worker identity cannot be recorded in job-summary history.", 400)
 			}

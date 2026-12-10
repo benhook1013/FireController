@@ -40,6 +40,11 @@ func ValidatePreparedSnapshot(ctx context.Context, db PreparedSnapshotReader, pr
 		return preparedJobInvalid()
 	}
 	rawProgress, provided := fields["progress"]
+	// Prepared imports are written with canonical progress. The ordinary history
+	// reader still accepts older native revisions written before progress existed.
+	if !provided {
+		return preparedJobInvalid()
+	}
 	delete(fields, "progress")
 	baseBody, err := json.Marshal(fields)
 	if err != nil {
@@ -50,30 +55,28 @@ func ValidatePreparedSnapshot(ctx context.Context, db PreparedSnapshotReader, pr
 		return preparedJobInvalid()
 	}
 	var importedProgress progress
-	if provided && (bytes.Equal(bytes.TrimSpace(rawProgress), []byte("null")) || strictjson.Decode(rawProgress, &importedProgress) != nil) {
+	if bytes.Equal(bytes.TrimSpace(rawProgress), []byte("null")) || strictjson.Decode(rawProgress, &importedProgress) != nil {
 		return preparedJobInvalid()
 	}
-	if provided {
-		indices := make([]int, len(item.Checkpoints))
-		for i := range indices {
-			indices[i] = i
+	indices := make([]int, len(item.Checkpoints))
+	for i := range indices {
+		indices[i] = i
+	}
+	sort.Slice(indices, func(a, b int) bool {
+		left, _ := time.Parse(time.RFC3339Nano, item.Checkpoints[indices[a]].CreatedAt)
+		right, _ := time.Parse(time.RFC3339Nano, item.Checkpoints[indices[b]].CreatedAt)
+		if !left.Equal(right) {
+			return left.Before(right)
 		}
-		sort.Slice(indices, func(a, b int) bool {
-			left, _ := time.Parse(time.RFC3339Nano, item.Checkpoints[indices[a]].CreatedAt)
-			right, _ := time.Parse(time.RFC3339Nano, item.Checkpoints[indices[b]].CreatedAt)
-			if !left.Equal(right) {
-				return left.Before(right)
-			}
-			return checkpointIDs[indices[a]] < checkpointIDs[indices[b]]
-		})
-		expected := emptyProgress()
-		if len(indices) > 0 {
-			last := item.Checkpoints[indices[len(indices)-1]]
-			expected = progress{Summary: last.Done, Next: last.Next, Blocker: last.Blocker, Evidence: last.Evidence}
-		}
-		if !validProgress(importedProgress) || !reflect.DeepEqual(importedProgress, expected) {
-			return preparedJobInvalid()
-		}
+		return checkpointIDs[indices[a]] < checkpointIDs[indices[b]]
+	})
+	expected := emptyProgress()
+	if len(indices) > 0 {
+		last := item.Checkpoints[indices[len(indices)-1]]
+		expected = progress{Summary: last.Done, Next: last.Next, Blocker: last.Blocker, Evidence: last.Evidence}
+	}
+	if !validProgress(importedProgress) || !reflect.DeepEqual(importedProgress, expected) {
+		return preparedJobInvalid()
 	}
 	var lastSequence int64
 	for i, cp := range item.Checkpoints {
