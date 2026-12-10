@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -243,6 +244,23 @@ func TestBusyFetchScratchLeasePreservesDeadlineClassification(t *testing.T) {
 	if lease, err := lockFetchScratch(ctx, quarantine); lease != nil ||
 		!errors.Is(err, errMaterialize) || !errors.Is(err, errFetchScratchLeaseBusy) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lease did not retain both deadline and contention: %v, %v", lease, err)
+	}
+}
+
+func TestPruneRetainedFetchScratchPreservesBusyDeadline(t *testing.T) {
+	manager := &Manager{root: t.TempDir()}
+	quarantine := filepath.Join(manager.root, "fetch-scratch")
+	if err := os.Mkdir(quarantine, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := lockFetchScratch(t.Context(), quarantine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	ctx := &expiresAfterLeaseAdmission{Context: t.Context()}
+	if err := manager.pruneRetainedFetchScratch(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cleanup lost the lease admission deadline: %v", err)
 	}
 }
 
@@ -528,5 +546,16 @@ func TestFetchLinkProbeRecoversReservedDestination(t *testing.T) {
 	}
 	if _, err := os.Lstat(reserved); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("reserved probe still present: %v", err)
+	}
+}
+
+func TestFetchLinkProbeReportsDiskFullWithoutPrivatePath(t *testing.T) {
+	source, destination := t.TempDir(), t.TempDir()
+	err := qualifyFetchLinksWithCreate(source, destination, func(dir, pattern string) (*os.File, error) {
+		return nil, &os.PathError{Op: "open", Path: filepath.Join(dir, pattern), Err: syscall.ENOSPC}
+	})
+	if !errors.Is(err, errMaterialize) || !errors.Is(err, errFetchProbeDiskFull) ||
+		errors.Is(err, errConfiguration) || strings.Contains(err.Error(), source) {
+		t.Fatalf("probe lost disk-full classification or leaked its private path: %v", err)
 	}
 }

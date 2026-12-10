@@ -149,7 +149,7 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		// Qualify the actual publication destination before downloading.
 		// Scratch and pack destination must share a hard-link-capable filesystem.
 		if err := qualifyFetchLinks(root, plan.packDir); err != nil {
-			return fmt.Errorf("%w: review fetch scratch and cache packs must support hard links between them", err)
+			return err
 		}
 		if !m.setProvenFetchNegotiation(operationCtx, cache, &plan) {
 			// Start from an empty local view: dropping refs alone would
@@ -572,24 +572,37 @@ func validFetchAlternatePath(path string) bool {
 	return filepath.IsAbs(path) && !strings.ContainsAny(path, "\r\n\x00")
 }
 
+var errFetchProbeDiskFull = errors.New("review fetch volume lacks space for the hard-link probe")
+
+func fetchLinkProbeError(err error) error {
+	if fetchDiskFull(err) {
+		return errors.Join(errMaterialize, errFetchProbeDiskFull)
+	}
+	return errConfiguration
+}
+
 // qualifyFetchLinks checks the actual primitive required for publication.
 // The probe uses unique private names, never a Git-discoverable pack name.
 func qualifyFetchLinks(sourceDir, destinationDir string) error {
+	return qualifyFetchLinksWithCreate(sourceDir, destinationDir, os.CreateTemp)
+}
+
+func qualifyFetchLinksWithCreate(sourceDir, destinationDir string, createTemp func(string, string) (*os.File, error)) error {
 	for _, dir := range []string{sourceDir, destinationDir} {
 		info, err := os.Lstat(dir)
 		if err != nil || !info.IsDir() {
 			return errConfiguration
 		}
 	}
-	probe, err := os.CreateTemp(sourceDir, ".link-probe-")
+	probe, err := createTemp(sourceDir, ".link-probe-")
 	if err != nil {
-		return errConfiguration
+		return fetchLinkProbeError(err)
 	}
 	name := probe.Name()
 	closeErr := probe.Close()
 	if closeErr != nil {
 		_ = os.Remove(name)
-		return errConfiguration
+		return fetchLinkProbeError(closeErr)
 	}
 	// This exact private destination name is reserved for the probe under
 	// the owning fetch lease. Recover it after an interrupted invocation;
@@ -601,7 +614,7 @@ func qualifyFetchLinks(sourceDir, destinationDir string) error {
 	}
 	if err := os.Mkdir(destination, 0o700); err != nil {
 		_ = os.Remove(name)
-		return errConfiguration
+		return fetchLinkProbeError(err)
 	}
 	target := filepath.Join(destination, "probe")
 	linkErr := os.Link(name, target)
@@ -611,7 +624,13 @@ func qualifyFetchLinks(sourceDir, destinationDir string) error {
 	}
 	destErr := os.Remove(destination)
 	sourceErr := os.Remove(name)
-	if errors.Join(linkErr, unlinkErr, destErr, sourceErr) != nil {
+	if probeErr := errors.Join(linkErr, unlinkErr, destErr, sourceErr); fetchDiskFull(probeErr) {
+		return fetchLinkProbeError(probeErr)
+	}
+	if linkErr != nil {
+		return fmt.Errorf("%w: review fetch scratch and cache packs must support hard links between them", errConfiguration)
+	}
+	if errors.Join(unlinkErr, destErr, sourceErr) != nil {
 		return errConfiguration
 	}
 	return nil

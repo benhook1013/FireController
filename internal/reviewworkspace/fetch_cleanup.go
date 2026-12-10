@@ -20,6 +20,9 @@ func (m *Manager) pruneRetainedFetchScratch(ctx context.Context) (result error) 
 		return err
 	}
 	lease, err := lockFetchScratch(ctx, quarantine)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	if errors.Is(err, errFetchScratchLeaseBusy) {
 		return nil
 	}
