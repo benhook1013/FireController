@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/jobs"
 )
 
@@ -187,7 +188,8 @@ func validateJobSummaryRows(ctx context.Context, db sqlReader) error {
 func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[string]int) error {
 	version := versions["jobs"]
 	retention := versions[jobs.ProgressRetentionDomain]
-	if retention > 0 && version < 8 {
+	assignment := versions[jobs.AssignmentProvenanceDomain]
+	if retention > 0 && version < 8 || assignment > 0 && (version < 10 || retention != 1) {
 		return invalid()
 	}
 	if version >= 7 {
@@ -203,6 +205,14 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 	if version >= 9 {
 		if err := validateDomainPhysicalSchema(ctx, db, jobs.BackupOwnedMigrationSQL(9), "job_blockers"); err != nil {
 			return err
+		}
+	}
+	if assignment > 0 {
+		if err := validateDomainPhysicalSchema(ctx, db, jobs.AssignmentProvenanceSchemaSQL(), "job_assignment_cutover", "job_assignment_provenance"); err != nil {
+			return err
+		}
+		if err := jobs.ValidateAssignmentProvenanceLayoutForBackup(ctx, db); err != nil {
+			return schemaInventoryError(ctx)
 		}
 	}
 	return validateJobsWorkerStatusIndex(ctx, db, version)
@@ -228,6 +238,14 @@ func validateJobsOwnedRows(ctx context.Context, tx *sql.Tx, versions map[string]
 			return schemaInventoryError(ctx)
 		}
 	}
-
+	if versions[jobs.AssignmentProvenanceDomain] > 0 {
+		boundary, err := core.ReadAssignmentEventBoundary(ctx, tx)
+		if err == nil {
+			err = boundary.ValidatePostCutoverAssignmentEvents(ctx, tx)
+		}
+		if err != nil {
+			return schemaInventoryError(ctx)
+		}
+	}
 	return nil
 }

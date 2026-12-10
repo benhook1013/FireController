@@ -155,21 +155,24 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 		t.Fatal("upgrade fixture lacks a readable historical checkpoint")
 	}
 	// Reconstruct the predecessor layout without removing business data. The
-	// modern fixture initializes one empty job progress row and otherwise
-	// empty later tables; refuse to remove anything substantive.
-	for _, table := range []string{"note_revisions", "notes", "worker_pause_history", "worker_pause_state", "job_summaries", "job_summary_history", "job_progress_history", "job_blockers"} {
+	// modern fixture initializes one empty job progress row, one cutover marker,
+	// and otherwise empty later tables; refuse to remove anything substantive.
+	for _, table := range []string{"note_revisions", "notes", "worker_pause_history", "worker_pause_state", "job_summaries", "job_summary_history", "job_progress_history", "job_blockers", "job_assignment_provenance"} {
 		var rows int
 		if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM "`+table+`"`).Scan(&rows); err != nil || rows != 0 {
 			t.Fatalf("jobs4 fixture reconstruction requires empty %s", table)
 		}
 	}
-	var projection, allProgress int
+	var projection, allProgress, cutovers int
 	if err := store.DB().QueryRowContext(ctx, `SELECT
  (SELECT count(*) FROM job_progress WHERE project_id=? AND job_id=? AND summary='' AND next='' AND blocker='' AND evidence_json='[]'),
- (SELECT count(*) FROM job_progress)`, project, created.ID).Scan(&projection, &allProgress); err != nil || projection != 1 || allProgress != 1 {
+ (SELECT count(*) FROM job_progress), (SELECT count(*) FROM job_assignment_cutover)`, project, created.ID).Scan(&projection, &allProgress, &cutovers); err != nil || projection != 1 || allProgress != 1 || cutovers != 1 {
 		t.Fatal("jobs4 fixture reconstruction would remove substantive modern state")
 	}
 	if _, err = store.DB().ExecContext(ctx, `
+DROP TRIGGER job_assignment_provenance_event;
+DROP TABLE job_assignment_provenance;
+DROP TABLE job_assignment_cutover;
 DROP TABLE job_blockers;
 DROP TABLE job_progress_history;
 DROP TABLE job_progress;
@@ -180,7 +183,7 @@ DROP TABLE notes;
 DROP TABLE worker_pause_history;
 DROP TABLE worker_pause_state;
 DROP INDEX jobs_project_worker_status_order;
-DELETE FROM metadata WHERE key='schema:job_progress_retention';
+DELETE FROM metadata WHERE key IN ('schema:job_assignment_provenance','schema:job_progress_retention');
 UPDATE metadata SET value='4' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal("jobs4 fixture reconstruction failed")
 	}
@@ -347,6 +350,7 @@ type upgradeState struct {
 	tables                                    map[string][32]byte
 	counts                                    map[string]int
 	sequences                                 map[string]int64
+	assignmentCutover                         int64
 	workerStatusIndex, progressRetentionIndex string
 }
 
@@ -479,6 +483,11 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 	if rowErr != nil {
 		t.Fatal("upgrade allocator inventory interrupted")
 	}
+	if _, exists := out.tables["job_assignment_cutover"]; exists {
+		if err := tx.QueryRowContext(ctx, `SELECT legacy_through_sequence FROM job_assignment_cutover WHERE singleton=1`).Scan(&out.assignmentCutover); err != nil {
+			t.Fatal("upgrade assignment cutover unavailable")
+		}
+	}
 	if err := tx.QueryRowContext(ctx, `SELECT
  COALESCE((SELECT sql FROM sqlite_schema WHERE name='jobs_project_worker_status_order' AND type='index'),''),
  COALESCE((SELECT sql FROM sqlite_schema WHERE name='job_progress_history_retention' AND type='index'),'')`).Scan(&out.workerStatusIndex, &out.progressRetentionIndex); err != nil {
@@ -491,12 +500,14 @@ func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
 	t.Helper()
 	expected := maps.Clone(before.metadata)
 	expected["schema:jobs"] = "10"
+	expected["schema:job_assignment_provenance"] = "1"
 	expected["schema:job_progress_retention"] = "1"
 	if before.version != jobsFourFixtureBaseVersion || after.version != jobsFourFixtureBaseVersion || !reflect.DeepEqual(expected, after.metadata) {
 		t.Fatal("upgrade changed undeclared metadata/base")
 	}
 	added := map[string]int{"worker_pause_state": 0, "worker_pause_history": 0, "notes": 0, "note_revisions": 0,
-		"job_summaries": 0, "job_summary_history": 0, "job_blockers": 0, "job_progress": 1, "job_progress_history": 1}
+		"job_summaries": 0, "job_summary_history": 0, "job_blockers": 0, "job_progress": 1, "job_progress_history": 1,
+		"job_assignment_cutover": 1, "job_assignment_provenance": 0}
 	if len(after.tables) != len(before.tables)+len(added) {
 		t.Fatal("upgrade table inventory differs")
 	}
@@ -521,8 +532,8 @@ func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
 	}
 	sequences := maps.Clone(before.sequences)
 	sequences["job_progress_history"] = 1
-	if !reflect.DeepEqual(sequences, after.sequences) {
-		t.Fatal("migration changed historical allocation")
+	if !reflect.DeepEqual(sequences, after.sequences) || after.assignmentCutover != before.sequences["events"] {
+		t.Fatal("migration changed historical allocation or invented an assignment cutoff")
 	}
 	if before.workerStatusIndex != "" || before.progressRetentionIndex != "" ||
 		after.workerStatusIndex != jobs.WorkerStatusIndexSQL || after.progressRetentionIndex != jobs.ProgressRetentionIndexSQL {
