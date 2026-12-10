@@ -598,8 +598,12 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 	}
 	var blocked []jobValue
 	cursor = ""
+	terminal = false
 	for page := 0; page <= len(wantBlocked); page++ {
 		items, next, more := read(prefix+"?status=blocked&worker_id="+worker+"&limit=1&cursor="+url.QueryEscape(cursor), token)
+		if len(items) > 1 {
+			t.Fatal("unbounded exact status page")
+		}
 		for _, item := range items {
 			blocked = append(blocked, jobValue{ID: item.ID, Status: item.Status, WorkerID: item.WorkerID})
 		}
@@ -607,6 +611,7 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 			if next != "" {
 				t.Fatal("terminal exact page retained a cursor")
 			}
+			terminal = true
 			break
 		}
 		if next == "" || next == cursor {
@@ -614,7 +619,7 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 		}
 		cursor = next
 	}
-	if !reflect.DeepEqual(blocked, wantBlocked) {
+	if !terminal || !reflect.DeepEqual(blocked, wantBlocked) {
 		t.Fatal("assigned exact status pages differ", blocked, wantBlocked)
 	}
 	items, cursor, more := read("/api/v1/projects/"+other+"/jobs?status=open", otherToken)
@@ -693,5 +698,134 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 	}
 	if response := a.call(http.MethodPatch, prefix+"/"+all[0].ID, token, "refuse-open-edit", map[string]any{"expected_revision": 1, "status": "open"}); response.Code != 400 {
 		t.Fatal("open accepted as edited state")
+	}
+}
+
+func TestJobsOpenCursorPreservesExactRetainedProjectAndOwner(t *testing.T) {
+	a := setupAPI(t)
+	project := "retained-jobs:" + strings.Repeat("p", 3400)
+	owner := " retained owner "
+	handle := createRetainedJobsProject(t, a, project, "Wide jobs", 708)
+	if _, err := a.store.DB().Exec("INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", project, owner, "Retained worker"); err != nil {
+		t.Fatal(err)
+	}
+	prefix := "/api/v1/projects/" + handle + "/jobs"
+	for i := range 2 {
+		r := a.call("POST", prefix, a.admin, fmt.Sprint("wide-job-", i), map[string]any{"title": fmt.Sprint("Work ", i)})
+		if r.Code != 201 {
+			t.Fatal(r.Code, r.Body.String())
+		}
+	}
+	// Model an ordinary retained assignment and its matching historical state.
+	if _, err := a.store.DB().Exec("UPDATE jobs SET worker_id=? WHERE project_id=?; UPDATE job_history SET state_json=json_set(state_json,'$.worker_id',?) WHERE project_id=?", owner, project, owner, project); err != nil {
+		t.Fatal(err)
+	}
+	query := "?status=open&limit=1&worker_id=" + url.QueryEscape(owner)
+	first := a.call("GET", prefix+query, a.admin, "", nil)
+	if first.Code != 200 {
+		t.Fatal(first.Code, first.Body.String())
+	}
+	var firstPage struct {
+		Items   []jobValue
+		Cursor  string
+		HasMore bool `json:"has_more"`
+	}
+	decodeResponse(t, first, &firstPage)
+	if len(firstPage.Items) != 1 || firstPage.Items[0].WorkerID != owner || !firstPage.HasMore || firstPage.Cursor == "" || len(firstPage.Cursor) > 4096 {
+		t.Fatal("first retained page lost scope or bounded cursor", firstPage)
+	}
+	token := "&cursor=" + url.QueryEscape(firstPage.Cursor)
+	second := a.call("GET", prefix+query+token, a.admin, "", nil)
+	if second.Code != 200 {
+		t.Fatal(second.Code, second.Body.String())
+	}
+	var secondPage struct {
+		Items   []jobValue
+		Cursor  string
+		HasMore bool `json:"has_more"`
+	}
+	decodeResponse(t, second, &secondPage)
+	if len(secondPage.Items) != 1 || secondPage.Items[0].WorkerID != owner || secondPage.Items[0].ID == firstPage.Items[0].ID || secondPage.Cursor != "" || secondPage.HasMore {
+		t.Fatal("invalid retained continuation", secondPage)
+	}
+	other := createRetainedJobsProject(t, a, project+"-other", "Other wide jobs", 709)
+	for _, path := range []string{"/api/v1/projects/" + other + "/jobs" + query + token, prefix + "?status=open&limit=1" + token} {
+		if r := a.call("GET", path, a.admin, "", nil); r.Code != 400 {
+			t.Fatal("cursor not bound to exact project and filter", r.Code)
+		}
+	}
+}
+
+func createRetainedJobsProject(t *testing.T, a *testAPI, project, name string, repository int64) string {
+	t.Helper()
+	ctx := t.Context()
+	tx, err := a.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?)", project, name, repository, fmt.Sprintf("synthetic/retained-%d", repository)); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := core.AssignProjectHandle(ctx, tx, project, name, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return handle
+}
+
+func TestJobsHistoryRetainsWideProjectWithinReadBudget(t *testing.T) {
+	a := setupAPI(t)
+	project := strings.Repeat("<", 180000)
+	handle := createRetainedJobsProject(t, a, project, "Wide history", 710)
+	base := "/api/v1/projects/" + handle + "/jobs"
+	created := a.call("POST", base, a.admin, "wide-history", map[string]any{"title": "Original"})
+	if created.Code != 201 {
+		t.Fatal(created.Code, created.Body.String())
+	}
+	var job jobValue
+	decodeResponse(t, created, &job)
+	path := base + "/" + job.ID
+	edited := a.call("PATCH", path, a.admin, "wide-history-edit", map[string]any{"expected_revision": 1, "title": "Edited"})
+	if edited.Code != 200 {
+		t.Fatal(edited.Code, edited.Body.String())
+	}
+	exact := a.call("GET", path+"/history/1", a.admin, "", nil)
+	if exact.Code != 200 {
+		t.Fatal(exact.Code, exact.Body.String())
+	}
+	var original struct{ State jobValue }
+	decodeResponse(t, exact, &original)
+	if original.State.ProjectID != project || original.State.Title != "Original" || exact.Body.Len() < 1<<20 || exact.Body.Len() > 4<<20 {
+		t.Fatal("exact history lost retained project or response bounds")
+	}
+	first := a.call("GET", path+"/history?limit=1", a.admin, "", nil)
+	if first.Code != 200 {
+		t.Fatal(first.Code, first.Body.String())
+	}
+	var firstPage struct {
+		Items   []struct{ State jobValue }
+		Cursor  string
+		HasMore bool `json:"has_more"`
+	}
+	decodeResponse(t, first, &firstPage)
+	if len(firstPage.Items) != 1 || firstPage.Items[0].State.Revision != 1 || !firstPage.HasMore || firstPage.Cursor == "" || len(firstPage.Cursor) > 4096 {
+		t.Fatal("wide history cursor not bounded")
+	}
+	second := a.call("GET", path+"/history?limit=1&cursor="+url.QueryEscape(firstPage.Cursor), a.admin, "", nil)
+	if second.Code != 200 {
+		t.Fatal(second.Code, second.Body.String())
+	}
+	var secondPage struct {
+		Items   []struct{ State jobValue }
+		Cursor  string
+		HasMore bool `json:"has_more"`
+	}
+	decodeResponse(t, second, &secondPage)
+	if len(secondPage.Items) != 1 || secondPage.Items[0].State.Title != "Edited" || secondPage.HasMore || secondPage.Cursor != "" {
+		t.Fatal("wide history lost terminal revision")
 	}
 }

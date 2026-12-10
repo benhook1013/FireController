@@ -413,6 +413,16 @@ type currentJob struct {
 	BlockedBy []string           `json:"blocked_by"`
 }
 
+func currentJobResponseLimit(projectID string) int {
+	if len(projectID) <= 128 {
+		return maxJobContext
+	}
+	// Allow just the exact JSON expansion of the authoritative top-level ID.
+	// The typed HTTP transport still caps the full reply at four MiB.
+	encoded, _ := json.Marshal(projectID)
+	return min(maxJobContext+len(encoded)-2, maxProgressHistory)
+}
+
 func readCurrentJob(ctx context.Context, tx *sql.Tx, store *core.Store, scope core.Scope, id string) (currentJob, error) {
 	var result currentJob
 	var err error
@@ -442,6 +452,12 @@ func readCurrentJob(ctx context.Context, tx *sql.Tx, store *core.Store, scope co
 			result.Checklist.Remaining = append(result.Checklist.Remaining, item)
 		}
 	}
-	result.Notes, err = readNotePage(ctx, tx, store, scope, noteListFilter{Route: "notes-current", JobID: id, Status: "pending"}, 5, nil)
+	result.Notes = notePage{Items: []noteSummary{}}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return result, err
+	}
+	budget := min(maxNotePageResponse, currentJobResponseLimit(scope.ProjectID)-len(encoded)-1)
+	result.Notes, err = readNotePage(ctx, tx, store, scope, noteListFilter{Route: "notes-current", JobID: id, Status: "pending"}, 5, nil, budget)
 	return result, err
 }

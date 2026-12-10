@@ -487,7 +487,12 @@ func listNotes(store *core.Store) http.HandlerFunc {
 		}
 		filterBytes, _ := json.Marshal(filter)
 		filterKey := string(filterBytes)
-		after, err := store.ParseCursor(scope, filterKey, q.Get("cursor"))
+		cursor := q.Get("cursor")
+		cursorScope, cursorKey := noteCursorBinding(scope, filterKey)
+		after, err := store.ParseCursor(cursorScope, cursorKey, cursor)
+		if err != nil && cursorKey != filterKey {
+			after, err = store.ParseCursor(scope, filterKey, cursor)
+		}
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -510,7 +515,7 @@ func listNotes(store *core.Store) http.HandlerFunc {
 			if after != "" {
 				selected = &position
 			}
-			result, err = readNotePage(ctx, tx, store, scope, filter, limit, selected)
+			result, err = readNotePage(ctx, tx, store, scope, filter, limit, selected, maxNotePageResponse)
 			return err
 		})
 		if err != nil {
@@ -521,12 +526,20 @@ func listNotes(store *core.Store) http.HandlerFunc {
 	}
 }
 
+func noteCursorBinding(scope core.Scope, filter string) (core.Scope, string) {
+	bounded := boundedJobsCursorScope(scope)
+	if bounded.ProjectID != scope.ProjectID {
+		return bounded, "notes-current-compact:" + filter
+	}
+	return scope, filter
+}
+
 // readNotePage uses the caller's authorized snapshot and ordinary list cursor
 // identity. Resume context and explicit notes reads share this bounded selection.
-func readNotePage(ctx context.Context, tx *sql.Tx, store *core.Store, scope core.Scope, filter noteListFilter, limit int, position *notePosition) (notePage, error) {
+func readNotePage(ctx context.Context, tx *sql.Tx, store *core.Store, scope core.Scope, filter noteListFilter, limit int, position *notePosition, budget int) (notePage, error) {
 	filter = filter.canonical()
 	filterBytes, _ := json.Marshal(filter)
-	filterKey := string(filterBytes)
+	cursorScope, cursorKey := noteCursorBinding(scope, string(filterBytes))
 	result := notePage{Items: make([]noteSummary, 0, limit)}
 	// Only materialize bodies within the decoded budget's storage envelope.
 	// An invalid projection is blank, which the existing scanner refuses;
@@ -560,11 +573,13 @@ func readNotePage(ctx context.Context, tx *sql.Tx, store *core.Store, scope core
 	if err != nil {
 		return result, err
 	}
-	values := make([]note, 0, limit)
+	var last notePosition
+	// Reserve the maximum accepted cursor and the enclosing page fields.
+	used := 4096 + 64
 	for rows.Next() {
 		// The extra row only reports continuation; its state is not part of
 		// this page and is validated only when requested.
-		if len(values) == limit {
+		if len(result.Items) == limit {
 			result.HasMore = true
 			break
 		}
@@ -573,20 +588,32 @@ func readNotePage(ctx context.Context, tx *sql.Tx, store *core.Store, scope core
 			rows.Close()
 			return result, err
 		}
-		values = append(values, n)
+		item := compactNote(n)
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			rows.Close()
+			return result, err
+		}
+		if used+len(encoded)+1 > budget {
+			if len(result.Items) == 0 {
+				rows.Close()
+				return result, core.Fail("response_too_large", "One note exceeds the encoded response budget.", http.StatusRequestEntityTooLarge)
+			}
+			result.HasMore = true
+			break
+		}
+		used += len(encoded) + 1
+		result.Items = append(result.Items, item)
+		last = notePosition{CreatedAt: n.CreatedAt, ID: n.ID}
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return result, err
 	}
-	for _, n := range values {
-		result.Items = append(result.Items, compactNote(n))
-	}
 	if result.HasMore {
-		last := values[len(values)-1]
-		data, _ := json.Marshal(notePosition{CreatedAt: last.CreatedAt, ID: last.ID})
-		result.Cursor = store.Cursor(scope, filterKey, string(data))
+		data, _ := json.Marshal(last)
+		result.Cursor = store.Cursor(cursorScope, cursorKey, string(data))
 	}
 	return result, nil
 }
