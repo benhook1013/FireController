@@ -60,6 +60,75 @@ async function connect(client: Api): Promise<void> {
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
+describe('current Jobs list and detail responses', () => {
+  it('keeps retained note offsets and the server cursor order in job detail', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const note = { id: 'note_offset', job_id: job.id, project_id: job.project_id, revision: 1, worker_id: '', phase: '', kind: 'source',
+      status: 'pending', created_at: '2026-10-15T14:00:00+02:00', updated_at: '2026-10-15T14:00:00+02:00', body_preview: 'Archived note', body_truncated: false };
+    const other = { ...note, id: 'note_z', created_at: '2026-10-15T13:00:00Z', updated_at: '2026-10-15T13:00:00Z' };
+    const detail = { ...job, progress: { summary: '', next: '', blocker: '', evidence: [] },
+      checklist: { revision: 0, remaining: [], completed: 0, total: 0 }, blocked_by: [] };
+    const page = { items: [note, other], cursor: 'signed_note_cursor', has_more: true };
+    const continuation = { items: [{ ...other, id: 'note_following', created_at: '2026-10-15T12:30:00Z' }], has_more: false };
+    const fetched = vi.fn().mockResolvedValueOnce(json(job)).mockResolvedValueOnce(json({ ...detail, notes: page }))
+      .mockResolvedValueOnce(json(continuation))
+      .mockResolvedValueOnce(json({ ...detail, notes: { ...page, items: [other, note] } }))
+      .mockResolvedValueOnce(json({ ...detail, notes: { ...page, items: [{ ...note, created_at: '2026-02-30T14:00:00+02:00' }] } }));
+    vi.stubGlobal('fetch', fetched);
+
+    await expect(client.job(job.id)).resolves.toEqual(job);
+    await expect(client.job(job.id)).resolves.toEqual({ ...detail, notes: page });
+    await expect(client.notes({ job_id: job.id, cursor: page.cursor })).resolves.toEqual(continuation);
+    expect(String(fetched.mock.calls[2][0])).toContain('cursor=signed_note_cursor');
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+  });
+
+  it('reads the native compact preview and the context on the job detail', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const summary = { ...jobSummary, progress_summary: 'Working', blocker: '',
+      progress_truncated: false, blocker_truncated: false };
+    const page = { items: [summary], has_more: false };
+    const detail = { ...job, progress: { summary: 'Working', next: '', blocker: '', evidence: [] },
+      checklist: { revision: 0, remaining: [], completed: 0, total: 0 },
+      notes: { items: [], has_more: false }, blocked_by: [] };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json(page)).mockResolvedValueOnce(json(detail)));
+    expect(await client.jobs()).toEqual(page);
+    expect(await client.job(job.id)).toEqual(detail);
+    const opaqueOwner = 'retained /%\u007f ' + '界'.repeat(100);
+    const retainedPage = { ...page, items: [{ ...summary, worker_id: opaqueOwner }] };
+    const retainedDetail = { ...detail, worker_id: opaqueOwner };
+    const retainedFetch = vi.fn().mockResolvedValueOnce(json(retainedPage)).mockResolvedValueOnce(json(retainedDetail))
+      .mockResolvedValueOnce(json({ ...detail, worker_id: '<'.repeat(700) }));
+    vi.stubGlobal('fetch', retainedFetch);
+    expect(await client.jobs()).toEqual(retainedPage);
+    expect(await client.job(job.id)).toEqual(retainedDetail);
+    await expect(client.jobs({ worker_id: opaqueOwner })).rejects.toMatchObject({ code: 'invalid_request' });
+    expect(retainedFetch).toHaveBeenCalledTimes(2);
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+  });
+
+  it('enforces the full checklist size and revision-zero contract on job detail', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const detail = { ...job, progress: { summary: '', next: '', blocker: '', evidence: [] },
+      notes: { items: [], has_more: false }, blocked_by: [] };
+    const atLimit = { revision: 1, remaining: [], completed: 100, total: 100 };
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(json({ ...detail, checklist: atLimit }))
+      .mockResolvedValueOnce(json({ ...detail, checklist: { ...atLimit, completed: 101, total: 101 } }))
+      .mockResolvedValueOnce(json({ ...detail, checklist: { ...atLimit, revision: 0, completed: 1, total: 1 } })));
+    await expect(client.job(job.id)).resolves.toMatchObject({ checklist: atLimit });
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+  });
+});
+
 describe('stored review CI states', () => {
   it.each(['unknown', 'pending', 'success', 'failure', 'not_required'])('accepts %s in queue and pull detail', async ci_state => {
     setupLocation();
@@ -899,7 +968,7 @@ describe('Api binding and bounded reads', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     fetchMock.mockResolvedValueOnce(json({ items: [{ ...worker, id: 'worker\u001bone' }], has_more: false }));
     await expect(client.workers()).rejects.toMatchObject({ code: 'invalid_response' });
-    fetchMock.mockResolvedValueOnce(json({ ...job, worker_id: 'worker\u007fone' }));
+    fetchMock.mockResolvedValueOnce(json({ ...job, status: 'act\u007five' }));
     await expect(client.job('job_one')).rejects.toMatchObject({ code: 'invalid_response' });
     fetchMock.mockResolvedValueOnce(json({ items: [{ ...inboxItem, id: 'msg\u001bone' }], has_more: false }));
     await expect(client.inbox('worker_one')).rejects.toMatchObject({ code: 'invalid_response' });

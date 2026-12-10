@@ -215,6 +215,7 @@ func (o *browserOutput) safePhase() string {
 			Phase                    string `json:"phase"`
 			Checkpoint               string `json:"checkpoint"`
 			FailureKind              string `json:"failure_kind"`
+			LastFixtureStatus        int    `json:"last_fixture_status"`
 			SessionPosts             int    `json:"session_posts"`
 			SessionDeletes           int    `json:"session_deletes"`
 			ActionWrites             int    `json:"action_writes"`
@@ -249,6 +250,17 @@ func (o *browserOutput) safePhase() string {
 					}
 				}
 			}
+			if record.Phase == "live-jobs" {
+				switch record.Checkpoint {
+				case "job-selection", "job-nav", "job-list-ready", "job-create-write", "job-created-list",
+					"job-list-edit-write", "job-list-rename", "job-detail-ready", "job-detail-edit-write", "job-detail-title", "job-detail-brief":
+					knownKind := record.FailureKind == "timeout" || record.FailureKind == "assertion" || record.FailureKind == "driver"
+					status := record.LastFixtureStatus
+					if knownKind && (status == 0 || status >= 100 && status <= 599) {
+						return fmt.Sprintf("live-jobs/%s kind=%s last_fixture_status=%d", record.Checkpoint, record.FailureKind, status)
+					}
+				}
+			}
 			if strings.HasPrefix(record.Phase, "explicit-actions-") {
 				validCheckpoint := false
 				switch record.Phase + "/" + record.Checkpoint {
@@ -269,6 +281,44 @@ func (o *browserOutput) safePhase() string {
 		}
 	}
 	return "driver-start-or-cleanup"
+}
+
+func TestBrowserOutputSafeJobFailureDiagnostics(t *testing.T) {
+	const private = "PRIVATE_FIXTURE_DATA"
+	base := map[string]any{"state": "FAIL", "phase": "live-jobs", "checkpoint": "job-list-rename",
+		"failure_kind": "timeout", "last_fixture_status": 200, "body": private, "url": private, "message": private}
+	for _, test := range []struct {
+		name  string
+		field string
+		value any
+		want  string
+	}{
+		{"safe wait stage", "phase", "live-jobs", "live-jobs/job-list-rename kind=timeout last_fixture_status=200"},
+		{"safe write stage", "checkpoint", "job-detail-edit-write", "live-jobs/job-detail-edit-write kind=timeout last_fixture_status=200"},
+		{"no fixture response", "last_fixture_status", 0, "live-jobs/job-list-rename kind=timeout last_fixture_status=0"},
+		{"unknown checkpoint", "checkpoint", private, "live-jobs"},
+		{"cross phase checkpoint", "checkpoint", "connect-submit", "live-jobs"},
+		{"unknown kind", "failure_kind", private, "live-jobs"},
+		{"out of range status", "last_fixture_status", 600, "live-jobs"},
+		{"private status", "last_fixture_status", private, "driver-start-or-cleanup"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			value := make(map[string]any, len(base))
+			for k, v := range base {
+				value[k] = v
+			}
+			value[test.field] = test.value
+			raw, err := json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := &browserOutput{}
+			_, _ = out.Write(append(raw, '\n'))
+			if got := out.safePhase(); got != test.want || strings.Contains(got, private) {
+				t.Fatal("unexpected sanitized jobs smoke diagnostic", got)
+			}
+		})
+	}
 }
 
 func TestBrowserOutputSafeActionFailureDiagnostics(t *testing.T) {
