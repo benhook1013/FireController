@@ -104,8 +104,12 @@ func TestJobBlockerCompletionReleasesOnlyReadyDependentsInOrder(t *testing.T) {
 	a := setupAPI(t)
 	project := a.createProject("fanout", "example/fanout")
 	base := "/api/v1/projects/" + project + "/jobs"
-	create := func(title string) string {
-		r := a.call(http.MethodPost, base, a.admin, "create-"+title, map[string]any{"title": title})
+	create := func(title string, owner ...string) string {
+		body := map[string]any{"title": title}
+		if len(owner) != 0 {
+			body["worker_id"] = owner[0]
+		}
+		r := a.call(http.MethodPost, base, a.admin, "create-"+title, body)
 		progressOK(t, r, http.StatusCreated)
 		var out receipt
 		decodeResponse(t, r, &out)
@@ -122,17 +126,7 @@ func TestJobBlockerCompletionReleasesOnlyReadyDependentsInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	shared, other := create("shared"), create("other")
-	first, second, waiting := create("first"), create("second"), create("waiting")
-	// Simulate retained pre-cutover ownership: new assignments intentionally
-	// reject this worker ID, but an existing owner still needs blocker release.
-	for _, stmt := range []string{
-		`UPDATE jobs SET worker_id=? WHERE project_id=? AND id=?`,
-		`UPDATE job_history SET state_json=json_set(state_json,'$.worker_id',?) WHERE project_id=? AND job_id=? AND revision=1`,
-	} {
-		if _, err := a.store.DB().ExecContext(t.Context(), stmt, retainedWorker, project, first); err != nil {
-			t.Fatal(err)
-		}
-	}
+	first, second, waiting := create("first", retainedWorker), create("second"), create("waiting")
 	edit("wait-first", first, map[string]any{"blocked_by": []string{shared}})
 	edit("wait-second", second, map[string]any{"blocked_by": []string{shared}})
 	ready := []string{first, second}

@@ -683,6 +683,12 @@ func ValidateWorkerPresenceIDs(ids []string) error {
 // Tabs and non-ASCII controls can occur in opaque retained IDs.
 const maxRetainedWorkerPresenceIDBytes = 4096
 
+// ValidateRetainedWorkerID checks the identity of an existing worker, not a
+// request selector or the size of a notice containing that identity.
+func ValidateRetainedWorkerID(id string) error {
+	return validateWorkerPresenceIDs([]string{id}, maxRetainedWorkerPresenceIDBytes, true)
+}
+
 func validateWorkerPresenceIDs(ids []string, maxBytes int, allowOpaqueRetained bool) error {
 	invalid := Fail("validation_failed", "Select 1-100 distinct valid worker identities.", 400)
 	if len(ids) < 1 || len(ids) > 100 {

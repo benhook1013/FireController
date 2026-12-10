@@ -101,6 +101,12 @@ func TestJobProgressCommandsUseExplicitIndependentState(t *testing.T) {
 	if json.Unmarshal([]byte(invoke(edit...)), &edited) != nil || edited.Revision != 3 || edited.Outcome != "updated" || json.Unmarshal([]byte(invoke(edit...)), &editReplay) != nil || edited != editReplay {
 		t.Fatal("normal edit did not write and replay progress")
 	}
+	var populated client.Job
+	if json.Unmarshal([]byte(invoke("jobs", "read", job)), &populated) != nil || populated.Revision != 3 ||
+		populated.Progress == nil || populated.Progress.Blocker != "Waiting" ||
+		len(populated.Progress.Evidence) != 1 || populated.Progress.Evidence[0] != "proof:three" {
+		t.Fatal("ordinary progress edit did not store the values about to be cleared", populated)
+	}
 	invoke("jobs", "edit", job, "--key", "clear-progress", "--expect-revision", "3", "--progress", `{"blocker":"","evidence":[]}`)
 	if json.Unmarshal([]byte(invoke("jobs", "read", job)), &current) != nil || current.Revision != 4 || current.Progress == nil || current.Progress.Summary != "Completed" || current.Progress.Blocker != "" || current.Progress.Evidence == nil || len(current.Progress.Evidence) != 0 {
 		t.Fatal("normal edit did not preserve omitted progress and clear explicit empty fields")
