@@ -1091,22 +1091,33 @@ printf '%%s' %q`, shellPath(started), shellPath(release), usageJSON("owner/repo"
 
 func TestUsageRetryReportsLocalVerificationUnavailable(t *testing.T) {
 	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
-	f := newProcessFixture(t)
+	f := newIsolatedHomeFixture(t)
 	git, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
 	}
 	invocations := filepath.Join(f.dir, "usage-invocations")
 	gitWrapper := filepath.Join(f.dir, "git-wrapper")
+	homes := filepath.Join(f.dir, "homes")
+	guardObservedHome := filepath.Join(f.dir, "guard-observed-home")
 	if err := os.WriteFile(gitWrapper, []byte(fmt.Sprintf(`#!/bin/sh
-if [ -f %s ]; then exit 73; fi
+if [ -f %s ]; then
+  for home in %s/run-*; do
+    if [ -d "$home" ]; then : > %s; break; fi
+  done
+  exit 73
+fi
 exec %s "$@"
-`, shellPath(invocations), shellPath(git))), 0700); err != nil {
+`, shellPath(invocations), shellPath(homes), shellPath(guardObservedHome), shellPath(git))), 0700); err != nil {
 		t.Fatal(err)
 	}
-	r := f.runner(t, fmt.Sprintf(`printf '%%s\n' "$*" >> %s
+	r, err := New(f.manager, f.executable(t, fmt.Sprintf(`printf '%%s\n' "$*" >> %s
 printf '%%s' %q
-exit 1`, shellPath(invocations), unavailable))
+exit 1`, shellPath(invocations), unavailable)),
+		map[string]string{"HOME": filepath.Join(f.dir, "shared")}, WithIsolatedHomes(homes))
+	if err != nil {
+		t.Fatal(err)
+	}
 	r.manager, err = reviewworkspace.New(filepath.Join(f.dir, "private-data"), gitWrapper)
 	if err != nil {
 		t.Fatal(err)
@@ -1121,6 +1132,9 @@ exit 1`, shellPath(invocations), unavailable))
 	}
 	if raw, err := os.ReadFile(invocations); err != nil || string(raw) != "usage --agent\n" {
 		t.Fatalf("provider command should not retry without verification: %q %v", raw, err)
+	}
+	if _, err := os.Stat(guardObservedHome); err != nil {
+		t.Fatal("retry verification did not run after HOME preparation", err)
 	}
 	if err := os.Remove(invocations); err != nil {
 		t.Fatal(err)

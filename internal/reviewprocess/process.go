@@ -218,7 +218,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	// The workspace token is refreshed for each read so it also bounds when
 	// that read can have observed allowance, without reusing an evicted token.
 	var observedZero uint64
-	read := func() (Usage, error) {
+	read := func(retry bool) (Usage, error) {
 		r.mu.Lock()
 		query := r.usageGeneration[key]
 		if query.generation != generation {
@@ -232,14 +232,14 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 		r.usageGeneration[key] = query
 		r.mu.Unlock()
 		observedZero = 0
-		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, func() {
+		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, retry, func() {
 			r.mu.Lock()
 			r.nextGeneration++
 			observedZero = r.nextGeneration
 			r.mu.Unlock()
 		})
 	}
-	usage, err := read()
+	usage, err := read(false)
 	var failure *Error
 	if errors.As(err, &failure) && failure.FailureStage == FailureStageLookupFailed {
 		// Both reads share the operator's original allowance-check deadline.
@@ -249,17 +249,8 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 		select {
 		case <-timer.C:
 			if commandCtx.Err() == nil {
-				verifyErr := r.manager.Verify(commandCtx, workspace)
-				if commandCtx.Err() == nil {
-					if verifyErr != nil {
-						if reviewworkspace.IsOperationalError(verifyErr) {
-							return Usage{}, processError("usage_unavailable", false)
-						}
-						return Usage{}, processError("source_changed", false)
-					}
-					retried = true
-					usage, err = read()
-				}
+				retried = true
+				usage, err = read(true)
 			}
 		case <-commandCtx.Done():
 		}
@@ -321,8 +312,26 @@ func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, o
 	}
 }
 
-func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, markCapture func()) (Usage, error) {
-	result := r.runWithCompletion(ctx, workspace.Directory, []string{"usage", "--agent"}, maxUsageOutput, maxErrorOutput, nil, nil, func(result runResult) {
+func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, retry bool, markCapture func()) (Usage, error) {
+	var start func(context.Context, func() error) error
+	if retry {
+		start = func(ctx context.Context, launch func() error) error {
+			// HOME preparation can wait on the shared login lease. Verify after
+			// it returns, at the boundary that actually starts the retry.
+			err := r.manager.Verify(ctx, workspace)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				if reviewworkspace.IsOperationalError(err) {
+					return processError("usage_unavailable", false)
+				}
+				return processError("source_changed", false)
+			}
+			return launch()
+		}
+	}
+	result := r.runWithCompletion(ctx, workspace.Directory, []string{"usage", "--agent"}, maxUsageOutput, maxErrorOutput, start, nil, func(result runResult) {
 		// Order the captured response before HOME writeback. The caller
 		// uses this boundary only for an admitted zero after validation.
 		if result.err == nil && result.capture.Started && result.capture.Exited {
@@ -344,6 +353,10 @@ func classifyUsageRun(result runResult, repository, organization string) (Usage,
 			}
 			return usage, nil
 		}
+	}
+	var refusal *Error
+	if !result.capture.Started && errors.As(result.err, &refusal) {
+		return Usage{}, refusal
 	}
 	stage := FailureStageCommandFailed
 	if errors.Is(result.commandContextErr, context.DeadlineExceeded) {

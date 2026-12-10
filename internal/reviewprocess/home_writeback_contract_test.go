@@ -117,6 +117,9 @@ func loginContractHome(t *testing.T, env []string) string {
 	t.Helper()
 	for _, entry := range env {
 		if home, ok := strings.CutPrefix(entry, "HOME="); ok {
+			if !filepath.IsAbs(home) {
+				t.Fatal("isolated HOME must be absolute")
+			}
 			return home
 		}
 	}
