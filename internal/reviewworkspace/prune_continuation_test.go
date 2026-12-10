@@ -175,3 +175,85 @@ func TestPruneInterruptionPreservesRemovalFailureAndFreshAuthorization(t *testin
 		})
 	}
 }
+
+func TestPruneContinuesAfterIndependentRegularFileCollision(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, name := range []string{"a", "b", "c"} {
+		if err := root.Mkdir("review_attempt_"+strings.Repeat(name, 32), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var c pruneCursor
+	defer c.close()
+	var conflicted string
+	removed, err := pruneCheckouts(t.Context(), root, &c, func(_ context.Context, id string) (bool, error) {
+		if conflicted == "" {
+			conflicted = id
+			if err := root.WriteFile(".retired-"+id, []byte("retained fixture"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return true, nil
+	})
+	if removed != 2 || !errors.Is(err, errConflict) {
+		t.Fatalf("conflict prevented independent cleanup: %d %v", removed, err)
+	}
+	if _, err := root.Stat(conflicted); err != nil {
+		t.Fatal("conflicting checkout was modified", err)
+	}
+	if data, err := root.ReadFile(".retired-" + conflicted); err != nil || string(data) != "retained fixture" {
+		t.Fatal("conflicting destination was modified", err)
+	}
+}
+
+func TestPruneYieldsAfterRetryOfOrdinaryCheckoutRetirementTimesOut(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, name := range []string{"a", "b"} {
+		if err := root.Mkdir("review_attempt_"+strings.Repeat(name, 32), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var c pruneCursor
+	defer c.close()
+	var interrupted string
+	for pass := range 2 {
+		ctx, cancel := context.WithCancel(t.Context())
+		var consulted []string
+		removed, err := pruneCheckoutsWithRemoval(ctx, root, &c, func(_ context.Context, id string) (bool, error) {
+			consulted = append(consulted, id)
+			return true, nil
+		}, func(_ context.Context, _ *os.Root, path string, _ os.FileInfo) error {
+			if pass == 0 {
+				interrupted = strings.TrimPrefix(path, ".retired-")
+			} else if path != ".retired-"+interrupted {
+				t.Fatalf("retry did not target the original retired checkout: %s", path)
+			}
+			cancel()
+			return context.Canceled
+		})
+		cancel()
+		if removed != 0 || !errors.Is(err, context.Canceled) || !reflect.DeepEqual(consulted, []string{interrupted}) {
+			t.Fatalf("pass %d did not check the interrupted checkout exactly once: %v %d %v", pass, consulted, removed, err)
+		}
+	}
+	removed, err := pruneCheckouts(t.Context(), root, &c, func(_ context.Context, id string) (bool, error) {
+		if id == interrupted {
+			t.Fatal("rediscovered twice-interrupted retirement before the ordinary scan got a turn")
+		}
+		return true, nil
+	})
+	if removed != 1 || err != nil {
+		t.Fatalf("ordinary checkout did not get a turn: %d %v", removed, err)
+	}
+	if _, err := root.Stat(".retired-" + interrupted); err != nil {
+		t.Fatal("interrupted tree was not retained for the next sweep", err)
+	}
+}

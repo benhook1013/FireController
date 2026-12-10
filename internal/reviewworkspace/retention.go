@@ -56,19 +56,18 @@ func (s *pruneScan) next(root *os.Root) (os.DirEntry, error) {
 		s.pending = nil
 		return entry, nil
 	}
-	if s.dir == nil {
-		var err error
-		s.dir, err = root.Open(".")
-		if err != nil {
-			return nil, err
-		}
-	}
 	for len(s.page) == 0 {
 		if s.atEnd {
 			s.close()
 			return nil, io.EOF
 		}
 		var err error
+		if s.dir == nil {
+			s.dir, err = root.Open(".")
+			if err != nil {
+				return nil, err
+			}
+		}
 		s.page, err = s.dir.ReadDir(64)
 		if err != nil && !errors.Is(err, io.EOF) {
 			s.close()
@@ -179,8 +178,16 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			}
 			retired := ".retired-" + id
 			if name != retired {
-				if _, err := root.Lstat(retired); err == nil {
-					return removed, withCleanupErr(errConflict)
+				if occupied, err := root.Lstat(retired); err == nil {
+					if !occupied.Mode().IsRegular() {
+						return removed, withCleanupErr(errConflict)
+					}
+					// A regular file collision names one checkout, not
+					// a failed root or journal. Leave both paths untouched.
+					if cleanupErr == nil {
+						cleanupErr = errConflict
+					}
+					continue
 				} else if !errors.Is(err, os.ErrNotExist) {
 					return removed, withCleanupErr(err)
 				}
@@ -207,6 +214,12 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 					// workspaces. A second timeout yields to other entries.
 					if !resuming || !retrying {
 						c.scans[0].pending = fs.FileInfoToDirEntry(after)
+						if !resuming {
+							// The retired stream was exhausted before the
+							// ordinary rename. Don't reopen it this sweep
+							// and rediscover a twice-interrupted candidate.
+							c.scans[0].atEnd = true
+						}
 					}
 					if !errors.Is(err, stopErr) {
 						err = errors.Join(err, stopErr)
