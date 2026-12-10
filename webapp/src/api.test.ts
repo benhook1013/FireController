@@ -111,6 +111,22 @@ describe('current Jobs list and detail responses', () => {
     expect(retainedFetch).toHaveBeenCalledTimes(2);
     await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
   });
+
+  it('enforces the full checklist size and revision-zero contract on job detail', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const detail = { ...job, progress: { summary: '', next: '', blocker: '', evidence: [] },
+      notes: { items: [], has_more: false }, blocked_by: [] };
+    const atLimit = { revision: 1, remaining: [], completed: 100, total: 100 };
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(json({ ...detail, checklist: atLimit }))
+      .mockResolvedValueOnce(json({ ...detail, checklist: { ...atLimit, completed: 101, total: 101 } }))
+      .mockResolvedValueOnce(json({ ...detail, checklist: { ...atLimit, revision: 0, completed: 1, total: 1 } })));
+    await expect(client.job(job.id)).resolves.toMatchObject({ checklist: atLimit });
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+  });
 });
 
 describe('stored review CI states', () => {
