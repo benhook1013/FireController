@@ -311,6 +311,59 @@ func TestJobsInventoryUTF16PreservesValidProgressAndSummary(t *testing.T) {
 	}
 }
 
+func TestJobsInventoryUTF16PreservesWideProjectHistory(t *testing.T) {
+	for _, encoding := range []string{"UTF-16le", "UTF-16be"} {
+		t.Run(encoding, func(t *testing.T) {
+			f, _ := jobsInventoryFixtureWithEncoding(t, 10, encoding)
+			ctx := t.Context()
+			const name = "Wide Project History"
+			projectID := strings.Repeat("p", 530_000)
+			tx, err := f.store.DB().BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err := tx.ExecContext(ctx, "INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?)", projectID, name, 17770, "synthetic/wide-history"); err != nil {
+				t.Fatal(err)
+			}
+			handle, err := core.AssignProjectHandle(ctx, tx, projectID, name, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			// Use a scoped bearer and the resolved handle, as a normal caller does.
+			f.worker = ""
+			jobsPath := "/api/v1/projects/" + handle + "/jobs"
+			created := f.request(t, "POST", jobsPath, map[string]any{"title": "Wide history"})
+			jobID := created["id"].(string)
+			path := jobsPath + "/" + jobID
+			f.request(t, "PATCH", path, map[string]any{"expected_revision": 1, "progress": map[string]any{"summary": "Native progress"}})
+			var storedBytes int
+			if err := f.store.DB().QueryRowContext(ctx, "SELECT octet_length(state_json) FROM job_history WHERE project_id=? AND job_id=? AND revision=2", projectID, jobID).Scan(&storedBytes); err != nil || storedBytes <= 1<<20 || storedBytes/2 >= 1<<20 {
+				t.Fatalf("fixture did not cross only the encoded UTF-16 limit: %d, %v", storedBytes, err)
+			}
+			exact := f.request(t, "GET", path+"/history/2", nil)["state"].(map[string]any)
+			if exact["project_id"] != projectID || exact["progress"].(map[string]any)["summary"] != "Native progress" {
+				t.Fatal("exact read did not preserve the retained project ID and progress")
+			}
+			items := f.request(t, "GET", path+"/history", nil)["items"].([]any)
+			if len(items) != 2 || !reflect.DeepEqual(items[1].(map[string]any)["state"], exact) {
+				t.Fatal("paged history did not preserve both retained job states")
+			}
+			bundle := restoreBundle(t, f)
+			if _, err := Inspect(ctx, bundle.Path); err != nil {
+				t.Fatal(err)
+			}
+			dest := filepath.Join(t.TempDir(), "inactive")
+			if result, err := Restore(ctx, bundle.Path, dest); err != nil || result.State != "inactive" {
+				t.Fatal(result, err)
+			}
+		})
+	}
+}
+
 func TestJobsInventoryPreservesOpaqueSummaryWorker(t *testing.T) {
 	f, job := jobsInventoryFixture(t, 10)
 	const workerID = "legacy%dispatcher"
