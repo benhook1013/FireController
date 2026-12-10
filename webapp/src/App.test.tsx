@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from './api';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { CapturedComparisonRefusal, CapturedComparisonResult, restoredWorker } from './App';
+import { MemoryRouter } from 'react-router';
+import { CapturedComparisonRefusal, CapturedComparisonResult, JobOwnerAttribution, restoredWorker } from './App';
 
 describe('captured comparison refusal presentation', () => {
   it('explains the repository binding refusal without suggesting a refresh', () => {
@@ -58,5 +59,16 @@ describe('saved inbox worker restoration', () => {
     await expect(restoredWorker({ worker }, 'worker_one', signal)).resolves.toBeNull();
     await expect(restoredWorker({ worker }, 'worker_one', signal)).rejects.toMatchObject({ code: 'forbidden' });
     await expect(restoredWorker({ worker }, 'worker_one', signal)).rejects.toMatchObject({ code: 'invalid_response' });
+  });
+});
+
+describe('job owner attribution', () => {
+  it('keeps stored non-selectable owners readable without a broken worker link', () => {
+    const opaque = 'retained-worker-'.padEnd(3400, 'x');
+    expect(renderToStaticMarkup(<JobOwnerAttribution home="/projects/project_one" workerId={opaque} />)).toBe(opaque);
+    expect(renderToStaticMarkup(<JobOwnerAttribution home="/projects/project_one" workerId="" />)).toBe('Unassigned');
+
+    const linked = renderToStaticMarkup(<MemoryRouter><JobOwnerAttribution home="/projects/project_one" workerId="worker_one" /></MemoryRouter>);
+    expect(linked).toContain('href="/projects/project_one/workers/worker_one"');
   });
 });

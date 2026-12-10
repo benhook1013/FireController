@@ -162,11 +162,38 @@ function validProject(value: unknown): value is Project {
 function validWorker(value: unknown, projectId: string, historical = false): value is Worker {
   return record(value) && keys(value, ['id', 'project_id', 'name'], historical ? ['retired'] : []) && workerIdentity(value.id) && value.project_id === projectId && displayName(value.name) && (!Object.hasOwn(value, 'retired') || typeof value.retired === 'boolean');
 }
+// Job owners can be retained opaque IDs. This is a response bound, not a
+// selector: match Go's stored assignment-recipient JSON, including escapes.
+function jobOwner(value: unknown): value is string {
+  const maxAssignmentEventBytes = 4096;
+  if (value === '' || workerIdentity(value)) return true;
+  if (!contentText(value, maxAssignmentEventBytes)) return false;
+  const encoded = JSON.stringify({ recipient_worker_id: value }).replace(/[<>&\u2028\u2029]/gu,
+    char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  return new TextEncoder().encode(encoded).byteLength <= maxAssignmentEventBytes;
+}
+const compactPreviewKeys = ['progress_summary', 'blocker', 'progress_truncated', 'blocker_truncated'];
 function validSummary(value: unknown): value is JobSummary {
-  return record(value) && keys(value, ['id', 'title', 'worker_id', 'status', 'revision']) && id(value.id) && contentText(value.title, 240) && text(value.worker_id, 128, true) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0;
+  return record(value) && keys(value, ['id', 'title', 'worker_id', 'status', 'revision'], compactPreviewKeys) && (!compactPreviewKeys.some(key => Object.hasOwn(value, key)) || checkpointText(value.progress_summary, 240, false) && checkpointText(value.blocker, 240, false) && typeof value.progress_truncated === 'boolean' && typeof value.blocker_truncated === 'boolean') && id(value.id) && contentText(value.title, 240) && jobOwner(value.worker_id) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0;
+}
+const jobContextKeys = ['progress', 'checklist', 'notes', 'blocked_by'];
+function validJobContext(value: Record<string, unknown>, projectId: string): boolean {
+  if (!jobContextKeys.some(key => Object.hasOwn(value, key))) return true;
+  const {progress, checklist, notes, blocked_by: blockers} = value;
+  return record(progress) && keys(progress, ['summary', 'next', 'blocker', 'evidence']) &&
+    checkpointText(progress.summary, 8 << 10, false) && checkpointText(progress.next, 8 << 10, false) &&
+    checkpointText(progress.blocker, 4 << 10, false) && Array.isArray(progress.evidence) && progress.evidence.length <= 10 &&
+    progress.evidence.every(ref => checkpointText(ref, 1024, true)) &&
+    [progress.summary, progress.next, progress.blocker, ...progress.evidence].reduce((size, field) => size + new TextEncoder().encode(field).length, 0) <= 16 << 10 &&
+    record(checklist) && keys(checklist, ['revision', 'remaining', 'completed', 'total']) &&
+    nonnegative(checklist.revision) && nonnegative(checklist.completed) && nonnegative(checklist.total) &&
+    validChecklistItems(checklist.remaining) && checklist.remaining.every(item => !item.done) &&
+    Number(checklist.completed) + checklist.remaining.length === Number(checklist.total) &&
+    typeof value.id === 'string' && validNotePage(notes, 5, projectId, {job_id: value.id}) &&
+    Array.isArray(blockers) && blockers.length <= 20 && blockers.every(id) && new Set(blockers).size === blockers.length;
 }
 function validJob(value: unknown, projectId: string): value is Job {
-  return record(value) && keys(value, ['id', 'project_id', 'title', 'brief', 'worker_id', 'status', 'revision', 'created_at', 'updated_at']) && value.project_id === projectId && id(value.id) && contentText(value.title, 240) && contentText(value.brief, 32768, true) && text(value.worker_id, 128, true) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0 && timestamp(value.created_at) && timestamp(value.updated_at);
+  return record(value) && keys(value, ['id', 'project_id', 'title', 'brief', 'worker_id', 'status', 'revision', 'created_at', 'updated_at'], jobContextKeys) && validJobContext(value, projectId) && value.project_id === projectId && id(value.id) && contentText(value.title, 240) && contentText(value.brief, 32768, true) && jobOwner(value.worker_id) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0 && timestamp(value.created_at) && timestamp(value.updated_at);
 }
 function checkpointText(value: unknown, max: number, required: boolean): value is string {
   if (!text(value, max, !required) || required && /^\p{White_Space}*$/u.test(value)) return false;
@@ -224,6 +251,25 @@ function validNoteSummary(value: unknown, project: string, history = false): val
   const bytes = new TextEncoder().encode(value.body_preview).length;
   return value.body_truncated ? bytes >= 237 : !/^\p{White_Space}*$/u.test(value.body_preview);
 }
+function validNotePage(value: unknown, limit: number, project: string, options: NoteOptions): value is Page<NoteSummary> {
+  if (!coordinationPage(value, limit)) return false;
+  const seen = new Set<string>();
+  let previous: NoteSummary | undefined;
+  for (const item of value.items) {
+    if (!validNoteSummary(item, project) || seen.has(item.id) ||
+        options.job_id !== undefined && item.job_id !== options.job_id ||
+        options.phase !== undefined && item.phase !== options.phase ||
+        options.kind !== undefined && item.kind !== options.kind ||
+        options.status !== 'all' && item.status !== (options.status ?? 'pending') ||
+        options.job_id === undefined && options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) return false;
+    const time = coordinationTimeKey(item.created_at);
+    const previousTime = previous && coordinationTimeKey(previous.created_at);
+    if (previous && previousTime && (time > previousTime || time === previousTime && item.id >= previous.id)) return false;
+    seen.add(item.id);
+    previous = item;
+  }
+  return true;
+}
 function validNote(value: unknown, project: string, expected: string, history = false): value is Note | NoteRevision {
   return record(value) && keys(value, [...noteFields, 'body', 'status_reason', ...(history ? noteActors : [])]) && value.id === expected && validNoteFields(value, project) && coordinationText(value.body, 16 << 10, true, true) && coordinationText(value.status_reason, 1024, value.status === 'dismissed', true) && (value.status === 'dismissed' || value.status_reason === '') && (!history || validNoteActor(value));
 }
@@ -248,7 +294,7 @@ function validChecklistItems(value: unknown): value is ChecklistItem[] {
   return true;
 }
 function validChecklistHistoryEntry(value: unknown): value is ChecklistHistoryEntry {
-  return record(value) && keys(value, ['revision', 'job_revision', 'actor_id', 'worker_id', 'items', 'created_at']) && positive(value.revision) && positive(value.job_revision) && id(value.actor_id) && (value.worker_id === '' || id(value.worker_id)) && validChecklistItems(value.items) && assessmentTime(value.created_at);
+  return record(value) && keys(value, ['revision', 'job_revision', 'actor_id', 'worker_id', 'items', 'created_at']) && positive(value.revision) && positive(value.job_revision) && id(value.actor_id) && jobOwner(value.worker_id) && validChecklistItems(value.items) && assessmentTime(value.created_at);
 }
 function mapText(value: unknown, max: number, prose = false): value is string {
   return contentText(value, max, true) && !(prose ? /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u : /\p{Cc}/u).test(value);
@@ -678,7 +724,7 @@ export class Api {
     if (!coordinationPage(value, defaultLimit(options))) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
     const seen = new Set<string>(); let previous: NoteSummary | undefined;
     for (const item of value.items) {
-      if (!validNoteSummary(item, this.projectId) || seen.has(item.id) || options.job_id !== undefined && item.job_id !== options.job_id || options.phase !== undefined && item.phase !== options.phase || options.kind !== undefined && item.kind !== options.kind || options.status !== 'all' && item.status !== (options.status ?? 'pending') || options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
+      if (!validNoteSummary(item, this.projectId) || seen.has(item.id) || options.job_id !== undefined && item.job_id !== options.job_id || options.phase !== undefined && item.phase !== options.phase || options.kind !== undefined && item.kind !== options.kind || options.status !== 'all' && item.status !== (options.status ?? 'pending') || options.job_id === undefined && options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
       if (previous && (coordinationTimeKey(item.created_at) > coordinationTimeKey(previous.created_at) || coordinationTimeKey(item.created_at) === coordinationTimeKey(previous.created_at) && item.id >= previous.id)) throw new ApiError('invalid_response', 'The service returned an unordered note page.');
       seen.add(item.id); previous = item;
     }
