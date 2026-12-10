@@ -275,10 +275,13 @@ def refresh_wake_helper(source, settings=None):
         return
     result = subprocess.run(["sh", str(REPO / "tools/wake/install.sh")], cwd=REPO,
                             env={**os.environ, "GO": go, "CGO_ENABLED": "0"},
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if result.returncode != 0:
         print("fc-wake NOT refreshed (install.sh exit %d): %s" % (result.returncode, result.stderr.strip()[-500:]), flush=True)
         return
+    for line in (result.stdout + result.stderr).splitlines():
+        if line.startswith("fc-wake:"):
+            print(line, flush=True)
     print("fc-wake refreshed at", source, flush=True)
 
 
