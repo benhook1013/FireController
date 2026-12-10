@@ -328,7 +328,12 @@ func listJobs(store *core.Store) http.HandlerFunc {
 			return
 		}
 		filterKey := jobListCursorKey(scope.ProjectID, workerID, status)
-		after, err := store.ParseCursor(scope, filterKey, r.URL.Query().Get("cursor"))
+		// Existing ID-ordered filters accept their pre-digest continuation for the
+		// same instance, caller, project and filter. The open union has no legacy key.
+		legacy, _ := json.Marshal([]string{scope.ProjectID, workerID, status})
+		_, after, err := store.ParseCursorMatching(scope, r.URL.Query().Get("cursor"), func(candidate string) bool {
+			return candidate == filterKey || (status != "open" && candidate == string(legacy))
+		})
 		if err != nil {
 			core.WriteError(w, err)
 			return
