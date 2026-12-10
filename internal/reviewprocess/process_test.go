@@ -855,6 +855,10 @@ func TestUsageFailureStagesPreserveSafeErrorsAndRevokePermit(t *testing.T) {
 			if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil {
 				t.Fatal(err)
 			}
+			if tc.name == "timeout" {
+				// Exercise the subprocess deadline without waiting for the production default.
+				r.usageTimeout = 250 * time.Millisecond
+			}
 			if tc.name == "not-started" {
 				if err := os.Remove(r.executable); err != nil {
 					t.Fatal(err)
@@ -874,7 +878,7 @@ func TestUsageFailureStagesPreserveSafeErrorsAndRevokePermit(t *testing.T) {
 			if !errors.As(err, &failure) || failure.Code != "usage_unavailable" || failure.FailureStage != tc.stage || failure.OutcomeUnknown || usage != (Usage{}) || err.Error() != "Included review allowance could not be verified." {
 				t.Fatalf("unsafe or missing usage stage: code=%v stage=%v", errorCode(err, "usage_unavailable"), failure)
 			}
-			if tc.name == "timeout" && (time.Since(started) < usageTimeout || time.Since(started) > usageTimeout+5*time.Second) {
+			if tc.name == "timeout" && (time.Since(started) < r.usageTimeout || time.Since(started) > r.usageTimeout+5*time.Second) {
 				t.Fatal("internal usage deadline changed")
 			}
 			if _, err := r.Review(t.Context(), f.workspace); !errorCode(err, "permit_required") {
@@ -974,17 +978,27 @@ func TestUsageTimeoutOverrideIsBoundedAndHonorsCancellation(t *testing.T) {
 	}
 }
 
-func TestUsageTimeoutOverrideAllowsSlowSuccessfulCheck(t *testing.T) {
+func TestUsageTimeoutDefaultAndOverrideAllowSuccessfulCheck(t *testing.T) {
 	f := newProcessFixture(t)
-	exe := f.executable(t, fmt.Sprintf("sleep 16\nprintf '%%s' %q", usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)))
-	r, err := New(f.manager, exe, nil, WithUsageTimeout(30*time.Second))
+	exe := f.executable(t, fmt.Sprintf("sleep 0.1\nprintf '%%s' %q", usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)))
+	defaultRunner, err := New(f.manager, exe, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	started := time.Now()
+	if defaultRunner.usageTimeout != 15*time.Second {
+		t.Fatal("production usage deadline changed", defaultRunner.usageTimeout)
+	}
+	const override = 2 * time.Second
+	r, err := New(f.manager, exe, nil, WithUsageTimeout(override))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.usageTimeout != override {
+		t.Fatal("configured usage deadline was not retained", r.usageTimeout)
+	}
 	u, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
-	if err != nil || u.Remaining != 1 || time.Since(started) <= usageTimeout {
-		t.Fatal("valid check beyond default was lost", u, err)
+	if err != nil || u.Remaining != 1 {
+		t.Fatal("valid check within the override was lost", u, err)
 	}
 }
 

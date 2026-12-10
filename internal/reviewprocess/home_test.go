@@ -101,6 +101,41 @@ printf '%%s' %s`, shLiteral(expectedLogin), shLiteral(seen), shLiteral(usageJSON
 	}
 }
 
+func TestFailedProcessDoesNotPublishIsolatedLogin(t *testing.T) {
+	f := newIsolatedHomeFixture(t)
+	shared := filepath.Join(f.dir, "shared-home")
+	auth := filepath.Join(shared, ".coderabbit", "auth.json")
+	const original = `{"fixture":"original"}`
+	if err := writeAtomic(auth, []byte(original)); err != nil {
+		t.Fatal(err)
+	}
+	homeRoot := filepath.Join(f.dir, "homes")
+	r, err := New(f.manager, f.executable(t, `printf '{"fixture":"changed"}' > "$HOME/.coderabbit/auth.json" || exit 9
+printf '%s' "$HOME"
+exit 2`), map[string]string{"HOME": shared}, WithIsolatedHomes(homeRoot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := r.run(t.Context(), f.workspace.Directory, []string{"usage", "--agent"}, maxUsageOutput, maxErrorOutput)
+	capture := result.capture
+	if result.err != nil || !capture.Started || !capture.Exited || capture.ExitCode != 2 {
+		t.Fatal("failed command lost its ordinary exit facts")
+	}
+	if _, err := classifyUsageRun(result, "owner/repo", "owner"); !errorCode(err, "usage_unavailable") {
+		t.Fatal("failed command unexpectedly counted as a successful usage read", err)
+	}
+	runHome := string(capture.Stdout)
+	if filepath.Dir(runHome) != homeRoot {
+		t.Fatal("command did not run with its isolated home")
+	}
+	if _, err := os.Stat(runHome); !os.IsNotExist(err) {
+		t.Fatal("exited command left its isolated home behind", err)
+	}
+	if got, err := os.ReadFile(auth); err != nil || string(got) != original {
+		t.Fatal("failed command changed the shared fixture login", err)
+	}
+}
+
 func TestIsolatedHomesRequireConfiguredHome(t *testing.T) {
 	f := newIsolatedHomeFixture(t)
 	if _, err := New(f.manager, f.executable(t, "exit 0"), nil, WithIsolatedHomes(filepath.Join(f.dir, "homes"))); !errorCode(err, "configuration_invalid") {
@@ -168,7 +203,7 @@ printf 'private-machine-id' > "$HOME/.coderabbit/machine-id"
 printf 'occupied' > %q
 printf 'retained stdout'
 printf 'retained stderr' >&2
-exit 7`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), filepath.Join(shared, ".coderabbit"))
+exit 0`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), filepath.Join(shared, ".coderabbit"))
 	root := filepath.Join(f.dir, "homes")
 	r, err := New(f.manager, f.executable(t, script), map[string]string{"HOME": shared}, WithIsolatedHomes(root))
 	if err != nil {
@@ -184,7 +219,7 @@ exit 7`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), filepath.Join(s
 		t.Fatal("usage fixture did not establish a review permit", err)
 	}
 	capture, err := r.Review(context.Background(), f.workspace)
-	if err != nil || !capture.Started || !capture.Exited || capture.ExitCode != 7 ||
+	if err != nil || !capture.Started || !capture.Exited || capture.ExitCode != 0 ||
 		string(capture.Stdout) != "retained stdout" || string(capture.Stderr) != "retained stderr" {
 		t.Fatal("local persistence failure changed the provider capture", err)
 	}
@@ -242,7 +277,7 @@ printf '{"token":"refreshed-login"}' > "$HOME/.coderabbit/auth.json"
 printf 'refreshed-machine' > "$HOME/.coderabbit/machine-id"
 printf 'retained stdout'
 printf 'retained stderr' >&2
-exit 7`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000))
+exit 0`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000))
 	root := filepath.Join(f.dir, "homes")
 	r, err := New(f.manager, f.executable(t, script), map[string]string{"HOME": shared}, WithIsolatedHomes(root))
 	if err != nil {
@@ -258,7 +293,7 @@ exit 7`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000))
 		t.Fatal("usage fixture did not establish a review permit", err)
 	}
 	capture, err := r.Review(context.Background(), f.workspace)
-	if err != nil || !capture.Started || !capture.Exited || capture.ExitCode != 7 ||
+	if err != nil || !capture.Started || !capture.Exited || capture.ExitCode != 0 ||
 		string(capture.Stdout) != "retained stdout" || string(capture.Stderr) != "retained stderr" {
 		t.Fatal("publication failure changed the provider capture", err)
 	}
