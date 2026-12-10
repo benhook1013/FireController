@@ -5,11 +5,13 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/jobs"
 )
 
 func TestJobAssignmentRetainsExactOpaquePredecessorRecipients(t *testing.T) {
@@ -55,6 +57,16 @@ func TestJobAssignmentRetainsExactOpaquePredecessorRecipients(t *testing.T) {
 		if err := a.store.DB().QueryRowContext(ctx, `SELECT json_extract(state_json,'$.worker_id') FROM job_history WHERE project_id=? AND job_id=? AND revision=?`, project, created.ID, revision).Scan(&historyOwner); err != nil || historyOwner != owner {
 			t.Fatalf("history did not preserve the exact owner: %q, %v", historyOwner, err)
 		}
+		var current struct {
+			WorkerID string `json:"worker_id"`
+		}
+		jobPath := root + "/jobs/" + created.ID
+		read := a.call(http.MethodGet, jobPath, a.admin, "", nil)
+		noteOK(t, read, http.StatusOK)
+		decodeResponse(t, read, &current)
+		if current.WorkerID != owner {
+			t.Fatalf("current read returned a different owner: %q", current.WorkerID)
+		}
 		events := assignmentEvents(t, a)
 		got := make([]notice, 0, len(events))
 		for _, event := range events {
@@ -86,6 +98,40 @@ func TestJobAssignmentRetainsExactOpaquePredecessorRecipients(t *testing.T) {
 		"expected_revision": 2, "worker_id": worker128,
 	}), http.StatusOK)
 	check(worker128, 3)
+
+	type historicalOwner struct {
+		Revision int64 `json:"revision"`
+		State    struct {
+			WorkerID string `json:"worker_id"`
+		} `json:"state"`
+	}
+	jobPath := root + "/jobs/" + created.ID
+	var history struct {
+		Items []historicalOwner `json:"items"`
+	}
+	historyResponse := a.call(http.MethodGet, jobPath+"/history", a.admin, "", nil)
+	noteOK(t, historyResponse, http.StatusOK)
+	decodeResponse(t, historyResponse, &history)
+	owners := []string{worker129, worker300, worker128}
+	if len(history.Items) != len(owners) {
+		t.Fatalf("history returned %d items; want %d", len(history.Items), len(owners))
+	}
+	for i, owner := range owners {
+		h := history.Items[i]
+		if h.Revision != int64(i+1) || h.State.WorkerID != owner {
+			t.Fatalf("history owner at revision %d: got %q, want %q", h.Revision, h.State.WorkerID, owner)
+		}
+		var exact historicalOwner
+		exactResponse := a.call(http.MethodGet, jobPath+"/history/"+strconv.FormatInt(h.Revision, 10), a.admin, "", nil)
+		noteOK(t, exactResponse, http.StatusOK)
+		decodeResponse(t, exactResponse, &exact)
+		if exact != h {
+			t.Fatal("exact revision did not match paged history")
+		}
+	}
+	if err := jobs.ValidateHistorySnapshot(ctx, a.store.DB()); err != nil {
+		t.Fatal("backup job validation rejected retained owners:", err)
+	}
 
 	var page core.EventPage
 	replayResponse := a.callWorker(http.MethodGet, root+"/message-events?include_assignments=true&cursor="+url.QueryEscape(snapshot.EventCursor), token, worker128, "", nil)
@@ -134,4 +180,26 @@ func TestCompletedJobTransferRetainsRetiredPredecessorNotice(t *testing.T) {
 	if err := inbox.ValidateSnapshot(t.Context(), a.store.DB(), inbox.WorkerCreationSchemaVersion); err != nil {
 		t.Fatalf("actual retired-owner transfer invalidated the Inbox snapshot: %v", err)
 	}
+}
+func assignmentEvents(t *testing.T, a *testAPI) []core.Event {
+	t.Helper()
+	rows, err := a.store.DB().Query(`SELECT sequence,event_type,resource_id,revision,payload_json FROM events WHERE event_type IN ('job.assigned','job.unassigned') ORDER BY sequence`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var events []core.Event
+	for rows.Next() {
+		var e core.Event
+		var payload string
+		if err := rows.Scan(&e.Sequence, &e.Type, &e.ResourceID, &e.Revision, &payload); err != nil {
+			t.Fatal(err)
+		}
+		e.Payload = json.RawMessage(payload)
+		events = append(events, e)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return events
 }

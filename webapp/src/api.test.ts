@@ -60,6 +60,34 @@ async function connect(client: Api): Promise<void> {
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
+describe('current Jobs list and detail responses', () => {
+  it('reads the native compact preview and the context on the job detail', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const summary = { ...jobSummary, progress_summary: 'Working', blocker: '',
+      progress_truncated: false, blocker_truncated: false };
+    const page = { items: [summary], has_more: false };
+    const detail = { ...job, progress: { summary: 'Working', next: '', blocker: '', evidence: [] },
+      checklist: { revision: 0, remaining: [], completed: 0, total: 0 },
+      notes: { items: [], has_more: false }, blocked_by: [] };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json(page)).mockResolvedValueOnce(json(detail)));
+    expect(await client.jobs()).toEqual(page);
+    expect(await client.job(job.id)).toEqual(detail);
+    const opaqueOwner = 'retained /% ' + '界'.repeat(100);
+    const retainedPage = { ...page, items: [{ ...summary, worker_id: opaqueOwner }] };
+    const retainedDetail = { ...detail, worker_id: opaqueOwner };
+    const retainedFetch = vi.fn().mockResolvedValueOnce(json(retainedPage)).mockResolvedValueOnce(json(retainedDetail))
+      .mockResolvedValueOnce(json({ ...detail, worker_id: '<'.repeat(700) }));
+    vi.stubGlobal('fetch', retainedFetch);
+    expect(await client.jobs()).toEqual(retainedPage);
+    expect(await client.job(job.id)).toEqual(retainedDetail);
+    await expect(client.jobs({ worker_id: opaqueOwner })).rejects.toMatchObject({ code: 'invalid_request' });
+    expect(retainedFetch).toHaveBeenCalledTimes(2);
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+  });
+});
+
 describe('stored review CI states', () => {
   it.each(['unknown', 'pending', 'success', 'failure', 'not_required'])('accepts %s in queue and pull detail', async ci_state => {
     setupLocation();

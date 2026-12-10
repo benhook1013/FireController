@@ -65,10 +65,18 @@ Routes below are relative to `/api/v1/projects/{project_id}`.
 | `POST /jobs` | `{title, brief, worker_id?, status?}`; returns `{id, revision, outcome}`. |
 | `GET /jobs` | Compact page; optional `worker_id` and `status` filters. |
 | `GET /jobs/{job_id}` | Explicit full detail, including brief. |
-| `PATCH /jobs/{job_id}` | Required `expected_revision` plus selected `title`, `brief`, `worker_id` or `status`; compact receipt. |
+| `PATCH /jobs/{job_id}` | Required `expected_revision` plus selected `title`, `brief`, `worker_id`, `status`, `blocked_by` or `progress`; compact receipt. |
 | `GET /jobs/{job_id}/history` | Explicit bounded revision history with retained full job state. |
 
 Statuses are `active`, `parked`, `blocked` and `completed`; creation defaults to `active`. Title is bounded to 240 bytes and brief to 32 KiB. Assignments reference workers in the selected project. Creation starts revision 1. A guarded edit atomically changes the job, appends history/event metadata and stores its receipt; a losing revision race writes none of them. An empty worker ID clears an assignment on edit.
+
+### Edit current job progress
+
+Send a normal job PATCH with the current `expected_revision`, an `Idempotency-Key`, and a `progress` object containing any of `summary`, `next`, `blocker`, and `evidence`. Omitted members keep their current values. An empty string clears a text member and `[]` clears evidence; `null` is not accepted for the object or its members. Summary and next are each limited to 8 KiB and blocker to 4 KiB. Evidence allows at most ten nonblank references of up to 1,024 bytes each. The combined stored text and references must fit in 16 KiB.
+
+Use `fc jobs edit ID --key KEY --expect-revision N --progress '{"summary":"Worked through the queue"}'`, or send the same progress object in MCP `job_edit` with its required job ID, revision and key.
+
+A changed progress value advances the job revision and records history atomically with other fields in the same edit. If nothing changes, the receipt reports `unchanged` at the existing revision. A stale revision returns `revision_conflict` without writing. Retry an uncertain edit with its original key and body.
 
 ## Job checkpoints
 
@@ -76,7 +84,7 @@ Statuses are `active`, `parked`, `blocked` and `completed`; creation defaults to
 
 ## Job updates and checklist
 
-[Job progress](job-progress.md) owns immutable narrative-update appends and explicit archive reads, plus independently versioned checklist replacement/current/history routes. Both preserve the job brief and revision history and require explicit mutation keys and current revision guards.
+[Job progress](job-progress.md) documents retained narrative-update receipt replay and explicit archive reads, plus independently versioned checklist replacement/current/history routes. Both preserve the job brief and revision history and require explicit mutation keys and current revision guards.
 
 ## Durable messages
 
@@ -124,7 +132,7 @@ The [source refresh contract](review-source.md) owns its explicit POST, operatio
 
 ## Job resume context
 
-[Job resume context](job-context.md) owns `GET /jobs/{job_id}/context`, with an explicit worker binding and optional bounded limit. One authorized snapshot combines the complete current brief/latest checkpoint/checklist, worker focus/pause, selected pending-note/inbox previews and incoming-event watermark. Required content is never truncated; the response states which bodies or additional pages need explicit reads. This deliberate operation does not expand routine job reads or perform provider work.
+[Job resume context](job-context.md) uses `GET /jobs/{job_id}` for the current brief, progress, checklist, and pending job notes. Read the worker inbox and event cursor separately when needed. The retired combined context route is not available.
 
 ## Project management and guarded retirement
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
+	"github.com/benhook1013/FireController/internal/jobtest"
 )
 
 func progressUpdate() client.Update {
@@ -51,6 +52,49 @@ func progressResponseClient(t *testing.T, body string) (*client.Client, *atomic.
 	return newClient(t, s), calls
 }
 
+func TestJobProgressClientNoOpEditReturnsCurrentRevisionAndReplays(t *testing.T) {
+	f := newMutationFixture(t)
+	server := httptest.NewServer(f.handler)
+	defer server.Close()
+	c := f.newClient(t, f.admin, f.sender, server.URL)
+
+	title := "Keep this title"
+	job, err := c.CreateJob(t.Context(), "no-op-create", client.CreateJobRequest{Title: title})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := f.eventCount(t)
+	request := client.EditJobRequest{ExpectedRevision: job.Revision, Title: &title}
+	want := client.JobReceipt{ID: job.ID, Revision: job.Revision, Outcome: "unchanged"}
+	for range 2 {
+		got, err := c.EditJob(t.Context(), "no-op-edit", job.ID, request)
+		if err != nil || got != want {
+			t.Fatalf("got %+v, %v; want %+v", got, err, want)
+		}
+	}
+	if got := f.eventCount(t); got != events {
+		t.Fatalf("unchanged edit appended events: got %d, want %d", got, events)
+	}
+}
+
+func TestJobProgressClientEditReceiptPairsOutcomeAndRevision(t *testing.T) {
+	for _, receipt := range []client.JobReceipt{
+		{ID: "job-one", Revision: 2, Outcome: "updated"},
+		{ID: "job-one", Revision: 3, Outcome: "unchanged"},
+		{ID: "job-one", Revision: 2, Outcome: "created"},
+		{ID: "job-other", Revision: 2, Outcome: "unchanged"},
+	} {
+		t.Run(receipt.Outcome+"/"+receipt.ID, func(t *testing.T) {
+			c, calls := progressResponseClient(t, progressJSON(t, receipt))
+			_, err := c.EditJob(t.Context(), "edit-once", "job-one", client.EditJobRequest{ExpectedRevision: 2, Title: ptr("Update title")})
+			var failure *client.Error
+			if !errors.As(err, &failure) || failure.Code != "invalid_response" || !failure.OutcomeUnknown || calls.Load() != 1 {
+				t.Fatalf("expected invalid uncertain receipt without retry, got %v (%d calls)", err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestJobProgressClientPublicAPIReplayHistoryAndLostCommittedResponse(t *testing.T) {
 	f := newMutationFixture(t)
 	var lost atomic.Bool
@@ -60,7 +104,7 @@ func TestJobProgressClientPublicAPIReplayHistoryAndLostCommittedResponse(t *test
 			recorded := httptest.NewRecorder()
 			f.handler.ServeHTTP(recorded, r)
 			if recorded.Code != 201 {
-				t.Errorf("public update failed before response loss: %d %s", recorded.Code, recorded.Body.String())
+				t.Errorf("retained update replay failed before response loss: %d %s", recorded.Code, recorded.Body.String())
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(recorded.Code)
@@ -76,6 +120,7 @@ func TestJobProgressClientPublicAPIReplayHistoryAndLostCommittedResponse(t *test
 		t.Fatal(err)
 	}
 	request := client.AppendUpdateRequest{ExpectedJobRevision: 1, Body: "  exact narrative <text>\n"}
+	jobtest.SeedArchive(t, f.store, f.admin, f.project, f.sender, job.ID, jobtest.LegacyArchive{Key: "lost-progress", Body: request.Body, Revision: 1})
 	_, err = c.AppendJobUpdate(t.Context(), "lost-progress", job.ID, request)
 	var unknown *client.Error
 	if !errors.As(err, &unknown) || !unknown.OutcomeUnknown {
@@ -115,7 +160,7 @@ func TestJobProgressClientPublicAPIReplayHistoryAndLostCommittedResponse(t *test
 		t.Fatal("original append changed after job edit", replay, err)
 	}
 	_, err = c.AppendJobUpdate(t.Context(), "stale-update", job.ID, request)
-	checkError(t, err, "revision_conflict")
+	checkError(t, err, "job_append_retired")
 	set.ExpectedJobRevision = 2
 	set.Items = []client.ChecklistItem{items[1], items[0]}
 	second, err := c.ReplaceJobChecklist(t.Context(), "reorder-plan", job.ID, set)
@@ -140,7 +185,7 @@ func TestJobProgressClientPublicAPIReplayHistoryAndLostCommittedResponse(t *test
 		t.Fatal("progress changed brief history/provider/read effects", jobHistory, err)
 	}
 	var receipts int
-	// One exact-key append retains one public update and one replay receipt.
+	// Refusal and exact replay leave the one retained receipt intact.
 	if err = f.store.DB().QueryRow(`SELECT count(*) FROM receipts WHERE key='lost-progress'`).Scan(&receipts); err != nil || receipts != 1 {
 		t.Fatal(receipts, err)
 	}

@@ -131,9 +131,9 @@ Quick local mutations use the same private profile and a five-second operation b
 | `fc workers pause --reason TEXT --key KEY --expect-revision N` | Guarded bound-worker coordination pause; reason is explicit, including an empty string. |
 | `fc workers resume --key KEY --expect-revision N` | Explicitly clear the pause and reason without changing jobs or focus. |
 | `fc jobs create --key KEY --title TITLE` | Optional `--brief TEXT`, `--worker ID`, `--status STATUS`; defaults to active. |
-| `fc jobs edit ID --key KEY --expect-revision N` | At least one of `--title`, `--brief`, `--worker`, `--status`; empty brief or worker explicitly clears that field. |
-| `fc jobs checkpoint ID --key KEY --expect-revision N --done TEXT --next TEXT` | Optional `--blocker TEXT`, repeatable `--evidence REF`; append immutable progress without editing the job. |
-| `fc jobs update ID --key KEY --expect-revision N --body TEXT` | Optional repeatable `--evidence REF`; append a narrative update without editing the job or checkpoint. |
+| `fc jobs edit ID --key KEY --expect-revision N` | At least one of `--title`, `--brief`, `--worker`, `--status`, `--progress JSON`; empty brief or worker explicitly clears that field. See [current progress edits](local-api.md#edit-current-job-progress). |
+| `fc jobs checkpoint ID --key KEY --expect-revision N --done TEXT --next TEXT` | Retained-receipt recovery only; preserve the original principal, binding, key and request, including any `--blocker TEXT` or repeatable `--evidence REF`. Use `jobs edit --progress` for new progress. |
+| `fc jobs update ID --key KEY --expect-revision N --body TEXT` | Retained-receipt recovery only; preserve the original principal, binding, key and request, including any repeatable `--evidence REF`. Use `jobs edit --progress` for new progress. |
 | `fc jobs checklist-set ID --key KEY --expect-revision N --expect-checklist-revision C` | Exactly one of `--items JSON` or `--items-file PATH`; guarded ordered replacement, with unchanged content reported explicitly. |
 | `fc inbox send --key KEY --to WORKER_ID --body TEXT` | Optional `--reply-to MESSAGE_ID`; the bound worker is the sender. |
 | `fc inbox seen MESSAGE_ID --key KEY` | Only the bound actual recipient can change seen state. |

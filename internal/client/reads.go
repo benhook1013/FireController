@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"net/url"
 	"strconv"
 	"strings"
@@ -74,7 +75,7 @@ func (c *Client) WorkersWithRetired(ctx context.Context, options PageOptions, in
 }
 func (c *Client) Jobs(ctx context.Context, options PageOptions, filter JobFilter) (Page[JobSummary], error) {
 	q, err := pageQuery(options)
-	if err != nil || filter.WorkerID != "" && !validID(filter.WorkerID) || filter.Status != "" && !validStatus(filter.Status) {
+	if err != nil || filter.WorkerID != "" && !validID(filter.WorkerID) || filter.Status != "" && filter.Status != "open" && !validStatus(filter.Status) {
 		return Page[JobSummary]{}, validation()
 	}
 	if filter.WorkerID != "" {
@@ -91,7 +92,11 @@ func (c *Client) Jobs(ctx context.Context, options PageOptions, filter JobFilter
 		return Page[JobSummary]{}, invalidResponse()
 	}
 	for _, item := range value.Items {
-		if !validID(item.ID) || !cleanText(item.Title, 240) || item.WorkerID != "" && !validID(item.WorkerID) || !validStatus(item.Status) || item.Revision < 1 || filter.WorkerID != "" && item.WorkerID != filter.WorkerID || filter.Status != "" && item.Status != filter.Status {
+		matchesStatus := filter.Status == "" || filter.Status == item.Status
+		if filter.Status == "open" {
+			matchesStatus = item.Status == "active" || item.Status == "blocked" || item.Status == "parked"
+		}
+		if !validJobSummaryProgress(item) || !validID(item.ID) || !cleanText(item.Title, 240) || !validJobOwner(item.WorkerID) || !validStatus(item.Status) || item.Revision < 1 || filter.WorkerID != "" && item.WorkerID != filter.WorkerID || !matchesStatus {
 			return Page[JobSummary]{}, invalidResponse()
 		}
 	}
@@ -103,7 +108,7 @@ func (c *Client) Job(ctx context.Context, id string) (Job, error) {
 	}
 	var value Job
 	err := c.get(ctx, c.projectPath("jobs", id), nil, true, &value)
-	if err == nil && (value.ID != id || !c.validJob(value)) {
+	if err == nil && (value.ID != id || !c.validJob(value) || !c.validJobReadSections(value)) {
 		err = invalidResponse()
 	}
 	if err != nil {
@@ -112,8 +117,98 @@ func (c *Client) Job(ctx context.Context, id string) (Job, error) {
 	return value, nil
 }
 func (c *Client) validJob(value Job) bool {
-	return validID(value.ID) && value.ProjectID == c.identity.ProjectID && cleanText(value.Title, 240) && len(value.Brief) <= 32<<10 && (value.WorkerID == "" || validID(value.WorkerID)) && validStatus(value.Status) && value.Revision >= 1 && cleanText(value.CreatedAt, 64) && cleanText(value.UpdatedAt, 64)
+	return validID(value.ID) && value.ProjectID == c.identity.ProjectID && cleanText(value.Title, 240) && len(value.Brief) <= 32<<10 && validJobOwner(value.WorkerID) && validStatus(value.Status) && value.Revision >= 1 && cleanText(value.CreatedAt, 64) && cleanText(value.UpdatedAt, 64) && (value.Progress == nil || validJobProgress(*value.Progress))
 }
+
+// A returned owner is retained data, not a route or filter selector. Match
+// the server's bound on the original assignment recipient envelope.
+func validJobOwner(value string) bool {
+	if value == "" || validID(value) {
+		return true
+	}
+	const maxAssignmentEventBytes = 4096
+	if len(value) > maxAssignmentEventBytes || !utf8.ValidString(value) {
+		return false
+	}
+	data, err := json.Marshal(struct {
+		RecipientWorkerID string `json:"recipient_worker_id"`
+	}{RecipientWorkerID: value})
+	return err == nil && len(data) <= maxAssignmentEventBytes
+}
+
+// Older servers return only the base Job. An enriched current read must
+// contain all sections, while history may carry progress alone.
+func (c *Client) validJobReadSections(value Job) bool {
+	if value.Progress == nil && value.Checklist == nil && value.Notes == nil && value.BlockedBy == nil {
+		return true
+	}
+	if value.Progress == nil || value.Checklist == nil || value.Notes == nil || value.BlockedBy == nil {
+		return false
+	}
+	cl := value.Checklist
+	if cl.Revision < 0 || cl.Total < 0 || cl.Total > 100 || cl.Completed < 0 || cl.Completed > cl.Total ||
+		len(cl.Remaining) != cl.Total-cl.Completed || cl.Revision == 0 && cl.Total != 0 || !validChecklistItems(cl.Remaining) {
+		return false
+	}
+	for _, item := range cl.Remaining {
+		if item.Done {
+			return false
+		}
+	}
+
+	blockers := *value.BlockedBy
+	if blockers == nil || len(blockers) > 20 {
+		return false
+	}
+	seen := make(map[string]bool, len(blockers))
+	for _, id := range blockers {
+		if !validID(id) || id == value.ID || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+
+	if !validPage(*value.Notes, PageOptions{Limit: 5}) || value.Notes.Cursor != "" && !validOpaqueCursor(value.Notes.Cursor) {
+		return false
+	}
+	seen = make(map[string]bool, len(value.Notes.Items))
+	for _, note := range value.Notes.Items {
+		if !c.validNoteSummary(note) || note.JobID != value.ID || note.Status != "pending" || seen[note.ID] {
+			return false
+		}
+		seen[note.ID] = true
+	}
+	return true
+}
+
+func validJobProgress(value JobProgress) bool {
+	if !checkpointText(value.Summary, 8<<10, false) || !checkpointText(value.Next, 8<<10, false) ||
+		!checkpointText(value.Blocker, 4<<10, false) || value.Evidence == nil || len(value.Evidence) > 10 {
+		return false
+	}
+	size := len(value.Summary) + len(value.Next) + len(value.Blocker)
+	for _, ref := range value.Evidence {
+		if !checkpointText(ref, 1024, true) {
+			return false
+		}
+		size += len(ref)
+	}
+	return size <= 16<<10
+}
+
+func validJobSummaryProgress(value JobSummary) bool {
+	if value.ProgressSummary == nil && value.Blocker == nil && value.ProgressTruncated == nil && value.BlockerTruncated == nil {
+		return true
+	}
+	if value.ProgressSummary == nil || value.Blocker == nil || value.ProgressTruncated == nil || value.BlockerTruncated == nil {
+		return false
+	}
+	validPreview := func(value string, truncated bool) bool {
+		return checkpointText(value, 240, false) && (!truncated || len(value) >= 237)
+	}
+	return validPreview(*value.ProgressSummary, *value.ProgressTruncated) && validPreview(*value.Blocker, *value.BlockerTruncated)
+}
+
 func (c *Client) JobHistory(ctx context.Context, id string, options PageOptions) (Page[JobHistoryEntry], error) {
 	q, err := pageQuery(options)
 	if err != nil || !validID(id) {
@@ -127,7 +222,7 @@ func (c *Client) JobHistory(ctx context.Context, id string, options PageOptions)
 		return Page[JobHistoryEntry]{}, invalidResponse()
 	}
 	for _, item := range value.Items {
-		if item.Revision < 1 || item.State.ID != id || item.State.Revision != item.Revision || !c.validJob(item.State) || !validID(item.ActorID) || !cleanText(item.CreatedAt, 64) {
+		if item.Revision < 1 || item.State.ID != id || item.State.Revision != item.Revision || !c.validJob(item.State) || item.State.Checklist != nil || item.State.Notes != nil || item.State.BlockedBy != nil || !validID(item.ActorID) || !cleanText(item.CreatedAt, 64) {
 			return Page[JobHistoryEntry]{}, invalidResponse()
 		}
 	}

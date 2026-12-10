@@ -5,9 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,15 +17,12 @@ import (
 	"github.com/benhook1013/FireController/internal/inbox"
 )
 
-func TestJobContextClientOneSnapshotAndExplicitContinuation(t *testing.T) {
+func TestJobReadClientOneSnapshotAndExplicitContinuation(t *testing.T) {
 	f := newMutationFixture(t)
 	var calls atomic.Int64
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/instance" {
 			calls.Add(1)
-		}
-		if strings.HasSuffix(r.URL.Path, "/context") && (r.URL.Query().Get("limit") != "1" && r.URL.Query().Get("limit") != "20" || len(r.URL.Query()) != 1 || r.Header.Get("X-FC-Worker") != f.sender) {
-			t.Error("context selection/binding", r.URL)
 		}
 		f.handler.ServeHTTP(w, r)
 	}))
@@ -35,38 +32,47 @@ func TestJobContextClientOneSnapshotAndExplicitContinuation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := f.eventCount(t)
-	start := calls.Load()
-	empty, err := c.JobContext(t.Context(), job.ID, 0)
-	if err != nil || !empty.Complete || empty.Omitted == nil || len(empty.Omitted) != 0 || empty.Checkpoint != nil || empty.WorkerID != f.sender || empty.Job.WorkerID != f.recipient || empty.Checklist.Items == nil || empty.Primary.Revision != 0 || empty.Pause.Revision != 0 || calls.Load() != start+1 || f.eventCount(t) != before {
-		t.Fatal("empty combined read", empty, err, calls.Load()-start)
-	}
-	checkpoint, err := c.AppendCheckpoint(t.Context(), "context-checkpoint", job.ID, client.AppendCheckpointRequest{ExpectedJobRevision: 1, Done: "Retained captured progress", Next: "Continue later", Evidence: []string{}})
-	if err != nil {
-		t.Fatal(err)
+	_, err = c.JobContext(t.Context(), job.ID, 0)
+	checkError(t, err, "not_found")
+	before, start := f.eventCount(t), calls.Load()
+	empty, err := c.Job(t.Context(), job.ID)
+	if err != nil || empty.WorkerID != f.recipient || empty.Progress == nil || empty.Checklist == nil || empty.Checklist.Remaining == nil ||
+		empty.Notes == nil || empty.Notes.Items == nil || len(empty.Notes.Items) != 0 || calls.Load() != start+1 || f.eventCount(t) != before {
+		t.Fatal("empty current-job read", empty, err, calls.Load()-start)
 	}
 	brief := strings.Repeat("<", 32<<10)
 	if _, err = c.EditJob(t.Context(), "context-brief", job.ID, client.EditJobRequest{ExpectedRevision: 1, Brief: &brief}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.ReplaceJobChecklist(t.Context(), "context-checklist", job.ID, client.ReplaceChecklistRequest{ExpectedJobRevision: 2, Items: []client.ChecklistItem{{ID: "step", Text: "Current checklist"}}}); err != nil {
+	if _, err = c.ReplaceJobChecklist(t.Context(), "context-checklist", job.ID, client.ReplaceChecklistRequest{ExpectedJobRevision: 2, Items: []client.ChecklistItem{{ID: "step", Text: "Current checklist"}, {ID: "done", Text: "Finished", Done: true}}}); err != nil {
 		t.Fatal(err)
 	}
-	own, err := c.CreateJob(t.Context(), "context-owned-job", client.CreateJobRequest{Title: "Caller assignment", Brief: "Own", WorkerID: f.sender})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = c.ReplacePrimaryJob(t.Context(), "context-primary", client.ReplacePrimaryJobRequest{JobID: own.ID}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = c.ReplaceWorkerPause(t.Context(), "context-pause", client.ReplaceWorkerPauseRequest{Paused: true, Reason: "Coordination pause"}); err != nil {
-		t.Fatal(err)
-	}
-	for i, in := range []client.CreateNoteRequest{{WorkerID: f.sender, Kind: "reminder", Body: "short pending note"}, {WorkerID: f.recipient, JobID: own.ID, Kind: "source", Body: strings.Repeat("界", 100)}, {Phase: "Unselected phase", Kind: "reminder", Body: "not caller context"}} {
-		if _, err = c.CreateNote(t.Context(), "context-note-"+string(rune('a'+i)), in); err != nil {
+	for i := 0; i < 6; i++ {
+		if _, err = c.CreateNote(t.Context(), fmt.Sprint("context-note-", i), client.CreateNoteRequest{JobID: job.ID, Kind: "source", Body: strings.Repeat("界", 100)}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if _, err = c.CreateNote(t.Context(), "context-unrelated", client.CreateNoteRequest{WorkerID: f.sender, Kind: "reminder", Body: "not an exact-job preview"}); err != nil {
+		t.Fatal(err)
+	}
+
+	before, start = f.eventCount(t), calls.Load()
+	got, err := c.Job(t.Context(), job.ID)
+	if err != nil || got.Brief != brief || got.Revision != 2 || got.WorkerID != f.recipient || got.Checklist == nil || got.Checklist.Revision != 1 ||
+		got.Checklist.Completed != 1 || len(got.Checklist.Remaining) != 1 || got.Checklist.Remaining[0].ID != "step" ||
+		got.Notes == nil || len(got.Notes.Items) != 5 || !got.Notes.HasMore || calls.Load() != start+1 || f.eventCount(t) != before {
+		t.Fatal("current-job read lost exact scope/bounds or fanned out", err, calls.Load()-start)
+	}
+	for _, n := range got.Notes.Items {
+		if n.JobID != job.ID || !n.BodyTruncated {
+			t.Fatal("preview crossed job or exposed full note", n)
+		}
+	}
+	notes, err := c.Notes(t.Context(), client.PageOptions{Limit: 1, Cursor: got.Notes.Cursor}, client.NoteFilter{JobID: job.ID, Status: "pending"})
+	if err != nil || len(notes.Items) != 1 || notes.HasMore || notes.Items[0].ID == got.Notes.Items[4].ID {
+		t.Fatal("explicit notes continuation", notes, err)
+	}
+
 	other := f.newClient(t, f.admin, f.recipient, service.URL)
 	first, err := other.SendMessage(t.Context(), "context-message1", client.SendMessageRequest{RecipientWorkerID: f.sender, Body: "Seen but still unhandled"})
 	if err != nil {
@@ -78,95 +84,135 @@ func TestJobContextClientOneSnapshotAndExplicitContinuation(t *testing.T) {
 	if _, err = other.SendMessage(t.Context(), "context-message2", client.SendMessageRequest{RecipientWorkerID: f.sender, Body: "second pending"}); err != nil {
 		t.Fatal(err)
 	}
-	before = f.eventCount(t)
-	start = calls.Load()
-	got, err := c.JobContext(t.Context(), job.ID, 1)
-	if err != nil || got.Complete || !reflect.DeepEqual(got.Omitted, []string{"note_bodies", "additional_notes", "message_bodies", "additional_messages"}) || got.Job.Brief != brief || got.Job.Revision != 2 || got.Checkpoint == nil || got.Checkpoint.ID != checkpoint.ID || got.Checkpoint.JobRevision != 1 || got.Checklist.JobRevision != 2 || got.Checklist.Revision != 1 || got.Primary.JobID != own.ID || !got.Pause.Paused || !got.Inbox.Items[0].Seen || got.Inbox.Items[0].Acknowledged || calls.Load() != start+1 || f.eventCount(t) != before {
-		t.Fatal("mixed/fanout/omission", got, err, calls.Load()-start)
+	inbox, err := c.InboxSnapshot(t.Context(), client.PageOptions{Limit: 1}, client.InboxFilter{Unacknowledged: true})
+	if err != nil || len(inbox.Inbox.Items) != 1 || !inbox.Inbox.HasMore {
+		t.Fatal("independent inbox snapshot", inbox, err)
 	}
-	notes, err := c.Notes(t.Context(), client.PageOptions{Limit: 1, Cursor: got.Notes.Cursor}, client.NoteFilter{WorkerID: f.sender, IncludeAssignedJobs: true})
-	if err != nil || len(notes.Items) != 1 || notes.HasMore {
-		t.Fatal("notes continuation", notes, err)
+	older, err := c.Inbox(t.Context(), client.PageOptions{Limit: 1, Cursor: inbox.Inbox.Cursor}, client.InboxFilter{Unacknowledged: true})
+	if err != nil || len(older.Items) != 1 || older.HasMore || older.Items[0].ID == inbox.Inbox.Items[0].ID {
+		t.Fatal("independent inbox continuation", older, err)
 	}
-	inbox, err := c.Inbox(t.Context(), client.PageOptions{Limit: 1, Cursor: got.Inbox.Cursor}, client.InboxFilter{Unacknowledged: true})
-	if err != nil || len(inbox.Items) != 1 || inbox.HasMore {
-		t.Fatal("inbox continuation", inbox, err)
+	for _, message := range []client.InboxItem{inbox.Inbox.Items[0], older.Items[0]} {
+		if message.Seen != (message.ID == first.ID) || message.Acknowledged {
+			t.Fatal("independent inbox changed seen/acknowledged state", message)
+		}
 	}
 	sent, err := other.SendMessage(t.Context(), "context-after-watermark", client.SendMessageRequest{RecipientWorkerID: f.sender, Body: "after snapshot"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	events, err := c.MessageEvents(t.Context(), got.EventCursor, 20, 0)
+	events, err := c.MessageEvents(t.Context(), inbox.EventCursor, 20, 0)
 	if err != nil || len(events.Items) != 1 || events.Items[0].ResourceID != sent.ID {
-		t.Fatal("context event handoff", events, err)
+		t.Fatal("inbox event handoff", events, err)
 	}
 	if f.providerCalls.Load() != 1 {
-		t.Fatal("context used provider")
+		t.Fatal("reads used provider")
 	}
+}
+
+func TestJobReadsPreserveRetainedWorkerOwnersWithoutBroadeningSelectors(t *testing.T) {
+	const jobID = "job-one"
+	job := emptyJobContextResponse().Job
+	job.ID = jobID
+	var owner atomic.Pointer[string]
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/instance":
+			write(w, 200, map[string]any{"instance_id": "instance-one"})
+		case "/api/v1/projects/project-one/jobs":
+			write(w, 200, client.Page[client.JobSummary]{Items: []client.JobSummary{{ID: job.ID, Title: job.Title, Status: job.Status, Revision: job.Revision, WorkerID: *owner.Load()}}})
+		case "/api/v1/projects/project-one/jobs/" + jobID:
+			value := job
+			value.WorkerID = *owner.Load()
+			write(w, 200, value)
+		case "/api/v1/projects/project-one/jobs/" + jobID + "/history":
+			value := job
+			value.WorkerID = *owner.Load()
+			write(w, 200, client.Page[client.JobHistoryEntry]{Items: []client.JobHistoryEntry{{Revision: job.Revision, ActorID: "principal-one", CreatedAt: job.CreatedAt, State: value}}})
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	c := newClient(t, server)
+	for _, retained := range []string{"ops %/ west", strings.Repeat("b", 129), strings.Repeat("c", 300)} {
+		owner.Store(&retained)
+		items, err := c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{})
+		if err != nil || len(items.Items) != 1 || items.Items[0].WorkerID != retained {
+			t.Fatal(items, err)
+		}
+		got, err := c.Job(t.Context(), jobID)
+		if err != nil || got.WorkerID != retained {
+			t.Fatal(got, err)
+		}
+		history, err := c.JobHistory(t.Context(), jobID, client.PageOptions{})
+		if err != nil || len(history.Items) != 1 || history.Items[0].State.WorkerID != retained {
+			t.Fatal(history, err)
+		}
+		_, err = c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{WorkerID: retained})
+		checkError(t, err, "validation_failed")
+	}
+	// JSON escaping makes this short ID too large for a retained assignment event.
+	owner.Store(ptr(strings.Repeat("<", 700)))
+	_, err := c.Job(t.Context(), jobID)
+	checkError(t, err, "invalid_response")
 }
 
 func TestJobContextClientRetainedInboxTimestamp(t *testing.T) {
 	const retained = "0001-01-01T00:00:00.0000000001Z"
 	f := newMutationFixture(t)
-	var corrupt atomic.Int32
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mode := corrupt.Load()
-		if mode == 0 || !strings.HasSuffix(r.URL.Path, "/context") {
-			f.handler.ServeHTTP(w, r)
-			return
-		}
-		out := httptest.NewRecorder()
-		f.handler.ServeHTTP(out, r)
-		if out.Code != http.StatusOK {
-			t.Errorf("expected native context before wire substitution: %d %s", out.Code, out.Body)
-			w.WriteHeader(out.Code)
-			return
-		}
-		var response client.JobContextResult
-		if err := json.Unmarshal(out.Body.Bytes(), &response); err != nil {
-			t.Errorf("native context decode: %v", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		switch mode {
-		case 1:
-			response.Inbox.Items[0].CreatedAt = "0001-01-01T00:00:00.0000000000Z"
-		case 2:
-			response.Inbox.Items[0].CreatedAt = "not-a-timestamp"
-		case 3:
-			response.Job.CreatedAt = retained
-		case 4:
-			response.Checkpoint.CreatedAt = retained
-		}
-		for key, values := range out.Header() {
-			w.Header()[key] = values
-		}
-		w.Header().Del("Content-Length")
-		_ = json.NewEncoder(w).Encode(response)
-	}))
-	defer service.Close()
-	c := f.newClient(t, f.admin, f.recipient, service.URL)
-	job, err := c.CreateJob(t.Context(), "retained-context-job", client.CreateJobRequest{Title: "Retained message context"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.AppendCheckpoint(t.Context(), "retained-context-checkpoint", job.ID, client.AppendCheckpointRequest{ExpectedJobRevision: 1, Done: "Original", Next: "Continue", Evidence: []string{}}); err != nil {
-		t.Fatal(err)
-	}
 	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 		item := inbox.PreparedMessage{SourceKey: "historical", SenderWorkerID: f.sender, RecipientWorkerID: f.recipient, Body: "Original pending message", CreatedAt: retained}
 		return inbox.InsertPreparedMessage(ctx, tx, f.project, "historical-message", "historical-conversation", "", item)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.JobContext(t.Context(), job.ID, 1)
+	var corrupt atomic.Int32
+	var legacy atomic.Pointer[client.JobContextResult]
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/context") {
+			f.handler.ServeHTTP(w, r)
+			return
+		}
+		reply := *legacy.Load()
+		reply.Inbox.Items = append([]client.InboxItem{}, reply.Inbox.Items...)
+		checkpoint := *reply.Checkpoint
+		reply.Checkpoint = &checkpoint
+		switch corrupt.Load() {
+		case 1:
+			reply.Inbox.Items[0].CreatedAt = "0001-01-01T00:00:00.0000000000Z"
+		case 2:
+			reply.Inbox.Items[0].CreatedAt = "not-a-timestamp"
+		case 3:
+			reply.Job.CreatedAt = retained
+		case 4:
+			reply.Checkpoint.CreatedAt = retained
+		}
+		write(w, 200, reply)
+	}))
+	defer service.Close()
+	c := f.newClient(t, f.admin, f.recipient, service.URL)
+	snapshot, err := c.InboxSnapshot(t.Context(), client.PageOptions{Limit: 1}, client.InboxFilter{Unacknowledged: true})
+	if err != nil || len(snapshot.Inbox.Items) != 1 || snapshot.Inbox.Items[0].CreatedAt != retained {
+		t.Fatal("native standalone inbox lost retained precision", snapshot, err)
+	}
+	old := emptyJobContextResponse()
+	old.ProjectID, old.WorkerID = f.project, f.recipient
+	old.Job.ProjectID, old.Job.WorkerID = f.project, f.sender
+	old.Primary.WorkerID, old.Pause.WorkerID = f.recipient, f.recipient
+	old.Checkpoint = &client.Checkpoint{ID: "archived-checkpoint", ProjectID: f.project, JobID: old.Job.ID, JobRevision: 1, Sequence: 1, ActorID: "legacy-principal", WorkerID: f.sender, Done: "Original", Next: "Continue", Evidence: []string{}, CreatedAt: old.Job.CreatedAt}
+	old.Inbox, old.EventCursor = snapshot.Inbox, snapshot.EventCursor
+	old.Complete, old.Omitted = false, []string{"message_bodies"}
+	legacy.Store(&old)
+	got, err := c.JobContext(t.Context(), old.Job.ID, 1)
 	if err != nil || len(got.Inbox.Items) != 1 || got.Inbox.Items[0].CreatedAt != retained {
-		t.Fatalf("retained timestamp not preserved by native job context: %+v, %v", got.Inbox, err)
+		t.Fatal("legacy client lost retained precision", got, err)
 	}
 	for i, name := range []string{"actual zero inbox", "malformed inbox", "zero job instant", "zero checkpoint instant"} {
 		t.Run(name, func(t *testing.T) {
 			corrupt.Store(int32(i + 1))
-			_, err := c.JobContext(t.Context(), job.ID, 1)
+			_, err := c.JobContext(t.Context(), old.Job.ID, 1)
 			checkError(t, err, "invalid_response")
 		})
 	}

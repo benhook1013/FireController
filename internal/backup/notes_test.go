@@ -57,21 +57,7 @@ func TestNotesBackupOlderJobsOneThroughFiveRemainUnmigrated(t *testing.T) {
 	for version := 1; version <= 5; version++ {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			f := newRestoreFixture(t)
-			query := `DROP TABLE note_revisions;DROP TABLE notes;`
-			if version < 5 {
-				query += `DROP TABLE worker_pause_history;DROP TABLE worker_pause_state;`
-			}
-			if version < 4 {
-				query += `DROP TABLE worker_primary_job_history;DROP TABLE worker_primary_jobs;`
-			}
-			if version < 3 {
-				query += `DROP TABLE job_checklist_history;DROP TABLE job_checklists;DROP TABLE job_updates;`
-			}
-			if version < 2 {
-				query += `DROP TABLE job_checkpoints;`
-			}
-			query += fmt.Sprintf(`UPDATE metadata SET value='%d' WHERE key='schema:jobs'`, version)
-			if _, err := f.store.DB().Exec(query); err != nil {
+			if err := restoreFixtureJobsVersion(t.Context(), f.store, version); err != nil {
 				t.Fatal(err)
 			}
 			bundle, err := Create(t.Context(), f.store, f.dir, filepath.Join(t.TempDir(), "bundles"))
@@ -92,6 +78,28 @@ func TestNotesBackupOlderJobsOneThroughFiveRemainUnmigrated(t *testing.T) {
 	}
 }
 
+// Intermediate revisions may expire while the first/current note is intact.
+func TestNotesBackupAcceptsCompactedIntermediateRevision(t *testing.T) {
+	f := newRestoreFixture(t)
+	seedBackupNotes(t, f)
+	bundle := restoreBundle(t, f)
+	selected := restoreModifiedBundle(t, bundle, `DELETE FROM note_revisions WHERE revision=2`)
+	before := restoreTree(t, selected)
+	if _, err := Inspect(t.Context(), selected); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "inactive")
+	if _, err := Restore(t.Context(), selected, dest); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(generationRead(t, dest, `SELECT revision FROM note_revisions ORDER BY revision`), [][]any{{int64(1)}, {int64(3)}, {int64(4)}}) {
+		t.Fatal("compacted archive was rewritten")
+	}
+	if !reflect.DeepEqual(before, restoreTree(t, selected)) {
+		t.Fatal("compact source bundle changed")
+	}
+}
+
 func TestNotesBackupRejectsMalformedSchemaAndHistoricalState(t *testing.T) {
 	f := newRestoreFixture(t)
 	id := seedBackupNotes(t, f)
@@ -103,7 +111,7 @@ func TestNotesBackupRejectsMalformedSchemaAndHistoricalState(t *testing.T) {
 		`ALTER TABLE notes ADD COLUMN extra TEXT`,
 		`UPDATE notes SET body=''`,
 		`UPDATE note_revisions SET status_reason='' WHERE status='dismissed'`,
-		`DELETE FROM note_revisions WHERE revision=2`,
+		`DELETE FROM note_revisions WHERE revision=1`,
 		`DELETE FROM note_revisions WHERE revision=4`,
 		`UPDATE note_revisions SET body='wrong latest current binding' WHERE revision=4`,
 		`UPDATE note_revisions SET created_at='bad' WHERE revision=1`,

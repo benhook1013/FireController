@@ -155,8 +155,11 @@ func TestWorkerPauseIndependentLifecycleAndQuietReads(t *testing.T) {
 	progressOK(t, a.call("PUT", path, token, "paused-again", pauseRequest(3, true, "")), 200)
 	progressOK(t, a.call("POST", base+"/jobs", token, "new-assignment", map[string]any{"title": "New assignment", "worker_id": w}), 201)
 	progressOK(t, a.call("PATCH", base+"/jobs/"+j1, token, "blocked-while-paused", map[string]any{"expected_revision": 1, "status": "blocked"}), 200)
-	progressOK(t, a.callWorker("POST", base+"/jobs/"+j1+"/updates", token, w, "progress-while-paused", map[string]any{"expected_job_revision": 2, "body": "Still coordinated"}), 201)
-	progressOK(t, a.callWorker("POST", base+"/jobs/"+j1+"/checkpoints", token, w, "checkpoint-while-paused", map[string]any{"expected_job_revision": 2, "done": "Separate explicit checkpoint", "next": "Wait"}), 201)
+	progressOK(t, a.callWorker("PATCH", base+"/jobs/"+j1, token, w, "progress-while-paused", map[string]any{"expected_revision": 2, "progress": map[string]any{"summary": "Still coordinated", "next": "Wait"}}), 200)
+	if got := readWorking(t, a, base+"/jobs/"+j1, token); got.Revision != 3 || got.Progress.Summary != "Still coordinated" || got.Progress.Next != "Wait" {
+		t.Fatalf("paused worker progress was not persisted: %+v", got)
+	}
+
 	if got := pauseRead(t, a, path, token); !got.Paused || got.Revision != 4 || got.Reason != "" {
 		t.Fatal("ordinary writes resumed worker", got)
 	}
@@ -334,7 +337,7 @@ func TestWorkerPauseJobsFourMigrationAndRestart(t *testing.T) {
 	a, p, token, w, _, j1, _ := primaryFixture(t)
 	path := pausePath(p, w)
 	progressOK(t, a.call("PUT", primaryPath(p, w), token, "retained-focus", primaryRequest(0, j1)), 200)
-	if _, err := a.store.DB().Exec(`DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history;DROP TABLE worker_pause_state;UPDATE metadata SET value='4' WHERE key='schema:jobs'`); err != nil {
+	if _, err := a.store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history;DROP TABLE worker_pause_state;UPDATE metadata SET value='4' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal(err)
 	}
 	stable := primaryCounts(t, a)
@@ -424,6 +427,36 @@ func TestWorkerPauseInitialAuthorizationBoundsReaderAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	progressOK(t, a.callWorker("PUT", path, token, other, key, body), 200)
+}
+
+func TestRetiredWorkerFocusAndPauseRemainReadableButRejectWrites(t *testing.T) {
+	a, p, token, w, _, j1, j2 := primaryFixture(t)
+	focus, pause := primaryPath(p, w), pausePath(p, w)
+	progressOK(t, a.call("PUT", focus, token, "focus-before-retirement", primaryRequest(0, j1)), 200)
+	progressOK(t, a.call("PUT", pause, token, "pause-before-retirement", pauseRequest(0, true, "maintenance")), 200)
+	reads := []string{focus, focus + "/history", pause, pause + "/history"}
+	beforeReads := make(map[string]string)
+	for _, path := range reads {
+		r := a.call("GET", path, token, "", nil)
+		progressOK(t, r, 200)
+		beforeReads[path] = r.Body.String()
+	}
+	if _, err := a.store.DB().ExecContext(t.Context(), `INSERT INTO worker_retirements(project_id,worker_id,retired_at,actor_id) VALUES(?,?,'2026-12-05T00:00:00Z','fixture-actor')`, p, w); err != nil {
+		t.Fatal(err)
+	}
+	before := pauseCounts(t, a)
+	primaryError(t, a.call("PUT", focus, token, "new-focus-after-retirement", primaryRequest(1, j2)), 409, "worker_retired")
+	primaryError(t, a.call("PUT", pause, token, "new-pause-after-retirement", pauseRequest(1, false, "")), 409, "worker_retired")
+	for _, path := range reads {
+		r := a.call("GET", path, token, "", nil)
+		progressOK(t, r, 200)
+		if r.Body.String() != beforeReads[path] {
+			t.Errorf("%s changed on retirement: %s", path, r.Body.String())
+		}
+	}
+	if after := pauseCounts(t, a); !reflect.DeepEqual(before, after) {
+		t.Fatalf("refused writes changed durable counts: before=%v after=%v", before, after)
+	}
 }
 
 type pauseBodyGate struct {

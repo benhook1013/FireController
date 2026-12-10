@@ -1,10 +1,14 @@
 package client
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"math"
 	"net/http"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
 type AppendUpdateRequest struct {
@@ -66,6 +70,57 @@ type ChecklistHistoryEntry struct {
 	WorkerID    string          `json:"worker_id"`
 	Items       []ChecklistItem `json:"items"`
 	CreatedAt   string          `json:"created_at"`
+}
+
+// DecodeJobProgressPatch admits the same explicit progress object for CLI
+// and MCP before either adapter loads credentials. The server also validates
+// the merged value, including fields omitted here.
+func DecodeJobProgressPatch(data []byte) (*JobProgressPatch, error) {
+	var patch JobProgressPatch
+	var fields map[string]json.RawMessage
+	if len(data) > 128<<10 || strictjson.Decode(data, &patch) != nil || json.Unmarshal(data, &fields) != nil {
+		return nil, mutationValidation()
+	}
+	for _, raw := range fields {
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return nil, mutationValidation()
+		}
+	}
+	if !validJobProgressPatch(&patch) {
+		return nil, mutationValidation()
+	}
+	return &patch, nil
+}
+
+func validJobProgressPatch(p *JobProgressPatch) bool {
+	if p.Summary == nil && p.Next == nil && p.Blocker == nil && p.Evidence == nil {
+		return false
+	}
+	size := 0
+	for _, field := range []struct {
+		text *string
+		max  int
+	}{{p.Summary, 8 << 10}, {p.Next, 8 << 10}, {p.Blocker, 4 << 10}} {
+		if field.text == nil {
+			continue
+		}
+		if !checkpointText(*field.text, field.max, false) {
+			return false
+		}
+		size += len(*field.text)
+	}
+	if p.Evidence != nil {
+		if *p.Evidence == nil || len(*p.Evidence) > 10 {
+			return false
+		}
+		for _, ref := range *p.Evidence {
+			if !checkpointText(ref, 1024, true) {
+				return false
+			}
+			size += len(ref)
+		}
+	}
+	return size <= 16<<10
 }
 
 // ValidateJobUpdateRequest performs local admission without loading a profile,

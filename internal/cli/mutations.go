@@ -82,6 +82,7 @@ func parseMutation(command, operation string, args []string) (*mutationInvocatio
 		}
 		if operation == "edit" {
 			allowed["--expect-revision"] = true
+			allowed["--progress"] = true
 		}
 	case "inbox send":
 		for _, flag := range []string{"--to", "--body", "--reply-to"} {
@@ -154,6 +155,14 @@ func parseMutation(command, operation string, args []string) (*mutationInvocatio
 		}
 		call.edit.ExpectedRevision = revision
 		changed := false
+		if data, present := values["--progress"]; present {
+			progress, err := client.DecodeJobProgressPatch([]byte(data))
+			if err != nil {
+				return nil, false
+			}
+			call.edit.Progress = progress
+			changed = true
+		}
 		for flag, destination := range map[string]**string{"--title": &call.edit.Title, "--brief": &call.edit.Brief, "--worker": &call.edit.WorkerID, "--status": &call.edit.Status} {
 			if value, present := values[flag]; present {
 				copy := value
