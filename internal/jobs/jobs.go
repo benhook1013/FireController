@@ -151,11 +151,11 @@ type historyPage struct {
 	HasMore bool           `json:"has_more"`
 }
 
-// Longer retained owner IDs remain exact in existing jobs and history, but
-// are not selectable for a new assignment after the provenance cutover.
+// A job owner is an exact retained recipient, not a replay selector.
+// Require the compact notice to fit without truncating that identity.
 func validateNewJobOwner(previous, next string) error {
-	if next != previous && len(next) > 128 {
-		return core.Fail("validation_failed", "This worker ID is retained for history only. Reassign or rename the owner first.", 400)
+	if next != previous && !validRetainedJobOwner(next) {
+		return core.Fail("validation_failed", "This worker ID does not fit the job assignment notice.", 400)
 	}
 	return nil
 }
