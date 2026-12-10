@@ -105,6 +105,16 @@ func TestReviewRechecksPreparedAdmissionAfterHomeLease(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("review did not release prepared HOME")
 			}
+			if reason == "source_changed" {
+				// Restore the exact authorized HEAD. The first failed review
+				// still consumed its admission, so a retry needs fresh usage.
+				if err := exec.Command("git", "-C", f.workspace.Directory, "update-ref", "--no-deref", "HEAD", f.candidate).Run(); err != nil {
+					t.Fatal(err)
+				}
+				if retry, err := r.Review(t.Context(), f.workspace); retry.Started || !errorCode(err, "permit_required") {
+					t.Fatalf("terminal pre-start refusal left a reusable permit: %+v, %v", retry, err)
+				}
+			}
 			if _, err := os.Stat(count); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("synthetic review process ran: %v", err)
 			}

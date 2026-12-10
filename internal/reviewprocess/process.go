@@ -389,6 +389,16 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 	if permit == nil {
 		return Capture{}, processError("permit_required", false)
 	}
+	// Keep admission visible to a newer observation until start, but a
+	// terminal pre-start failure must not make this one-use permit reusable.
+	defer func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.permits[key] == permit {
+			delete(r.permits, key)
+			delete(r.usageGeneration, key)
+		}
+	}()
 	commandCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
 	if commandCtx.Err() != nil {
