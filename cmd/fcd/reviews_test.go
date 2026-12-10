@@ -79,7 +79,7 @@ func TestReviewExecutionCompositionIsExplicit(t *testing.T) {
 				}
 				_, catalog = privateTestCatalog(t, channels)
 			}
-			engine, drivers, err := buildReviewExecution(store, dir, catalog)
+			engine, drivers, _, err := buildReviewExecution(store, dir, catalog)
 			if err != nil || engine == nil || len(drivers) != map[string]int{"disabled": 0, "cli": 1, "hosted": 1, "dual": 1}[mode] {
 				t.Fatal("runtime composition failed", err)
 			}
@@ -253,11 +253,11 @@ func TestReviewExecutionCompositionUsesCLIAllowanceTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = buildReviewExecution(store, dir, catalog); err != nil {
+	if _, _, _, err = buildReviewExecution(store, dir, catalog); err != nil {
 		t.Fatal("configured timeout not composed", err)
 	}
 	catalog.Capabilities[0].CLIAllowanceTimeoutSeconds = 61
-	if _, _, err = buildReviewExecution(store, dir, catalog); err == nil {
+	if _, _, _, err = buildReviewExecution(store, dir, catalog); err == nil {
 		t.Fatal("inconsistent timeout capability was accepted")
 	}
 }

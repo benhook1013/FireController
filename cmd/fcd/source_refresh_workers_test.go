@@ -115,7 +115,7 @@ func TestSourceReaderCompositionModesAndNilSafety(t *testing.T) {
 				}
 				_, catalog = privateTestCatalog(t, channels)
 			}
-			_, drivers, err := buildReviewExecution(store, dir, catalog)
+			_, drivers, _, err := buildReviewExecution(store, dir, catalog)
 			if err != nil {
 				t.Fatal(err)
 			}

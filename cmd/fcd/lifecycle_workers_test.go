@@ -50,7 +50,7 @@ func TestLifecycleCombinedDriverRetainsHostedObservationIdentity(t *testing.T) {
 		t.Run(strings.Join(channels, "+"), func(t *testing.T) {
 			store, _ := sourceWorkersFixture(t)
 			_, catalog := privateTestCatalog(t, channels)
-			_, drivers, err := buildReviewExecution(store, t.TempDir(), catalog)
+			_, drivers, _, err := buildReviewExecution(store, t.TempDir(), catalog)
 			if err != nil {
 				t.Fatal(err)
 			}

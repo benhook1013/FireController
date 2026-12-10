@@ -45,6 +45,7 @@ type GitHub struct {
 	cache             map[string]conditionalEntry
 	cacheBytes        int
 	cacheClock        uint64
+	cachePath         string
 	conditionalNext   time.Time
 	conditionalCounts map[string]conditionalCount
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"time"
@@ -18,7 +19,7 @@ import (
 
 // Operator configuration is composed once, before accepting requests. Ordinary
 // installations have no provider drivers or review-workspace directories.
-func buildReviewExecution(store *core.Store, dataDir string, catalog reviewruntime.Catalog, options ...reviewexec.EngineOption) (*reviewexec.Engine, map[string]reviewexec.Driver, error) {
+func buildReviewExecution(store *core.Store, dataDir string, catalog reviewruntime.Catalog, options ...reviewexec.EngineOption) (*reviewexec.Engine, map[string]reviewexec.Driver, conditionalCaches, error) {
 	groups := make(map[string]string, len(catalog.Capabilities))
 	capabilities := make([]reviewexec.Capability, 0, len(catalog.Capabilities))
 	var selectable []string
@@ -40,7 +41,7 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 			var err error
 			hostedCaptures, err = reviewruntime.NewHostedCaptureStore(filepath.Join(dataDir, "hosted-review-captures"))
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			options = append(options, reviewexec.WithHostedRetainedDecoder(reviewruntime.HostedRetainedDecoder(hostedCaptures)))
 			break
@@ -49,39 +50,44 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 	options = append(options, reviewexec.WithNativeProjection(), reviewexec.WithSourceReadGroups(groups), reviewexec.WithManagerSelectableCapabilities(selectable))
 	recoveryStore, err := reviewruntime.NewCLIExhaustionStore(filepath.Join(dataDir, "cli-exhaustion-captures"))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	options = append(options, reviewexec.WithCLIExhaustionRecovery(recoveryStore))
 	// Successor PID 1 is not proof about the predecessor's CLI processes.
 	// Retained runner evidence, not the replacement topology, can free capacity.
 	engine, err := reviewexec.New(store, capabilities, options...)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	drivers := make(map[string]reviewexec.Driver, len(capabilities))
 	if len(capabilities) == 0 {
-		return engine, drivers, nil
+		return engine, drivers, nil, nil
 	}
 	root, err := filepath.Abs(dataDir)
 	if err != nil {
-		return nil, nil, core.Fail("configuration_invalid", "The private review data directory is unavailable.", 500)
+		return nil, nil, nil, core.Fail("configuration_invalid", "The private review data directory is unavailable.", 500)
 	}
 	quotas := make(map[string]*reviewprovider.GitHubQuota)
+	var caches conditionalCaches
 	var captures *reviewruntime.CaptureStore
 	for _, capability := range catalog.Capabilities {
 		manager, err := reviewworkspace.New(filepath.Join(root, "review-workspaces", capability.ID), capability.GitExecutable)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		provider, err := reviewprovider.NewGitHub(capability.GitHubCredential())
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		group := groups[capability.ID]
 		if _, ok := quotas[group]; !ok {
 			quotas[group] = reviewprovider.NewGitHubQuota()
 		}
 		provider.SetQuotaTelemetry(quotas[group])
+		caches = append(caches, provider)
+		if restored := provider.LoadConditional(filepath.Join(root, "github-conditional-cache", capability.ID+".gob")); restored > 0 {
+			slog.Info("GitHub conditional cache restored", "capability", capability.ID, "entries", restored)
+		}
 		provider.SetReadGate(func(ctx context.Context) error { return engine.SourceReadGate(ctx, group) })
 		var cli *reviewruntime.CLIDriver
 		var cliAccounts map[string]*reviewruntime.CLIDriver
@@ -90,20 +96,20 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 			if captures == nil {
 				captures, err = reviewruntime.NewCaptureStore(filepath.Join(root, "review-captures"))
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 			}
 			if len(capability.CLIAccounts) == 0 {
 				cli, err = buildCLIDriver(store, engine, capability, manager, captures, provider, filepath.Join(root, "review-cli-homes", capability.ID))
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 			} else {
 				cliAccounts = make(map[string]*reviewruntime.CLIDriver, len(capability.CLIAccounts))
 				for _, account := range capability.CLIAccounts {
 					driver, err := buildCLIDriver(store, engine, account, manager, captures, provider, filepath.Join(root, "review-cli-account-homes", capability.ID, account.Account))
 					if err != nil {
-						return nil, nil, err
+						return nil, nil, nil, err
 					}
 					cliAccounts[account.Account] = driver
 				}
@@ -116,12 +122,12 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 			if hostedCaptures == nil {
 				hostedCaptures, err = reviewruntime.NewHostedCaptureStore(filepath.Join(root, "hosted-review-captures"))
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 			}
 			hosted, err = reviewruntime.NewHostedDriver(store, engine, capability, manager, hostedCaptures, provider)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		switch {
@@ -135,10 +141,10 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 		case hosted != nil:
 			drivers[capability.ID] = hosted
 		default:
-			return nil, nil, core.Fail("configuration_invalid", "The private review capability has no supported channel.", 500)
+			return nil, nil, nil, core.Fail("configuration_invalid", "The private review capability has no supported channel.", 500)
 		}
 	}
-	return engine, drivers, nil
+	return engine, drivers, caches, nil
 }
 
 func buildCLIDriver(store *core.Store, engine *reviewexec.Engine, capability reviewruntime.OperatorCapability, manager *reviewworkspace.Manager, captures *reviewruntime.CaptureStore, provider *reviewprovider.GitHub, homes string) (*reviewruntime.CLIDriver, error) {
@@ -234,4 +240,37 @@ func (d *reviewChannelDriver) StartWorkspaceCleanup(ctx context.Context) (<-chan
 		return d.cli.StartWorkspaceCleanup(ctx)
 	}
 	return d.hosted.StartWorkspaceCleanup(ctx)
+}
+
+// GitHub ETag caches survive restarts so a deploy revalidates with uncharged
+// 304s instead of refilling every entry against the hourly quota.
+type conditionalCaches []*reviewprovider.GitHub
+
+const conditionalSaveInterval = 15 * time.Minute
+
+func (c conditionalCaches) save() {
+	for _, provider := range c {
+		if err := provider.SaveConditional(); err != nil {
+			slog.Warn("GitHub conditional cache snapshot not saved", "error", err)
+		}
+	}
+}
+
+// run saves periodically, so a crash loses at most one interval of entries,
+// and once more when ctx ends.
+func (c conditionalCaches) run(ctx context.Context) {
+	if len(c) == 0 {
+		return
+	}
+	ticker := time.NewTicker(conditionalSaveInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			c.save()
+			return
+		case <-ticker.C:
+			c.save()
+		}
+	}
 }

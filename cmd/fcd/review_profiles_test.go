@@ -62,7 +62,7 @@ func TestNamedCLIAuthenticationProfilesComposeWithoutLogin(t *testing.T) {
 	if err := reviewexec.EnsureSchema(t.Context(), store); err != nil {
 		t.Fatal(err)
 	}
-	engine, drivers, err := buildReviewExecution(store, dir, catalog)
+	engine, drivers, _, err := buildReviewExecution(store, dir, catalog)
 	if err != nil || engine == nil || len(drivers) != 2 {
 		t.Fatal("named login profile did not compose independently referenced capabilities", err)
 	}

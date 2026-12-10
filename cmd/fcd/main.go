@@ -236,11 +236,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	}
 	resultWaitLifetime, cancelOperationWaits := context.WithCancel(ctx)
 	defer cancelOperationWaits()
-	execution, drivers, err := buildReviewExecution(store, *dataDir, catalog, reviewexec.WithResultWaitLifetime(resultWaitLifetime), reviewexec.WithQueueSortingWrites(*queueSortingWrites), reviewexec.WithCLIParallelLimit(*cliParallel))
+	execution, drivers, caches, err := buildReviewExecution(store, *dataDir, catalog, reviewexec.WithResultWaitLifetime(resultWaitLifetime), reviewexec.WithQueueSortingWrites(*queueSortingWrites), reviewexec.WithCLIParallelLimit(*cliParallel))
 	if err != nil {
 		diagnosticError(stderr, err)
 		return 3
 	}
+	// Registered before the review worker joins, so the final snapshot is
+	// written after they settle and holds their last responses.
+	cacheSaves, stopCacheSaves := context.WithCancel(context.Background())
+	cacheSavesDone := make(chan struct{})
+	go func() { defer close(cacheSavesDone); caches.run(cacheSaves) }()
+	defer func() { stopCacheSaves(); <-cacheSavesDone }()
 	collection, err := historycollect.New(store, historyProvider, historyFingerprint, historycollect.WithWaitLifetime(resultWaitLifetime))
 	if err != nil {
 		diagnosticError(stderr, err)
