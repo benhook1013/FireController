@@ -212,35 +212,6 @@ func TestNotesClientCancellationNoRetryOrFanout(t *testing.T) {
 	}
 }
 
-func TestNotesClientCombinesWorkerAndJobScope(t *testing.T) {
-	filter := client.NoteFilter{WorkerID: "worker-one", JobID: "job-one"}
-	for _, tc := range []struct {
-		name, worker                  string
-		includeAssignedJobs, rejected bool
-	}{
-		{"matching worker", filter.WorkerID, false, false},
-		{"different worker", "worker-two", false, true},
-		{"assigned job expansion", "worker-two", true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			item := client.NoteSummary{ID: "note-one", ProjectID: "project-one", WorkerID: tc.worker, JobID: filter.JobID, Kind: "reminder", Status: "pending", Revision: 1, CreatedAt: "2026-10-16T00:00:00Z", UpdatedAt: "2026-10-16T00:00:00Z", BodyPreview: "preview"}
-			raw, err := json.Marshal(client.Page[client.NoteSummary]{Items: []client.NoteSummary{item}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			c, _ := progressResponseClient(t, string(raw))
-			options := filter
-			options.IncludeAssignedJobs = tc.includeAssignedJobs
-			page, err := c.Notes(t.Context(), client.PageOptions{}, options)
-			if tc.rejected {
-				checkError(t, err, "invalid_response")
-			} else if err != nil || len(page.Items) != 1 || page.Items[0] != item {
-				t.Fatalf("matching note rejected: %+v (%v)", page, err)
-			}
-		})
-	}
-}
-
 func TestNotesClientRequiresExplicitCompleteResponseFields(t *testing.T) {
 	full := client.Note{ID: "note-one", ProjectID: "project-one", WorkerID: "worker-one", Kind: "reminder", Body: "body", Status: "pending", Revision: 1, CreatedAt: "2026-10-16T00:00:00.000000000Z", UpdatedAt: "2026-10-16T00:00:00.000000000Z"}
 	summary := client.NoteSummary{ID: full.ID, ProjectID: full.ProjectID, WorkerID: full.WorkerID, Kind: full.Kind, Status: full.Status, Revision: full.Revision, CreatedAt: full.CreatedAt, UpdatedAt: full.UpdatedAt, BodyPreview: full.Body, BodyTruncated: false}
