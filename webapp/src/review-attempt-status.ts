@@ -93,12 +93,19 @@ function replyWaitStatus(
         'CodeRabbit has not answered the rate-limit check yet. FireController rechecks the same comment without posting again and requests the review when CodeRabbit answers. No review has started.',
     };
   }
+  if (wait.state === 'expired' && wait.outcome === 'generation_limit')
+    return {
+      text: 'Allowance retry limit reached',
+      kind: 'attention',
+      description:
+        'FireController reached its follow-up limit and stopped checking this query. The review did not start.',
+    };
   if (wait.state === 'expired')
     return {
       text: 'CodeRabbit didn’t reply',
       kind: 'attention',
       description:
-        'CodeRabbit did not answer the rate-limit check within two hours. The review did not start. Check CodeRabbit, then request the review again.',
+        'FireController stopped waiting without seeing a reply. The review did not start. Check CodeRabbit before requesting again.',
     };
   if (wait.state === 'replied' && !wait.replacement_operation_id)
     return {

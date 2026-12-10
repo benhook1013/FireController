@@ -59,9 +59,16 @@ type hostedPrepared struct {
 
 var _ reviewexec.Driver = (*HostedDriver)(nil)
 
-// hostedAllowancePollWindow keeps the next pass (after its 2 s wait) inside
-// ObserveHostedAllowance's one-minute source freshness check.
-const hostedAllowancePollWindow = 50 * time.Second
+// Keep the original query alive through normal delayed provider answers,
+// without keeping that lane reserved indefinitely.
+const hostedAllowancePollWindow = 3 * time.Minute
+
+func hostedAllowancePollDelay(pass int) time.Duration {
+	if pass < 4 {
+		return 2 * time.Second
+	}
+	return 16 * time.Second
+}
 
 func (d *HostedDriver) clock() time.Time {
 	if d.now == nil {
@@ -205,7 +212,7 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 	if ctx == nil {
 		return preparation, reviewHold("execution_binding_changed")
 	}
-	ctx, cancel := context.WithTimeout(reviewprovider.WithGitHubCaller(ctx, "hosted_preparation"), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(reviewprovider.WithGitHubCaller(ctx, "hosted_preparation"), reviewexec.HostedPreparationTimeout)
 	defer cancel()
 	current, err := d.engine.ExecutionContext(ctx, operation.ProjectID, operation.ID)
 	if err != nil {
@@ -274,19 +281,27 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 	if err != nil {
 		return preparation, reviewHold("provider_actor_unproven")
 	}
-	// Each pass revalidates the source observed just before the query, which
-	// must be under a minute old. Slow GitHub reads used to push a pass past
-	// that and hold the review as unproven although the query was posted
-	// (FireMUD #3445). Stop polling in time and let the reply wait take over.
-	sourceObserved, _ := time.Parse(time.RFC3339Nano, anchor.ObservedAt)
+	// The query stays bound to the same exact comparison. Reobserve aged
+	// source rather than weakening freshness or posting a second query.
+	pollDeadline := d.clock().Add(hostedAllowancePollWindow)
 	var observed ObservedHostedAllowance
 	for pass := 0; pass < 16; pass++ {
+		if pass > 0 {
+			plan, err = refreshAgedMaterializedSource(ctx, d.provider, current.RepositoryID, current.Configuration, current.Operation, plan, d.clock())
+			if err != nil {
+				return preparation, reviewexec.PreparationFailureAt("source_refresh", err)
+			}
+			anchor.ObservedAt = plan.ObservedAt
+		}
 		observed, err = ObserveHostedAllowance(ctx, d.provider, d.captures, d.engine, attempt, anchor, plan.Repository, actor, d.providerActor())
+		remaining := pollDeadline.Sub(d.clock())
+		last := pass == 15 || remaining <= 0
+		delay := min(hostedAllowancePollDelay(pass), remaining)
 		if err != nil {
-			// The provider adapter's local read gate can time out between
-			// pages. Discard the partial scan and try the same posted query.
-			if pass < 15 && observed.Reason == "query_history_incomplete" && observed.QueryID != "" && retryableHostedRetention(err) {
-				if err := d.wait(ctx, 2*time.Second); err != nil {
+			// An incomplete history scan cannot establish allowance. Reobserve
+			// the same query while the original polling budget remains.
+			if !last && observed.Reason == "query_history_incomplete" && observed.QueryID != "" && retryableHostedRetention(err) {
+				if err := d.wait(ctx, delay); err != nil {
 					return preparation, reviewexec.PreparationFailureAt("allowance_wait", err)
 				}
 				continue
@@ -317,7 +332,6 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 			}
 			return preparation, reviewHold("hosted_allowance_cooldown")
 		}
-		last := pass == 15 || d.clock().Sub(sourceObserved) > hostedAllowancePollWindow
 		if last && observed.Reason == "allowance_not_proven" && observed.Observation.QueryCommentID != 0 {
 			return preparation, reviewHold("hosted_allowance_reply_pending")
 		}
@@ -331,7 +345,7 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 			}
 			return preparation, reviewHold("hosted_allowance_unproven")
 		}
-		if err := d.wait(ctx, 2*time.Second); err != nil {
+		if err := d.wait(ctx, delay); err != nil {
 			return preparation, reviewexec.PreparationFailureAt("allowance_wait", err)
 		}
 	}

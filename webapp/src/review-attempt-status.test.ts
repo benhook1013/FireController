@@ -135,6 +135,12 @@ describe('attempt activity is separate from a PR review verdict', () => {
         reply_wait: { ...replyWait, state: 'expired', next_check_at: undefined },
       }),
     ).toMatchObject({ text: 'CodeRabbit didn’t reply', kind: 'attention' });
+    expect(
+      reviewAttemptStatus(pending, {
+        ...hostedProgress,
+        reply_wait: { ...replyWait, state: 'expired', next_check_at: undefined, outcome: 'generation_limit' },
+      }),
+    ).toMatchObject({ text: 'Allowance retry limit reached', kind: 'attention' });
     expect(reviewAttemptStatus({ ...held, trigger_id: '1234' }, hostedProgress)).toMatchObject({
       text: 'Last stop · Hosted allowance unproven',
     });

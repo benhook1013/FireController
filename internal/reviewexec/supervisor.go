@@ -39,6 +39,10 @@ type Driver interface {
 	Dispatch(context.Context, Operation, Attempt, func(context.Context, string) error) (Result, error)
 }
 
+// HostedPreparationTimeout leaves room for bounded source preparation and
+// the slower reply to the original allowance query.
+const HostedPreparationTimeout = 5 * time.Minute
+
 // Start validates and owns one supervisor, committing crash recovery before
 // returning success. The owner calls it before accepting requests, then waits
 // for the single terminal result and closed channel during shutdown.
@@ -610,7 +614,11 @@ func (e *Engine) processNext(ctx context.Context, drivers map[string]Driver) err
 		// Cold source retrieval has its own sixty-second bound. Leave room for
 		// source verification, workspace materialization and allowance checks.
 		// Result collection remains independently bounded by the caller's wait.
-		prepareCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		prepareTimeout := 2 * time.Minute
+		if o.Channel == "hosted" {
+			prepareTimeout = HostedPreparationTimeout
+		}
+		prepareCtx, cancel := context.WithTimeout(ctx, prepareTimeout)
 		prepared, err := driver.Prepare(prepareCtx, o, c, a)
 		cancel()
 		if err != nil {

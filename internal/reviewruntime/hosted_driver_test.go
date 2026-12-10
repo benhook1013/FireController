@@ -390,13 +390,13 @@ func TestHostedDriverDelayedAndUnavailableAllowanceNeverRepostsQuery(t *testing.
 			}
 			op, a, c := f.startHosted(t)
 			waits := 0
-			if mode == "slow" { // Slow GitHub reads: each pass costs 6 s, not 2 s.
+			if mode == "slow" { // Simulate slow GitHub reads consuming the elapsed budget.
 				start := time.Now()
-				f.hosted.now = func() time.Time { return start.Add(time.Duration(waits) * 6 * time.Second) }
+				f.hosted.now = func() time.Time { return start.Add(time.Duration(waits) * 22 * time.Second) }
 			}
 			f.hosted.wait = func(ctx context.Context, d time.Duration) error {
 				waits++
-				if d != 2*time.Second {
+				if d <= 0 || d > hostedAllowancePollDelay(waits-1) {
 					t.Fatal("wrong allowance wait")
 				}
 				if mode == "cancelled" {
@@ -415,7 +415,7 @@ func TestHostedDriverDelayedAndUnavailableAllowanceNeverRepostsQuery(t *testing.
 				t.Fatal("unknown allowance exceeded observation budget")
 			}
 			if mode == "slow" && (f.provider.histories >= 16 || f.provider.histories < 8) {
-				t.Fatal("slow passes did not stop inside the source freshness window", f.provider.histories)
+				t.Fatal("slow passes did not stop inside the elapsed observation budget", f.provider.histories)
 			}
 			if mode == "unknown" || mode == "slow" {
 				var refusal *core.Error
@@ -616,25 +616,29 @@ func TestHostedDriverInvalidPostReceiptNeverRecordsTrigger(t *testing.T) {
 	}
 }
 
-func TestHostedDriverAllowanceReplyAfterEighthObservation(t *testing.T) {
+func TestHostedDriverAllowanceReplyAfterTwoMinutes(t *testing.T) {
 	for _, cooldown := range []bool{false, true} {
 		t.Run(strconv.FormatBool(cooldown), func(t *testing.T) {
 			f := newHostedDriverFixture(t)
-			f.provider.delay = 8
+			f.provider.delay = 13
 			if cooldown {
 				f.provider.reply = strings.Replace(runtimeAllowanceAvailable, "Reviews are available now.", "More reviews will be available in 3 minutes.", 1)
 			}
 			op, a, c := f.startHosted(t)
 			waits := 0
+			start := time.Now()
+			var elapsed time.Duration
+			f.hosted.now = func() time.Time { return start.Add(elapsed) }
 			f.hosted.wait = func(ctx context.Context, d time.Duration) error {
 				waits++
-				if d != 2*time.Second {
+				elapsed += d
+				if d != hostedAllowancePollDelay(waits-1) {
 					t.Fatal("changed observation spacing")
 				}
 				return ctx.Err()
 			}
 			_, err := f.hosted.Prepare(t.Context(), op, c, a)
-			if (err != nil) != cooldown || f.provider.queries != 1 || f.provider.reviews != 0 || waits != 8 || f.provider.histories != 9 {
+			if (err != nil) != cooldown || f.provider.queries != 1 || f.provider.reviews != 0 || waits != 13 || f.provider.histories != 14 || elapsed <= 2*time.Minute {
 				t.Fatal("late allowance reply lost or query reposted", err, waits, f.provider.histories)
 			}
 			if cooldown {
