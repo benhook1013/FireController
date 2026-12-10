@@ -83,7 +83,10 @@ func New(root, gitExecutable string) (*Manager, error) {
 	if privateDirectory(filepath.Join(absolute, "repositories"), true) != nil {
 		return nil, errConfiguration
 	}
-	checkoutIdentity, err := privateDirectoryIdentity(filepath.Join(absolute, "workspaces"), true)
+	if privateDirectory(filepath.Join(absolute, "workspaces"), true) != nil {
+		return nil, errConfiguration
+	}
+	checkoutIdentity, err := captureCheckoutRootIdentity(absolute)
 	if err != nil {
 		return nil, errConfiguration
 	}
@@ -331,21 +334,15 @@ func (m *Manager) layout() error {
 }
 
 func privateDirectory(path string, create bool) error {
-	_, err := privateDirectoryIdentity(path, create)
-	return err
-}
-
-// Return the identity from the same check that admits the directory.
-func privateDirectoryIdentity(path string, create bool) (os.FileInfo, error) {
 	// Operator-selected ancestors can be shared, but none may redirect the owned
 	// layout through a symlink. Permissions are checked on the owned directory.
 	for parent := filepath.Dir(path); ; parent = filepath.Dir(parent) {
 		info, err := os.Lstat(parent)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, &operationalError{err}
+			return &operationalError{err}
 		}
 		if err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
-			return nil, errConfiguration
+			return errConfiguration
 		}
 		if filepath.Dir(parent) == parent {
 			break
@@ -357,19 +354,42 @@ func privateDirectoryIdentity(path string, create bool) (os.FileInfo, error) {
 		if parent != path {
 			if _, err := os.Lstat(parent); errors.Is(err, os.ErrNotExist) {
 				if privateDirectory(parent, true) != nil {
-					return nil, errConfiguration
+					return errConfiguration
 				}
 			}
 		}
 		if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-			return nil, errConfiguration
+			return errConfiguration
 		}
 		info, err = os.Lstat(path)
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, &operationalError{err}
+		return &operationalError{err}
 	}
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+	if err != nil || !isPrivateDirectory(info) {
+		return errConfiguration
+	}
+	return nil
+}
+
+func isPrivateDirectory(info os.FileInfo) bool {
+	return info.IsDir() && info.Mode()&os.ModeSymlink == 0 &&
+		(runtime.GOOS == "windows" || info.Mode().Perm()&0o077 == 0)
+}
+
+// Lstat relative to an open manager root admits the checkout child without
+// following a final symlink. On Windows this records a handle-derived file
+// identity now, rather than deferring a pathname lookup to SameFile.
+func captureCheckoutRootIdentity(managerPath string) (os.FileInfo, error) {
+	root, err := os.OpenRoot(managerPath)
+	if err != nil {
+		return nil, err
+	}
+	info, readErr := root.Lstat("workspaces")
+	if err := errors.Join(readErr, root.Close()); err != nil {
+		return nil, err
+	}
+	if !isPrivateDirectory(info) {
 		return nil, errConfiguration
 	}
 	return info, nil

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -373,5 +374,24 @@ func TestPruneRootRequiresTheConfiguredDirectoryIdentity(t *testing.T) {
 		if candidate == owned && err != nil || candidate != owned && !errors.Is(err, errVerification) {
 			t.Fatalf("unexpected result for owned=%v: %v", candidate == owned, err)
 		}
+	}
+}
+
+func TestCheckoutRootAdmissionMatchesOpenedDirectory(t *testing.T) {
+	manager := t.TempDir()
+	if err := os.Mkdir(filepath.Join(manager, "workspaces"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := captureCheckoutRootIdentity(manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(filepath.Join(manager, "workspaces"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	if err := verifyPruneRootIdentity(root, identity); err != nil {
+		t.Fatal(err)
 	}
 }

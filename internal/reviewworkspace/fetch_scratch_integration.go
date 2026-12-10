@@ -228,21 +228,37 @@ func copyScratchFetchPack(ctx context.Context, root *os.Root, path, target strin
 		return 0, errMaterialize
 	}
 	reader := sealedPackReader{ctx, in}
-	n, copyErr := io.CopyBuffer(out, io.LimitReader(reader, stat.Size()), buf)
+	writer := sealedPackDestination{Writer: out}
+	n, copyErr := io.CopyBuffer(&writer, io.LimitReader(reader, stat.Size()), buf)
 	var extra [1]byte
 	_, tailErr := reader.Read(extra[:])
 	closeErr := out.Close()
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if fetchDiskFull(copyErr) || fetchDiskFull(closeErr) {
+	if fetchDiskFull(writer.err) || fetchDiskFull(closeErr) {
 		return 0, errFetchSealDiskFull
 	}
-	if closeErr != nil {
+	if writer.err != nil || closeErr != nil {
 		return 0, errMaterialize
 	}
 	if copyErr != nil || !errors.Is(tailErr, io.EOF) || n != stat.Size() {
 		return 0, errVerification
 	}
 	return n, nil
+}
+
+// Keep write errors distinct from source errors returned by io.CopyBuffer.
+type sealedPackDestination struct {
+	io.Writer
+	err error
+}
+
+func (w *sealedPackDestination) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	w.err = err
+	return n, err
 }

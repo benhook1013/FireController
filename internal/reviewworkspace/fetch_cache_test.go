@@ -189,6 +189,16 @@ func TestFetchLeavesRetainedResidueToLeaseProtectedMaintenance(t *testing.T) {
 	if err := f.manager.Fetch(t.Context(), 77, "owner/repo", f.candidate, f.base, ""); err != nil {
 		t.Fatal(err)
 	}
+	dirs, err := fetchScratchDirs(quarantine)
+	if err != nil || len(dirs) != 2 {
+		t.Fatalf("foreground fetch did not leave exactly one new scratch tree: %v, %v", dirs, err)
+	}
+	var created string
+	for _, name := range dirs {
+		if name != filepath.Base(residue) {
+			created = filepath.Join(quarantine, name)
+		}
+	}
 	lease, err := lockFetchScratch(t.Context(), quarantine)
 	if err != nil {
 		t.Fatal(err)
@@ -198,14 +208,18 @@ func TestFetchLeavesRetainedResidueToLeaseProtectedMaintenance(t *testing.T) {
 	if err != nil || closeErr != nil {
 		t.Fatal(err, closeErr)
 	}
-	if _, err := os.Stat(residue); err != nil {
-		t.Fatal("foreground fetch or busy maintenance removed prior residue:", err)
+	for _, path := range []string{residue, created} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("foreground fetch or busy maintenance removed %s: %v", filepath.Base(path), err)
+		}
 	}
 	if err := f.manager.pruneRetainedFetchScratch(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(residue); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("idle maintenance did not remove prior residue:", err)
+	for _, path := range []string{residue, created} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("idle maintenance did not remove %s: %v", filepath.Base(path), err)
+		}
 	}
 }
 
