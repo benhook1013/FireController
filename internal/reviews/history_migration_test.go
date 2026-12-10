@@ -207,7 +207,36 @@ func historyMigrationDatabaseDigest(t *testing.T, f *apiFixture) [32]byte {
 	}
 	sort.Strings(tables)
 	for _, table := range tables {
-		rows, err := f.store.DB().QueryContext(t.Context(), `SELECT * FROM "`+table+`" ORDER BY rowid`)
+		order := "rowid"
+		var withoutRowID bool
+		if err := f.store.DB().QueryRowContext(t.Context(), `SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?`, table).Scan(&withoutRowID); err != nil {
+			t.Fatal(err)
+		}
+		if withoutRowID {
+			keys, err := f.store.DB().QueryContext(t.Context(), `SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk`, table)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var columns []string
+			for keys.Next() {
+				var key string
+				if err := keys.Scan(&key); err != nil {
+					keys.Close()
+					t.Fatal(err)
+				}
+				columns = append(columns, `"`+strings.ReplaceAll(key, `"`, `""`)+`"`)
+			}
+			err = keys.Err()
+			keys.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(columns) == 0 {
+				t.Fatal("WITHOUT ROWID table has no primary key", table)
+			}
+			order = strings.Join(columns, ",")
+		}
+		rows, err := f.store.DB().QueryContext(t.Context(), `SELECT * FROM "`+strings.ReplaceAll(table, `"`, `""`)+`" ORDER BY `+order)
 		if err != nil {
 			t.Fatal(err)
 		}

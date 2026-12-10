@@ -23,6 +23,7 @@ func Register(mux apiroutes.Registrar, store *core.Store, health ...ObservationH
 	})
 	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/reviews/queue/edits", editQueue(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/reviews/queue", queue(store, health...))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/reviews/queue/active", activeQueue(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/reviews/pulls/{number}", pull(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/reviews/pulls/{number}/runs", runs(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/reviews/pulls/{number}/attempts", attempts(store))

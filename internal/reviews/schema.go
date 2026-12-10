@@ -12,21 +12,24 @@ import (
 // EnsureSchema creates the fixed reviews read-model schema during startup.
 // Request handlers never perform DDL or compatibility migrations.
 func EnsureSchema(ctx context.Context, store *core.Store) error {
-	migrations := append(reviewMigrationsThroughV15(), ReviewSizeCompletionSchemaSQL())
+	migrations := append(reviewMigrationsThroughV15(), ReviewSizeCompletionSchemaSQL(), ReviewTopologySchemaSQL())
 	var priorVersion int
 	if err := store.EnsureSchemaWithCompatibility(ctx, "reviews", migrations, func(ctx context.Context, conn *sql.Conn, version int) error {
 		priorVersion = version
 		if err := reconcileReviewSchemaLineage(ctx, conn, version); err != nil {
 			return err
 		}
-		if version == ReviewSizeCompletionSchemaVersion {
-			// This predecessor already owns its retained witness. Prove it from
-			// canonical history before startup accepts this version;
-			// rebuilding malformed data here would conceal a damaged predecessor.
+		if version >= ReviewSizeCompletionSchemaVersion {
+			// Both installed versions own the retained size witness.
 			if err := ValidateHistoryReferences(ctx, conn); err != nil {
 				return err
 			}
-			return ValidateReviewSizeCompletion(ctx, conn)
+			if err := ValidateReviewSizeCompletion(ctx, conn); err != nil {
+				return err
+			}
+		}
+		if version == ReviewTopologySchemaVersion {
+			return ValidateReviewTopologyHistory(ctx, conn)
 		}
 		return nil
 	}, func(ctx context.Context, conn *sql.Conn) error {
@@ -34,9 +37,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 			return err
 		}
 		if priorVersion < ReviewSizeCompletionSchemaVersion {
-			return backfillReviewSizeCompletion(ctx, conn)
+			if err := backfillReviewSizeCompletion(ctx, conn); err != nil {
+				return err
+			}
 		}
-		return nil
+		return backfillReviewTopology(ctx, conn)
 	}); err != nil {
 		return err
 	}
@@ -61,6 +66,12 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		return err
 	}
 	if err := store.EnsureSchema(ctx, "review_hosted_request_times", HostedRequestTimeSchemaSQL()); err != nil {
+		return err
+	}
+	if err := ensureQueueWindowCacheSchema(ctx, store); err != nil {
+		return err
+	}
+	if err := ensureExternalHostedIdentitySchema(ctx, store); err != nil {
 		return err
 	}
 	return EnsureNotificationSchema(ctx, store)
@@ -272,6 +283,9 @@ func reconcileReviewSchemaLineage(ctx context.Context, conn *sql.Conn, version i
 	if err := ReviewSizeCompletionLayout(ctx, conn, version >= ReviewSizeCompletionSchemaVersion); err != nil {
 		return err
 	}
+	if err := ReviewTopologyLayout(ctx, conn, version >= ReviewTopologySchemaVersion); err != nil {
+		return err
+	}
 	if version < 10 {
 		return nil
 	}
@@ -336,7 +350,7 @@ func reconcileReviewSchemaLineage(ctx context.Context, conn *sql.Conn, version i
 		if oldPull {
 			repair = deliverySelectionMigrationSQL()
 		} // review slice v11: discovery, no Delivery.
-	case 12, 13, 14, 15, ReviewSizeCompletionSchemaVersion:
+	case 12, 13, 14, 15, ReviewSizeCompletionSchemaVersion, ReviewTopologySchemaVersion:
 		if !frontier || (version >= 15 && !widenedPull) || (version < 15 && !selectedPull) {
 			return incompatible()
 		}
@@ -359,7 +373,7 @@ func reconcileReviewSchemaLineage(ctx context.Context, conn *sql.Conn, version i
 				}
 			}
 			required = append(required, schemaObject{"review_findings", "view", findingView})
-		case 14, 15, ReviewSizeCompletionSchemaVersion:
+		case 14, 15, ReviewSizeCompletionSchemaVersion, ReviewTopologySchemaVersion:
 			required = append(required,
 				schemaObject{"review_finding_texts", "table", findingTextTableSQL},
 				schemaObject{"review_finding_versions", "table", findingVersionTableSQL},

@@ -107,7 +107,7 @@ func TestHistoryPhysicalSchemaExactVersionsAndHistoricalMembership(t *testing.T)
 	f := historyPhysicalFixture(t)
 	historyPhysicalMemberships(t, f)
 	var schema string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&schema); err != nil || schema != fmt.Sprint(ReviewSizeCompletionSchemaVersion) {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&schema); err != nil || schema != fmt.Sprint(ReviewTopologySchemaVersion) {
 		t.Fatal("physical declarations changed legacy schema version", schema, err)
 	}
 	var tables int
@@ -415,7 +415,7 @@ func TestReviewSnapshotReferenceIndexes(t *testing.T) {
 				f = newAPIFixture(t)
 			}
 
-			for key, want := range map[string]string{"schema:reviews": fmt.Sprint(ReviewSizeCompletionSchemaVersion), "schema:review_retention_indexes": "1"} {
+			for key, want := range map[string]string{"schema:reviews": fmt.Sprint(ReviewTopologySchemaVersion), "schema:review_retention_indexes": "1"} {
 				var got string
 				if err := f.store.DB().QueryRowContext(t.Context(), `SELECT value FROM metadata WHERE key=?`, key).Scan(&got); err != nil || got != want {
 					t.Fatalf("%s = %q, want %q: %v", key, got, want, err)
@@ -566,7 +566,7 @@ func TestReviewSchemaLineagesConvergeWithoutChangingRetainedData(t *testing.T) {
 				t.Fatal("retained metadata bodies changed", err)
 			}
 			var version string
-			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != fmt.Sprint(ReviewSizeCompletionSchemaVersion) {
+			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != fmt.Sprint(ReviewTopologySchemaVersion) {
 				t.Fatal(version, err)
 			}
 			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_hosted_request_times'`).Scan(&version); err != nil || version != "1" {
@@ -826,6 +826,13 @@ func TestReviewSizeWitnessV15UpgradeSpansHistoryBatchesAndRollsBack(t *testing.T
 	if err := EnsureSchema(t.Context(), f.store); err != nil || historyMigrationDatabaseDigest(t, f) != beforeRestart {
 		t.Fatal("v16 restart changed derived or historical contents", err)
 	}
+	// v17 must still reject an in-range count that disagrees with retained runs.
+	historyPhysicalExec(t, f, `UPDATE review_size_completions SET completed_count=21 WHERE pull_number=1 AND start_revision=2`)
+	wrongCount := historyMigrationDatabaseDigest(t, f)
+	if err := EnsureSchema(t.Context(), f.store); err == nil || historyMigrationDatabaseDigest(t, f) != wrongCount {
+		t.Fatal("v17 startup accepted or rewrote a false retained size count", err)
+	}
+	historyPhysicalExec(t, f, `UPDATE review_size_completions SET completed_count=22 WHERE pull_number=1 AND start_revision=2`)
 	historyPhysicalExec(t, f, `CREATE TRIGGER unexpected_size_witness_program AFTER UPDATE ON review_size_completions BEGIN SELECT 1; END`)
 	damagedDDL := historyMigrationDatabaseDigest(t, f)
 	var wrongSchema *core.Error
@@ -858,5 +865,45 @@ func TestReviewSizeCompletionLayoutReservesNamesCaseInsensitively(t *testing.T) 
 			t.Fatalf("unavailable reserved completion name accepted: %v", err)
 		}
 		historyPhysicalExec(t, f, fixture.drop)
+	}
+}
+
+func TestReviewSizeWitnessV16UpgradeRefusesCorruptPredecessor(t *testing.T) {
+	f := newAPIFixtureWithSchema(t, func(ctx context.Context, store *core.Store) error {
+		migrations := append(reviewMigrationsThroughV15(), ReviewSizeCompletionSchemaSQL())
+		return store.EnsureSchemaWithCompatibility(ctx, "reviews", migrations, reconcileReviewSchemaLineage, ensureCurrentReviewIndexes)
+	})
+	p := nativePull(1)
+	p.State = "open"
+	f.observe(t, reviewRequest(0, []PullInput{p}), "size-v16-source")
+	if err := ValidateReviewSizeCompletion(t.Context(), f.store.DB()); err != nil {
+		t.Fatal("fixture must start with a canonical v16 witness", err)
+	}
+	if err := ReviewTopologyLayout(t.Context(), f.store.DB(), false); err != nil {
+		t.Fatal("fixture unexpectedly has topology", err)
+	}
+	historyPhysicalExec(t, f, `UPDATE review_size_completions SET completed_count=1 WHERE project_id=? AND pull_number=1`, f.project)
+	beforeFailure := historyMigrationDatabaseDigest(t, f)
+	var refused *core.Error
+	if err := EnsureSchema(t.Context(), f.store); !errors.As(err, &refused) || refused.Code != "storage_unavailable" {
+		t.Fatalf("accepted a corrupt v16 completion witness: %v", err)
+	}
+	if historyMigrationDatabaseDigest(t, f) != beforeFailure {
+		t.Fatal("refusal changed schema stamp, retained history or witness")
+	}
+	if err := ReviewTopologyLayout(t.Context(), f.store.DB(), false); err != nil {
+		t.Fatal("failed migration installed topology", err)
+	}
+	historyPhysicalExec(t, f, `UPDATE review_size_completions SET completed_count=0 WHERE project_id=? AND pull_number=1`, f.project)
+	if err := EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("valid v16 upgrade must still succeed", err)
+	}
+	var version string
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != fmt.Sprint(ReviewTopologySchemaVersion) {
+		t.Fatal("valid upgrade did not advance the stamp", version, err)
+	}
+	w, err := readReviewSizeCompletion(t.Context(), f.store.DB(), f.project, 1, 1)
+	if err != nil || w.start != 1 || w.count != 0 || w.end.Valid {
+		t.Fatal("valid upgrade rewrote the retained witness", w, err)
 	}
 }

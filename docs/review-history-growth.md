@@ -20,6 +20,8 @@ Queue and PR detail contain bounded summaries: three recent runs, one latest att
 
 Run and attempt archives use explicit newest-first pages tied to a retained snapshot. Attempt identities include their original producer. PR detail never embeds the lifetime attempt archive. The browser opens one attempt page when its archive is expanded and requests another only through explicit pagination. Cached pages survive collapse and expansion. Individual run detail still loads findings deliberately. Signed cursors remain project, filter and snapshot bound.
 
+When the active-queue projection is enabled, the active queue pages an indexed eligibility projection of the selected retained snapshot. It checks each returned row and the lookahead against that snapshot's historical pull facts; it does not reconstruct the full queue to return a page. The projection is derived from authoritative membership and retained pull facts and changes in the same transaction as the owning snapshot. Backup validation verifies the bundle’s SHA-256 manifest and checks exact eligibility for every readable snapshot. Advancing the retention floor makes older links unreadable immediately. When invoked at an established floor, the bounded collector detaches those links and collects unreachable projection rows over restartable transactions. No production maintenance workflow invokes this collector yet; startup only migrates the projection.
+
 [Public review windows](public-site.md#bounded-review-windows) independently bound CLI and Hosted summaries and mark omitted older rounds. They do not delete private history or imply exhaustive coverage.
 
 ## Migration and backup integrity

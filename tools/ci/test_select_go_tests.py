@@ -71,6 +71,20 @@ class SelectionTests(unittest.TestCase):
             for occurrence in repeated:
                 self.assertEqual(sum(bool(re.fullmatch(expr, occurrence)) for expr in expressions), 1)
 
+    def test_backup_roundtrip_rebalance_changes_only_explicit_test_owners(self):
+        moved = {
+            "TestManagedSnapshotsSerialRetentionAndReadOnlyStatus": 0,
+            "TestRoundAdoptionInventoryRoundTrip": 3,
+            "TestSelectionInventoryRealRunRoundTrip": 3,
+        }
+        names = sorted([f"TestCase{i:03}" for i in range(50)] + list(moved))
+        inventory = "\n".join(reversed(names))
+        package = SELECT.PREFIX + "internal/backup"
+        expressions = [SELECT.select_tests(f"backup-{i}", package, inventory) for i in range(SELECT.FAMILIES["backup"])]
+        for position, name in enumerate(names):
+            owners = [i for i, expression in enumerate(expressions) if re.fullmatch(expression, name)]
+            self.assertEqual(owners, [moved.get(name, position % len(expressions))], name)
+
     def test_all_twelve_halves_preserve_the_six_former_partitions(self):
         package = SELECT.PREFIX + "internal/reviewexec"
         names = sorted([f"TestCase{i:04}" for i in range(1097)] + ["ExampleAPI", "FuzzDecode"])
