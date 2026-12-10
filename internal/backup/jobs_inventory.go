@@ -234,13 +234,23 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 			return err
 		}
 	}
+	// A predecessor's table inventory cannot see an index or view using
+	// a table name required by the next Jobs migrations.
+	var reserved []any
 	if version < 7 {
-		// Other object kinds share SQLite's table/index namespace. The
-		// ordinary table inventory cannot detect an older layout occupying
-		// one of the summary tables' names before the v7 migration.
+		reserved = append(reserved, "job_summaries", "job_summary_history")
+	}
+	if version < 8 {
+		reserved = append(reserved, "job_progress", "job_progress_history")
+	}
+	if version < 9 {
+		reserved = append(reserved, "job_blockers")
+	}
+	if len(reserved) != 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(reserved)), ",")
 		var exists bool
 		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
-			WHERE type IN ('table','view','index') AND name COLLATE NOCASE IN ('job_summaries','job_summary_history'))`).Scan(&exists)
+			WHERE type IN ('table','view','index') AND name COLLATE NOCASE IN (`+placeholders+`))`, reserved...).Scan(&exists)
 		if err != nil {
 			return jobsInventoryReadError(ctx, err)
 		}

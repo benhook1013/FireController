@@ -149,11 +149,14 @@ func restoreFixtureJobsVersion(ctx context.Context, store *core.Store, version i
 	})
 }
 
-func TestJobsInventoryV7ThroughV10CreateInspectInactiveRestore(t *testing.T) {
-	for _, version := range []int{7, 8, 9, 10} {
+func TestJobsInventoryV6ThroughV10CreateInspectInactiveRestore(t *testing.T) {
+	for _, version := range []int{6, 7, 8, 9, 10} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			f, _ := jobsInventoryFixture(t, version)
-			statements := []string{"SELECT * FROM job_summaries", "SELECT * FROM job_summary_history"}
+			statements := []string{"SELECT * FROM jobs", "SELECT * FROM job_history"}
+			if version >= 7 {
+				statements = append(statements, "SELECT * FROM job_summaries", "SELECT * FROM job_summary_history")
+			}
 			if version >= 8 {
 				statements = append(statements, "SELECT * FROM job_progress", "SELECT * FROM job_progress_history")
 			}
