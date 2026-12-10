@@ -87,5 +87,49 @@ func BlockedPulls(ctx context.Context, tx *sql.Tx, since time.Time) ([]BlockedPu
 		}
 		out[i].Lanes = append(out[i].Lanes, h.channel)
 	}
-	return out, nil
+	unanswered, err := unansweredHostedPulls(ctx, tx, since)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, unanswered...), nil
+}
+
+// unansweredHostedReplyAge bounds how old an ended reply-wait chain may be and
+// still count as current blocked work rather than history.
+const unansweredHostedReplyAge = 7 * 24 * time.Hour
+
+// unansweredHostedPulls returns open PRs whose newest Hosted operation is a
+// reply-pending hold whose wait ended (window, re-ask or generation cap, or a
+// refused replacement) without filing a replacement. Only the owner can unblock
+// it, by checking CodeRabbit and requesting the review again; a newer request,
+// a new head or closing the PR clears it.
+func unansweredHostedPulls(ctx context.Context, tx *sql.Tx, since time.Time) ([]BlockedPull, error) {
+	present, err := hostedReplyWaitsPresent(ctx, tx)
+	if err != nil || !present {
+		return nil, err
+	}
+	cutoff := since.Add(-unansweredHostedReplyAge).UTC().Format(time.RFC3339Nano)
+	rows, err := tx.QueryContext(ctx, `SELECT o.project_id,p.name,o.pull_number,o.head_sha FROM review_operations o JOIN projects p ON p.id=o.project_id
+ JOIN review_hosted_reply_waits w ON w.operation_id=o.id
+ WHERE o.channel='hosted' AND o.state='held' AND o.reason=? AND w.state IN ('expired','replied') AND w.replacement_operation_id='' AND w.updated_at>=?
+ AND NOT `+HostedPullClosedSQL("o")+`
+ AND NOT EXISTS(SELECT 1 FROM review_operations n WHERE n.project_id=o.project_id AND n.pull_number=o.pull_number AND n.channel='hosted' AND n.id<>o.id AND (n.created_at>o.created_at OR n.created_at=o.created_at AND n.id>o.id))
+ ORDER BY o.project_id,o.pull_number LIMIT 200`, HostedReplyWaitReason, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BlockedPull
+	for rows.Next() {
+		var b BlockedPull
+		if err := rows.Scan(&b.ProjectID, &b.ProjectName, &b.PullNumber, &b.Head); err != nil {
+			return nil, err
+		}
+		if !sha.MatchString(b.Head) {
+			continue
+		}
+		b.Reason, b.Lanes = HostedReplyWaitReason, []string{"hosted"}
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }

@@ -521,6 +521,9 @@ func blockedReviews(ctx context.Context, tx *sql.Tx, now time.Time) (finding, er
 		if p.Reason == "parent_moved" {
 			detail += " The PR head does not contain its parent PR's current head, or GitHub kept an old base commit the controller's same-base repair could not refresh. Restack this PR onto its parent's current head and push (pushes resolve this), or reapply the same base if the head already contains the parent."
 		}
+		if p.Reason == reviewexec.HostedReplyWaitReason {
+			detail += " CodeRabbit did not answer FireController's rate-limit query through the reply wait and its one re-ask, or the retry chain reached its cap. Check CodeRabbit on the PR, then make one fresh Hosted review request; a newer request, a new push or closing the PR clears this."
+		}
 		f.problems = append(f.problems, observation{kind: "review_blocked", subject: fmt.Sprintf("%s #%d %s %s", p.ProjectID, p.PullNumber, p.Head[:12], p.Reason), severity: "warning", detail: detail, project: p.ProjectID, recipient: owner})
 	}
 	return f, nil

@@ -27,8 +27,8 @@ var normalStopReasons = []string{
 }
 
 // FaultStopSQL matches a held or failed operation, aliased o, whose stop is
-// not a normal wait. A reply-pending hold counts once its reply wait ended
-// without a replacement request.
+// not a normal wait. A reply-pending hold whose wait chain ended without a
+// replacement is an owned condition instead (BlockedPulls), not a fault.
 func FaultStopSQL(o string) string {
 	quoted := make([]string, len(normalStopReasons))
 	for i, reason := range normalStopReasons {
@@ -38,6 +38,5 @@ func FaultStopSQL(o string) string {
 	retrying := unusedRetrySQL(o, o+".reason") + ` AND (SELECT count(*) FROM review_execution_attempts old
  JOIN review_execution_transitions t ON t.attempt_id=old.id AND t.revision=2 WHERE old.operation_id=` + o + `.id AND old.id<>` + o + `.attempt_id
  AND ` + unusedRetrySQL(o, "t.reason") + `)<` + strconv.Itoa(len(unusedPreparationRetrySchedule))
-	return `(` + o + `.state IN ('held','failed') AND NOT (` + retrying + `) AND (` + o + `.reason NOT IN (` + strings.Join(quoted, ",") + `)
- OR ` + o + `.reason='` + HostedReplyWaitReason + `' AND EXISTS(SELECT 1 FROM review_hosted_reply_waits w WHERE w.operation_id=` + o + `.id AND w.state IN ('expired','replied') AND w.replacement_operation_id='')))`
+	return `(` + o + `.state IN ('held','failed') AND NOT (` + retrying + `) AND ` + o + `.reason NOT IN (` + strings.Join(quoted, ",") + `))`
 }
