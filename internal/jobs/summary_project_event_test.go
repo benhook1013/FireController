@@ -6,10 +6,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/jobs"
 )
 
 func TestReplaceJobSummaryWakesCaughtUpProjectStream(t *testing.T) {
@@ -75,5 +78,51 @@ func TestReplaceJobSummaryWakesCaughtUpProjectStream(t *testing.T) {
 		summaryBody(job.JobRevision, job.Revision+1, "Project summary", "A new summary.")), http.StatusOK)
 	if got := readCursor(); got != deliveredCursor {
 		t.Fatalf("unchanged summary advanced the project event cursor: got %q, want %q", got, deliveredCursor)
+	}
+}
+
+func TestSummaryHistoryCursorOnRetainedProject(t *testing.T) {
+	a := setupAPIWithEncoding(t, "UTF-8")
+	ctx := t.Context()
+	project := "retained:" + strings.Repeat("p", 2048)
+	tx, err := a.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	const name = "Retained summary project"
+	if _, err := tx.ExecContext(ctx, "INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?, ?, 31, 'synthetic/retained-summary')", project, name); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := core.AssignProjectHandle(ctx, tx, project, name, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	jobsPath := "/api/v1/projects/" + handle + "/jobs"
+	created := a.call("POST", jobsPath, a.admin, "new-job", map[string]any{"title": "Summary history", "brief": "Retained project"})
+	progressOK(t, created, 201)
+	var job jobValue
+	decodeResponse(t, created, &job)
+	path := jobsPath + "/" + job.ID + "/summary"
+	progressOK(t, a.call("PUT", path, a.admin, "summary-one", summaryBody(1, 0, "First", "First body")), 200)
+	progressOK(t, a.call("PUT", path, a.admin, "summary-two", summaryBody(1, 1, "Second", "Second body")), 200)
+	cursor := ""
+	for _, want := range []int64{2, 1} {
+		r := a.call("GET", path+"/history?limit=1&cursor="+url.QueryEscape(cursor), a.admin, "", nil)
+		progressOK(t, r, 200)
+		var page struct {
+			Items   []jobs.SummaryRevision `json:"items"`
+			Cursor  string                 `json:"cursor"`
+			HasMore bool                   `json:"has_more"`
+		}
+		decodeResponse(t, r, &page)
+		if len(page.Items) != 1 || page.Items[0].Revision != want || page.HasMore != (want == 2) ||
+			(page.Cursor != "") != page.HasMore || len(page.Cursor) > 4096 {
+			t.Fatal("unexpected summary history page", page)
+		}
+		cursor = page.Cursor
 	}
 }
