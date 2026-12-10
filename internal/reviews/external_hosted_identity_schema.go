@@ -74,7 +74,7 @@ func scanRetainedHostedIdentities(rows *sql.Rows) ([]retainedHostedIdentity, err
 			&r.tuple.SourceRunID, &r.tuple.HeadSHA, &r.tuple.ProviderAttemptID, &r.reviewIDs); err != nil {
 			return nil, err
 		}
-		if len(r.project) == 0 || len(r.project) > 512 || !externalHostedOriginSnapshot.MatchString(r.snapshot) ||
+		if len(r.project) == 0 || len(r.project) > 1024 || !externalHostedOriginSnapshot.MatchString(r.snapshot) ||
 			r.revision < 1 || r.event < 1 || r.repository < 1 || r.pull < 1 || r.pull > 2147483647 ||
 			len(r.reviewIDs) > ExternalHostedIdentityMaxReviewBytes || json.Unmarshal([]byte(r.reviewIDs), &r.tuple.ReviewIDs) != nil ||
 			!r.tuple.Valid() || mustJSON(r.tuple.ReviewIDs) != r.reviewIDs || ExternalHostedRunID(r.project, r.tuple.SourceRunID) != r.run {

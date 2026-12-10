@@ -1,6 +1,7 @@
 package reviewqueueprojection
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"sort"
@@ -79,19 +80,28 @@ type TreeStore interface {
 // Position, not list offset, selects the leaf, so an eligibility insertion
 // into an existing gap doesn't shift any unrelated subtree. A one-position
 // change emits at most treeBits-leafBits+1 constant-size nodes.
-func BuildTree(store TreeStore, previous NodeID, pairs []Pair) (NodeID, error) {
+func BuildTree(ctx context.Context, store TreeStore, previous NodeID, pairs []Pair) (NodeID, error) {
 	last := -1
-	for _, p := range pairs {
+	if err := ctx.Err(); err != nil {
+		return NodeID{}, err
+	}
+	for i, p := range pairs {
+		if i%leafWidth == 0 && ctx.Err() != nil {
+			return NodeID{}, ctx.Err()
+		}
 		if p.Position <= last || p.Number < 1 || p.Number > 2147483647 {
 			return NodeID{}, historyInconsistent()
 		}
 		last = p.Position
 	}
-	var build func(uint8, uint64, []Pair) NodeID
+	var build func(uint8, uint64, []Pair) (NodeID, error)
 	nodes := make(map[NodeID]Node)
-	build = func(level uint8, prefix uint64, p []Pair) NodeID {
+	build = func(level uint8, prefix uint64, p []Pair) (NodeID, error) {
+		if err := ctx.Err(); err != nil {
+			return NodeID{}, err
+		}
 		if len(p) == 0 {
-			return NodeID{}
+			return NodeID{}, nil
 		}
 		n := Node{Level: level, Prefix: prefix, Count: uint64(len(p))}
 		if level == leafBits {
@@ -99,15 +109,25 @@ func BuildTree(store TreeStore, previous NodeID, pairs []Pair) (NodeID, error) {
 		} else {
 			middle := (prefix*2 + 1) << (level - 1)
 			k := sort.Search(len(p), func(i int) bool { return uint64(p[i].Position) >= middle })
-			n.Left = build(level-1, prefix*2, p[:k])
-			n.Right = build(level-1, prefix*2+1, p[k:])
+			var err error
+			n.Left, err = build(level-1, prefix*2, p[:k])
+			if err != nil {
+				return NodeID{}, err
+			}
+			n.Right, err = build(level-1, prefix*2+1, p[k:])
+			if err != nil {
+				return NodeID{}, err
+			}
 		}
 		id := n.ID()
 		nodes[id] = n
-		return id
+		return id, nil
 	}
 	var publish func(NodeID, NodeID) error
 	publish = func(id, old NodeID) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if id == (NodeID{}) || id == old {
 			return nil
 		}
@@ -131,7 +151,10 @@ func BuildTree(store TreeStore, previous NodeID, pairs []Pair) (NodeID, error) {
 		}
 		return store.Put(id, n)
 	}
-	root := build(treeBits, 0, pairs)
+	root, err := build(treeBits, 0, pairs)
+	if err != nil {
+		return NodeID{}, err
+	}
 	if err := publish(root, previous); err != nil {
 		return NodeID{}, err
 	}

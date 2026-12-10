@@ -602,6 +602,32 @@ describe('Api stored review workspace', () => {
     }
   });
 
+  it('opens stacked and unstacked review details without requesting the merge-status projection', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const plain = { ...reviewPull, state: 'open' };
+    const stacked = { ...plain, parent_pull_number: 3408 };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(json({ ...reviewSnapshot, pull: stacked }))
+      .mockResolvedValueOnce(json({ ...reviewSnapshot, pull: plain }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect((await client.reviewPull(1)).pull).toEqual(stacked);
+    expect((await client.reviewPull(1)).pull).toEqual(plain);
+    expect(fetchMock.mock.calls.every(([url]) => !String(url).includes("include_merge_status"))).toBe(true);
+    for (const topology of [
+      { parent_pull_number: 0 }, { parent_pull_number: 1 }, { parent_pull_number: 2147483648 },
+      { parent_pull_number: '3408' },
+    ]) {
+      const pull = { ...plain, ...topology };
+      vi.stubGlobal('fetch', vi.fn()
+        .mockResolvedValueOnce(json({ ...reviewSnapshot, pull }))
+        .mockResolvedValueOnce(json({ ...reviewQueue, items: [pull] })));
+      await expect(client.reviewPull(1)).rejects.toMatchObject({ code: 'invalid_response' });
+      await expect(client.reviewQueue()).rejects.toMatchObject({ code: 'invalid_response' });
+    }
+  });
+
   it('requires complete scoped metadata and safe parsed review shapes', async () => {
     setupLocation();
     const client = api();

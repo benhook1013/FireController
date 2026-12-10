@@ -607,6 +607,16 @@ func storedReviewSize(ctx context.Context, tx *sql.Tx, project, snapshot string,
 }
 
 func attachReviewSizes(ctx context.Context, tx *sql.Tx, project, snapshot string, items []PullSummary) {
+	// Optional sizing must not spend the budget needed for the canonical page.
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 2*time.Millisecond {
+			return
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, min(remaining/2, 100*time.Millisecond))
+		defer cancel()
+	}
 	limits, err := readSizeLimits(ctx, tx, project)
 	for i := range items {
 		p := &items[i]
