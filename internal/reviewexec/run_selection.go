@@ -272,6 +272,13 @@ func (e *Engine) runBinding(ctx context.Context, tx *sql.Tx, r Run) (Configurati
 		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE project_id=? AND selection_id=?)`, r.ProjectID, r.ID).Scan(&automatic); err != nil {
 			return c, 0, "", err
 		}
+		if automatic && r.Channel == "cli" {
+			// Automatic CLI scheduling shares capacity by account, not by
+			// project. Front evaluation skips pending work on the same pull,
+			// the child enqueue repeats that check, and execution rechecks
+			// account capacity and allowance before starting.
+			return c, repository, "", nil
+		}
 		if automatic {
 			// Existing queued requests retain their turn; automatic front
 			// evaluation considers only the prefix before the earliest one.

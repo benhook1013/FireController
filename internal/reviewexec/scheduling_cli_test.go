@@ -62,6 +62,57 @@ func TestSchedulingCLIPreservesHostedAndExplicitIntent(t *testing.T) {
 	}
 }
 
+func TestSchedulingCLIAutomaticUsesFreeAccountSlotForAnotherPull(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		limit     int
+		remaining int64
+		parallel  bool
+	}{
+		{"free slot", 2, 2, true},
+		{"parallel limit", 1, 2, false},
+		{"allowance limit", 2, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := schedulingFixture(t)
+			WithCLIParallelLimit(tc.limit)(f.e)
+			schedulingCLIEnable(t, f, 0, true)
+			schedulingCLIGenerate(t, f, true)
+			selectionNext(t, f, &refreshTestReader{})
+			first := schedulingLatest(t, f)
+			if first.State != "selected" || cliWaitRead(t, f, first.OperationID).PullNumber != 2 {
+				t.Fatal("first automatic selection did not choose pull 2", first)
+			}
+			attempt := f.start(t, attemptProject, Receipt{ID: first.OperationID})
+			if err := admitWithAllowance(t, f, attempt, attemptProject, 2, tc.remaining); err != nil {
+				t.Fatal(err)
+			}
+			if firstOp := cliWaitRead(t, f, first.OperationID); firstOp.State != "active" {
+				t.Fatal("first CLI operation was not active", firstOp)
+			}
+			schedulingCLIGenerate(t, f, tc.parallel)
+			if !tc.parallel {
+				return
+			}
+			selectionNext(t, f, &refreshTestReader{})
+			second := schedulingLatest(t, f)
+			if second.ID == first.ID || second.State != "selected" {
+				t.Fatal("active first pull blocked the second automatic selection", second)
+			}
+			if op := cliWaitRead(t, f, second.OperationID); op.PullNumber != 4 || op.State != "queued" {
+				t.Fatal("selection duplicated the first pull or chose the wrong second operation", op)
+			}
+			attempt = f.start(t, attemptProject, Receipt{ID: second.OperationID})
+			if err := admitWithAllowance(t, f, attempt, attemptProject, 4, tc.remaining); err != nil {
+				t.Fatal(err)
+			}
+			if got := attemptCount(t, f.store, `SELECT count(*) FROM review_operations WHERE channel='cli' AND state='active'`); got != 2 {
+				t.Fatalf("expected two simultaneous active CLI operations, got %d", got)
+			}
+		})
+	}
+}
+
 func TestSchedulingCLIRetainedQuotaPauseAndRestart(t *testing.T) {
 	f := schedulingFixtureWithQueue(t, []int64{2})
 	schedulingCLIEnable(t, f, 0, true)
