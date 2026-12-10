@@ -40,6 +40,18 @@ func TestValidateHistorySnapshotChecksExactRetainedProgressPair(t *testing.T) {
 	progressOK(t, a.call("PATCH", base, token, "archive-second", map[string]any{"expected_revision": 3, "progress": map[string]any{"summary": "Second update"}}), 200)
 	progressOK(t, a.call("PATCH", base, token, "archive-metadata-again", map[string]any{"expected_revision": 4, "title": "Last title"}), 200)
 	check(true)
+	// The latest metadata edit has no matching archive revision but was
+	// written after known native progress. It may not omit that field.
+	var latestState string
+	if err := a.store.DB().QueryRow(`SELECT state_json FROM job_history WHERE revision=5`).Scan(&latestState); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE job_history SET state_json=json_remove(state_json,'$.progress') WHERE revision=5`)
+	check(false)
+	if _, err := a.store.DB().Exec(`UPDATE job_history SET state_json=? WHERE revision=5`, latestState); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
 	exec(`UPDATE job_progress_history SET actor_id='different-actor' WHERE job_revision=2`)
 	check(false)
 	exec(`UPDATE job_progress_history SET actor_id=(SELECT actor_id FROM job_history WHERE revision=2) WHERE job_revision=2`)

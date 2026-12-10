@@ -74,6 +74,8 @@ func ValidateHistorySnapshot(ctx context.Context, q historySnapshotReader) error
 		return err
 	}
 	defer rows.Close()
+	var lastProject, lastJob string
+	var seenProgress bool
 	for rows.Next() {
 		var project string
 		var id, actor, at, state, title, brief, worker, status, created, updated sql.NullString
@@ -88,11 +90,22 @@ func ValidateHistorySnapshot(ctx context.Context, q historySnapshotReader) error
 			return jobHistoryUnavailable()
 		}
 		item := historyEntry{Revision: revision.Int64, ActorID: actor.String, State: []byte(state.String), CreatedAt: at.String}
-		if !validStoredJobHistoryContents(item, project, id.String) {
+		retainedJob, retainedProgress, valid := decodeStoredJobHistory(item, project, id.String)
+		if !valid {
+			return jobHistoryUnavailable()
+		}
+		if project != lastProject || id.String != lastJob {
+			lastProject, lastJob, seenProgress = project, id.String, false
+		}
+		// Older snapshots can lack progress. Once a retained revision has
+		// recorded it, every later native revision must carry it, even empty.
+		if retainedProgress != nil {
+			seenProgress = true
+		} else if seenProgress {
 			return jobHistoryUnavailable()
 		}
 		// A current-revision row records this same job state. Older retained
-		// revisions can differ, and legacy revisions can omit progress.
+		// revisions can differ, and a legacy prefix can omit progress.
 		if currentRow {
 			if !title.Valid || !brief.Valid || !worker.Valid || !status.Valid || !created.Valid || !updated.Valid {
 				return jobHistoryUnavailable()
@@ -102,14 +115,10 @@ func ValidateHistorySnapshot(ctx context.Context, q historySnapshotReader) error
 				WorkerID: worker.String, Status: status.String, Revision: item.Revision,
 				CreatedAt: created.String, UpdatedAt: updated.String,
 			}
-			var retained struct {
-				job
-				Progress *progress `json:"progress"`
-			}
-			if json.Unmarshal(item.State, &retained) != nil || retained.job != current {
+			if retainedJob != current {
 				return jobHistoryUnavailable()
 			}
-			if retained.Progress != nil {
+			if retainedProgress != nil {
 				// Current progress can be inherited from an older job edit.
 				// This row is authoritative for the current snapshot, unlike
 				// a nearest surviving archived row after independent pruning.
@@ -118,7 +127,7 @@ func ValidateHistorySnapshot(ctx context.Context, q historySnapshotReader) error
 					return jobHistoryUnavailable()
 				}
 				canonical, err := decodeProgress(summary.String, next.String, blocker.String, evidence.String)
-				if err != nil || !reflect.DeepEqual(*retained.Progress, canonical) {
+				if err != nil || !reflect.DeepEqual(*retainedProgress, canonical) {
 					return jobHistoryUnavailable()
 				}
 			}
