@@ -173,7 +173,8 @@ func newFetchFixture(t *testing.T, behavior string) fetchFixture {
 	}
 	fetchFixtureGit(t, source, "commit", "--quiet", "-am", "candidate")
 	candidate := fetchFixtureGit(t, source, "rev-parse", "HEAD")
-	wantAuth := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+syntheticFetchToken))
+	encodedFixture := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + syntheticFetchToken))
+	wantAuth := "Authorization: Basic " + encodedFixture
 	script := fmt.Sprintf(`auth=unexpected
 if [ "${GIT_CONFIG_COUNT-unset}|${GIT_CONFIG_KEY_0-unset}|${GIT_CONFIG_VALUE_0-unset}" = "unset|unset|unset" ]; then
   auth=absent
@@ -183,7 +184,7 @@ fi
 (
   argc=$#
   for arg do
-    case "$arg" in *%q*|*"Authorization"*) set -- "$@" '[redacted]' ;; *) set -- "$@" "$arg" ;; esac
+    case "$arg" in *%q*|*%q*|*"Authorization"*) set -- "$@" '[redacted]' ;; *) set -- "$@" "$arg" ;; esac
   done
   shift "$argc"
   printf '%%s\000' CALL "$auth" "$(pwd -P)" "$argc" "$@"
@@ -217,7 +218,7 @@ for arg do
   case "$arg" in *://*) exit 93 ;; esac
 done
 exec %s "$@"
-`, wantAuth, syntheticFetchToken, shellQuoteFetchFixture(log), candidate, base, behavior, shellQuoteFetchFixture(stock), shellQuoteFetchFixture(source), candidate, base, shellQuoteFetchFixture(stock))
+`, wantAuth, syntheticFetchToken, encodedFixture, shellQuoteFetchFixture(log), candidate, base, behavior, shellQuoteFetchFixture(stock), shellQuoteFetchFixture(source), candidate, base, shellQuoteFetchFixture(stock))
 	if err := os.WriteFile(gitPath, []byte("#!/bin/sh\nset -eu\n"+script+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}

@@ -29,6 +29,21 @@ func newSealedPackFixture(t *testing.T) sealedPackFixture {
 	return sealedPackFixture{dest, pack, index}
 }
 
+// ReadFileIdentity captures the real file ID before releasing the handle.
+// Windows path-only Stat metadata can resolve an ID lazily after replacement.
+func readFileIdentity(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, statErr := f.Stat()
+	if err := errors.Join(statErr, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return identity
+}
+
 func writeSealedPackFixture(t *testing.T, path, contents string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
@@ -152,11 +167,8 @@ func TestPublishSealedPackNeverOverwritesOrAcceptsDivergentExistingBytes(t *test
 				writeSealedPackFixture(t, f.final(f.pack), pack)
 			}
 			writeSealedPackFixture(t, f.final(f.index), index)
-			pin, err := os.Lstat(f.final(f.index))
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = publishSealedPackWithLink(t.Context(), f.dest, f.pack, f.index, 128, fixturePairVerifier(t, f),
+			pin := readFileIdentity(t, f.final(f.index))
+			err := publishSealedPackWithLink(t.Context(), f.dest, f.pack, f.index, 128, fixturePairVerifier(t, f),
 				func(string, string) error { t.Fatal("existing destination must not be replaced"); return nil })
 			if (err == nil) != (kind == "identical") {
 				t.Fatalf("unexpected publication result: %v", err)
@@ -354,10 +366,7 @@ func TestExistingExactStockPackCanGainIndexAtRetainedLimit(t *testing.T) {
 		}
 	}
 	packDestination := filepath.Join(stable, filepath.Base(exactPack))
-	before, err := os.Stat(packDestination)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := readFileIdentity(t, packDestination)
 	const budget = 1 << 20
 	verify := func(ctx context.Context, pack, index string) error {
 		read := func(ctx context.Context, dir, token string, args ...string) (string, error) {

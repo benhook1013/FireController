@@ -163,10 +163,15 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 						attemptedSealed = true
 					}
 				}
+				out, completion, err := m.scratchFetchOutput(ctx, directory, "", args...)
 				if directory == stable && args[1] == "rev-list" {
-					sawStableCheck = true
+					want := []string{"--git-dir=" + stable, "rev-list", "--objects", "--missing=error", "--quiet", candidate, base}
+					if !reflect.DeepEqual(args, want) {
+						t.Fatalf("stable verification did not check the exact comparison: %q", args)
+					}
+					sawStableCheck = err == nil && completion == scratchFetchCompleted
 				}
-				return m.scratchFetchOutput(ctx, directory, "", args...)
+				return out, completion, err
 			}
 			pins := func(_ context.Context, head, parent string) error {
 				if head != candidate || parent != base || !attemptedSealed || !sawStableCheck {
