@@ -211,7 +211,8 @@ try {
    return metadata;
  };
  let controlledProgressAccessFailure = false, progressAccessFailures = 0;
- const expectedMissingSessionRoute = url => { if ((!controlledAccessFailure && !controlledProgressAccessFailure) || !url) return false; try { const value = new URL(url); return value.origin === config.origin && ((controlledAccessFailure && ['/api/v1/instance', prefix + '/browser-session'].includes(value.pathname)) || (controlledProgressAccessFailure && value.pathname === prefix + '/reviews/rounds/progress')); } catch { return false; } };
+ // A resumed tab sends its instance, project, session and presentation reads together, so all four can be refused.
+ const expectedMissingSessionRoute = url => { if ((!controlledAccessFailure && !controlledProgressAccessFailure) || !url) return false; try { const value = new URL(url); return value.origin === config.origin && ((controlledAccessFailure && ['/api/v1/instance', prefix, prefix + '/browser-session', prefix + '/presentation'].includes(value.pathname)) || (controlledProgressAccessFailure && value.pathname === prefix + '/reviews/rounds/progress')); } catch { return false; } };
  // A tab without its own session first asks to adopt the browser-wide sign-in;
  // a context that never signed in is refused with 401 (the signed-out state).
  const sessionAdoption = url => { try { const value = new URL(url); return value.origin === config.origin && /^\/api\/v1\/(?:projects\/[^/]+\/)?browser-session\/adopt$/u.test(value.pathname); } catch { return false; } };
