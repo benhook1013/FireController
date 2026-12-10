@@ -86,6 +86,25 @@ describe('current Jobs list and detail responses', () => {
     await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
   });
 
+  it('reads retained blocker IDs without accepting them as navigation selectors', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const detail = { ...job, progress: { summary: '', next: '', blocker: '', evidence: [] },
+      checklist: { revision: 0, remaining: [], completed: 0, total: 0 },
+      notes: { items: [], has_more: false }, blocked_by: ['legacy.job', 'retained-\u754c'] };
+    const fetched = vi.fn().mockResolvedValueOnce(json(detail))
+      .mockResolvedValueOnce(json({ ...detail, blocked_by: ['legacy.job', 'legacy.job'] }))
+      .mockResolvedValueOnce(json({ ...detail, blocked_by: ['\u754c'.repeat(43)] }));
+    vi.stubGlobal('fetch', fetched);
+
+    await expect(client.job(job.id)).resolves.toEqual(detail);
+    await expect(client.job('legacy.job')).rejects.toMatchObject({ code: 'invalid_request' });
+    expect(fetched).toHaveBeenCalledTimes(1);
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+  });
+
   it('reads the native compact preview and the context on the job detail', async () => {
     setupLocation();
     const client = api();
