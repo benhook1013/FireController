@@ -107,13 +107,14 @@ func validateProjectHandleRows(ctx context.Context, db sqlReader, publications b
 	if !errors.Is(err, sql.ErrNoRows) {
 		return invalid()
 	}
-	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN typeof(project_id)='text' AND length(CAST(project_id AS BLOB))<=128 THEN project_id END,CASE WHEN typeof(handle)='text' AND length(CAST(handle AS BLOB))<=63 THEN handle END FROM project_handles`)
+	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN typeof(h.project_id)='text' AND EXISTS(SELECT 1 FROM projects p WHERE p.id=h.project_id) THEN 1 END,CASE WHEN typeof(h.handle)='text' AND length(CAST(h.handle AS BLOB))<=63 THEN h.handle END FROM project_handles h`)
 	if err != nil {
 		return invalid()
 	}
 	for rows.Next() {
-		var project, handle string
-		if rows.Scan(&project, &handle) != nil || !summaryIdentity(project) || !core.ValidProjectHandle(handle) {
+		var projectExists int
+		var handle string
+		if rows.Scan(&projectExists, &handle) != nil || projectExists != 1 || !core.ValidProjectHandle(handle) {
 			rows.Close()
 			return invalid()
 		}
@@ -162,8 +163,10 @@ func validRetainedSummary(title, body string) bool {
 }
 
 // SQL bounds each field before scanning so resealed oversized SQLite values
-// never allocate unbounded Go strings. Stream indexed history, one job at a time.
-const boundedSummaryColumns = `CASE WHEN typeof(project_id)='text' AND length(CAST(project_id AS BLOB))<=128 THEN project_id END,
+// never allocate unbounded Go strings. Group by the authoritative stored
+// project row identity; a missing project fails the nonnullable scan.
+// Stream indexed history, one job at a time.
+const boundedSummaryColumns = `(SELECT p._rowid_ FROM projects p WHERE p.id=s.project_id),
  CASE WHEN typeof(job_id)='text' AND length(CAST(job_id AS BLOB))<=128 THEN job_id END,
  CASE WHEN typeof(revision)='integer' THEN revision END,
  CASE WHEN typeof(job_revision)='integer' THEN job_revision END,
@@ -174,8 +177,8 @@ const boundedSummaryColumns = `CASE WHEN typeof(project_id)='text' AND length(CA
  CASE WHEN typeof(created_at)='text' AND length(CAST(created_at AS BLOB))<=64 THEN created_at END`
 
 type retainedSummary struct {
-	project, job                        string
-	revision, jobRevision               int64
+	project, revision, jobRevision      int64
+	job                                 string
 	title, body, actor, worker, created string
 }
 
@@ -193,14 +196,14 @@ func validateJobSummaryRows(ctx context.Context, db sqlReader) error {
 		return invalid()
 	}
 	for _, table := range []string{"job_summaries", "job_summary_history"} {
-		rows, err := db.QueryContext(ctx, `SELECT `+boundedSummaryColumns+` FROM `+table+` ORDER BY project_id,job_id,revision`)
+		rows, err := db.QueryContext(ctx, `SELECT `+boundedSummaryColumns+` FROM `+table+` s ORDER BY s.project_id,s.job_id,s.revision`)
 		if err != nil {
 			return invalid()
 		}
 		var previous retainedSummary
 		for rows.Next() {
 			var row retainedSummary
-			if rows.Scan(&row.project, &row.job, &row.revision, &row.jobRevision, &row.title, &row.body, &row.actor, &row.worker, &row.created) != nil || !summaryIdentity(row.project) || !summaryIdentity(row.job) || row.revision < 1 || row.jobRevision < 1 || !validRetainedSummary(row.title, row.body) || !summaryIdentity(row.actor) || row.worker != "" && !summaryIdentity(row.worker) {
+			if rows.Scan(&row.project, &row.job, &row.revision, &row.jobRevision, &row.title, &row.body, &row.actor, &row.worker, &row.created) != nil || !summaryIdentity(row.job) || row.revision < 1 || row.jobRevision < 1 || !validRetainedSummary(row.title, row.body) || !summaryIdentity(row.actor) || row.worker != "" && !summaryIdentity(row.worker) {
 				rows.Close()
 				return invalid()
 			}

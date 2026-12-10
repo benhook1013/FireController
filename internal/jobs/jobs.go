@@ -427,6 +427,10 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 		result, err := store.Mutate(r.Context(), scope, core.Mutation{
 			Operation: "jobs.edit", Target: jobID, Key: key, Request: req,
 		}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			// Existing receipts replay before this callback, including historical empty patches.
+			if p := req.Progress; p != nil && p.Summary == nil && p.Next == nil && p.Blocker == nil && p.Evidence == nil {
+				return nil, core.Fail("empty_edit", "progress must include at least one editable field", http.StatusBadRequest)
+			}
 			current, err := readJob(ctx, tx, scope.ProjectID, jobID)
 			if err != nil {
 				return nil, err

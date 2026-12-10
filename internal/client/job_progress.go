@@ -2,9 +2,11 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"net/http"
 	"time"
+	"unicode/utf8"
 )
 
 type updateArchiveContent struct {
@@ -220,11 +222,26 @@ func (c *Client) JobChecklistHistory(ctx context.Context, jobID string, options 
 	}
 	previous := int64(0)
 	for _, entry := range page.Items {
-		if entry.Revision < 1 || entry.JobRevision < 1 || !validID(entry.ActorID) || entry.WorkerID != "" && !validID(entry.WorkerID) ||
+		if entry.Revision < 1 || entry.JobRevision < 1 || !validID(entry.ActorID) || !validStoredChecklistWorker(entry.WorkerID) ||
 			!validChecklistItems(entry.Items) || !validJobProgressTime(entry.CreatedAt) || previous != 0 && entry.Revision >= previous {
 			return Page[ChecklistHistoryEntry]{}, invalidResponse()
 		}
 		previous = entry.Revision
 	}
 	return page, nil
+}
+
+// Checklist history reports retained attribution, not a new worker selector.
+func validStoredChecklistWorker(value string) bool {
+	if value == "" || validID(value) {
+		return true
+	}
+	const maxAssignmentEventBytes = 4096
+	if len(value) > maxAssignmentEventBytes || !utf8.ValidString(value) {
+		return false
+	}
+	data, err := json.Marshal(struct {
+		RecipientWorkerID string `json:"recipient_worker_id"`
+	}{RecipientWorkerID: value})
+	return err == nil && len(data) <= maxAssignmentEventBytes
 }

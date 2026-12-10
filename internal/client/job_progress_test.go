@@ -110,6 +110,15 @@ func TestJobProgressClientStrictResponsesScopeOrderAndBudgets(t *testing.T) {
 	checkError(t, err, "invalid_response")
 }
 
+func TestChecklistHistoryRetainsOpaqueWorkerAttribution(t *testing.T) {
+	entry := client.ChecklistHistoryEntry{Revision: 2, JobRevision: 1, ActorID: "actor", WorkerID: "worker:retained", Items: []client.ChecklistItem{}, CreatedAt: "2026-10-15T00:00:00Z"}
+	c, _ := progressResponseClient(t, progressJSON(t, client.Page[client.ChecklistHistoryEntry]{Items: []client.ChecklistHistoryEntry{entry}}))
+	result, err := c.JobChecklistHistory(t.Context(), "job-one", client.PageOptions{})
+	if err != nil || len(result.Items) != 1 || result.Items[0].WorkerID != entry.WorkerID {
+		t.Fatalf("retained checklist worker lost: %+v, %v", result, err)
+	}
+}
+
 func TestJobProgressClientLocalValidationAndExplicitChecklistDecode(t *testing.T) {
 	for _, raw := range []string{"null", "{}", `[{"id":"one","text":"task"}]`, `[{"id":"one","text":"task","done":null}]`, `[{"id":"one","text":"task","Done":false}]`, `[{"id":"one","text":"task","done":false,"done":false}]`, `[{"id":"one","text":"task","done":false,"other":1}]`, `[{"id":"one","text":"\ud800","done":false}]`, `[{"id":"é","text":"task","done":false}]`, `[{"id":"one","text":"task","done":false},{"id":"one","text":"again","done":true}]`, strings.Repeat(" ", 256<<10) + "[]"} {
 		if _, err := client.DecodeJobChecklistItems([]byte(raw)); err == nil {

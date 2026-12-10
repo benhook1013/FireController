@@ -54,6 +54,23 @@ func progressSnapshot(t *testing.T, a *testAPI) error {
 	defer tx.Rollback()
 	return jobs.ValidateProgressSnapshot(t.Context(), tx)
 }
+func TestUnifiedEditRejectsEmptyProgressWithoutMutatingSiblingFields(t *testing.T) {
+	a, _, token, _, base := progressFixture(t)
+	for i, fields := range []map[string]any{
+		{"expected_revision": 1, "progress": map[string]any{}},
+		{"expected_revision": 1, "progress": map[string]any{}, "title": "not written"},
+	} {
+		rejected := a.call("PATCH", base, token, fmt.Sprintf("empty-progress-%d", i), fields)
+		progressOK(t, rejected, 400)
+		if !strings.Contains(rejected.Body.String(), "empty_edit") {
+			t.Fatalf("unexpected empty progress error: %s", rejected.Body.String())
+		}
+	}
+	progressOK(t, a.call("PATCH", base, token, "clear-explicit-progress", map[string]any{
+		"expected_revision": 1, "progress": map[string]any{"summary": "", "evidence": []string{}},
+	}), 200)
+}
+
 func TestUnifiedProgressPartialClearNoopReplayAndSingleJobRevision(t *testing.T) {
 	a, p, token, worker, base := progressFixture(t)
 	initial := readWorking(t, a, base, token)
