@@ -32,11 +32,18 @@ const RetainedJobHistoryFixedBytes = 1 << 20
 var retainedJobHistoryFixedSQL = strconv.Itoa(RetainedJobHistoryFixedBytes)
 
 func assignmentBoundaryReadError(err error, invalid error) error {
-	var coded interface{ Code() int }
-	if errors.As(err, &coded) && coded.Code()&0xff == sqlite3.SQLITE_IOERR {
-		// Read-path owners normalize this or distinguish physical unavailability
-		// from a malformed boundary at backup inventory.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
+	}
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) {
+		switch coded.Code() & 0xff {
+		case sqlite3.SQLITE_IOERR, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+			sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_NOMEM, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_FULL:
+			// An unfinished read is not proof of invalid data. Leave storage
+			// normalization to the runtime or backup inventory read owner.
+			return err
+		}
 	}
 	return invalid
 }
