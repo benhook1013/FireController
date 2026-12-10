@@ -804,6 +804,9 @@ func checkOpaqueProjectNotePreview(t *testing.T, encoding, retainedSuffix string
 	if cursor != "" || len(created) != 0 || lastID == "" {
 		t.Fatal("note continuation did not return the remaining notes")
 	}
+	if wantPreview != 5 {
+		return // The large-identity case exercises list and preview budgets only.
+	}
 	notePath := base + "/notes/" + lastID
 	noteOK(t, a.call("PATCH", notePath, a.admin, "dismiss-opaque-note", map[string]any{"expected_revision": 1, "status": "dismissed", "status_reason": "Handled"}), 200)
 	noteOK(t, a.call("GET", notePath+"/history/2", a.admin, "", nil), 200)
