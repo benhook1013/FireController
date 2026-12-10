@@ -257,9 +257,13 @@ func readIncomingRouteProgress(ctx context.Context, tx *sql.Tx, project string, 
 
 // Source-only waits need not have an allowance timer. Only read the retry
 // attached to a current queued operation, never an older stopped attempt.
+// Per-lane reads name the lane index: without it SQLite walks every project
+// operation in creation order to avoid a small sort, once per lane.
+const channelSourceRetrySQL = `SELECT id FROM review_operations INDEXED BY review_round_operations_scope WHERE project_id=? AND pull_number=? AND channel=? AND state='queued' AND reason=? AND attempt_id='' ORDER BY created_at,id LIMIT 1`
+
 func readChannelSourceRetry(ctx context.Context, tx *sql.Tx, project string, number int64, channel string) (*SourceRetry, error) {
 	var id string
-	err := tx.QueryRowContext(ctx, `SELECT id FROM review_operations WHERE project_id=? AND pull_number=? AND channel=? AND state='queued' AND reason=? AND attempt_id='' ORDER BY created_at,id LIMIT 1`, project, number, channel, sourceRetryReason).Scan(&id)
+	err := tx.QueryRowContext(ctx, channelSourceRetrySQL, project, number, channel, sourceRetryReason).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -315,9 +319,11 @@ func (e *Engine) readChannelWait(ctx context.Context, tx *sql.Tx, project string
 	return wait, nil
 }
 
+const channelCancelledWaitSQL = `SELECT o.id FROM review_operations o INDEXED BY review_round_operations_scope JOIN review_operation_waits w ON w.operation_id=o.id WHERE o.project_id=? AND o.pull_number=? AND o.channel=? AND o.state='cancelled' AND o.attempt_id='' AND w.baseline_attempt_id IS NOT NULL ORDER BY o.created_at DESC,o.id DESC LIMIT 1`
+
 func readChannelCancelledWait(ctx context.Context, tx *sql.Tx, project string, number int64, channel string) (*CancelledWait, error) {
 	var id string
-	err := tx.QueryRowContext(ctx, `SELECT o.id FROM review_operations o JOIN review_operation_waits w ON w.operation_id=o.id WHERE o.project_id=? AND o.pull_number=? AND o.channel=? AND o.state='cancelled' AND o.attempt_id='' AND w.baseline_attempt_id IS NOT NULL ORDER BY o.created_at DESC,o.id DESC LIMIT 1`, project, number, channel).Scan(&id)
+	err := tx.QueryRowContext(ctx, channelCancelledWaitSQL, project, number, channel).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

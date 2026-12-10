@@ -1064,18 +1064,58 @@ export class Api {
   }
 
   async connect(signal?: AbortSignal): Promise<Project> {
+    return (await this.connectReads(signal, false)).project;
+  }
+
+  // Connect and read the presentation snapshot. A resumed or switched browser
+  // session already knows its instance, so the four reads go out together and
+  // are then checked in the same order as the sequential path: instance,
+  // project, session, presentation. The first failure in that order wins, and
+  // nothing is trusted until every earlier check has passed.
+  async connectWithPresentation(
+    signal?: AbortSignal,
+  ): Promise<{ project: Project; presentationSnapshot: PresentationSnapshot }> {
+    if (!this.browserSessionID || !this.expectedInstanceID) {
+      const project = await this.connect(signal);
+      return { project, presentationSnapshot: await this.presentation(signal) };
+    }
+    const { project, presentation } = await this.connectReads(signal, true);
+    if (!validPresentationSnapshot(presentation, this.projectId))
+      throw new ApiError('invalid_response', 'The service returned an invalid presentation snapshot.');
+    return { project, presentationSnapshot: presentation };
+  }
+
+  private async connectReads(
+    signal: AbortSignal | undefined,
+    withPresentation: boolean,
+  ): Promise<{ project: Project; presentation?: unknown }> {
     this.ensureOpen();
     const budget = requestBudget([signal, this.session.signal], 5000);
     this.verifiedInstanceId = undefined;
     this.capabilities = { allow_writes: false, can_edit_presentation: false };
     this.currentSession = undefined;
+    const sessionRead = (instanceId: string) =>
+      this.getJson(this.projectRoute('browser-session'), instanceId, budget.signal, undefined, 16384, assessmentJSON);
     try {
-      const value = await this.getJson('/api/v1/instance', this.expectedInstanceID, budget.signal);
+      let reads: Promise<unknown>[] | undefined;
+      if (withPresentation && this.browserSessionID && this.expectedInstanceID) {
+        const expected = this.expectedInstanceID;
+        reads = [
+          this.getJson('/api/v1/instance', expected, budget.signal),
+          this.getJson(this.projectRoute(''), expected, budget.signal),
+          sessionRead(expected),
+          this.getJson(this.projectRoute('presentation'), expected, budget.signal, undefined, maxBytes, assessmentJSON),
+        ];
+        // Each read is awaited below in check order; a failure that an earlier
+        // check already reported must not surface as an unhandled rejection.
+        for (const read of reads) read.catch(() => {});
+      }
+      const value = await (reads ? reads[0] : this.getJson('/api/v1/instance', this.expectedInstanceID, budget.signal));
       if (!record(value) || !keys(value, ['instance_id']) || !id(value.instance_id))
         throw new ApiError('invalid_response', 'The service returned an invalid instance identity.');
       if (this.expectedInstanceID && value.instance_id !== this.expectedInstanceID)
         throw new ApiError('instance_mismatch', 'The service identity differs from this saved project session.', 409);
-      const project = await this.getJson(this.projectRoute(''), value.instance_id, budget.signal);
+      const project = await (reads ? reads[1] : this.getJson(this.projectRoute(''), value.instance_id, budget.signal));
       if (
         !validProject(project, this.projectId) ||
         (this.browserSessionID !== undefined && project.id !== this.projectId)
@@ -1085,24 +1125,18 @@ export class Api {
       let capabilities: BrowserCapabilities = { allow_writes: false, can_edit_presentation: false };
       let session: BrowserSessionView | undefined;
       if (this.browserSessionID) {
-        const current = await this.getJson(
-          this.projectRoute('browser-session'),
-          value.instance_id,
-          budget.signal,
-          undefined,
-          16384,
-          assessmentJSON,
-        );
+        const current = await (reads ? reads[2] : sessionRead(value.instance_id));
         if (!browserSessionView(current, this.browserSessionID, value.instance_id, this.projectId))
           throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
         capabilities = { allow_writes: current.allow_writes, can_edit_presentation: current.can_edit_presentation };
         session = current;
       }
+      const presentation = reads ? await reads[3] : undefined;
       if (budget.signal.aborted) throw new ApiError('cancelled', 'The browser connection was cancelled.');
       this.verifiedInstanceId = value.instance_id;
       this.capabilities = capabilities;
       this.currentSession = session;
-      return project;
+      return { project, presentation };
     } catch (error) {
       throw this.transportError(error, budget.expired(), budget.signal);
     } finally {

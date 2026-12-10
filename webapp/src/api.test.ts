@@ -414,6 +414,77 @@ describe('read-only browser cookie session transport', () => {
     client.close();
   });
 
+  it('reads a resumed connection and its presentation together but checks them in order', async () => {
+    setupLocation();
+    const selector = 'a'.repeat(32);
+    const current = {
+      session_id: selector,
+      instance_id: 'instance_one',
+      project_id: 'project_one',
+      expires_at: new Date(Date.now() + 3600000).toISOString(),
+      allow_writes: true,
+      can_edit_presentation: false,
+    };
+    const snapshot = {
+      presentation: {
+        project_id: 'project_one',
+        revision: 0,
+        name: 'Test project',
+        brand_name: 'FireController',
+        tagline: 'Project workspace',
+        headings: {},
+        theme: {},
+        updated_at: '',
+      },
+      event_cursor: 'cursor_one',
+    };
+    const respond = (instance: string) => (url: string) => {
+      if (url.endsWith('/instance')) return json({ instance_id: instance });
+      if (url.endsWith('/browser-session')) return json(current);
+      if (url.endsWith('/presentation')) return json(snapshot);
+      return json(project);
+    };
+    const run = async (answer: (url: string) => Response) => {
+      const pending: Array<{ url: string; resolve: (value: Response) => void }> = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          (input: RequestInfo | URL) =>
+            new Promise<Response>((resolve) => pending.push({ url: String(input), resolve })),
+        ),
+      );
+      const client = Api.resume('project_one', selector, 'instance_one');
+      const result = client.connectWithPresentation();
+      await vi.waitFor(() => expect(pending).toHaveLength(4));
+      // Every read is in flight before any answer arrives; answer in reverse.
+      for (const { url, resolve } of pending.reverse()) resolve(answer(url));
+      return { client, result, urls: pending.map(({ url }) => new URL(url).pathname).reverse() };
+    };
+
+    const ok = await run(respond('instance_one'));
+    const value = await ok.result;
+    expect(ok.urls).toEqual([
+      '/api/v1/instance',
+      '/api/v1/projects/project_one',
+      '/api/v1/projects/project_one/browser-session',
+      '/api/v1/projects/project_one/presentation',
+    ]);
+    expect(value.project.id).toBe('project_one');
+    expect(value.presentationSnapshot.event_cursor).toBe('cursor_one');
+    expect(ok.client.browserCapabilities).toEqual({ allow_writes: true, can_edit_presentation: false });
+
+    // A different instance is reported first even when later reads also fail.
+    const other = await run((url) =>
+      url.endsWith('/instance') ? json({ instance_id: 'instance_other' }) : json({}, 409),
+    );
+    await expect(other.result).rejects.toMatchObject({ code: 'instance_mismatch' });
+    expect(other.client.browserCapabilities).toEqual({ allow_writes: false, can_edit_presentation: false });
+
+    // Nothing is trusted when only the presentation is invalid.
+    const broken = await run((url) => (url.endsWith('/presentation') ? json({}) : respond('instance_one')(url)));
+    await expect(broken.result).rejects.toMatchObject({ code: 'invalid_response' });
+  });
+
   it('rejects malformed restored bindings before HTTP and instance mismatch before project reads', async () => {
     setupLocation();
     const fetchMock = vi.fn().mockResolvedValue(json({ instance_id: 'instance_other' }));

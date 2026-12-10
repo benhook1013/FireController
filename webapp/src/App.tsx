@@ -146,9 +146,7 @@ async function verifyProjectSwitchLocked(
     // recover that result; a definite refusal never initiates target reads.
     if (!(error instanceof ApiError && error.outcomeUnknown) || signal.aborted) throw error;
   }
-  const project = await target.connect(signal);
-  const presentationSnapshot = await target.presentation(signal);
-  return { project, presentationSnapshot };
+  return target.connectWithPresentation(signal);
 }
 
 export default function App() {
@@ -414,7 +412,9 @@ function PrivateApp() {
       pending.current === attempt && !controller.signal.aborted && route.current.key === attempt.routeKey;
     const connectAndAdopt = async (lease?: BrowserCookieLease) => {
       try {
-        const project = await api.connect(controller.signal);
+        // A restored tab reads the presentation alongside its connection checks.
+        const resumed = restored ? await api.connectWithPresentation(controller.signal) : undefined;
+        const project = resumed ? resumed.project : await api.connect(controller.signal);
         if (!active()) return;
         if (!api.instanceId) throw new ApiError('invalid_response', 'The service identity is unavailable.');
         let binding = restored;
@@ -436,7 +436,7 @@ function PrivateApp() {
             selectedworkerID: '',
           };
         }
-        const presentationSnapshot = await api.presentation(controller.signal);
+        const presentationSnapshot = resumed ? resumed.presentationSnapshot : await api.presentation(controller.signal);
         if (!active()) return;
         const worker = binding.selectedworkerID
           ? await restoredWorker(api, binding.selectedworkerID, controller.signal)

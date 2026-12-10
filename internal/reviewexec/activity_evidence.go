@@ -114,9 +114,12 @@ func (e *Engine) RecordActivityEvidence(ctx context.Context, project, attemptID 
 	})
 }
 
+// The lane index keeps these reads to one PR's operations; see channelSourceRetrySQL.
+const activityEvidenceSQL = `SELECT CASE WHEN length(CAST(e.body_json AS BLOB))<=2048 THEN e.body_json ELSE NULL END,a.id,o.head_sha,a.external_id FROM review_operations o INDEXED BY review_round_operations_scope JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.operation_id=o.id AND a.project_id=o.project_id JOIN review_activity_evidence e ON e.attempt_id=a.id AND e.project_id=o.project_id WHERE o.project_id=? AND o.pull_number=? AND o.channel=? AND o.state IN ('active','uncertain') AND a.state=o.state ORDER BY o.created_at DESC,o.id DESC LIMIT 1`
+
 func readActivityEvidence(ctx context.Context, tx *sql.Tx, project string, number int64, channel string) (*ActivityEvidence, error) {
 	var body, attemptID, head, external string
-	err := tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(e.body_json AS BLOB))<=2048 THEN e.body_json ELSE NULL END,a.id,o.head_sha,a.external_id FROM review_operations o JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.operation_id=o.id AND a.project_id=o.project_id JOIN review_activity_evidence e ON e.attempt_id=a.id AND e.project_id=o.project_id WHERE o.project_id=? AND o.pull_number=? AND o.channel=? AND o.state IN ('active','uncertain') AND a.state=o.state ORDER BY o.created_at DESC,o.id DESC LIMIT 1`, project, number, channel).Scan(&body, &attemptID, &head, &external)
+	err := tx.QueryRowContext(ctx, activityEvidenceSQL, project, number, channel).Scan(&body, &attemptID, &head, &external)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -268,21 +271,23 @@ func ValidateHostedSubmissionEvidenceSnapshot(ctx context.Context, tx *sql.Tx) e
 	return rows.Err()
 }
 
-func readSubmissionEvidence(ctx context.Context, tx *sql.Tx, project string, number int64, channel string) (*SubmissionEvidence, error) {
-	if channel != "hosted" {
-		return nil, nil
-	}
-	var v SubmissionEvidence
-	var submitted, observed, admitted, acknowledgement sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT a.id,o.head_sha,a.external_id,s.submitted_at,s.observed_at,admission.created_at,t.created_at
- FROM review_operations o JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.operation_id=o.id AND a.project_id=o.project_id
+const submissionEvidenceSQL = `SELECT a.id,o.head_sha,a.external_id,s.submitted_at,s.observed_at,admission.created_at,t.created_at
+ FROM review_operations o INDEXED BY review_round_operations_scope JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.operation_id=o.id AND a.project_id=o.project_id
  LEFT JOIN review_hosted_submission_evidence s ON s.attempt_id=a.id AND s.project_id=o.project_id AND s.head_sha=o.head_sha AND s.trigger_id=a.external_id
  LEFT JOIN review_execution_transitions admission ON s.attempt_id IS NOT NULL AND admission.attempt_id=a.id AND admission.revision=2 AND admission.state='posting' AND admission.reason='admitted'
  LEFT JOIN review_execution_transitions t ON t.attempt_id=a.id AND t.state='active' AND t.reason='trigger_recorded' AND t.external_id=a.external_id
  WHERE o.project_id=? AND o.pull_number=? AND o.channel='hosted' AND a.state=o.state
  AND (o.state IN ('active','uncertain') OR (o.state='failed' AND o.reason=?))
  AND (s.attempt_id IS NOT NULL OR t.attempt_id IS NOT NULL)
- ORDER BY o.created_at DESC,o.id DESC,t.revision ASC LIMIT 1`, project, number, HostedFinishedIncompleteReason).
+ ORDER BY o.created_at DESC,o.id DESC,t.revision ASC LIMIT 1`
+
+func readSubmissionEvidence(ctx context.Context, tx *sql.Tx, project string, number int64, channel string) (*SubmissionEvidence, error) {
+	if channel != "hosted" {
+		return nil, nil
+	}
+	var v SubmissionEvidence
+	var submitted, observed, admitted, acknowledgement sql.NullString
+	err := tx.QueryRowContext(ctx, submissionEvidenceSQL, project, number, HostedFinishedIncompleteReason).
 		Scan(&v.AttemptID, &v.HeadSHA, &v.TriggerID, &submitted, &observed, &admitted, &acknowledgement)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
