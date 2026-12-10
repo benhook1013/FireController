@@ -284,8 +284,7 @@ func (c *Client) Notes(ctx context.Context, options PageOptions, filter NoteFilt
 		if !c.validNoteSummary(*v) || seen[v.ID] || filter.JobID != "" && v.JobID != filter.JobID || filter.Phase != "" && v.Phase != filter.Phase || filter.Kind != "" && v.Kind != filter.Kind || filter.Status != "all" && v.Status != defaultNoteStatus(filter.Status) || filter.JobID == "" && filter.WorkerID != "" && !filter.IncludeAssignedJobs && v.WorkerID != filter.WorkerID {
 			return Page[NoteSummary]{}, invalidResponse()
 		}
-		// Server ordering and its cursor use the stored timestamp text, not the instant.
-		if prev != nil && (v.CreatedAt > prev.CreatedAt || v.CreatedAt == prev.CreatedAt && v.ID >= prev.ID) {
+		if prev != nil && !notePrecedes(*prev, *v) {
 			return Page[NoteSummary]{}, invalidResponse()
 		}
 		seen[v.ID] = true
@@ -293,6 +292,12 @@ func (c *Client) Notes(ctx context.Context, options PageOptions, filter NoteFilt
 	}
 	return out, nil
 }
+
+// Server ordering and its cursor use the stored timestamp text, not the instant.
+func notePrecedes(previous, current NoteSummary) bool {
+	return previous.CreatedAt > current.CreatedAt || previous.CreatedAt == current.CreatedAt && previous.ID > current.ID
+}
+
 func defaultNoteStatus(value string) string {
 	if value == "" {
 		return "pending"

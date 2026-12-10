@@ -176,8 +176,9 @@ func (c *Client) validJobReadSections(value Job) bool {
 		return false
 	}
 	seen = make(map[string]bool, len(value.Notes.Items))
-	for _, note := range value.Notes.Items {
-		if !c.validNoteSummary(note) || note.JobID != value.ID || note.Status != "pending" || seen[note.ID] {
+	for i, note := range value.Notes.Items {
+		if !c.validNoteSummary(note) || note.JobID != value.ID || note.Status != "pending" || seen[note.ID] ||
+			i > 0 && !notePrecedes(value.Notes.Items[i-1], note) {
 			return false
 		}
 		seen[note.ID] = true
