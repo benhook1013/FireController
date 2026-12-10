@@ -53,7 +53,7 @@ func ValidateHistorySnapshot(ctx context.Context, q historySnapshotReader) error
 			CASE WHEN typeof(p.next)='text' AND octet_length(p.next)<=8192*octet_length('a') THEN p.next END,
 			CASE WHEN typeof(p.blocker)='text' AND octet_length(p.blocker)<=4096*octet_length('a') THEN p.blocker END,
 			CASE WHEN typeof(p.evidence_json)='text' AND octet_length(p.evidence_json)<=65536*octet_length('a') THEN p.evidence_json END`
-		progressJoin = " LEFT JOIN job_progress p ON p.project_id=j.project_id AND p.job_id=j.id"
+		progressJoin = " LEFT JOIN job_progress p ON p.project_id=j.project_id AND p.job_id=j.id AND j.revision=h.revision"
 	}
 	rows, err := q.QueryContext(ctx, `SELECT h.project_id,
         CASE WHEN typeof(h.job_id)='text' AND octet_length(h.job_id)<=128*octet_length('a') THEN h.job_id END,
@@ -61,19 +61,21 @@ func ValidateHistorySnapshot(ctx context.Context, q historySnapshotReader) error
         CASE WHEN typeof(h.actor_id)='text' AND octet_length(h.actor_id)<=128*octet_length('a') THEN h.actor_id END,
         `+retainedHistoryState+`,
         CASE WHEN typeof(h.created_at)='text' AND octet_length(h.created_at)<=64*octet_length('a') THEN h.created_at END,
-        j.revision IS NOT NULL,
-        CASE WHEN typeof(j.title)='text' AND octet_length(j.title)<=?*octet_length('a') THEN j.title END,
-        CASE WHEN typeof(j.brief)='text' AND octet_length(j.brief)<=?*octet_length('a') THEN j.brief END,
-        CASE WHEN j.worker_id IS NULL THEN '' WHEN typeof(j.worker_id)='text' AND octet_length(j.worker_id)<=?*octet_length('a') THEN j.worker_id END,
-        CASE WHEN typeof(j.status)='text' AND octet_length(j.status)<=16*octet_length('a') THEN j.status END,
+        COALESCE(j.revision=h.revision,0),
+        CASE WHEN j.revision=h.revision AND typeof(j.title)='text' AND octet_length(j.title)<=?*octet_length('a') THEN j.title END,
+        CASE WHEN j.revision=h.revision AND typeof(j.brief)='text' AND octet_length(j.brief)<=?*octet_length('a') THEN j.brief END,
+        CASE WHEN j.revision=h.revision AND j.worker_id IS NULL THEN '' WHEN j.revision=h.revision AND typeof(j.worker_id)='text' AND octet_length(j.worker_id)<=?*octet_length('a') THEN j.worker_id END,
+        CASE WHEN j.revision=h.revision AND typeof(j.status)='text' AND octet_length(j.status)<=16*octet_length('a') THEN j.status END,
         CASE WHEN typeof(j.created_at)='text' AND octet_length(j.created_at)<=64*octet_length('a') THEN j.created_at END,
-        CASE WHEN typeof(j.updated_at)='text' AND octet_length(j.updated_at)<=64*octet_length('a') THEN j.updated_at END`+progressFields+`
-        FROM job_history h LEFT JOIN jobs j ON j.project_id=h.project_id AND j.id=h.job_id AND j.revision=h.revision`+progressJoin+`
+        CASE WHEN j.revision=h.revision AND typeof(j.updated_at)='text' AND octet_length(j.updated_at)<=64*octet_length('a') THEN j.updated_at END`+progressFields+`
+        FROM job_history h LEFT JOIN jobs j ON j.project_id=h.project_id AND j.id=h.job_id`+progressJoin+`
         ORDER BY h.project_id,h.job_id,h.revision`, maxJobContext, maxTitle, maxBrief, core.MaxEventPayloadBytes)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	var lastProject, lastJob string
+	var seenProgress bool
 	for rows.Next() {
 		var project string
 		var id, actor, at, state, title, brief, worker, status, created, updated sql.NullString
@@ -88,13 +90,25 @@ func ValidateHistorySnapshot(ctx context.Context, q historySnapshotReader) error
 			return jobHistoryUnavailable()
 		}
 		item := historyEntry{Revision: revision.Int64, ActorID: actor.String, State: []byte(state.String), CreatedAt: at.String}
-		if !validStoredJobHistoryContents(item, project, id.String) {
+		retainedJob, retainedProgress, valid := decodeStoredJobHistory(item, project, id.String)
+		// Creation time is immutable across both native and legacy writes.
+		if !valid || !created.Valid || retainedJob.CreatedAt != created.String {
+			return jobHistoryUnavailable()
+		}
+		if project != lastProject || id.String != lastJob {
+			lastProject, lastJob, seenProgress = project, id.String, false
+		}
+		// Older snapshots can lack progress. Once a retained revision has
+		// recorded it, every later native revision must carry it, even empty.
+		if retainedProgress != nil {
+			seenProgress = true
+		} else if seenProgress {
 			return jobHistoryUnavailable()
 		}
 		// A current-revision row records this same job state. Older retained
-		// revisions can differ, and legacy revisions can omit progress.
+		// revisions can differ, and a legacy prefix can omit progress.
 		if currentRow {
-			if !title.Valid || !brief.Valid || !worker.Valid || !status.Valid || !created.Valid || !updated.Valid {
+			if !title.Valid || !brief.Valid || !worker.Valid || !status.Valid || !updated.Valid {
 				return jobHistoryUnavailable()
 			}
 			current := job{
@@ -102,14 +116,10 @@ func ValidateHistorySnapshot(ctx context.Context, q historySnapshotReader) error
 				WorkerID: worker.String, Status: status.String, Revision: item.Revision,
 				CreatedAt: created.String, UpdatedAt: updated.String,
 			}
-			var retained struct {
-				job
-				Progress *progress `json:"progress"`
-			}
-			if json.Unmarshal(item.State, &retained) != nil || retained.job != current {
+			if retainedJob != current {
 				return jobHistoryUnavailable()
 			}
-			if retained.Progress != nil {
+			if retainedProgress != nil {
 				// Current progress can be inherited from an older job edit.
 				// This row is authoritative for the current snapshot, unlike
 				// a nearest surviving archived row after independent pruning.
@@ -118,7 +128,7 @@ func ValidateHistorySnapshot(ctx context.Context, q historySnapshotReader) error
 					return jobHistoryUnavailable()
 				}
 				canonical, err := decodeProgress(summary.String, next.String, blocker.String, evidence.String)
-				if err != nil || !reflect.DeepEqual(*retained.Progress, canonical) {
+				if err != nil || !reflect.DeepEqual(*retainedProgress, canonical) {
 					return jobHistoryUnavailable()
 				}
 			}
