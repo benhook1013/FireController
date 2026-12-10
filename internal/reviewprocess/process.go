@@ -322,7 +322,7 @@ func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, o
 }
 
 func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, markCapture func()) (Usage, error) {
-	result := r.runWithCompletion(ctx, workspace.Directory, []string{"usage", "--agent"}, maxUsageOutput, maxErrorOutput, nil, func(result runResult) {
+	result := r.runWithCompletion(ctx, workspace.Directory, []string{"usage", "--agent"}, maxUsageOutput, maxErrorOutput, nil, nil, func(result runResult) {
 		// Order the captured response before HOME writeback. The caller
 		// uses this boundary only for an admitted zero after validation.
 		if result.err == nil && result.capture.Started && result.capture.Exited {
@@ -378,12 +378,15 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 	key := keyFor(workspace)
 	r.mu.Lock()
 	permit := r.permits[key]
-	if permit != nil {
-		delete(r.permits, key)
-		delete(r.usageGeneration, key)
+	if !freshReviewPermit(permit, key, r.now()) {
+		if permit != nil {
+			delete(r.permits, key)
+			delete(r.usageGeneration, key)
+		}
+		permit = nil
 	}
 	r.mu.Unlock()
-	if permit == nil || permit.workspace != key || r.now().Before(permit.issued) || r.now().Sub(permit.issued) > permitLifetime {
+	if permit == nil {
 		return Capture{}, processError("permit_required", false)
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
@@ -391,7 +394,22 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 	if commandCtx.Err() != nil {
 		return Capture{}, processError("process_failed", false)
 	}
-	result := r.run(commandCtx, workspace.Directory, []string{"review", "--agent", "--committed", "--base", workspace.ComparisonRef}, maxReviewOutput, maxErrorOutput, onStart)
+	start := func(ctx context.Context, launch func() error) error {
+		// HOME setup can wait for a cooperating login writer. The original
+		// source and allowance must both still hold after that wait.
+		if err := r.manager.Verify(ctx, workspace); err != nil {
+			if ctx.Err() != nil {
+				return processError("process_failed", false)
+			}
+			return processError("source_changed", false)
+		}
+		return r.startWithReviewPermit(ctx, key, permit, launch)
+	}
+	result := r.runWithCompletion(commandCtx, workspace.Directory, []string{"review", "--agent", "--committed", "--base", workspace.ComparisonRef}, maxReviewOutput, maxErrorOutput, start, onStart, nil)
+	var refusal *Error
+	if !result.capture.Started && errors.As(result.err, &refusal) {
+		return result.capture, refusal
+	}
 	if err := r.manager.Verify(ctx, workspace); err != nil {
 		if ctx.Err() != nil {
 			return result.capture, processError("process_failed", result.capture.Started)
@@ -406,6 +424,31 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 	return result.capture, nil
 }
 
+func freshReviewPermit(permit *usagePermit, key workspaceKey, now time.Time) bool {
+	return permit != nil && permit.workspace == key && !now.Before(permit.issued) && now.Sub(permit.issued) <= permitLifetime
+}
+
+func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, expected *usagePermit, launch func() error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Until this point the pending admission remains visible to an exact
+	// recheck or a newer verified same-quota zero. Never consume a replacement.
+	if actual := r.permits[key]; actual != expected || actual == nil {
+		return processError("permit_required", false)
+	}
+	delete(r.permits, key)
+	delete(r.usageGeneration, key)
+	if ctx.Err() != nil {
+		return processError("process_failed", false)
+	}
+	if !freshReviewPermit(expected, key, r.now()) {
+		return processError("permit_required", false)
+	}
+	// The mutex covers the final check and OS creation only. It is never
+	// held while preparing HOME, notifying the caller, or running a child.
+	return launch()
+}
+
 type runResult struct {
 	capture           Capture
 	err               error
@@ -417,10 +460,10 @@ func (r *Runner) run(ctx context.Context, directory string, args []string, stdou
 	if len(onStart) > 0 {
 		started = onStart[0]
 	}
-	return r.runWithCompletion(ctx, directory, args, stdoutLimit, stderrLimit, started, nil)
+	return r.runWithCompletion(ctx, directory, args, stdoutLimit, stderrLimit, nil, started, nil)
 }
 
-func (r *Runner) runWithCompletion(ctx context.Context, directory string, args []string, stdoutLimit, stderrLimit int, onStart func(time.Time), onCompletion func(runResult)) (result runResult) {
+func (r *Runner) runWithCompletion(ctx context.Context, directory string, args []string, stdoutLimit, stderrLimit int, startGuard func(context.Context, func() error) error, onStart func(time.Time), onCompletion func(runResult)) (result runResult) {
 	commandCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	command := exec.CommandContext(commandCtx, r.executable, args...)
@@ -447,7 +490,11 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	stderr := &limitedBuffer{limit: stderrLimit, cancel: cancel}
 	command.Stdout = out
 	command.Stderr = stderr
-	if err := command.Start(); err != nil {
+	launch := command.Start
+	if startGuard != nil {
+		launch = func() error { return startGuard(commandCtx, command.Start) }
+	}
+	if err := launch(); err != nil {
 		return runResult{capture: Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: -1}, err: err}
 	}
 	removable = false
