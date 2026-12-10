@@ -104,6 +104,9 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 	if verifyErr != nil || bare != "true" {
 		return errMaterialize
 	}
+	if err := validateFetchCachePackPath(cache); err != nil {
+		return err
+	}
 
 	if !m.completeFetchObjects(operationCtx, cache, gitDir, candidateSHA, baseSHA) {
 		if err := operationCtx.Err(); err != nil {
@@ -532,7 +535,7 @@ func provisionFetchScratch(ctx context.Context, p scratchFetchPlan, token string
 	}
 	sealed, err := os.MkdirTemp(p.scratchRoot, ".sealed-fetch-")
 	if err != nil {
-		return err
+		return sealedFetchSetupError(ctx, err)
 	}
 	pairs, err := steps.seal(ctx, packRoot, sealed)
 	if ctx.Err() != nil || err != nil {
@@ -579,6 +582,19 @@ func fetchLinkProbeError(err error) error {
 		return errors.Join(errMaterialize, errFetchProbeDiskFull)
 	}
 	return errConfiguration
+}
+
+// Check each component before object inspection or the link probe.
+// Git creates these children itself; they need not have the private root's mode.
+func validateFetchCachePackPath(cache string) error {
+	objects := filepath.Join(cache, "objects")
+	for _, path := range []string{objects, filepath.Join(objects, "pack")} {
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errConfiguration
+		}
+	}
+	return nil
 }
 
 // qualifyFetchLinks checks the actual primitive required for publication.

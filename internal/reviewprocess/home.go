@@ -201,7 +201,10 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 			// Protect the check-and-publish together across cooperating
 			// processes, including runners using separate isolated roots.
 			if releaseLease == nil {
-				releaseLease, err = acquireSharedLoginLease(ctx, h.shared)
+				// Cleanup owns a separate short lease wait after a clean
+				// exit. A command deadline after completion must not
+				// discard its only refreshed login copy.
+				releaseLease, err = acquireSharedLoginLease(context.WithoutCancel(ctx), h.shared)
 				if err != nil {
 					persistenceFailed = true
 					return

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/reviewworkspace"
@@ -337,19 +338,25 @@ printf '%%s\n' "$*" >> %s; printf '%%s' %q; exit %d`, shellPath(log), shellPath(
 }
 
 func TestUsageDeadlineDuringLookupRetryWaitIsTimeout(t *testing.T) {
-	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
-	f := newProcessFixture(t)
-	log := filepath.Join(f.dir, "usage-invocations")
-	r := f.runner(t, fmt.Sprintf("printf '%%s\\n' \"$*\" >> %s; printf '%%s' %q; exit 1", shellPath(log), unavailable))
-	r.usageTimeout = 600 * time.Millisecond
-	got, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
-	var failure *Error
-	if !errors.As(err, &failure) || failure.FailureStage != FailureStageTimeout || got != (Usage{}) {
-		t.Fatal("retry wait did not retain deadline classification", got, err)
-	}
-	if raw, err := os.ReadFile(log); err != nil || string(raw) != "usage --agent\n" {
-		t.Fatal("deadline during backoff should not start a second command", string(raw), err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 600*time.Millisecond)
+		defer cancel()
+		calls := 0
+		got, err := readUsageWithLookupRetry(t.Context(), ctx, func() (Usage, error) {
+			calls++
+			if ctx.Err() != nil {
+				t.Fatal("lookup did not return before its deadline")
+			}
+			return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageLookupFailed}
+		})
+		var failure *Error
+		if !errors.As(err, &failure) || failure.FailureStage != FailureStageTimeout || got != (Usage{}) {
+			t.Fatal("retry wait did not retain deadline classification", got, err)
+		}
+		if calls != 1 {
+			t.Fatal("deadline during backoff should not start a second probe", calls)
+		}
+	})
 }
 
 func TestUsageParserRequiresAvailableInactiveBilling(t *testing.T) {
@@ -1224,12 +1231,50 @@ func TestVerifiedExhaustionFencesOnlyOlderMatchingAdmissions(t *testing.T) {
 	}
 }
 
+func TestReviewPreStartVerificationOutageDoesNotReportSourceChanged(t *testing.T) {
+	f := newProcessFixture(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	localGit := filepath.Join(f.dir, "verification-git")
+	if err := os.Symlink(git, localGit); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := reviewworkspace.New(filepath.Join(f.dir, "private-data"), localGit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Verify(t.Context(), f.workspace); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(localGit); err != nil {
+		t.Fatal(err)
+	}
+	key := keyFor(f.workspace)
+	now := time.Now()
+	permit := &usagePermit{workspace: key, issued: now}
+	r := &Runner{now: func() time.Time { return now }, permits: map[workspaceKey]*usagePermit{key: permit}}
+	err = r.startWithReviewPermit(t.Context(), key, permit, func(ctx context.Context) error {
+		return manager.Verify(ctx, f.workspace)
+	}, func() error {
+		t.Fatal("command started without verified source")
+		return nil
+	})
+	if !errorCode(err, "process_failed") || outcomeUnknown(err) {
+		t.Fatalf("pre-start verification outage was not a known process failure: %v", err)
+	}
+}
+
 func TestUsageProbeBecomesFenceableOnlyAtLaunch(t *testing.T) {
 	key := workspaceKey{directory: "prepared", repositoryCanonical: "owner/repo"}
+	newer := workspaceKey{directory: "newer", repositoryCanonical: key.repositoryCanonical}
 	zero := workspaceKey{directory: "zero", repositoryCanonical: key.repositoryCanonical}
-	r := &Runner{nextGeneration: 4, usageGeneration: map[workspaceKey]usageQuery{
-		key: {generation: 1, organization: "owner"},
+	r := &Runner{usageGeneration: map[workspaceKey]usageQuery{
+		key:   {generation: 1, organization: "owner"},
+		newer: {generation: 2, organization: "owner"},
 	}}
+	r.nextGeneration.Store(4)
 	r.fenceOlderQuotaPermits(zero, "owner", 4)
 	if r.usageGeneration[key].positiveFenced {
 		t.Fatal("unlaunched first probe was fenced")
@@ -1239,15 +1284,23 @@ func TestUsageProbeBecomesFenceableOnlyAtLaunch(t *testing.T) {
 	if err := r.startUsageProbe(t.Context(), key, 1, verify, launch); err != nil {
 		t.Fatal(err)
 	}
-	r.nextGeneration++
-	r.fenceOlderQuotaPermits(zero, "owner", r.nextGeneration)
+	collected := r.nextGeneration.Add(1)
+	// Another probe can start while the captured observation is being
+	// cleaned up and verified, before the fence is applied.
+	if err := r.startUsageProbe(t.Context(), newer, 2, verify, launch); err != nil {
+		t.Fatal(err)
+	}
+	r.fenceOlderQuotaPermits(zero, "owner", collected)
+	if q := r.usageGeneration[newer]; q.positiveFenced || q.launched <= collected {
+		t.Fatalf("probe launched after output collection was fenced: %+v", q)
+	}
 	if !r.usageGeneration[key].positiveFenced {
 		t.Fatal("probe launched before the zero was not fenced")
 	}
 	if err := r.startUsageProbe(t.Context(), key, 1, verify, launch); err != nil {
 		t.Fatal(err)
 	}
-	if q := r.usageGeneration[key]; q.positiveFenced || q.launched != 7 || q.generation != 1 {
+	if q := r.usageGeneration[key]; q.positiveFenced || q.launched != 8 || q.generation != 1 {
 		t.Fatalf("retry did not get fresh launch order under the original token: %+v", q)
 	}
 	if err := r.startUsageProbe(t.Context(), key, 2, verify, func() error {

@@ -58,7 +58,10 @@ func (s *pruneScan) next(root *os.Root) (os.DirEntry, error) {
 	}
 	for len(s.page) == 0 {
 		if s.atEnd {
-			s.close()
+			if s.dir != nil {
+				_ = s.dir.Close()
+				s.dir = nil
+			}
 			return nil, io.EOF
 		}
 		var err error
@@ -250,6 +253,9 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			}
 		}
 	}
+	// A finished sweep gives both phases a fresh view next pass. Until then,
+	// an exhausted retired stream stays closed even across ordinary batches.
+	c.close()
 	return removed, cleanupOnly()
 }
 

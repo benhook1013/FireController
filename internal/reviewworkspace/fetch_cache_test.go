@@ -225,11 +225,7 @@ func (c *expiresAfterLeaseAdmission) Err() error {
 }
 
 func TestBusyFetchScratchLeasePreservesDeadlineClassification(t *testing.T) {
-	f := realFetch(t, false, false)
-	quarantine := filepath.Join(f.manager.root, "fetch-scratch")
-	if err := os.MkdirAll(quarantine, 0700); err != nil {
-		t.Fatal(err)
-	}
+	quarantine := canonicalFetchTempDir(t)
 	owner, err := lockFetchScratch(t.Context(), quarantine)
 	if err != nil {
 		t.Fatal(err)
@@ -568,5 +564,48 @@ func TestFetchLinkProbeReportsDiskFullWithoutPrivatePath(t *testing.T) {
 	if !errors.Is(err, errMaterialize) || !errors.Is(err, errFetchProbeDiskFull) ||
 		errors.Is(err, errConfiguration) || strings.Contains(err.Error(), source) {
 		t.Fatalf("probe lost disk-full classification or leaked its private path: %v", err)
+	}
+}
+
+func TestFetchCachePackPathRejectsDirectoryAliases(t *testing.T) {
+	for _, component := range []string{"objects", "pack"} {
+		t.Run(component, func(t *testing.T) {
+			cache := canonicalFetchTempDir(t)
+			if err := os.MkdirAll(filepath.Join(cache, "objects", "pack"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := validateFetchCachePackPath(cache); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(cache, "objects")
+			if component == "pack" {
+				path = filepath.Join(path, "pack")
+			}
+			renamed := path + "-fixture"
+			if err := os.Rename(path, renamed); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(renamed, path); err != nil {
+				t.Skip("local symlink fixture unavailable")
+			}
+			if err := validateFetchCachePackPath(cache); !errors.Is(err, errConfiguration) {
+				t.Fatal("alias was not rejected", err)
+			}
+		})
+	}
+}
+
+func TestSealedFetchSetupDistinguishesDiskFullAndCancellation(t *testing.T) {
+	private := &os.PathError{Op: "create", Path: "/private-fixture", Err: syscall.ENOSPC}
+	if err := sealedFetchSetupError(t.Context(), private); !errors.Is(err, errFetchSealDiskFull) || strings.Contains(err.Error(), private.Path) {
+		t.Fatal("disk-full classification did not remain private")
+	}
+	if err := sealedFetchSetupError(t.Context(), os.ErrPermission); !errors.Is(err, errMaterialize) {
+		t.Fatal("unrelated setup failure changed classification")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := sealedFetchSetupError(ctx, private); !errors.Is(err, context.Canceled) {
+		t.Fatal("cancellation did not take priority over disk full")
 	}
 }

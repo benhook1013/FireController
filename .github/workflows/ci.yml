@@ -342,6 +342,10 @@ jobs:
           git --version
           go test -v -run '^TestVerifiedFetchScratchPublishesOnlyExactSealedClosure$/^closed$' -count=1 -timeout=60s ./internal/reviewworkspace
           go test -v -run '^TestFetchScratchLeaseExcludesOtherManagersAndRetainsIdentity$' -count=1 -timeout=30s ./internal/reviewworkspace
+      - name: Verify native shared login lease
+        if: runner.os == 'macOS'
+        timeout-minutes: 2
+        run: go test -v -run '^TestSharedLoginLeaseReusableUnderRestrictiveUmask$' -count=1 -timeout=30s ./internal/reviewprocess
       - name: Smoke native upgrade binaries
         timeout-minutes: 2
         env:

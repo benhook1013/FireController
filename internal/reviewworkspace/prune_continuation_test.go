@@ -287,3 +287,31 @@ func TestPruneYieldsAfterRetryOfOrdinaryCheckoutRetirementTimesOut(t *testing.T)
 		t.Fatal("interrupted tree survived the next successful sweep", err)
 	}
 }
+
+func TestPruneContinuationRetainsRetiredExhaustionUntilSweepEnds(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for i := range 17 {
+		if err := root.Mkdir(fmt.Sprintf("review_attempt_%032x", i), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var c pruneCursor
+	defer c.close()
+	allow := func(context.Context, string) (bool, error) { return true, nil }
+	if n, err := pruneCheckouts(t.Context(), root, &c, allow); n != 16 || err != nil {
+		t.Fatalf("first ordinary batch: %d %v", n, err)
+	}
+	if retired := c.scans[0]; !retired.atEnd || retired.dir != nil {
+		t.Fatal("retired traversal did not remember exhaustion without a descriptor")
+	}
+	if n, err := pruneCheckouts(t.Context(), root, &c, allow); n != 1 || err != nil {
+		t.Fatalf("ordinary continuation: %d %v", n, err)
+	}
+	if c.scans[0].atEnd {
+		t.Fatal("completed sweep did not rearm the retired traversal")
+	}
+}

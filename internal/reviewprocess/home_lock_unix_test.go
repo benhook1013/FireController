@@ -208,11 +208,16 @@ func TestSharedLoginLeaseCancellationDoesNotLeaveLocalWaiters(t *testing.T) {
 		default:
 			t.Fatal("contended admission did not end after cancellation")
 		}
-		if n := len(finished); n != waiters {
-			t.Fatalf("only %d release waits ended with caller cancellation; want %d", n, waiters)
+		if n := len(finished); n != 0 || !time.Now().Equal(startedAt) {
+			t.Fatalf("caller cancellation advanced clean writeback or its clock: %d done", n)
 		}
-		if !time.Now().Equal(startedAt) {
-			t.Fatal("lease expiry, rather than cancellation, advanced the fake clock")
+		// Clean writeback owns the lease's normal bound, not the completed
+		// command's context. Keep the real lease held until all waits end.
+		for range waiters {
+			<-finished
+		}
+		if elapsed := time.Since(startedAt); elapsed != 400*time.Millisecond {
+			t.Fatalf("writeback lease wait = %s, want 400ms", elapsed)
 		}
 		if data, err := os.ReadFile(filepath.Join(shared, name)); err != nil || string(data) != "original" {
 			t.Fatal("cancelled release changed retained state", err)

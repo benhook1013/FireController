@@ -16,6 +16,16 @@ const maxSealedFetchPackEntries = 512
 
 var errFetchSealDiskFull = errors.New("review fetch volume lacks space for the independent sealed pack copy")
 
+func sealedFetchSetupError(ctx context.Context, err error) error {
+	if stopped := ctx.Err(); stopped != nil {
+		return stopped
+	}
+	if fetchDiskFull(err) {
+		return errFetchSealDiskFull
+	}
+	return errMaterialize
+}
+
 // provisionVerifiedFetchScratch combines the production scratch sequencer
 // with its verifier and publisher.
 // The caller must own the fetch gate and a frozen, private stable destination.
@@ -95,19 +105,19 @@ func sealScratchFetchView(ctx context.Context, packRoot *os.Root, sealed, frozen
 	viewPackDir := filepath.Join(view, "objects", "pack")
 	for _, path := range []string{viewPackDir, filepath.Join(view, "objects", "info"), filepath.Join(view, "refs")} {
 		if err := os.MkdirAll(path, 0o700); err != nil {
-			return nil, "", errMaterialize
+			return nil, "", sealedFetchSetupError(ctx, err)
 		}
 	}
 	// Lay out a neutral bare view without starting any initializer with
 	// access to the copied data. No scratch config, refs, or metadata crosses.
 	for name, value := range map[string]string{"HEAD": "ref: refs/heads/sealed\n", "config": "[core]\n\tbare = true\n\trepositoryformatversion = 0\n"} {
 		if err := os.WriteFile(filepath.Join(view, name), []byte(value), 0o600); err != nil {
-			return nil, "", errMaterialize
+			return nil, "", sealedFetchSetupError(ctx, err)
 		}
 	}
 	if frozenObjects != "" {
 		if err := writeFetchScratchAlternate(view, frozenObjects); err != nil {
-			return nil, "", err
+			return nil, "", sealedFetchSetupError(ctx, err)
 		}
 	}
 	var pairs []scratchPackPair
@@ -132,7 +142,7 @@ func sealScratchFetchView(ctx context.Context, packRoot *os.Root, sealed, frozen
 				return nil, "", err
 			}
 			if err := os.Link(target, filepath.Join(viewPackDir, filepath.Base(target))); err != nil {
-				return nil, "", errMaterialize
+				return nil, "", sealedFetchSetupError(ctx, err)
 			}
 		}
 		pairs = append(pairs, pair)

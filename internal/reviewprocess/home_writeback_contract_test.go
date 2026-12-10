@@ -2,6 +2,7 @@ package reviewprocess
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -45,6 +46,38 @@ func TestHomeWritebackWarnsOnlyForFailedPrivateRead(t *testing.T) {
 		if _, err := os.Stat(home); !os.IsNotExist(err) {
 			t.Fatal("private home not cleaned up", err)
 		}
+	}
+}
+
+func TestCleanHomeWritebackSurvivesCommandCancellationAfterExit(t *testing.T) {
+	f := newIsolatedHomeFixture(t)
+	shared := filepath.Join(f.dir, "shared")
+	name := ".coderabbit/machine-id"
+	if err := writeAtomic(filepath.Join(shared, name), nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(f.manager, f.executable(t, "exit 0"), map[string]string{"HOME": shared}, WithIsolatedHomes(filepath.Join(f.dir, "homes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	commandCtx, cancelCommand := context.WithCancel(t.Context())
+	defer cancelCommand()
+	env, release, err := r.prepareHome(commandCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := loginContractHome(t, env)
+	if got, err := os.ReadFile(filepath.Join(home, name)); err != nil || len(got) != 0 {
+		t.Fatal("preparation did not copy the empty login fixture", err)
+	}
+	if err := writeAtomic(filepath.Join(home, name), []byte("ordinary-fixture")); err != nil {
+		t.Fatal(err)
+	}
+	// The child has exited cleanly, but its context is done when release runs.
+	cancelCommand()
+	release(true, true)
+	if got, err := os.ReadFile(filepath.Join(shared, name)); err != nil || string(got) != "ordinary-fixture" {
+		t.Fatal("actual empty snapshot did not permit ordinary update", err)
 	}
 }
 

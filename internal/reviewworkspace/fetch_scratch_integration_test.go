@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -109,12 +110,14 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 				return os.WriteFile(dst, b, 0o600)
 			}
 			var enteredSealed, attemptedSealed, sawStableCheck, updated bool
+			var writerPackDir string
 			run := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
 				if len(args) > 1 && args[1] == "fetch" {
 					if mode == "frozen-only" {
 						return "", scratchFetchCompleted, nil
 					}
 					if mode == "closed" {
+						writerPackDir = filepath.Join(directory, "objects", "pack")
 						// Exercise stock Git's entire packed local fetch, then its
 						// verified no-replacement publication on this filesystem.
 						localArgs := append([]string{"-c", "protocol.file.allow=always"}, args...)
@@ -187,6 +190,17 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 				if err != nil || !updated || len(stableNames()) != 4 {
 					t.Fatalf("verified pair was not promoted: updated=%t stable=%v err=%v", updated, stableNames(), err)
 				}
+				// Compare file identity without modifying either fixture.
+				for _, name := range stableNames() {
+					if slices.Contains(stableBefore, name) {
+						continue
+					}
+					writerInfo := statOpenFetchTestFile(t, filepath.Join(writerPackDir, name))
+					publishedInfo := statOpenFetchTestFile(t, filepath.Join(stablePack, name))
+					if os.SameFile(writerInfo, publishedInfo) {
+						t.Fatal("published pack pair reused a mutable writer file")
+					}
+				}
 			} else if mode == "frozen-only" {
 				if err != nil || !updated || !reflect.DeepEqual(stableNames(), stableBefore) {
 					t.Fatalf("verified frozen closure did not succeed unchanged: updated=%t stable=%v err=%v", updated, stableNames(), err)
@@ -207,4 +221,17 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func statOpenFetchTestFile(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Stat()
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return info
 }

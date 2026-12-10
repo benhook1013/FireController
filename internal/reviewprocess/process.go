@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -89,7 +90,7 @@ type Runner struct {
 	mu              sync.Mutex
 	permits         map[workspaceKey]*usagePermit
 	usageGeneration map[workspaceKey]usageQuery
-	nextGeneration  uint64
+	nextGeneration  atomic.Uint64
 	usageTimeout    time.Duration
 	now             func() time.Time
 	home            string // configured HOME, the source of login files
@@ -189,8 +190,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	// Use a runner-wide sequence even after a workspace entry has been
 	// evicted or its permit consumed. An older in-flight query must never
 	// match a newly created entry for the same exact workspace.
-	r.nextGeneration++
-	generation := r.nextGeneration
+	generation := r.nextGeneration.Add(1)
 	r.usageGeneration[key] = usageQuery{generation: generation, organization: expectedOrganization}
 	delete(r.permits, key)
 	r.mu.Unlock()
@@ -221,33 +221,10 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	read := func() (Usage, error) {
 		observedZero = 0
 		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, generation, func() {
-			r.mu.Lock()
-			r.nextGeneration++
-			observedZero = r.nextGeneration
-			r.mu.Unlock()
+			observedZero = r.nextGeneration.Add(1)
 		})
 	}
-	usage, err := read()
-	var failure *Error
-	if errors.As(err, &failure) && failure.FailureStage == FailureStageLookupFailed {
-		// Both reads share the operator's original allowance-check deadline.
-		timer := time.NewTimer(time.Second)
-		defer timer.Stop()
-		retried := false
-		select {
-		case <-timer.C:
-			if commandCtx.Err() == nil {
-				retried = true
-				usage, err = read()
-			}
-		case <-commandCtx.Done():
-		}
-		// Once a retry ran, its owned process result is authoritative. HOME
-		// writeback can finish after the command deadline for either probe.
-		if !retried && errors.Is(commandCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-			return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageTimeout}
-		}
-	}
+	usage, err := readUsageWithLookupRetry(ctx, commandCtx, read)
 	if err != nil {
 		if ctx.Err() != nil {
 			return Usage{}, processError("usage_unavailable", false)
@@ -279,6 +256,29 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	return usage, nil
 }
 
+// Both probes share the original deadline. A completed retry owns its
+// result, even if its deferred HOME writeback outlasts that deadline.
+func readUsageWithLookupRetry(ctx, commandCtx context.Context, read func() (Usage, error)) (Usage, error) {
+	usage, err := read()
+	var failure *Error
+	if !errors.As(err, &failure) || failure.FailureStage != FailureStageLookupFailed {
+		return usage, err
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		if commandCtx.Err() == nil {
+			return read()
+		}
+	case <-commandCtx.Done():
+	}
+	if errors.Is(commandCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageTimeout}
+	}
+	return usage, err
+}
+
 // fenceOlderQuotaPermits is called under r.mu. The runner owns a single
 // configured account; the validated repository and organization determine
 // which exact workspace admissions can share this exhaustion observation.
@@ -306,11 +306,12 @@ func (r *Runner) startUsageProbe(ctx context.Context, key workspaceKey, token ui
 		if query.generation != token {
 			return processError("usage_unavailable", false)
 		}
+		// Order at admission to Start, not after the child can produce output.
+		launched := r.nextGeneration.Add(1)
 		if err := launch(); err != nil {
 			return err
 		}
-		r.nextGeneration++
-		query.launched = r.nextGeneration
+		query.launched = launched
 		query.positiveFenced = false
 		r.usageGeneration[key] = query
 		return nil
@@ -333,13 +334,7 @@ func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Worksp
 			return nil
 		}, launch)
 	}
-	result := r.runWithCompletion(ctx, workspace.Directory, []string{"usage", "--agent"}, maxUsageOutput, maxErrorOutput, start, nil, func(result runResult) {
-		// Order the captured response before HOME writeback. The caller
-		// uses this boundary only for an admitted zero after validation.
-		if result.err == nil && result.capture.Started && result.capture.Exited {
-			markCapture()
-		}
-	})
+	result := r.runWithCompletion(ctx, workspace.Directory, []string{"usage", "--agent"}, maxUsageOutput, maxErrorOutput, start, nil, markCapture)
 	return classifyUsageRun(result, repository, organization)
 }
 
@@ -481,6 +476,9 @@ func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, ex
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if reviewworkspace.IsOperationalError(err) {
+				return processError("process_failed", false)
+			}
 			return processError("source_changed", false)
 		}
 		return nil
@@ -517,7 +515,7 @@ func (r *Runner) run(ctx context.Context, directory string, args []string, stdou
 	return r.runWithCompletion(ctx, directory, args, stdoutLimit, stderrLimit, nil, started, nil)
 }
 
-func (r *Runner) runWithCompletion(ctx context.Context, directory string, args []string, stdoutLimit, stderrLimit int, startGuard func(context.Context, func() error) error, onStart func(time.Time), onCompletion func(runResult)) (result runResult) {
+func (r *Runner) runWithCompletion(ctx context.Context, directory string, args []string, stdoutLimit, stderrLimit int, startGuard func(context.Context, func() error) error, onStart func(time.Time), onCollected func()) (result runResult) {
 	commandCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	command := exec.CommandContext(commandCtx, r.executable, args...)
@@ -530,9 +528,6 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	defer func() { releaseHome(clean, removable) }()
 	defer func() {
 		result.commandContextErr = commandCtx.Err()
-		if onCompletion != nil {
-			onCompletion(result)
-		}
 	}()
 	command.Env = env
 	command.WaitDelay = time.Second
@@ -570,6 +565,11 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 		onStart(startedAt)
 	}
 	err = command.Wait()
+	// Wait has collected the bounded output. Record order before process
+	// cleanup or HOME writeback; only a later verified zero uses the marker.
+	if onCollected != nil {
+		onCollected()
+	}
 	waited = true
 	groupAbsent, cleanupErr := cleanup()
 	code := 0
