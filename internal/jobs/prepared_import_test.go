@@ -111,6 +111,9 @@ func TestPreparedJobInsertPreservesNativeReadsWithoutReplayEffects(t *testing.T)
 	inbox.Register(a.mux, a.store)
 	before := contextState(t, a, "inbox_conversations", "inbox_messages", "inbox_recipient_state")
 	item := preparedJobSnapshot()
+	// The first checkpoint is later as an instant, not as timestamp text.
+	item.Checkpoints[0].CreatedAt = "2024-03-04T00:30:00Z"
+	item.Checkpoints[1].CreatedAt = "2024-03-04T01:00:00+02:00"
 	item.WorkerID = worker
 	item.Checkpoints[0].WorkerID = worker
 	tx, err := a.store.DB().BeginTx(t.Context(), nil)
