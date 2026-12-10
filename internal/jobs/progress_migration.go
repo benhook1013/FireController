@@ -173,10 +173,12 @@ func migrateProgress(ctx context.Context, conn *sql.Conn) error {
 }
 
 func convertLegacyProgress(ctx context.Context, q progressWriter, j job, current progress, kind int, id string) (progress, error) {
+	// Pre-scan bounds apply to SQLite storage bytes, which can be twice
+	// the decoded UTF-8 size. Keep the exact decoded limits below.
 	var actor, worker, at string
 	var revision int64
 	if kind == 0 {
-		row := q.QueryRowContext(ctx, `SELECT sequence,id,project_id,job_id,job_revision,actor_id,worker_id,CASE WHEN length(CAST(done AS BLOB))<=8192 THEN done END,CASE WHEN length(CAST(next AS BLOB))<=8192 THEN next END,CASE WHEN length(CAST(blocker AS BLOB))<=4096 THEN blocker END,CASE WHEN length(CAST(evidence_json AS BLOB))<=65536 THEN evidence_json END,created_at FROM job_checkpoints WHERE project_id=? AND job_id=? AND id=?`, j.ProjectID, j.ID, id)
+		row := q.QueryRowContext(ctx, `SELECT sequence,id,project_id,job_id,job_revision,actor_id,worker_id,CASE WHEN typeof(done)='text' AND octet_length(done)<=8192*octet_length('a') THEN done END,CASE WHEN typeof(next)='text' AND octet_length(next)<=8192*octet_length('a') THEN next END,CASE WHEN typeof(blocker)='text' AND octet_length(blocker)<=4096*octet_length('a') THEN blocker END,CASE WHEN typeof(evidence_json)='text' AND octet_length(evidence_json)<=65536*octet_length('a') THEN evidence_json END,created_at FROM job_checkpoints WHERE project_id=? AND job_id=? AND id=?`, j.ProjectID, j.ID, id)
 		cp, err := scanCheckpoint(row)
 		if err != nil {
 			return current, err
@@ -188,7 +190,7 @@ func convertLegacyProgress(ctx context.Context, q progressWriter, j job, current
 		revision, actor, worker, at = cp.JobRevision, cp.ActorID, cp.WorkerID, cp.CreatedAt
 	} else {
 		var body, refs string
-		err := q.QueryRowContext(ctx, `SELECT job_revision,actor_id,worker_id,CASE WHEN length(CAST(body AS BLOB))<=8192 THEN body END,CASE WHEN length(CAST(evidence_json AS BLOB))<=65536 THEN evidence_json END,created_at FROM job_updates WHERE project_id=? AND job_id=? AND id=?`, j.ProjectID, j.ID, id).Scan(&revision, &actor, &worker, &body, &refs, &at)
+		err := q.QueryRowContext(ctx, `SELECT job_revision,actor_id,worker_id,CASE WHEN typeof(body)='text' AND octet_length(body)<=8192*octet_length('a') THEN body END,CASE WHEN typeof(evidence_json)='text' AND octet_length(evidence_json)<=65536*octet_length('a') THEN evidence_json END,created_at FROM job_updates WHERE project_id=? AND job_id=? AND id=?`, j.ProjectID, j.ID, id).Scan(&revision, &actor, &worker, &body, &refs, &at)
 		if err != nil {
 			return current, err
 		}

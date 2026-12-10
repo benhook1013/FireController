@@ -68,7 +68,13 @@ Routes below are relative to `/api/v1/projects/{project_id}`.
 | `PATCH /jobs/{job_id}` | Required `expected_revision` plus selected `title`, `brief`, `worker_id`, `status`, `blocked_by` or `progress`; compact receipt. |
 | `GET /jobs/{job_id}/history` | Explicit bounded revision history with retained job fields and progress where recorded; blocker IDs are current-only. |
 
-Statuses are `active`, `parked`, `blocked` and `completed`; creation defaults to `active`. Title is bounded to 240 bytes and brief to 32 KiB. Assignments reference workers in the selected project. Creation starts revision 1. A guarded edit atomically changes the job, appends history/event metadata and stores its receipt; a losing revision race writes none of them. An empty worker ID clears an assignment on edit. A blocked job with configured prerequisites returns to active when its last open prerequisite completes, even if it was explicitly marked blocked. Use parked for a hold that must survive prerequisite completion.
+Statuses are `active`, `parked`, `blocked` and `completed`; creation defaults to `active`. Title is bounded to 240 bytes and brief to 32 KiB. Assignments reference workers in the selected project. Creation starts revision 1. A guarded edit atomically changes the job, appends history/event metadata and stores its receipt; a losing revision race writes none of them. An empty worker ID clears an assignment on edit.
+
+### Edit job prerequisites
+
+On job PATCH, `blocked_by` replaces the entire prerequisite list with an array of up to 20 unique job IDs from the same project. Omit it to leave the list unchanged, or send `[]` to clear it. Unknown jobs, self-dependencies, and cycles are rejected. Clearing the list does not itself mark a blocked job active; request `status: "active"` in the same edit if that is the intended status.
+
+A blocked job with configured prerequisites returns to `active` when its last open prerequisite completes, even if it was explicitly marked blocked. Use `parked` for a hold that must survive prerequisite completion. Reopening a completed prerequisite changes each of its active direct dependents to `blocked` and advances each changed dependent's revision in the same transaction. An edit using a previously read dependent revision can then return `revision_conflict`.
 
 ### Edit current job progress
 
