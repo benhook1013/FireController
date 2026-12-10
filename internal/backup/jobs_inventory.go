@@ -223,7 +223,7 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 		return invalid()
 	}
 	if version >= 7 {
-		if err := validateDomainPhysicalSchema(ctx, db, jobs.BackupOwnedMigrationSQL(7), "job_summaries", "job_summary_history"); err != nil {
+		if err := validateDomainPhysicalSchemaMode(ctx, db, true, jobs.BackupOwnedMigrationSQL(7), false, jobsInventoryReadError, "job_summaries", "job_summary_history"); err != nil {
 			return err
 		}
 	}
@@ -247,7 +247,7 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 		}
 	}
 	if version >= 9 {
-		if err := validateDomainPhysicalSchema(ctx, db, jobs.BackupOwnedMigrationSQL(9), "job_blockers"); err != nil {
+		if err := validateDomainPhysicalSchemaMode(ctx, db, true, jobs.BackupOwnedMigrationSQL(9), false, jobsInventoryReadError, "job_blockers"); err != nil {
 			return err
 		}
 	}
