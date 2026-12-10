@@ -80,7 +80,7 @@ function markup(
   runs: ReviewRunSummary[],
   attempts: ReviewAttemptSummary[] = [],
   channelProgress?: ReviewRoundProgress,
-  position?: { text: string; description?: string },
+  position?: { text: string; description?: string; waitingOn?: number },
   hostedLaneHold?: HostedLaneHold,
   pauseReason?: string,
 ) {
@@ -251,6 +251,43 @@ describe('three-line review state pills', () => {
     const uncertain = markup([completed], [{ ...attempt, state: 'uncertain' }], progress);
     expect(uncertain).toMatch(/review-lane-current-state[\s\S]*?Check attempt/u);
     expect(uncertain).toContain('review-lane-current-state');
+  });
+});
+
+describe("lane header for the current round's fixes", () => {
+  it('keeps a final Hosted round visibly unfinished without suggesting a new run', () => {
+    const run = { ...completed, channel: 'hosted' as const, current_pending_fixes: 3 };
+    const capped = { ...progress, channel: 'hosted' as const, used: 11, maximum: 11 };
+    const pending = markup([run], [], capped);
+    expect(pending).toContain('>3 fixes due</span>');
+    expect(pending).toContain('No more runs');
+    expect(pending).not.toContain('>Rounds used up</span>');
+    expect(pending).toContain('review-pill-status">Fixes due');
+    const settled = markup([{ ...run, current_pending_fixes: 0 }], [], capped);
+    expect(settled).toContain('Rounds used up');
+    expect(settled).not.toContain('No more runs');
+    expect(settled).not.toContain('3 fixes due');
+  });
+
+  it('shows the CLI run count once, then restores the wait when the fixes are recorded', () => {
+    const run = { ...completed, current_pending_fixes: 2 };
+    const available = { ...progress, used: 16, maximum: 17 };
+    const position = { text: 'Dependency hold', waitingOn: 3434 };
+    const pending = markup([run], [], available, position);
+    expect(pending).toContain('>2 fixes due</span>');
+    expect(pending.match(/>1 more run/gu)).toHaveLength(1);
+    expect(pending).toContain('Clean streak 0/2');
+    expect(pending.split('aria-label="CLI CodeRabbit"')[1]).not.toContain('#3434');
+    const settled = markup([{ ...run, current_pending_fixes: 0 }], [], available, position);
+    expect(settled.split('aria-label="CLI CodeRabbit"')[1]).toContain('#3434');
+    expect(settled).not.toContain('2 fixes due');
+  });
+
+  it('does not promote a different head or hide a running attempt', () => {
+    const run = { ...completed, current_pending_fixes: 2 };
+    expect(markup([{ ...run, head_sha: 'b'.repeat(40) }], [], progress)).not.toContain('>2 fixes due</span>');
+    expect(markup([run], [attempt], progress)).not.toContain('>2 fixes due</span>');
+    expect(markup([run], [], progress, undefined, undefined, 'Paused for review')).not.toContain('>2 fixes due</span>');
   });
 });
 

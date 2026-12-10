@@ -2170,8 +2170,24 @@ function ReviewLane({
   // Archive pages arrive in review-time order; merged partial CLI results
   // need the same order.
   if (partials.length) pills.sort((a, b) => reviewRunTime(a.run) - reviewRunTime(b.run));
-  // Decisions and fix obligations belong to their retained result. The lane
-  // heading describes execution and scheduling; aggregate counts stay below it.
+  // Only the latest result on the displayed head can supply the lane title.
+  // Older obligations remain on their own review pills.
+  const currentResult = recentRuns.reduce<ReviewRunSummary | undefined>(
+    (latest, run) => {
+      if (run.channel !== channel || run.head_sha !== head || run.source !== 'native-executor') return latest;
+      return !latest || reviewRunTime(run) > reviewRunTime(latest) ? run : latest;
+    },
+    returned?.head_sha === head ? returned : undefined,
+  );
+  const fixesDue =
+    !historical &&
+    !paused &&
+    !attemptPill &&
+    currentResult &&
+    reviewRunPillStatus(currentResult) === 'Fixes pending' &&
+    (currentResult.retained_undecided ?? 0) === 0
+      ? currentResult.current_pending_fixes
+      : undefined;
   const resultStatus = candidateBadge?.text === 'Needs adjudication' || candidateBadge?.text === 'Fixes pending';
   const badge = pauseOnly
     ? undefined
@@ -2317,8 +2333,9 @@ function ReviewLane({
         value={progress}
         queued={badge?.text === 'Queued' || checking}
         status={currentStatus || undefined}
-        tone={laneTone}
+        tone={fixesDue ? 'waiting' : laneTone}
         history={lastStopDetail}
+        fixesDue={fixesDue}
       />
       {/* One body row, so the tiles of lanes side by side start on the same line. */}
       <div className="review-lane-body">

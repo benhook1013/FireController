@@ -91,9 +91,14 @@ export function useReviewProgress(pulls: readonly ReviewProgressPull[]) {
 }
 export type ReviewLaneTone = 'ok' | 'working' | 'waiting' | 'blocked' | 'muted';
 
-function laneSummary(value: ReviewRoundProgress, queued: boolean) {
+function laneSummary(value: ReviewRoundProgress, queued: boolean, showingFixes: boolean) {
   const stopReason = roundProgressStopReason(value);
-  const lead = stopReason ?? roundProgressAllowance(value);
+  const allowance = roundProgressAllowance(value);
+  const lead = showingFixes
+    ? stopReason || allowance === 'No reviews remaining'
+      ? 'No more runs'
+      : allowance.replace(/reviews?$/u, (noun) => (noun === 'review' ? 'run' : 'runs'))
+    : (stopReason ?? allowance);
   const leadDetail = stopReason
     ? roundProgressStopDetail(value)
     : value.maximum_unbounded
@@ -127,23 +132,33 @@ export function ReviewProgressView({
   status,
   tone,
   history,
+  fixesDue,
 }: {
   value?: ReviewRoundProgress;
   queued?: boolean;
   status?: ReactNode;
   tone?: ReviewLaneTone;
   history?: string;
+  fixesDue?: number;
 }) {
-  const summary = value?.configured ? laneSummary(value, queued) : undefined;
-  if (!summary && !status) return null;
+  const showingFixes = fixesDue !== undefined && fixesDue > 0;
+  const currentStatus = showingFixes ? (
+    <span>
+      {fixesDue} {fixesDue === 1 ? 'fix' : 'fixes'} due
+    </span>
+  ) : (
+    status
+  );
+  const summary = value?.configured ? laneSummary(value, queued, showingFixes) : undefined;
+  if (!summary && !currentStatus) return null;
   const channel = value?.channel ?? 'lane';
   const line2 = summary
-    ? status
+    ? currentStatus
       ? [{ text: summary.lead, detail: summary.leadDetail }, ...summary.rest]
       : summary.rest
     : [];
   // The old stop detail sits with line 1 when line 1 is the round summary.
-  const details = [...line2.map((part) => part.detail), status ? history : undefined].filter(Boolean);
+  const details = [...line2.map((part) => part.detail), currentStatus ? history : undefined].filter(Boolean);
   const resolvedTone = tone ?? (summary?.stopped ? 'ok' : 'muted');
   return (
     <div
@@ -151,7 +166,7 @@ export function ReviewProgressView({
       aria-label={value?.configured ? `Current ${value.channel} round limits` : undefined}
     >
       <span className="review-lane-state-label review-progress-state">
-        {status ??
+        {currentStatus ??
           (summary && (
             <ReviewLaneDetailsBadge channel={channel} text={summary.lead}>
               <span>{[summary.leadDetail, history].filter(Boolean).join(' ')}</span>
