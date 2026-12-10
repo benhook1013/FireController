@@ -60,6 +60,8 @@ The implemented browser feed uses SSE over HTTPS. Disable response buffering and
 
 `python3 tools/deploy/deploy.py` deploys the clean, pushed `develop` head from the operator's machine over SSH: it builds the image locally, imports it on the host, and `tools/deploy/deploy_host.py` snapshots the database, rehearses migrations on a copy, swaps the image and verifies it. After a verified deploy the same command brings this machine up to the deployed revision: it rebuilds the fc, fcd and fcmcp clients into `<clients root>/<revision>`, moves `current` to it, moves launchers that pinned an older release to `current`, installs the operational skills, prunes old client releases, and rebuilds and restarts the [wake helper](worker-wake.md) when it is installed. Open chats keep their running `fcmcp` and loaded skills until restarted; the command says so. A local step that fails is reported and does not undo the server deploy.
 
+The deployment does not interrupt an active backup. The helper-generation lease and the backup phase lock each have their own 20-minute wait by default; waiting for the former does not consume time from the latter. Set `--backup-lock-wait SECONDS` on `deploy.py` when the deployment's backup policy needs a different bound. A lock timeout stops before snapshot or replacement; wait for the backup and verify the live build before retrying.
+
 `host`, `url` and `instance_file` are required. Every other setup-specific value has a default and can be changed in the JSON settings file, `~/.config/firecontroller/deploy.json` (or `--settings PATH`, or `FIRECONTROLLER_DEPLOY_SETTINGS`). Unknown keys are refused. `--host` still overrides `host`.
 
 | Key | Default | Meaning |

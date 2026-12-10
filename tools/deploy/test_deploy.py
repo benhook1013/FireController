@@ -680,6 +680,28 @@ class Snapshots(unittest.TestCase):
 
 
 class Locks(unittest.TestCase):
+    def test_backup_gets_its_full_wait_after_a_slow_helper_lock(self):
+        lease, phase = Path("generation.lease"), Path("backup.phase")
+        clock = [0]
+
+        def wait(path, timeout):
+            if path == lease:
+                clock[0] += 18 * 60
+            return contextlib.nullcontext()
+
+        with patch.object(h, "_ensure_helper_generation_lease", return_value=lease), \
+                patch.object(h.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(h, "flock_wait", side_effect=wait) as locks, \
+                patch.object(h, "_install_helpers_locked", return_value=[]):
+            h.install_helpers(Path("fcd"), NEW, "a" * 64, phase_lock=phase)
+        self.assertEqual([call.args for call in locks.call_args_list],
+                         [(lease, 1200), (phase, 1200)])
+
+    def test_invalid_explicit_backup_wait_is_rejected(self):
+        for value in ("-1", "86401", "not-a-duration"):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                deploy.main(["--backup-lock-wait", value])
+
     def test_wait_times_out_without_holding(self):
         with tempfile.NamedTemporaryFile() as f:
             holder = open(f.name, "r+")

@@ -227,7 +227,7 @@ class RemoteMCPForwardingTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(deploy_host, "URL", "https://fc.example.net"))
                 stack.enter_context(mock.patch.object(deploy_host, "sha256", return_value=digest))
                 held = [contextlib.nullcontext(mock.Mock(fileno=lambda fd=fd: fd)) for fd in (10, 11, 12)]
-                stack.enter_context(mock.patch.object(deploy_host, "flock_wait", side_effect=held))
+                acquire = stack.enter_context(mock.patch.object(deploy_host, "flock_wait", side_effect=held))
                 stack.enter_context(mock.patch.object(deploy_host, "kubectl_json", return_value=before))
                 stack.enter_context(mock.patch.object(deploy_host, "snapshot", return_value=snap))
                 stack.enter_context(mock.patch.object(deploy_host, "rehearse_migration", return_value={}))
@@ -244,8 +244,13 @@ class RemoteMCPForwardingTests(unittest.TestCase):
                 argv = ["--source", revision, "--image", "localhost/firecontroller@sha256:" + digest,
                         "--fcd", str(root / "fcd"), "--fcd-sha256", digest]
                 if mode is not None:
-                    argv.extend(["--remote-mcp-mode", mode])
+                    argv.extend(["--remote-mcp-mode", mode, "--backup-lock-wait", "1800"])
                 self.assertEqual(deploy_host.main(argv), 0)
+                self.assertEqual([call.args for call in acquire.call_args_list], [
+                    (root / "deploy.lock", 0),
+                    (root / "helper.lease", 1200),
+                    (deploy_host.PHASE_LOCK, 1200 if mode is None else 1800),
+                ])
                 command = run.call_args.args[0]
                 self.assert_mode(command, mode)
                 self.assertEqual(command[-3:], ["--kubectl", "k3s", "kubectl"])

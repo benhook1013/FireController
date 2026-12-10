@@ -93,6 +93,8 @@ def main(argv=None):
     p.add_argument("--settings", type=Path, default=SETTINGS_FILE, help="deploy settings JSON (default %(default)s)")
     p.add_argument("--dry-run", action="store_true", help="build and verify the image and package locally")
     p.add_argument("--drain-seconds", type=int, default=600)
+    p.add_argument("--backup-lock-wait", type=int,
+                   help="independent seconds to wait for a running backup on the host (default 1200)")
     p.add_argument("--recover-crashloop", action="store_true", help="replace a verified offline, crash-looping Controller")
     p.add_argument("--confirm-prior-outcome", action="store_true", help="an interrupted earlier rollout will not arrive; clear its pending helper hold while the prior image is live")
     p.add_argument("--memory-limit", default="1536Mi", help="controller container memory limit, applied with every rollout")
@@ -101,6 +103,8 @@ def main(argv=None):
     p.add_argument("--remote-mcp-mode", choices=["enable", "disable"], help="explicit MCP opt-in; enable only after staging the exact proxy location; omit to preserve current args")
     p.add_argument("--instance-health-mode", choices=["enable", "disable"], help="set or remove the instance health file flags; stage the host files first; omit to preserve current args")
     a = p.parse_args(argv)
+    if a.backup_lock_wait is not None and not 0 <= a.backup_lock_wait <= 86400:
+        p.error("--backup-lock-wait must be between 0 and 86400 seconds")
     settings = load_settings(a.settings)
     a.host = a.host or settings.get("host", HOST)
     missing = [k for k in ("host",) + REQUIRED_HOST_SETTINGS if not (a.host if k == "host" else settings.get(k))]
@@ -218,6 +222,8 @@ def deploy(a):
         host_cmd = ["python3", "-I", payload + "/deploy_host.py", "--source", source, "--image", image,
                     "--fcd", payload + "/fcd", "--fcd-sha256", fcd_sha, "--assets", remote + "/assets.json",
                     "--drain-seconds", str(a.drain_seconds), "--memory-limit", a.memory_limit]
+        if a.backup_lock_wait is not None:
+            host_cmd.extend(["--backup-lock-wait", str(a.backup_lock_wait)])
         if a.host_settings:
             host_cmd.extend(["--settings", remote + "/settings.json"])
         if a.retention_mode is not None:

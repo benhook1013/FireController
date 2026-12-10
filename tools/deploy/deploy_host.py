@@ -76,6 +76,20 @@ def sha256(path):
     return h.hexdigest()
 
 
+DEFAULT_LOCK_WAIT_SECONDS = 20 * 60
+MAX_BACKUP_LOCK_WAIT_SECONDS = 24 * 60 * 60
+
+
+def backup_wait_seconds(value):
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError("backup lock wait must be whole seconds") from error
+    if not 0 <= seconds <= MAX_BACKUP_LOCK_WAIT_SECONDS:
+        raise argparse.ArgumentTypeError("backup lock wait must be between 0 and 86400 seconds")
+    return seconds
+
+
 def flock_wait(path, timeout, sleep=time.sleep, clock=time.monotonic):
     """Open an existing lock file and take an exclusive flock, waiting up to timeout."""
     f = open(path, "r+")
@@ -397,13 +411,13 @@ def _install_helpers_locked(fcd, source, fcd_sha, releases=HELPER_RELEASES, drop
 
 def install_helpers(fcd, source, fcd_sha, releases=HELPER_RELEASES, dropins=DROPINS, reload=True,
                     selector=HELPER_SELECTOR, launcher=HELPER_LAUNCHER, phase_lock=PHASE_LOCK,
-                    lock_wait=1200):
+                    lock_wait=DEFAULT_LOCK_WAIT_SECONDS, backup_lock_wait=None):
     """Run the staging/reload helper operation under generation-then-phase custody."""
     lease = _ensure_helper_generation_lease(selector, phase_lock, releases, dropins, launcher)
+    backup_wait = lock_wait if backup_lock_wait is None else backup_lock_wait
     with contextlib.ExitStack() as held:
-        deadline = time.monotonic() + lock_wait
         held.enter_context(flock_wait(lease, lock_wait))
-        held.enter_context(flock_wait(phase_lock, max(0, deadline - time.monotonic())))
+        held.enter_context(flock_wait(phase_lock, backup_wait))
         return _install_helpers_locked(fcd, source, fcd_sha, releases, dropins, reload,
                                        selector, launcher, phase_lock)
 
@@ -656,7 +670,10 @@ def main(argv=None):
     p.add_argument("--assets", type=Path, help="browser asset binding JSON from deploy.py")
     p.add_argument("--drain-seconds", type=int, default=600)
     p.add_argument("--recover-crashloop", action="store_true")
-    p.add_argument("--lock-wait", type=int, default=1200, help="seconds to wait for a running backup")
+    p.add_argument("--lock-wait", type=int, default=DEFAULT_LOCK_WAIT_SECONDS,
+                   help="seconds to wait for the helper lease; also the default independent backup wait")
+    p.add_argument("--backup-lock-wait", type=backup_wait_seconds,
+                   help="independent seconds to wait for an active backup after acquiring the helper lease")
     p.add_argument("--settings", type=Path, help="host settings JSON from deploy.py; omitted keys keep the reference setup")
     p.add_argument("--memory-limit", default="1536Mi", help="controller container memory limit, applied with the image")
     p.add_argument("--retention-mode", choices=["dry-run", "enabled"])
@@ -682,10 +699,10 @@ def main(argv=None):
                 HELPER_SELECTOR, PHASE_LOCK, HELPER_RELEASES, DROPINS, HELPER_LAUNCHER)
         except (OSError, helper_generation.GenerationError) as error:
             raise DeployError("could not establish helper generation lease: " + str(error)) from error
-        lock_deadline = time.monotonic() + a.lock_wait
         helper_lock = held.enter_context(flock_wait(generation_lease, a.lock_wait))
-        log("waiting_for_backup_phase_lock")
-        backup_lock = held.enter_context(flock_wait(PHASE_LOCK, max(0, lock_deadline - time.monotonic())))
+        backup_wait = a.lock_wait if a.backup_lock_wait is None else a.backup_lock_wait
+        log("waiting_for_backup_phase_lock", wait_seconds=backup_wait)
+        backup_lock = held.enter_context(flock_wait(PHASE_LOCK, backup_wait))
         before = kubectl_json("get", "deployment", DEPLOYMENT)
         old_source = before["spec"]["template"]["metadata"].get("annotations", {}).get("firecontroller.dev/source-commit", "unknown")
         old_image = controller_image(before)
