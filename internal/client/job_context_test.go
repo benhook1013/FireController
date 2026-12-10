@@ -47,10 +47,16 @@ func TestJobReadClientOneSnapshotAndExplicitContinuation(t *testing.T) {
 	if _, err = c.ReplaceJobChecklist(t.Context(), "context-checklist", job.ID, client.ReplaceChecklistRequest{ExpectedJobRevision: 2, Items: []client.ChecklistItem{{ID: "step", Text: "Current checklist"}, {ID: "done", Text: "Finished", Done: true}}}); err != nil {
 		t.Fatal(err)
 	}
+	remainingNotes := make(map[string]bool, 6)
 	for i := 0; i < 6; i++ {
-		if _, err = c.CreateNote(t.Context(), fmt.Sprint("context-note-", i), client.CreateNoteRequest{JobID: job.ID, Kind: "source", Body: strings.Repeat("界", 100)}); err != nil {
+		receipt, err := c.CreateNote(t.Context(), fmt.Sprint("context-note-", i), client.CreateNoteRequest{JobID: job.ID, Kind: "source", Body: strings.Repeat("\u754c", 100)})
+		if err != nil {
 			t.Fatal(err)
 		}
+		if remainingNotes[receipt.ID] {
+			t.Fatal("note creation returned a duplicate ID", receipt.ID)
+		}
+		remainingNotes[receipt.ID] = true
 	}
 	if _, err = c.CreateNote(t.Context(), "context-unrelated", client.CreateNoteRequest{WorkerID: f.sender, Kind: "reminder", Body: "not an exact-job preview"}); err != nil {
 		t.Fatal(err)
@@ -64,13 +70,14 @@ func TestJobReadClientOneSnapshotAndExplicitContinuation(t *testing.T) {
 		t.Fatal("current-job read lost exact scope/bounds or fanned out", err, calls.Load()-start)
 	}
 	for _, n := range got.Notes.Items {
-		if n.JobID != job.ID || !n.BodyTruncated {
-			t.Fatal("preview crossed job or exposed full note", n)
+		if n.JobID != job.ID || !n.BodyTruncated || !remainingNotes[n.ID] {
+			t.Fatal("preview crossed job, exposed full note or repeated a note", n)
 		}
+		delete(remainingNotes, n.ID)
 	}
 	notes, err := c.Notes(t.Context(), client.PageOptions{Limit: 1, Cursor: got.Notes.Cursor}, client.NoteFilter{JobID: job.ID, Status: "pending"})
-	if err != nil || len(notes.Items) != 1 || notes.HasMore || notes.Items[0].ID == got.Notes.Items[4].ID {
-		t.Fatal("explicit notes continuation", notes, err)
+	if err != nil || len(notes.Items) != 1 || notes.HasMore || len(remainingNotes) != 1 || !remainingNotes[notes.Items[0].ID] {
+		t.Fatal("explicit notes continuation did not return exactly the remaining created note", notes, remainingNotes, err)
 	}
 
 	other := f.newClient(t, f.admin, f.recipient, service.URL)
