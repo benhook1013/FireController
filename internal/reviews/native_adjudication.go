@@ -19,18 +19,36 @@ import (
 // NativeAdjudication projects authoritative ledger state inside its caller's
 // serialized transaction. It cannot replace captured finding text or PR facts.
 type NativeAdjudication struct {
-	SourceRunID  string
-	Finalized    bool
-	FrozenCounts *NativeCounts
-	Findings     []NativeFindingUpdate
+	SourceRunID   string
+	Finalized     bool
+	UsablePartial bool
+	FrozenCounts  *NativeCounts
+	Findings      []NativeFindingUpdate
 }
 
 type NativeCounts struct{ Found, Accepted, Routed int64 }
 
 type NativeFindingUpdate struct {
+	OperationalProof                                               *OperationalProof `json:"operational_proof,omitempty"`
 	Route                                                          *FindingRoute
 	SourceFindingID, Disposition, DecisionReason, Actor, DecidedAt string
 	FixSHA, ProofNote, ResolvedAt                                  string
+}
+
+// NativeFixCorrection pins the commit proof being retired from the current
+// native finding. It is supplied only by the trusted ledger correction path.
+type NativeFixCorrection struct {
+	SourceFindingID, PreviousSHA, PreviousNote, PreviousResolvedAt string
+}
+
+func (permit NativeFixCorrection) matches(before, next NativeFindingUpdate) bool {
+	return before.SourceFindingID == permit.SourceFindingID &&
+		before.Disposition == "accepted" && before.Route == nil && before.OperationalProof == nil &&
+		before.FixSHA == permit.PreviousSHA && len(before.FixSHA) == 40 && strings.ToLower(before.FixSHA) == before.FixSHA && validSHA(before.FixSHA) &&
+		before.ProofNote == permit.PreviousNote && strings.TrimSpace(before.ProofNote) != "" && nativeAdjudicationText(before.ProofNote, 2048, true) &&
+		before.ResolvedAt == permit.PreviousResolvedAt && nativeAdjudicationTime(before.ResolvedAt) &&
+		next.Disposition == "rejected" && next.Route == nil && next.OperationalProof == nil &&
+		next.FixSHA == "" && next.ProofNote == "" && next.ResolvedAt == ""
 }
 
 func nativeAdjudicationConflict() error {
@@ -72,7 +90,12 @@ func validateNativeAdjudication(input NativeAdjudication) (map[string]NativeFind
 		} else if strings.TrimSpace(finding.DecisionReason) == "" || strings.TrimSpace(finding.Actor) == "" || !nativeAdjudicationTime(finding.DecidedAt) {
 			return nil, counts, 0, validationError("Native decisions require a reason, actor and timestamp.")
 		}
-		if finding.FixSHA == "" {
+		if finding.OperationalProof != nil {
+			if finding.Disposition != "accepted" || finding.FixSHA != "" || finding.ProofNote != "" || finding.ResolvedAt != "" || !ValidOperationalProof(finding.OperationalProof) {
+				return nil, counts, 0, validationError("Native operational proof requires an accepted finding and valid exclusive operational evidence.")
+			}
+			fixed++
+		} else if finding.FixSHA == "" {
 			if finding.ProofNote != "" || finding.ResolvedAt != "" {
 				return nil, counts, 0, validationError("Native proof requires its exact fix SHA.")
 			}
@@ -101,9 +124,21 @@ func UpdateNativeAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope,
 	return updateSourceAdjudication(ctx, tx, scope, nativeSource, input)
 }
 
+// UpdateNativeAdjudicationCorrection projects one audited commit-fix correction
+// on an already finalized native run. Trusted callers own authorization, the
+// ledger transition and audit, and must roll back the transaction on error.
+// An absent current projection of the specified run produces no write.
+func UpdateNativeAdjudicationCorrection(ctx context.Context, tx *sql.Tx, scope core.Scope, input NativeAdjudication, permit NativeFixCorrection) (Receipt, bool, error) {
+	return updateSourceAdjudicationWithCorrection(ctx, tx, scope, nativeSource, input, &permit)
+}
+
 // updateSourceAdjudication preserves one history/projection implementation for
 // trusted native evidence and explicitly worker-reported independent reviews.
 func updateSourceAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope, source string, input NativeAdjudication) (Receipt, bool, error) {
+	return updateSourceAdjudicationWithCorrection(ctx, tx, scope, source, input, nil)
+}
+
+func updateSourceAdjudicationWithCorrection(ctx context.Context, tx *sql.Tx, scope core.Scope, source string, input NativeAdjudication, permit *NativeFixCorrection) (Receipt, bool, error) {
 	updates, decisions, fixed, err := validateNativeAdjudication(input)
 	if err != nil {
 		return Receipt{}, false, err
@@ -121,17 +156,25 @@ func updateSourceAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope,
 	if err != nil {
 		return Receipt{}, false, err
 	}
+	if permit != nil && (source != nativeSource || !finalized || !input.Finalized) {
+		return Receipt{}, false, nativeAdjudicationConflict()
+	}
 	current := Receipt{ID: previous, Revision: revision, Outcome: "observed"}
-	rows, err := tx.QueryContext(ctx, `SELECT source_finding_id,disposition,decision_reason,actor,decided_at,fix_sha,proof_note,resolved_at,route_json FROM review_findings WHERE project_id=? AND snapshot_id=? AND run_id=? ORDER BY position`, scope.ProjectID, previous, runID)
+	rows, err := tx.QueryContext(ctx, `SELECT source_finding_id,disposition,decision_reason,actor,decided_at,fix_sha,proof_note,resolved_at,route_json,operational_proof_json FROM review_findings WHERE project_id=? AND snapshot_id=? AND run_id=? ORDER BY position`, scope.ProjectID, previous, runID)
 	if err != nil {
 		return Receipt{}, false, err
 	}
 	ordered := make([]NativeFindingUpdate, 0, len(input.Findings))
 	changed := finalized != input.Finalized || oldFixed != fixed
+	usedPermit := false
 	for rows.Next() {
 		var before NativeFindingUpdate
-		var routeJSON string
-		if err = rows.Scan(&before.SourceFindingID, &before.Disposition, &before.DecisionReason, &before.Actor, &before.DecidedAt, &before.FixSHA, &before.ProofNote, &before.ResolvedAt, &routeJSON); err != nil {
+		var routeJSON, operationalProofJSON string
+		if err = rows.Scan(&before.SourceFindingID, &before.Disposition, &before.DecisionReason, &before.Actor, &before.DecidedAt, &before.FixSHA, &before.ProofNote, &before.ResolvedAt, &routeJSON, &operationalProofJSON); err != nil {
+			break
+		}
+		before.OperationalProof, err = decodeOperationalProof(operationalProofJSON, before.Disposition, before.FixSHA, before.ProofNote, before.ResolvedAt)
+		if err != nil {
 			break
 		}
 		before.Route, err = decodeFindingRoute(routeJSON, number)
@@ -139,7 +182,20 @@ func updateSourceAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope,
 			break
 		}
 		next, exists := updates[before.SourceFindingID]
-		if !exists || before.FixSHA != "" && (next.Disposition != "accepted" || next.FixSHA == "") || len(ordered) >= maxRunFindings {
+		if !exists || len(ordered) >= maxRunFindings {
+			err = nativeAdjudicationConflict()
+			break
+		}
+		correcting := permit != nil && before.SourceFindingID == permit.SourceFindingID
+		if correcting {
+			if usedPermit || !permit.matches(before, next) {
+				err = nativeAdjudicationConflict()
+				break
+			}
+			usedPermit = true
+		}
+		if (!correcting && before.FixSHA != "" && (next.Disposition != "accepted" || next.FixSHA == "")) ||
+			(before.OperationalProof != nil && (next.Disposition != "accepted" || next.OperationalProof == nil)) {
 			err = nativeAdjudicationConflict()
 			break
 		}
@@ -151,7 +207,13 @@ func updateSourceAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope,
 			err = nativeAdjudicationConflict()
 			break
 		}
-		changed = changed || !reflect.DeepEqual(before, next)
+		different := !reflect.DeepEqual(before, next)
+		// An audited correction covers the selected transition only.
+		if permit != nil && !correcting && different {
+			err = nativeAdjudicationConflict()
+			break
+		}
+		changed = changed || different
 		ordered = append(ordered, next)
 	}
 	if err == nil {
@@ -161,7 +223,7 @@ func updateSourceAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope,
 	if err != nil {
 		return Receipt{}, false, err
 	}
-	if len(ordered) != len(input.Findings) || found < int64(len(ordered)) {
+	if (permit != nil && !usedPermit) || len(ordered) != len(input.Findings) || found < int64(len(ordered)) {
 		return Receipt{}, false, nativeAdjudicationConflict()
 	}
 	if finalized {
@@ -169,7 +231,8 @@ func updateSourceAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope,
 			return Receipt{}, false, nativeAdjudicationConflict()
 		}
 	} else if input.Finalized {
-		if !complete || outcome != "completed" || found != decisions.Found || *input.FrozenCounts != decisions {
+		partial := input.UsablePartial && source == "native-executor" && !complete && outcome == "failed"
+		if (!complete || outcome != "completed") && !partial || found != decisions.Found || *input.FrozenCounts != decisions {
 			return Receipt{}, false, nativeAdjudicationConflict()
 		}
 		accepted, routed = decisions.Accepted, decisions.Routed
@@ -208,6 +271,7 @@ func updateSourceAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope,
 		finding := &run.Findings[i]
 		update := updates[finding.SourceFindingID]
 		finding.Disposition, finding.DecisionReason, finding.Actor, finding.DecidedAt = update.Disposition, update.DecisionReason, update.Actor, update.DecidedAt
+		finding.OperationalProof = update.OperationalProof
 		finding.FixSHA, finding.ProofNote, finding.ResolvedAt, finding.Route = update.FixSHA, update.ProofNote, update.ResolvedAt, update.Route
 	}
 	var order int
@@ -224,7 +288,12 @@ func updateSourceAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope,
 	if err != nil {
 		return Receipt{}, false, err
 	}
-	if err = rebuildNativeSummary(ctx, tx, write, id, number, position, body); err != nil {
+	totals, err := write.prospectiveTotals(ctx, tx, number)
+	if err != nil {
+		return Receipt{}, false, err
+	}
+	// Updating a subagent report does not change the Delivery observation.
+	if err = rebuildCurrentSummary(ctx, tx, write, id, number, position, body, totals, source == subagentSource); err != nil {
 		return Receipt{}, false, err
 	}
 	if err = write.applyCurrent(ctx, tx, id, revision); err != nil {
@@ -237,4 +306,59 @@ func updateSourceAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope,
 		return Receipt{}, false, err
 	}
 	return Receipt{ID: id, Revision: next, Outcome: "observed"}, true, nil
+}
+
+// OperationalProof attests an external remediation without identifying a code commit.
+type OperationalProof struct {
+	Digest     string `json:"digest"`
+	Note       string `json:"note"`
+	ActorID    string `json:"actor_id"`
+	RecordedAt string `json:"recorded_at"`
+}
+
+// ValidOperationalProof checks the durable proof's shape and note integrity.
+func ValidOperationalProof(p *OperationalProof) bool {
+	if p == nil {
+		return false
+	}
+	digest := sha256.Sum256([]byte(p.Note))
+	return p.Digest == hex.EncodeToString(digest[:]) && nativeAdjudicationText(p.Note, 2048, true) && nativeAdjudicationText(p.ActorID, 128, true) && nativeAdjudicationTime(p.RecordedAt)
+}
+
+func decodeOperationalProof(raw, disposition, sha, note, at string) (*OperationalProof, error) {
+	var p *OperationalProof
+	if err := strictStoredJSON(raw, &p); err != nil {
+		return nil, err
+	}
+	if p != nil && (disposition != "accepted" || sha != "" || note != "" || at != "" || !ValidOperationalProof(p)) {
+		return nil, core.Fail("storage_unavailable", "Stored operational proof is invalid.", 500)
+	}
+	return p, nil
+}
+
+// ValidateOperationalProofHistory checks retained proof bodies without a provider read.
+func ValidateOperationalProofHistory(ctx context.Context, q HistoryQuery) error {
+	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN length(CAST(operational_proof_json AS BLOB))<=16384 THEN operational_proof_json END,disposition,fix_sha,proof_note,resolved_at FROM review_finding_versions WHERE operational_proof_json != 'null'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw sql.NullString
+		var disposition, sha, note, at string
+		if err := rows.Scan(&raw, &disposition, &sha, &note, &at); err != nil {
+			return err
+		}
+		if !raw.Valid {
+			return core.Fail("storage_unavailable", "Stored operational proof is invalid.", 500)
+		}
+		proof, err := decodeOperationalProof(raw.String, disposition, sha, note, at)
+		if err != nil {
+			return err
+		}
+		if proof == nil {
+			return core.Fail("storage_unavailable", "Stored operational proof must use its canonical absent value.", 500)
+		}
+	}
+	return rows.Err()
 }

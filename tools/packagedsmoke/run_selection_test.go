@@ -123,12 +123,19 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	project, worker, _, workerFile := seedAccess(t, ctx, data, bootstrap.instance, strings.TrimSpace(string(admin)), private)
 	originalSnapshot := seedRunSelectionConfiguration(t, ctx, data, catalogPath, project, worker, strings.TrimSpace(string(admin)), 0, []int64{2, 3}, true)
 	initial := readUpgradeState(t, ctx, data)
+	assertSelectionNonworkerFront(t, ctx, data, project, 2)
 	// The enabled automatic observer starts independently of explicit selection.
 	// Hold both lanes' first source GETs before submitting any selection, so exact
 	// selection counts and metadata conservation have a deterministic boundary.
 	firstObserver := provider.holdNextObserver(t)
 	daemon := startSelectionDaemon(t, ctx, binaries["fcd"], data, env, "--review-catalog", catalogPath)
 	firstObserver.awaitStarted(t, ctx)
+	startedState := readUpgradeState(t, ctx, data)
+	for _, name := range []string{"review_activity_current", "review_activity_undated"} {
+		if initial.counts[name] != 0 || startedState.counts[name] != 0 || startedState.tables[name] != initial.tables[name] {
+			t.Fatalf("startup or held observers changed empty activity projection %s", name)
+		}
+	}
 	target, _ := url.Parse("http://" + daemon.address)
 	var targetMu sync.RWMutex
 	forward := httputil.NewSingleHostReverseProxy(target)
@@ -336,6 +343,11 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	daemon.stop(t)
 	firstObserver.awaitCancelled(t, ctx)
 	beforeRestart := readUpgradeState(t, ctx, data)
+	if beforeRestart.counts["review_activity_current"] != 1 {
+		t.Fatal("selection did not retain exactly one activity row")
+	}
+	assertRunSelectionActivity(t, ctx, data, project, *selected.Operation)
+	assertSelectionNonworkerFront(t, ctx, data, project, 2, 3)
 	assertRunSelectionFrontFrame(t, ctx, data, project)
 	if initial.counts["review_front_frames"] != 0 || beforeRestart.counts["review_front_frames"] != 1 {
 		t.Fatal("selection did not retain exactly its one channel source frame")
@@ -375,7 +387,10 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 		t.Fatal("restart/recovery/read altered retained tables")
 	}
 	changed := map[string]bool{"review_selections": true, "review_operations": true, "review_execution_attempts": true, "review_execution_transitions": true, "review_execution_reservations": true, "review_round_operation_bindings": true, "review_front_frames": true, "events": true, "receipts": true, "sqlite_sequence": true}
-	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order"} {
+	// Pull metadata writes may enroll a touched pull in the derived front.
+	// The assertions above require exact enrollment and no fabricated run rows.
+	changed["review_nonworker_front_pulls"] = true
+	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order", "review_activity_current"} {
 		changed[name] = true
 	}
 	for name, h := range initial.tables {
@@ -405,6 +420,81 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 		t.Fatal("fixture observed unexpected method/route/origin")
 	}
 	t.Logf("packaged one-call selection passed: total=%s enqueue=%s cli_calls=%d mcp_calls=%d application_http=%d loopback_github_gets=%d selection_source_gets=%d lookahead_gets=%d held_observer_gets=4 git_stub_calls=1 cli_review_calls=0 native_operations=1 owned_processes=0", time.Since(started).Round(time.Millisecond), enqueueDuration.Round(time.Millisecond), calls, mcpCalls, appHTTP.Load(), 11+lookaheadGETs, 7+lookaheadGETs, lookaheadGETs)
+}
+
+// The deliberate Git hold creates one terminal CLI attempt. The current
+// projection must reflect that exact attempt, without a run or an undated row.
+func assertRunSelectionActivity(t *testing.T, ctx context.Context, data, project string, operation client.ReviewOperation) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(data, "firecontroller.sqlite")), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal("selection activity snapshot unavailable")
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err = reviews.ValidateActivityIndex(ctx, db); err != nil {
+		t.Fatal("selection retained an invalid activity projection")
+	}
+	finished, err := time.Parse(time.RFC3339Nano, operation.UpdatedAt)
+	if err != nil || operation.AttemptID == "" {
+		t.Fatal("selection did not retain an exact held attempt identity and finish time")
+	}
+	var matches int
+	if err = db.QueryRowContext(ctx, `SELECT count(*) FROM review_activity_current
+		WHERE project_id=? AND kind='attempt' AND source='native-executor'
+		AND identity=? AND pull_number=? AND channel='cli' AND classification='held'
+		AND finish_seconds=? AND finish_nanos=?`,
+		project, operation.AttemptID, operation.PullNumber, finished.Unix(), finished.Nanosecond()).Scan(&matches); err != nil || matches != 1 {
+		t.Fatal("selection activity does not match the exact dated held CLI attempt")
+	}
+}
+
+// Observation and acquisition update current pull metadata and can lazily enroll
+// those pulls. A held attempt must not create a nonworker run.
+func assertSelectionNonworkerFront(t *testing.T, ctx context.Context, data, project string, want ...int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(data, "firecontroller.sqlite")), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal("selection nonworker front snapshot unavailable")
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := reviews.ValidateCurrentNonworkerFront(ctx, db); err != nil {
+		t.Fatalf("selection retained an invalid nonworker front: %v", err)
+	}
+	var runs int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM review_nonworker_run_front`).Scan(&runs); err != nil || runs != 0 {
+		t.Fatalf("selection retained %d nonworker run rows, want none: %v", runs, err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT project_id,pull_number,indexed FROM review_nonworker_front_pulls ORDER BY pull_number`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []int64
+	for rows.Next() {
+		var retainedProject string
+		var pull, indexed int64
+		if err := rows.Scan(&retainedProject, &pull, &indexed); err != nil {
+			t.Fatal(err)
+		}
+		if retainedProject != project || indexed != 1 {
+			t.Fatalf("invalid nonworker-front enrollment for pull %d", pull)
+		}
+		got = append(got, pull)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("selection enrolled nonworker fronts for %v, want %v", got, want)
+	}
 }
 
 // Explicit selection retains only its bounded acquired prefix for provider-free

@@ -199,12 +199,13 @@ func TestCurrentSummaryFailedPublicationPreservesCachesCurrentAndWire(t *testing
 func TestCurrentSummaryVersionFourBackfillPreservesHistoricalWireAndCursors(t *testing.T) {
 	f, snapshots, id, _ := historyMigrationLegacyFixture(t)
 	historyMigrationApply(t, f)
+
 	var queue QueueResponse
 	nativeRead(t, f, "/queue?limit=1", &queue)
 	if queue.Cursor == "" {
 		t.Fatal("v4 fixture continuation missing")
 	}
-	routes := []string{"/queue?limit=1", "/queue?limit=1&cursor=" + url.QueryEscape(queue.Cursor), "/pulls/7?snapshot=" + snapshots[0], "/pulls/7?snapshot=" + snapshots[2], "/runs/" + id + "?snapshot=" + snapshots[0], "/pulls/7/attempts?snapshot=" + snapshots[0]}
+	routes := []string{"/queue?limit=1", "/queue?limit=1&cursor=" + url.QueryEscape(queue.Cursor), "/pulls/7?snapshot=" + snapshots[0], "/pulls/7?snapshot=" + snapshots[2], "/pulls/7/attempts?snapshot=" + snapshots[0]}
 	before := make([]historyMigrationWire, len(routes))
 	for i, route := range routes {
 		before[i] = historyMigrationRead(t, f, route)
@@ -216,7 +217,7 @@ func TestCurrentSummaryVersionFourBackfillPreservesHistoricalWireAndCursors(t *t
 		t.Fatal(err)
 	}
 	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "11" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "16" {
 		t.Fatal("current-summary schema not installed", version, err)
 	}
 	for i, route := range routes {
@@ -226,9 +227,13 @@ func TestCurrentSummaryVersionFourBackfillPreservesHistoricalWireAndCursors(t *t
 	}
 	assertCurrentSummaryReduction(t, f, 7)
 	assertCurrentSummaryReduction(t, f, 8)
+	route, wire := historyMigrationCurrentRun(t, f, snapshots[0], id, 7, true)
 	beforeCurrent := historyMigrationDatabaseDigest(t, f)
 	if err := EnsureSchema(t.Context(), f.store); err != nil || historyMigrationDatabaseDigest(t, f) != beforeCurrent {
 		t.Fatal("already-current startup changed derived indexes", err)
+	}
+	if got := historyMigrationRead(t, f, route); !reflect.DeepEqual(got, wire) {
+		t.Fatal("repeat startup changed retained run wire", route, got, wire)
 	}
 }
 

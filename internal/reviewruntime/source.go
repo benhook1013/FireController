@@ -37,6 +37,21 @@ func (d *HostedDriver) SourceReader() reviewexec.TargetReader {
 	return d.provider
 }
 
+// Keep the dedicated Hosted observer's optional terminal proof on the
+// original provider read, not a second request.
+func (r *hostedArchiveSource) PullWithTerminalTime(ctx context.Context, repository string, number int64) (reviewprovider.Pull, string, error) {
+	if reader, ok := r.provider.(interface {
+		PullWithTerminalTime(context.Context, string, int64) (reviewprovider.Pull, string, error)
+	}); ok {
+		return reader.PullWithTerminalTime(ctx, repository, number)
+	}
+	pull, err := r.provider.Pull(ctx, repository, number)
+	if !pull.Merged {
+		return pull, "", err
+	}
+	return pull, pull.MergedAt, err
+}
+
 func reviewHold(reason string) error {
 	return &core.Error{Code: "review_held", Message: "The selected native review is held before execution.", Status: 409, Details: map[string]string{"reason": reason}}
 }

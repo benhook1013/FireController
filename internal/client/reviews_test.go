@@ -414,6 +414,42 @@ func TestReviewProgressStatesDoNotWeakenAttemptOrRunValidation(t *testing.T) {
 	}
 }
 
+func TestReviewRunReadsOperationalProofAndCommitFix(t *testing.T) {
+	const stamp = "2026-10-15T12:00:00Z"
+	id := "review_run_" + strings.Repeat("a", 32)
+	note := "Verified the deployment now uses the intended configuration."
+	sum := sha256.Sum256([]byte(note))
+	proof := domain.OperationalProof{Digest: hex.EncodeToString(sum[:]), Note: note, ActorID: "operator-one", RecordedAt: stamp}
+	sha := strings.Repeat("b", 40)
+	// Encode the server's default detail type so the test exercises its wire contract.
+	response := domain.RunDetailResponse{
+		ProjectID: "project-one", Revision: 1, SnapshotID: "review_snapshot_" + strings.Repeat("c", 32),
+		Source: "native-executor", ObservedAt: stamp, RecordedAt: stamp, PullNumber: 1,
+		Run: domain.RunSummary{ID: id, PullNumber: 1, Source: "native-executor", SourceRunID: "hosted-run",
+			Channel: "hosted", Scope: "review", Outcome: "completed", Complete: true, Finalized: true,
+			StartedAt: stamp, FinishedAt: stamp, Found: 2, Accepted: 2, Fixed: 2, CoverageLimits: []string{}},
+		Findings: []domain.FindingView{
+			{Finding: domain.Finding{SourceFindingID: "first", Title: "Configuration differs", Severity: "medium", Disposition: "accepted", OperationalProof: &proof}},
+			{Finding: domain.Finding{SourceFindingID: "second", Title: "Update status text", Severity: "low", Disposition: "accepted", FixSHA: sha, ProofNote: "Updated the status text", ResolvedAt: stamp}},
+		},
+	}
+	body, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newReviewMock(t, string(body), "/api/v1/projects/project-one/reviews/runs/"+id)
+	detail, err := f.client.ReviewRun(t.Context(), id, "")
+	if err != nil || detail.Run.Fixed != 2 || len(detail.Findings) != 2 {
+		t.Fatalf("detail=%+v err=%v", detail, err)
+	}
+	operational, commit := detail.Findings[0], detail.Findings[1]
+	want := client.ReviewOperationalProof(proof)
+	if operational.FixSHA != "" || operational.OperationalProof == nil || *operational.OperationalProof != want ||
+		commit.FixSHA != sha || commit.OperationalProof != nil {
+		t.Fatalf("proof and commit fix were not preserved: %+v %+v", operational, commit)
+	}
+}
+
 func TestReviewClientRequiresRunOriginAndKeepsMixedProducerIdentity(t *testing.T) {
 	run := client.ReviewRunSummary{Source: " original producer ", ID: "review_run_" + strings.Repeat("a", 32), PullNumber: 1, SourceRunID: "same-external-id", Channel: "manual", Scope: "stored", Outcome: "unknown", CoverageLimits: []string{}}
 	meta := map[string]any{"project_id": "project-one", "revision": 1, "snapshot_id": "review_snapshot_" + strings.Repeat("b", 32), "source": "native snapshot publisher", "observed_at": "2026-10-15T12:00:00Z", "recorded_at": "2026-10-15T12:01:00Z"}

@@ -74,10 +74,11 @@ type lifecycleDue struct {
 	baseSHA, baseRef                                     string
 	lastErrorCode                                        string
 	next, ci, enrichmentNext                             time.Time
-	head                                                 string
+	head, state                                          string
 	ciHead, ciBaseSHA, ciBaseRef                         string
 	ciCommit                                             string
 	enrichmentHead, enrichmentBaseSHA, enrichmentBaseRef string
+	enrichmentState                                      string
 	enrichmentError                                      string
 }
 type lifecycleAccount struct {
@@ -361,7 +362,7 @@ func (e *Engine) claimLifecycleLane(ctx context.Context, readers map[string]Targ
 			changed := false
 			if lane == lifecycleEnrichment {
 				next = d.enrichmentNext
-				changed = d.head != "" && (d.head != d.enrichmentHead || d.baseSHA != d.enrichmentBaseSHA || d.baseRef != d.enrichmentBaseRef)
+				changed = d.head != "" && (d.head != d.enrichmentHead || d.baseSHA != d.enrichmentBaseSHA || d.baseRef != d.enrichmentBaseRef || d.state == "open" && d.enrichmentState == "closed")
 			}
 			hint := d.hints[lane]
 			eventDue := hint.wanted != hint.done && (hint.attemptAt.IsZero() || !now.Before(hint.attemptAt.Add(5*time.Second)))
@@ -410,7 +411,7 @@ func (e *Engine) claimLifecycleLane(ctx context.Context, readers map[string]Targ
 		}
 		if err != nil {
 			if ctx.Err() == nil && lifecycleStoredStateCode(err, p.id, number) != "" {
-				s.holdStoredState(p.id, number, lane, lifecycleComparison{head: due.head, baseSHA: due.baseSHA, baseRef: due.baseRef}, err)
+				s.holdStoredState(p.id, number, lane, lifecycleComparison{head: due.head, baseSHA: due.baseSHA, baseRef: due.baseRef, state: due.state}, err)
 				s.mu.Lock()
 				s.lanes[lane].lastPull[p.id] = number
 				if hinted {
@@ -468,7 +469,7 @@ func (e *Engine) claimLifecycleLane(ctx context.Context, readers map[string]Targ
 			s.watchTurn = true
 		}
 		s.mu.Unlock()
-		return &lifecycleTarget{project: p.id, account: account, repository: p.repository, number: number, configuration: p.config, fingerprint: cap.Fingerprint, hostedRefusal: hostedRefusal, pins: pins, reader: readers[p.config.CapabilityID], due: due, lane: lane, comparison: comparison, wakeComparison: lifecycleComparison{head: due.head, baseSHA: due.baseSHA, baseRef: due.baseRef}, hintGeneration: generation, forceCI: hinted && lane == lifecycleEnrichment, ciOnly: hinted && lane == lifecycleEnrichment && !ordinaryDue}, nil
+		return &lifecycleTarget{project: p.id, account: account, repository: p.repository, number: number, configuration: p.config, fingerprint: cap.Fingerprint, hostedRefusal: hostedRefusal, pins: pins, reader: readers[p.config.CapabilityID], due: due, lane: lane, comparison: comparison, wakeComparison: lifecycleComparison{head: due.head, baseSHA: due.baseSHA, baseRef: due.baseRef, state: due.state}, hintGeneration: generation, forceCI: hinted && lane == lifecycleEnrichment, ciOnly: hinted && lane == lifecycleEnrichment && !ordinaryDue}, nil
 	}
 	if lane == lifecycleEnrichment && !watchFirst {
 		target, err := e.claimCIWatch(ctx, readers, s)
@@ -525,7 +526,7 @@ func (s *lifecycleSchedule) finish(target lifecycleTarget, state, head string, c
 		due.checkedAt, due.lastErrorCode, due.next = now, errorCode, now.Add(interval)
 		if published {
 			due.successAt = target.due.successAt
-			due.head, due.baseSHA, due.baseRef = head, target.due.baseSHA, target.due.baseRef
+			due.head, due.baseSHA, due.baseRef, due.state = head, target.due.baseSHA, target.due.baseRef, state
 			if due.ciHead != head || due.ciBaseSHA != due.baseSHA || due.ciBaseRef != due.baseRef {
 				due.ciCommit = ""
 			}
@@ -538,7 +539,7 @@ func (s *lifecycleSchedule) finish(target lifecycleTarget, state, head string, c
 		// Consume only the scheduler comparison that caused this claim,
 		// including when nothing publishes. A newer comparison or webhook
 		// generation arriving in flight must remain eligible for its own turn.
-		due.enrichmentHead, due.enrichmentBaseSHA, due.enrichmentBaseRef = target.wakeComparison.head, target.wakeComparison.baseSHA, target.wakeComparison.baseRef
+		due.enrichmentHead, due.enrichmentBaseSHA, due.enrichmentBaseRef, due.enrichmentState = target.wakeComparison.head, target.wakeComparison.baseSHA, target.wakeComparison.baseRef, target.wakeComparison.state
 		if published && ci {
 			due.ci = now.Add(s.options.CIInterval)
 			due.ciHead, due.ciBaseSHA, due.ciBaseRef = head, target.due.baseSHA, target.due.baseRef
