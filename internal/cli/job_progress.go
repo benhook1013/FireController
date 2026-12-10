@@ -77,7 +77,7 @@ func parseJobProgress(operation string, args []string) (*mutationInvocation, boo
 		data = []byte(items)
 	} else {
 		var ok bool
-		data, ok = readChecklistFile(file)
+		data, ok = readRegularJobsFile(file, 256<<10)
 		if !ok {
 			return nil, false
 		}
@@ -92,9 +92,9 @@ func parseJobProgress(operation string, args []string) (*mutationInvocation, boo
 
 // Inspect before opening to avoid accidental FIFO/device waits. As with local
 // profiles this does not claim protection against hostile filesystem races.
-func readChecklistFile(path string) ([]byte, bool) {
+func readRegularJobsFile(path string, limit int64) ([]byte, bool) {
 	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 256<<10 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
 		return nil, false
 	}
 	f, err := os.Open(path)
@@ -106,6 +106,6 @@ func readChecklistFile(path string) ([]byte, bool) {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, false
 	}
-	data, err := io.ReadAll(io.LimitReader(f, (256<<10)+1))
-	return data, err == nil && len(data) <= 256<<10
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	return data, err == nil && int64(len(data)) <= limit
 }

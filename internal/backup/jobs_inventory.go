@@ -243,9 +243,6 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 	if version < 8 {
 		reserved = append(reserved, "job_progress", "job_progress_history")
 	}
-	if version < 9 {
-		reserved = append(reserved, "job_blockers")
-	}
 	if len(reserved) != 0 {
 		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(reserved)), ",")
 		var exists bool
@@ -263,10 +260,9 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 			return err
 		}
 	}
-	if version >= 9 {
-		if err := validateDomainPhysicalSchemaMode(ctx, db, true, jobs.BackupOwnedMigrationSQL(9), false, jobsInventoryReadError, "job_blockers"); err != nil {
-			return err
-		}
+	// Before v9, reserve every table and index name from the exact migration DDL.
+	if err := validateDomainPhysicalSchemaMode(ctx, db, version >= 9, jobs.BackupOwnedMigrationSQL(9), false, jobsInventoryReadError, "job_blockers"); err != nil {
+		return err
 	}
 	if assignment > 0 {
 		if err := validateJobAssignmentPhysicalSchema(ctx, db); err != nil {
