@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
@@ -294,7 +295,7 @@ func (c *Client) ReviewRun(ctx context.Context, id, snapshot string) (ReviewRunD
 	seen := make(map[string]struct{}, len(value.Findings))
 	fixed := int64(0)
 	for _, finding := range value.Findings {
-		if !validReviewFinding(finding) || value.Run.Source == "native-executor" && ((finding.Disposition == "routed") != (finding.Route != nil) || finding.Route != nil && (finding.Route.State != "active" || finding.Route.TargetPullNumber == value.PullNumber)) {
+		if !validReviewFinding(finding, value.Run.Channel) || value.Run.Source == "native-executor" && ((finding.Disposition == "routed") != (finding.Route != nil) || finding.Route != nil && (finding.Route.State != "active" || finding.Route.TargetPullNumber == value.PullNumber)) {
 			return ReviewRunDetail{}, invalidResponse()
 		}
 		if _, exists := seen[finding.SourceFindingID]; exists {
@@ -424,11 +425,15 @@ func validReviewAttemptReason(state, reason string) bool {
 	return true
 }
 
-func validReviewFinding(value ReviewFinding) bool {
-	if value.Route != nil && (value.Disposition != "routed" || !validFindingRoute(*value.Route)) {
+func validReviewFinding(value ReviewFinding, channel string) bool {
+	if value.Route != nil && (value.Disposition != "routed" || !validCompactFindingRoute(*value.Route)) {
 		return false
 	}
-	if !cleanReviewText(value.SourceFindingID, 256, true) || !cleanReviewText(value.Title, 500, true) || !cleanReviewText(value.Detail, 16<<10, false) ||
+	titleLimit := 500
+	if channel == "cli" {
+		titleLimit = reviewprovider.MaxFindingTitleBytes
+	}
+	if !cleanReviewText(value.SourceFindingID, 256, true) || !cleanReviewText(value.Title, titleLimit, true) || !cleanReviewText(value.Detail, 16<<10, false) ||
 		!oneReviewOf(value.Severity, "info", "low", "medium", "high", "critical", "unknown") || !oneReviewOf(value.Disposition, "unadjudicated", "accepted", "routed", "rejected") ||
 		!cleanReviewText(value.DecisionReason, 2<<10, false) || !cleanReviewText(value.Actor, 128, false) || !validReviewSHA(value.FixSHA) || !cleanReviewText(value.ProofNote, 2<<10, false) {
 		return false

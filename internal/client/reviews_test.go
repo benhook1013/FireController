@@ -893,3 +893,81 @@ func TestReviewCompactSummaryAcceptsInt64LifetimeCounts(t *testing.T) {
 		t.Fatal("compact totals retained old per-page bounds", got, err)
 	}
 }
+
+func TestReviewRunReadsOrdinaryFindingTitlesByChannel(t *testing.T) {
+	for _, channel := range []string{"cli", "hosted"} {
+		t.Run(channel, func(t *testing.T) {
+			f := newReviewClientFixture(t)
+			title := "Retain the original finding"
+			if channel == "cli" {
+				// A valid 501-byte title distinguishes CLI from the old shared cap.
+				title = strings.Repeat("Review entry ", 38) + "details"
+			}
+			snapshot := f.importSnapshot(t, func(request *domain.ObservationRequest) {
+				run := &request.Queue[0].Runs[0]
+				run.Channel = channel
+				run.Findings[0].Title = title
+				request.Queue[0].Attempts = nil
+			})
+			runs, err := f.client.ReviewRuns(t.Context(), 1, client.ReviewRunOptions{Snapshot: snapshot})
+			if err != nil || len(runs.Items) != 1 {
+				t.Fatalf("retained run unavailable: %+v (%v)", runs.Items, err)
+			}
+			run, err := f.client.ReviewRun(t.Context(), runs.Items[0].ID, snapshot)
+			if err != nil || run.Run.Channel != channel || len(run.Findings) != 1 || run.Findings[0].Title != title {
+				t.Fatalf("finding title was not preserved: %+v (%v)", run.Findings, err)
+			}
+		})
+	}
+}
+
+func TestReviewRunExplicitUnassignedRouteRoundTrip(t *testing.T) {
+	f := newReviewClientFixture(t)
+	f.importSnapshot(t, func(request *domain.ObservationRequest) {
+		run := &request.Queue[0].Runs[0]
+		run.Accepted, run.Routed, run.Found = 0, 1, 2
+		run.Findings = []domain.Finding{
+			{SourceFindingID: "routed-zero", Title: "Unassigned finding", Severity: "high", Disposition: "routed", Route: &domain.FindingRoute{ID: "review_route_00000000000000000000000000000001", TargetPullNumber: 0, Revision: 1, State: "active", Disposition: "unadjudicated"}},
+			{SourceFindingID: "no-route", Title: "Unrouted finding", Severity: "low", Disposition: "unadjudicated"},
+		}
+	})
+	runs, err := f.client.ReviewRuns(t.Context(), 1, client.ReviewRunOptions{})
+	if err != nil || len(runs.Items) != 1 {
+		t.Fatalf("expected one native observation run: %+v %v", runs.Items, err)
+	}
+	detail, err := f.client.ReviewRun(t.Context(), runs.Items[0].ID, "")
+	if err != nil || len(detail.Findings) != 2 {
+		t.Fatalf("typed read did not accept explicit unassigned route: %+v %v", detail.Findings, err)
+	}
+	if detail.Findings[0].Route == nil || detail.Findings[0].Route.TargetPullNumber != 0 || detail.Findings[1].Route != nil {
+		t.Fatal("explicit unassigned and absent routes must remain distinct", detail.Findings)
+	}
+	body, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const explicit = `"target_pull_number":0,`
+	if fanout := strings.Count(string(body), explicit); fanout != 1 {
+		t.Fatalf("expected one explicit target in detail: %d", fanout)
+	}
+	for label, replacement := range map[string]string{"missing": "", "null": `"target_pull_number":null,`, "negative": `"target_pull_number":-1,`, "outside range": `"target_pull_number":2147483648,`} {
+		t.Run(label, func(t *testing.T) {
+			response := strings.Replace(string(body), explicit, replacement, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/instance" {
+					handshake(w)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(response))
+			}))
+			defer server.Close()
+			c := newClient(t, server)
+			_, err := c.ReviewRun(t.Context(), detail.Run.ID, "")
+			checkError(t, err, "invalid_response")
+		})
+	}
+	if err := client.ValidateReviewRouteRequest(client.ReviewRouteRequest{TargetPullNumber: 0, Reason: "route"}); err == nil {
+		t.Fatal("native route creation accepted unassigned target")
+	}
+}
