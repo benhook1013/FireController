@@ -285,6 +285,25 @@ func TestJobsInventoryUTF16PreservesValidProgressAndSummary(t *testing.T) {
 			if current["progress"].(map[string]any)["summary"] != progress {
 				t.Fatal("current API did not return the exact summary")
 			}
+			for _, query := range []string{"?collection=jobs", "?collection=jobs&view=cards"} {
+				delivery := f.request(t, "GET", "/api/v1/projects/"+f.project+"/delivery"+query, nil)
+				var found bool
+				for _, raw := range delivery["jobs"].(map[string]any)["items"].([]any) {
+					item := raw.(map[string]any)
+					if item["id"] != job {
+						continue
+					}
+					found = true
+					projected := item["progress"].(map[string]any)
+					summary, ok := projected["summary"].(string)
+					if !ok || summary == "" || !strings.HasPrefix(progress, summary) || projected["summary_truncated"] != true {
+						t.Fatal("delivery did not return a bounded preview of the exact progress")
+					}
+				}
+				if !found {
+					t.Fatalf("delivery %s lost the job", query)
+				}
+			}
 			page := f.request(t, "GET", path+"/progress/history?limit=1", nil)
 			items := page["items"].([]any)
 			if len(items) != 1 || items[0].(map[string]any)["progress"].(map[string]any)["summary"] != progress {
