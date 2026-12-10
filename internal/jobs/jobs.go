@@ -417,7 +417,7 @@ func getJob(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		writeProgressJSON(w, item, maxJobContext)
+		writeProgressJSON(w, item, currentJobResponseLimit(scope.ProjectID))
 	}
 }
 

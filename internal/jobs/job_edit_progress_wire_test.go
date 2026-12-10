@@ -9,7 +9,6 @@ import (
 )
 
 func TestUnifiedProgressReplaysLegacyNullOptionalFields(t *testing.T) {
-	a, _, token, _, base := progressFixture(t)
 	tests := []struct {
 		name                       string
 		first, retry               map[string]any
@@ -20,6 +19,10 @@ func TestUnifiedProgressReplaysLegacyNullOptionalFields(t *testing.T) {
 	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			a, _, token, _, base := progressFixture(t)
+			if i == 1 {
+				progressOK(t, a.call("PATCH", base, token, "seed-revision-two", map[string]any{"expected_revision": 1, "brief": "seed revision two"}), 200)
+			}
 			key := "legacy-optional-" + tc.name
 			tc.first["expected_revision"] = i + 1
 			tc.retry["expected_revision"] = i + 1
