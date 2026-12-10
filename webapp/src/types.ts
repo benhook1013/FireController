@@ -3,7 +3,9 @@ export interface Page<T> {items: T[]; cursor?: string; has_more: boolean}
 export interface Project {id: string; name: string; github_repository_id: number; repository: string}
 export interface Worker {id: string; project_id: string; name: string; retired?: boolean}
 export interface JobSummary {id: string; title: string; worker_id: string; status: 'active'|'parked'|'blocked'|'completed'; revision: number; progress_summary?: string; blocker?: string; progress_truncated?: boolean; blocker_truncated?: boolean}
-export interface Job extends JobSummary {project_id: string; brief: string; created_at: string; updated_at: string}
+export interface JobProgress {summary: string; next: string; blocker: string; evidence: string[]}
+export interface JobResumeChecklist {revision: number; remaining: ChecklistItem[]; completed: number; total: number}
+export interface Job extends JobSummary {project_id: string; brief: string; created_at: string; updated_at: string; progress?: JobProgress; checklist?: JobResumeChecklist; notes?: Page<NoteSummary>; blocked_by?: string[]}
 export interface Checkpoint {id: string; project_id: string; job_id: string; job_revision: number; sequence: number; actor_id: string; worker_id: string; done: string; next: string; blocker: string; evidence: string[]; created_at: string}
 export interface LatestCheckpoint {job_id: string; job_revision: number; checkpoint: Checkpoint|null}
 export interface JobUpdate {id: string; project_id: string; job_id: string; job_revision: number; sequence: number; actor_id: string; worker_id: string; body: string; evidence: string[]; created_at: string}

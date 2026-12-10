@@ -69,24 +69,22 @@ func normalizeBlockers(ctx context.Context, tx *sql.Tx, projectID, jobID string,
 			return nil, err
 		}
 	}
-	// A cycle exists when jobID is reachable from one of its new blockers.
-	seen := map[string]bool{}
-	stack := slices.Clone(out)
-	for len(stack) > 0 {
-		id := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if id == jobID {
-			return nil, invalidBlockers("blocked_by would create a dependency cycle")
-		}
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		next, err := readBlockers(ctx, tx, projectID, id)
-		if err != nil {
+	// Check the complete project-local dependency closure in one SQL call.
+	// UNION deduplicates both convergent paths and old cycles.
+	if len(out) > 0 {
+		seeds, _ := json.Marshal(out)
+		var cycle bool
+		if err := tx.QueryRowContext(ctx, `WITH RECURSIVE reachable(id) AS (
+			SELECT value FROM json_each(?)
+			UNION
+			SELECT edge.blocker_job_id FROM job_blockers edge JOIN reachable r ON r.id=edge.job_id
+			WHERE edge.project_id=?
+		) SELECT EXISTS(SELECT 1 FROM reachable WHERE id=?)`, string(seeds), projectID, jobID).Scan(&cycle); err != nil {
 			return nil, err
 		}
-		stack = append(stack, next...)
+		if cycle {
+			return nil, invalidBlockers("blocked_by would create a dependency cycle")
+		}
 	}
 	return out, nil
 }
