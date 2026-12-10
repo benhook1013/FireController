@@ -103,6 +103,10 @@ func (m *Manager) pruneWithCursor(ctx context.Context, c *pruneCursor, disposabl
 }
 
 func pruneCheckouts(ctx context.Context, root *os.Root, c *pruneCursor, disposable func(context.Context, string) (bool, error)) (int, error) {
+	return pruneCheckoutsWithRemoval(ctx, root, c, disposable, removeRetiredTree)
+}
+
+func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCursor, disposable func(context.Context, string) (bool, error), remove func(context.Context, *os.Root, string, os.FileInfo) error) (int, error) {
 	identity, err := root.Stat(".")
 	if err != nil {
 		c.close()
@@ -195,7 +199,7 @@ func pruneCheckouts(ctx context.Context, root *os.Root, c *pruneCursor, disposab
 				return removed, withCleanupErr(errors.Join(errVerification, err))
 			}
 			attempted++
-			if err := removeRetiredTree(ctx, root, retired, after); err != nil {
+			if err := remove(ctx, root, retired, after); err != nil {
 				if stopErr := ctx.Err(); stopErr != nil {
 					// Retry the exact retired name once with fresh journal
 					// authorization, without rewinding either scan. Use the
@@ -204,7 +208,10 @@ func pruneCheckouts(ctx context.Context, root *os.Root, c *pruneCursor, disposab
 					if !resuming || !retrying {
 						c.scans[0].pending = fs.FileInfoToDirEntry(after)
 					}
-					return removed, withCleanupErr(stopErr)
+					if !errors.Is(err, stopErr) {
+						err = errors.Join(err, stopErr)
+					}
+					return removed, withCleanupErr(err)
 				}
 				if errors.Is(err, errVerification) {
 					return removed, withCleanupErr(err)

@@ -3,6 +3,7 @@ package reviewworkspace
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -126,5 +127,51 @@ func TestPruneContinuationRepeatedPreRenameCancellationYields(t *testing.T) {
 	}
 	if _, err := root.Stat(repeated); err != nil {
 		t.Fatal("canceled checkout was modified:", err)
+	}
+}
+
+func TestPruneInterruptionPreservesRemovalFailureAndFreshAuthorization(t *testing.T) {
+	for _, joined := range []bool{false, true} {
+		t.Run(fmt.Sprint("already-joined-", joined), func(t *testing.T) {
+			root, err := os.OpenRoot(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			id := "review_attempt_" + strings.Repeat("a", 32)
+			if err := root.Mkdir(".retired-"+id, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var cursor pruneCursor
+			defer cursor.close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			allowed := func(_ context.Context, candidate string) (bool, error) { return candidate == id, nil }
+			permission := &os.PathError{Op: "unlink", Path: "fixture", Err: os.ErrPermission}
+			removed, err := pruneCheckoutsWithRemoval(ctx, root, &cursor, allowed, func(_ context.Context, _ *os.Root, path string, _ os.FileInfo) error {
+				if path != ".retired-"+id {
+					t.Fatalf("wrong retired path: %s", path)
+				}
+				cancel()
+				if joined {
+					return errors.Join(permission, context.Canceled)
+				}
+				return permission
+			})
+			if removed != 0 || !errors.Is(err, os.ErrPermission) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("prune lost its cancellation or removal cause: %d, %v", removed, err)
+			}
+			var retried []string
+			removed, err = pruneCheckouts(t.Context(), root, &cursor, func(_ context.Context, candidate string) (bool, error) {
+				retried = append(retried, candidate)
+				return false, nil
+			})
+			if removed != 0 || err != nil || !reflect.DeepEqual(retried, []string{id}) {
+				t.Fatalf("interrupted tree did not get fresh authorization: %v %d %v", retried, removed, err)
+			}
+			if _, err := root.Stat(".retired-" + id); err != nil {
+				t.Fatalf("denied tree was not retained: %v", err)
+			}
+		})
 	}
 }
