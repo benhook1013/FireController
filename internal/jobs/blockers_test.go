@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/benhook1013/FireController/internal/jobs"
 )
 
 func TestJobBlockersBlockAndReleaseOnCompletion(t *testing.T) {
@@ -239,4 +241,59 @@ func TestJobBlockerCompletionAtDependentRevisionLimit(t *testing.T) {
 	}
 	assertActive(dependents[0], 3)
 	assertActive(dependents[1], math.MaxInt64)
+}
+
+func TestJobBlockerSetNoopIsIndependentOfDatabaseEncoding(t *testing.T) {
+	for _, encoding := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(encoding, func(t *testing.T) {
+			a := setupAPIWithEncoding(t, encoding)
+			project := a.createProject("blocker-encoding", "synthetic/blocker-encoding")
+			base := "/api/v1/projects/" + project + "/jobs"
+			ctx := t.Context()
+			tx, err := a.store.DB().BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			item := preparedJobSnapshot()
+			item.Checkpoints = nil
+			ids := []string{"job-z", "job-Ā"}
+			for _, id := range ids {
+				if err := jobs.InsertPreparedJob(ctx, tx, project, id, item, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			created := a.call(http.MethodPost, base, a.admin, "create", map[string]any{"title": "Dependent"})
+			progressOK(t, created, http.StatusCreated)
+			var target receipt
+			decodeResponse(t, created, &target)
+			path := base + "/" + target.ID
+			edit := func(key string, revision int64, values []string) receipt {
+				t.Helper()
+				r := a.call(http.MethodPatch, path, a.admin, key, map[string]any{"expected_revision": revision, "blocked_by": values})
+				progressOK(t, r, http.StatusOK)
+				var result receipt
+				decodeResponse(t, r, &result)
+				return result
+			}
+			if updated := edit("set", 1, ids); updated.Outcome != "updated" || updated.Revision != 2 {
+				t.Fatal("did not set the blockers", updated)
+			}
+			before := contextState(t, a, "job_blockers")
+			beforeEvents, beforeHistory := before["events"], before["job_history"]
+			if same := edit("same-set", 2, []string{ids[1], ids[0]}); same.Outcome != "unchanged" || same.Revision != 2 {
+				t.Fatal("same blocker set changed revision", same)
+			}
+			after := contextState(t, a, "job_blockers")
+			if after["events"] != beforeEvents || after["job_history"] != beforeHistory || after["job_blockers"] != before["job_blockers"] {
+				t.Fatal("same blocker set changed history, events, or edges")
+			}
+			if changed := edit("remove", 2, ids[:1]); changed.Outcome != "updated" || changed.Revision != 3 {
+				t.Fatal("removing a blocker did not advance the revision", changed)
+			}
+		})
+	}
 }

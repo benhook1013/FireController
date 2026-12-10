@@ -84,7 +84,7 @@ func TestReplaceJobSummaryWakesCaughtUpProjectStream(t *testing.T) {
 func TestSummaryHistoryCursorOnRetainedProject(t *testing.T) {
 	a := setupAPIWithEncoding(t, "UTF-8")
 	ctx := t.Context()
-	project := "retained:" + strings.Repeat("p", 2048)
+	project := "legacy:notes-" + strings.Repeat("q", 4096)
 	tx, err := a.store.DB().BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
