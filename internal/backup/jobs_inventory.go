@@ -222,6 +222,12 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 	if retention > 0 && version < 8 {
 		return invalid()
 	}
+	if retention == 0 {
+		// An unstamped retention domain needs its index name free at startup.
+		if err := validateDomainPhysicalSchemaMode(ctx, db, false, []string{jobs.ProgressRetentionIndexSQL}, false, jobsInventoryReadError); err != nil {
+			return err
+		}
+	}
 	if version >= 7 {
 		if err := validateDomainPhysicalSchemaMode(ctx, db, true, jobs.BackupOwnedMigrationSQL(7), false, jobsInventoryReadError, "job_summaries", "job_summary_history"); err != nil {
 			return err
