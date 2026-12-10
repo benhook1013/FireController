@@ -257,7 +257,7 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 	query := `WITH candidates AS (` + strings.Join(branches, ` UNION ALL `) + `),
 		selected AS (SELECT id,status FROM candidates ORDER BY status,id LIMIT ?)
 		SELECT j.id,j.title,COALESCE(j.worker_id,''),COALESCE(w.name,''),j.status,j.revision,j.brief,j.updated_at,
-		p.job_revision,CASE WHEN typeof(p.summary)='text' AND length(CAST(p.summary AS BLOB))<=8192 THEN p.summary END,CASE WHEN typeof(p.next)='text' AND length(CAST(p.next AS BLOB))<=8192 THEN p.next END,CASE WHEN typeof(p.blocker)='text' AND length(CAST(p.blocker AS BLOB))<=4096 THEN p.blocker END,
+		p.job_revision,CASE WHEN typeof(p.summary)='text' AND octet_length(p.summary)<=8192*octet_length('a') THEN p.summary END,CASE WHEN typeof(p.next)='text' AND octet_length(p.next)<=8192*octet_length('a') THEN p.next END,CASE WHEN typeof(p.blocker)='text' AND octet_length(p.blocker)<=4096*octet_length('a') THEN p.blocker END,
 		l.revision,l.job_revision,CASE WHEN typeof(l.items_json)='text' AND octet_length(l.items_json)<=131072*octet_length('a') THEN l.items_json END,l.created_at,
 		s.revision,s.job_revision,CASE WHEN typeof(s.title)='text' AND octet_length(s.title)<=240*octet_length('a') THEN s.title END,
 		CASE WHEN typeof(s.body)='text' AND octet_length(s.body)<=2000*octet_length('a') THEN s.body END

@@ -283,46 +283,34 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 				return err
 			}
 		}
-		// With attribution installed, assignment visibility is not a
-		// payload-only lookup. Keep the proof-aware behavior below intact.
-		indexedGap := split && !boundary.Installed
-		// after < max(expired sequence) is equivalent to an expired row in
-		// the unseen suffix. Seeking that suffix avoids scanning the complete
-		// retained project history on every ordinary current-cursor wait.
 		var expired bool
-		const legacyOrigin = "json_extract(payload_json,'$.origin_kind') IS NULL"
-		expiryQuery := "SELECT EXISTS(SELECT 1 FROM events WHERE project_id=? AND sequence>? AND julianday(created_at)<julianday(?)"
-		expiryAfter := position.assignment
-		if indexedGap {
-			expiryAfter = position.inbox
-		}
-		expiryArgs := []any{scope.ProjectID, expiryAfter, cutoff}
-		if split && !indexedGap {
-			// A recovery snapshot already covers older inbox entries. Only
-			// unseen assignment attention can expire in the preserved gap.
-			expiryQuery += " AND (sequence>? OR (event_type IN (" + assignmentEventKinds + ") AND json_extract(payload_json,'$.recipient_worker_id')=?))"
-			expiryArgs = append(expiryArgs, position.inbox, scope.WorkerID)
-		}
-		if !IncludesControllerInbox(ctx) {
-			// A controller-only message cannot consume legacy replay lifetime.
-			expiryQuery += " AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR " + legacyOrigin + ")"
-		}
-		if indexedGap {
-			var err error
+		if split {
+			// The covered inbox gap and unseen project suffix have separate
+			// expiry predicates and reusable proofs. Witness-backed delivery
+			// selection below is independent of this age check.
 			expired, err = s.readSplitInboxSuffixExpiry(ctx, tx, scope.ProjectID, position.inbox, head, cutoff)
 			if err != nil {
 				return err
 			}
-		} else if err := tx.QueryRowContext(ctx, expiryQuery+")", expiryArgs...).Scan(&expired); err != nil {
-			return err
-		}
-		if !expired && indexedGap {
-			expired, err = s.readAssignmentGapExpiry(ctx, tx, scope, position.assignment, position.inbox, cutoff)
-			if err != nil {
-				return err
+			if !expired {
+				gapExpired, err := s.readAssignmentGapExpiry(ctx, tx, scope, position.assignment, position.inbox, cutoff)
+				if err != nil {
+					return err
+				}
+				if gapExpired && includeAssignments {
+					return assignmentReplayExpired()
+				}
+				expired = gapExpired
 			}
-			if expired && includeAssignments {
-				return assignmentReplayExpired()
+		} else {
+			// Seek the unseen suffix rather than the complete retained history.
+			expiryQuery := "SELECT EXISTS(SELECT 1 FROM events WHERE project_id=? AND sequence>? AND julianday(created_at)<julianday(?)"
+			if !IncludesControllerInbox(ctx) {
+				// A controller-only message cannot consume legacy replay lifetime.
+				expiryQuery += " AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR json_extract(payload_json,'$.origin_kind') IS NULL)"
+			}
+			if err := tx.QueryRowContext(ctx, expiryQuery+")", scope.ProjectID, position.assignment, cutoff).Scan(&expired); err != nil {
+				return err
 			}
 		}
 		if expired {

@@ -16,7 +16,7 @@ func jobHistoryUnavailable() error {
 // both supported shapes without changing their retained representation.
 func validStoredJobHistory(item historyEntry, projectID, jobID string) bool {
 	var fields map[string]json.RawMessage
-	if rejectNullFields(item.State, &fields) != nil {
+	if len(item.State) > maxJobContext || rejectNullFields(item.State, &fields) != nil {
 		return false
 	}
 	for _, name := range []string{"id", "project_id", "title", "brief", "worker_id", "status", "revision", "created_at", "updated_at"} {
