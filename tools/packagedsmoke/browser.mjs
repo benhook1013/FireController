@@ -1124,9 +1124,10 @@ try {
   await expect(resultCLI.locator('.review-lane-heading')).toContainText('0 runs');
   checkpoint = 'result-no-legacy-label';
   await expect(resultCLI).not.toContainText(/Previous attempt/u);
-  // Process attention is separate from the captured partial result's adjudication.
+  // Unresolved findings are the current obligation. The failed process stays in Attempts.
   checkpoint = 'result-process-attention';
-  await expect(resultCLI.getByLabel('cli current review state', {exact:true}).locator('.review-attempt-state')).toHaveText('Last stop, Capture retained');
+  await expect(resultCLI.locator('.review-lane-state-label')).toHaveText('1 finding to adjudicate');
+  await expect(resultCLI.getByLabel('cli current review state', {exact:true})).toHaveCount(0);
   const partialLink = resultCLI.getByRole('link',{name:/^Open cli run live-cli-partial: 3\/\?\/\? .*Partial review/});
   checkpoint = 'result-partial-link';
   await expect(partialLink).toHaveCount(1);
