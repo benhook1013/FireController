@@ -153,7 +153,7 @@ func validateJobSummaryRows(ctx context.Context, db sqlReader) error {
 		var previous retainedSummary
 		for rows.Next() {
 			var row retainedSummary
-			if rows.Scan(&row.project, &row.job, &row.revision, &row.jobRevision, &row.title, &row.body, &row.actor, &row.worker, &row.created) != nil || !summaryIdentity(row.project) || !summaryIdentity(row.job) || row.revision < 1 || row.jobRevision < 1 || !validRetainedSummary(row.title, row.body) || !summaryIdentity(row.actor) || row.worker != "" && !summaryIdentity(row.worker) {
+			if rows.Scan(&row.project, &row.job, &row.revision, &row.jobRevision, &row.title, &row.body, &row.actor, &row.worker, &row.created) != nil || !summaryIdentity(row.project) || !summaryIdentity(row.job) || row.revision < 1 || row.jobRevision < 1 || !validRetainedSummary(row.title, row.body) || !summaryIdentity(row.actor) || !jobs.ValidSummaryWorkerID(row.worker) {
 				rows.Close()
 				return invalid()
 			}

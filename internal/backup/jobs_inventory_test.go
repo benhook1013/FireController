@@ -310,3 +310,39 @@ func TestJobsInventoryUTF16PreservesValidProgressAndSummary(t *testing.T) {
 		})
 	}
 }
+
+func TestJobsInventoryPreservesOpaqueSummaryWorker(t *testing.T) {
+	f, job := jobsInventoryFixture(t, 10)
+	const workerID = "legacy%dispatcher"
+	if _, err := f.store.DB().ExecContext(t.Context(), "INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", f.project, workerID, "Retained Dispatcher"); err != nil {
+		t.Fatal(err)
+	}
+	f.worker = workerID
+	path := "/api/v1/projects/" + f.project + "/jobs/" + job + "/summary"
+	f.request(t, "PUT", path, map[string]any{"expected_job_revision": 2, "expected_revision": 1, "title": "Opaque attribution", "body": "Keep the authenticated worker identity."})
+	if row := f.request(t, "GET", path+"/history/2", nil); row["worker_id"] != workerID {
+		t.Fatal("exact history discarded worker attribution", row)
+	}
+	page := f.request(t, "GET", path+"/history?limit=1", nil)
+	if row := page["items"].([]any)[0].(map[string]any); row["worker_id"] != workerID {
+		t.Fatal("paged history discarded worker attribution", row)
+	}
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "inactive")
+	if result, err := Restore(t.Context(), bundle.Path, dest); err != nil || result.State != "inactive" {
+		t.Fatal(result, err)
+	}
+	db, err := openSnapshot(t.Context(), filepath.Join(dest, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const query = "SELECT worker_id FROM job_summary_history WHERE job_id=? AND revision=2"
+	var got string
+	if err := db.QueryRowContext(t.Context(), query, job).Scan(&got); err != nil || got != workerID {
+		t.Fatal("restore changed worker attribution", got, err)
+	}
+}
