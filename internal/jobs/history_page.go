@@ -14,8 +14,12 @@ func jobHistoryUnavailable() error {
 
 // Native snapshots before unified progress legitimately omit progress. Validate
 // both supported shapes without changing their retained representation.
+// A normal history read also has an absolute response ceiling, independent
+// of the additional allowance used to verify an opaque retained project ID.
+const boundedHistoryReadState = `CASE WHEN octet_length(h.state_json)<=?*octet_length('a') THEN ` + retainedHistoryState + ` END`
+
 func validStoredJobHistory(item historyEntry, projectID, jobID string) bool {
-	return len(item.State) <= maxJobContext && validStoredJobHistoryContents(item, projectID, jobID)
+	return len(item.State) <= maxProgressHistory && fitsRetainedHistoryState(len(item.State), len(projectID)) && validStoredJobHistoryContents(item, projectID, jobID)
 }
 
 func validStoredJobHistoryContents(item historyEntry, projectID, jobID string) bool {

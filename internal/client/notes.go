@@ -247,8 +247,17 @@ func notePage(options PageOptions) (PageOptions, url.Values, error) {
 	}
 	return options, q, nil
 }
+func validRetainedNoteTimes(created, updated string) bool {
+	if len(created) > 64 || len(updated) > 64 {
+		return false
+	}
+	a, e := time.Parse(time.RFC3339Nano, created)
+	b, f := time.Parse(time.RFC3339Nano, updated)
+	return e == nil && f == nil && !a.IsZero() && !b.IsZero()
+}
+
 func (c *Client) validNoteSummary(in NoteSummary) bool {
-	return validID(in.ID) && in.ProjectID == c.identity.ProjectID && in.Revision >= 1 && (in.Revision != 1 || in.Status == "pending") && noteScope(in.WorkerID, in.JobID, in.Phase) && noteKind(in.Kind) && noteStatus(in.Status) && noteTimes(in.CreatedAt, in.UpdatedAt) && noteText(in.BodyPreview, 240, false, true) && in.BodyPreview != "" && (!in.BodyTruncated || len(in.BodyPreview) >= 237) && (in.BodyTruncated || strings.TrimSpace(in.BodyPreview) != "")
+	return validID(in.ID) && in.ProjectID == c.identity.ProjectID && in.Revision >= 1 && (in.Revision != 1 || in.Status == "pending") && noteScope(in.WorkerID, in.JobID, in.Phase) && noteKind(in.Kind) && noteStatus(in.Status) && validRetainedNoteTimes(in.CreatedAt, in.UpdatedAt) && noteText(in.BodyPreview, 240, false, true) && in.BodyPreview != "" && (!in.BodyTruncated || len(in.BodyPreview) >= 237) && (in.BodyTruncated || strings.TrimSpace(in.BodyPreview) != "")
 }
 func (c *Client) Notes(ctx context.Context, options PageOptions, filter NoteFilter) (Page[NoteSummary], error) {
 	options, q, err := notePage(options)
