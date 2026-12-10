@@ -13,7 +13,8 @@ import (
 )
 
 func TestPruneContinuationRereadsInterruptedEligibility(t *testing.T) {
-	for _, interrupted := range []error{context.Canceled, context.DeadlineExceeded} {
+	lookupFailure := errors.New("workspace eligibility lookup failed")
+	for _, interrupted := range []error{context.Canceled, context.DeadlineExceeded, lookupFailure} {
 		t.Run(interrupted.Error(), func(t *testing.T) {
 			root, err := os.OpenRoot(t.TempDir())
 			if err != nil {
@@ -28,13 +29,21 @@ func TestPruneContinuationRereadsInterruptedEligibility(t *testing.T) {
 			var cursor pruneCursor
 			defer cursor.close()
 			var first []string
-			removed, err := pruneCheckouts(t.Context(), root, &cursor, func(_ context.Context, id string) (bool, error) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			removed, err := pruneCheckouts(ctx, root, &cursor, func(_ context.Context, id string) (bool, error) {
 				first = append(first, id)
 				if len(first) == 1 {
 					return false, nil
 				}
+				if interrupted == lookupFailure {
+					cancel()
+				}
 				return false, interrupted
 			})
+			if interrupted == lookupFailure && !errors.Is(err, context.Canceled) {
+				t.Fatalf("eligibility failure lost caller cancellation: %v", err)
+			}
 			if !errors.Is(err, interrupted) || removed != 0 || len(first) != 2 {
 				t.Fatalf("interrupted pass: visited=%v removed=%d err=%v", first, removed, err)
 			}

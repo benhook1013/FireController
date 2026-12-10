@@ -180,8 +180,12 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 				// Retry once near the front, then let the cursor finish its
 				// sweep. A still-present candidate gets a fresh eligibility
 				// read on the next sweep without starving later entries.
-				if !retrying && (ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				stopErr := ctx.Err()
+				if !retrying && (stopErr != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 					scan.pending = entry
+				}
+				if stopErr != nil && !errors.Is(err, stopErr) {
+					err = errors.Join(err, stopErr)
 				}
 				return removed, withCleanupErr(err)
 			}

@@ -238,7 +238,10 @@ func copyScratchFetchPack(ctx context.Context, root *os.Root, path, target strin
 	if fetchDiskFull(copyErr) || fetchDiskFull(closeErr) {
 		return 0, errFetchSealDiskFull
 	}
-	if copyErr != nil || !errors.Is(tailErr, io.EOF) || closeErr != nil || n != stat.Size() {
+	if closeErr != nil {
+		return 0, errMaterialize
+	}
+	if copyErr != nil || !errors.Is(tailErr, io.EOF) || n != stat.Size() {
 		return 0, errVerification
 	}
 	return n, nil
