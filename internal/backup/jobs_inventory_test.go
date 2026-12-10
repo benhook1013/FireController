@@ -297,7 +297,8 @@ func TestJobsInventoryUTF16PreservesValidProgressAndSummary(t *testing.T) {
 					found = true
 					projected := item["progress"].(map[string]any)
 					summary, ok := projected["summary"].(string)
-					if !ok || summary == "" || !strings.HasPrefix(progress, summary) || projected["summary_truncated"] != true {
+					// Both wire views project the same 240-byte ASCII preview.
+					if !ok || len(summary) != 240 || !strings.HasPrefix(progress, summary) || projected["summary_truncated"] != true {
 						t.Fatal("delivery did not return a bounded preview of the exact progress")
 					}
 				}

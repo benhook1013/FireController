@@ -341,6 +341,10 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 	defer rows.Close()
 	lastID, lastStatus := "", ""
 	for rows.Next() {
+		if len(page.Items) == limit {
+			page.HasMore = true
+			break
+		}
 		var item deliveryJob
 		var progressRevision sql.NullInt64
 		var summary, next, blocker sql.NullString
@@ -351,10 +355,6 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 		var summaryTitle, summaryBody sql.NullString
 		if err := rows.Scan(&item.ID, &item.Title, &item.WorkerID, &item.WorkerName, &item.Status, &item.Revision, &brief, &item.UpdatedAt, &progressRevision, &summary, &next, &blocker, &checklistRevision, &checklistJobRevision, &checklistRaw, &checklistAt, &summaryRevision, &summaryJobRevision, &summaryTitle, &summaryBody); err != nil {
 			return err
-		}
-		if len(page.Items) == limit {
-			page.HasMore = true
-			break
 		}
 		// Keep titles and joined names exact under their existing write contracts.
 		validTitle := item.Title != "" && item.Title == strings.TrimSpace(item.Title) && len(item.Title) <= maxTitle && utf8.ValidString(item.Title)

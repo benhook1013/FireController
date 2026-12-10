@@ -265,6 +265,28 @@ func TestDeliveryCardsSelectorsCursorsAndScope(t *testing.T) {
 	}
 }
 
+func TestDeliveryDoesNotDecodeJobOutsideSelectedPage(t *testing.T) {
+	a, project, token, _, path := progressFixture(t)
+	base := "/api/v1/projects/" + project
+	second := a.call(http.MethodPost, base+"/jobs", token, "create-lookahead", map[string]any{"title": "Retained lookahead", "status": "blocked"})
+	progressOK(t, second, http.StatusCreated)
+	var lookahead jobValue
+	decodeResponse(t, second, &lookahead)
+	if _, err := a.store.DB().ExecContext(t.Context(), `UPDATE jobs SET revision='unreadable' WHERE project_id=? AND id=?`, project, lookahead.ID); err != nil {
+		t.Fatal(err)
+	}
+	route := base + "/delivery?collection=jobs&job_limit=1"
+	r := a.call(http.MethodGet, route, token, "", nil)
+	progressOK(t, r, http.StatusOK)
+	var page deliveryValue
+	decodeResponse(t, r, &page)
+	if len(page.Jobs.Items) != 1 || !strings.HasSuffix(path, "/"+page.Jobs.Items[0].ID) || !page.Jobs.HasMore || page.Jobs.Cursor == "" {
+		t.Fatal("healthy page did not preserve its continuation", page)
+	}
+	r = a.call(http.MethodGet, route+"&job_cursor="+url.QueryEscape(page.Jobs.Cursor), token, "", nil)
+	progressOK(t, r, http.StatusInternalServerError)
+}
+
 func TestDeliveryQueryCursorFilterBinding(t *testing.T) {
 	a := setupAPI(t)
 	project := a.createProject("delivery-cursor", "synthetic/delivery-cursor")
