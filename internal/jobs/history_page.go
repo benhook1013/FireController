@@ -15,8 +15,12 @@ func jobHistoryUnavailable() error {
 // Native snapshots before unified progress legitimately omit progress. Validate
 // both supported shapes without changing their retained representation.
 func validStoredJobHistory(item historyEntry, projectID, jobID string) bool {
+	return len(item.State) <= maxJobContext && validStoredJobHistoryContents(item, projectID, jobID)
+}
+
+func validStoredJobHistoryContents(item historyEntry, projectID, jobID string) bool {
 	var fields map[string]json.RawMessage
-	if len(item.State) > maxJobContext || rejectNullFields(item.State, &fields) != nil {
+	if rejectNullFields(item.State, &fields) != nil {
 		return false
 	}
 	for _, name := range []string{"id", "project_id", "title", "brief", "worker_id", "status", "revision", "created_at", "updated_at"} {
