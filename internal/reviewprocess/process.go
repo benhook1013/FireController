@@ -27,9 +27,22 @@ const maxUsageOutput = 64 << 10
 const maxReviewOutput = 16 << 20
 const maxErrorOutput = 64 << 10
 
+// FailureStage is a closed diagnostic category for an unsuccessful usage query.
+// The zero value leaves failures outside known command stages unclassified.
+type FailureStage string
+
+const (
+	FailureStageCommandNotStarted FailureStage = "command_not_started"
+	FailureStageTimeout           FailureStage = "timeout"
+	FailureStageCommandFailed     FailureStage = "command_failed"
+	FailureStageResponseUnproven  FailureStage = "response_unproven"
+	FailureStageLookupFailed      FailureStage = "lookup_failed"
+)
+
 // Error contains only a stable public classification. It never includes a
 // filesystem path, provider output, executable stderr or underlying error.
 type Error struct {
+	FailureStage   FailureStage
 	Code           string
 	OutcomeUnknown bool
 }
@@ -65,6 +78,8 @@ type Capture struct {
 	Stderr   []byte
 	ExitCode int
 	Started  bool
+	// Exited proves the leader was reaped and the owned process group was absent.
+	Exited bool
 }
 
 type Runner struct {
@@ -72,9 +87,19 @@ type Runner struct {
 	executable      string
 	env             []string
 	mu              sync.Mutex
-	permit          *usagePermit
-	usageGeneration uint64
+	permits         map[workspaceKey]*usagePermit
+	usageGeneration map[workspaceKey]usageQuery
+	nextGeneration  uint64
+	usageTimeout    time.Duration
 	now             func() time.Time
+	home            string // configured HOME, the source of login files
+	homeRoot        string // private parent of per-run homes, when isolated
+}
+
+type usageQuery struct {
+	generation     uint64
+	organization   string
+	positiveFenced bool
 }
 
 type usagePermit struct {
@@ -86,10 +111,24 @@ type workspaceKey struct {
 	directory, comparison, candidate, base, mergeBase, patch, repositoryCanonical string
 }
 
+// Option configures an operator-owned process runner.
+type Option func(*Runner) error
+
+// WithUsageTimeout selects only the allowance subprocess deadline. It neither
+// extends the caller context nor grants permission to start a review.
+func WithUsageTimeout(timeout time.Duration) Option {
+	return func(r *Runner) error {
+		if timeout < time.Second || timeout > time.Minute {
+			return processError("configuration_invalid", false)
+		}
+		r.usageTimeout = timeout
+		return nil
+	}
+}
+
 // New resolves the executable once and builds a closed child environment.
-// authenticationEnvironment is operator-owned and may contain only private
-// home/config directory paths; it is never taken from a worker request.
-func New(manager *reviewworkspace.Manager, executable string, authenticationEnvironment map[string]string) (*Runner, error) {
+// Authentication options and deadlines are operator-owned, never worker commands.
+func New(manager *reviewworkspace.Manager, executable string, authenticationEnvironment map[string]string, options ...Option) (*Runner, error) {
 	if !processGroupsSupported || manager == nil || executable == "" || strings.IndexByte(executable, 0) >= 0 {
 		return nil, processError("configuration_invalid", false)
 	}
@@ -115,22 +154,52 @@ func New(manager *reviewworkspace.Manager, executable string, authenticationEnvi
 		env = append(env, key+"="+value)
 	}
 	env = append(env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "LANG=C.UTF-8", "NO_COLOR=1")
-	return &Runner{manager: manager, executable: resolved, env: env, now: time.Now}, nil
+	home := authenticationEnvironment["HOME"]
+	runner := &Runner{home: home, manager: manager, executable: resolved, env: env, now: time.Now, usageTimeout: usageTimeout, permits: map[workspaceKey]*usagePermit{}, usageGeneration: map[workspaceKey]usageQuery{}}
+	for _, option := range options {
+		if option == nil {
+			return nil, processError("configuration_invalid", false)
+		}
+		if err := option(runner); err != nil {
+			return nil, err
+		}
+	}
+	return runner, nil
 }
 
 func processError(code string, unknown bool) error {
 	return &Error{Code: code, OutcomeUnknown: unknown}
 }
 
-// Usage executes exactly one agent-mode allowance query against the pinned
-// workspace and expected account/repository. Every attempt replaces any old
-// one-use permit, including failed refreshes.
+// Usage checks allowance against the pinned workspace and expected account and
+// repository. An explicit provider lookup failure gets one retry within the same
+// deadline. Every call replaces any old one-use permit, including failed checks.
 func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace, expectedRepository, expectedOrganization string) (Usage, error) {
+	// Exact workspace permits coexist until a fresh, verified same-quota
+	// exhaustion invalidates older admissions.
+	key := keyFor(workspace)
 	r.mu.Lock()
-	r.usageGeneration++
-	generation := r.usageGeneration
-	r.permit = nil
+	for other, permit := range r.permits {
+		if r.now().Sub(permit.issued) > permitLifetime {
+			delete(r.permits, other)
+			delete(r.usageGeneration, other)
+		}
+	}
+	// Use a runner-wide sequence even after a workspace entry has been
+	// evicted or its permit consumed. An older in-flight query must never
+	// match a newly created entry for the same exact workspace.
+	r.nextGeneration++
+	generation := r.nextGeneration
+	r.usageGeneration[key] = usageQuery{generation: generation, organization: expectedOrganization}
+	delete(r.permits, key)
 	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		if r.permits[key] == nil && r.usageGeneration[key].generation == generation {
+			delete(r.usageGeneration, key)
+		}
+		r.mu.Unlock()
+	}()
 	if ctx == nil || ctx.Err() != nil || !validRepository(expectedRepository) || !validSelector(expectedOrganization) || workspace.RepositoryCanonical != expectedRepository {
 		return Usage{}, processError("usage_unavailable", false)
 	}
@@ -140,17 +209,70 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 		}
 		return Usage{}, processError("source_changed", false)
 	}
-	commandCtx, cancel := context.WithTimeout(ctx, usageTimeout)
+	commandCtx, cancel := context.WithTimeout(ctx, r.usageTimeout)
 	defer cancel()
 	if commandCtx.Err() != nil {
 		return Usage{}, processError("usage_unavailable", false)
 	}
-	result := r.run(commandCtx, workspace.Directory, []string{"usage", "--agent"}, maxUsageOutput, maxErrorOutput)
-	if result.err != nil || result.capture.ExitCode != 0 || !result.capture.Started {
-		return Usage{}, processError("usage_unavailable", false)
+	// A retry is a new read, not a continuation of the first observation.
+	// The workspace token is refreshed for each read so it also bounds when
+	// that read can have observed allowance, without reusing an evicted token.
+	var observedZero uint64
+	read := func() (Usage, error) {
+		r.mu.Lock()
+		query := r.usageGeneration[key]
+		if query.generation != generation {
+			r.mu.Unlock()
+			return Usage{}, processError("usage_unavailable", false)
+		}
+		r.nextGeneration++
+		generation = r.nextGeneration
+		query.generation = generation
+		query.positiveFenced = false // A bounded retry is a fresh observation.
+		r.usageGeneration[key] = query
+		r.mu.Unlock()
+		observedZero = 0
+		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, func() {
+			r.mu.Lock()
+			r.nextGeneration++
+			observedZero = r.nextGeneration
+			r.mu.Unlock()
+		})
 	}
-	usage, err := parseUsage(result.capture.Stdout, expectedRepository, expectedOrganization)
+	usage, err := read()
+	var failure *Error
+	if errors.As(err, &failure) && failure.FailureStage == FailureStageLookupFailed {
+		// Both reads share the operator's original allowance-check deadline.
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		retried := false
+		select {
+		case <-timer.C:
+			if commandCtx.Err() == nil {
+				verifyErr := r.manager.Verify(commandCtx, workspace)
+				if commandCtx.Err() == nil {
+					if verifyErr != nil {
+						if reviewworkspace.IsOperationalError(verifyErr) {
+							return Usage{}, processError("usage_unavailable", false)
+						}
+						return Usage{}, processError("source_changed", false)
+					}
+					retried = true
+					usage, err = read()
+				}
+			}
+		case <-commandCtx.Done():
+		}
+		// Once a retry ran, its owned process result is authoritative. HOME
+		// writeback can finish after the command deadline for either probe.
+		if !retried && errors.Is(commandCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageTimeout}
+		}
+	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return Usage{}, processError("usage_unavailable", false)
+		}
 		return Usage{}, err
 	}
 	if err := r.manager.Verify(ctx, workspace); err != nil {
@@ -160,25 +282,90 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 		return Usage{}, processError("source_changed", false)
 	}
 	r.mu.Lock()
-	if generation != r.usageGeneration || ctx.Err() != nil {
-		r.mu.Unlock()
+	defer r.mu.Unlock()
+	query := r.usageGeneration[key]
+	if generation != query.generation || ctx.Err() != nil {
 		return Usage{}, processError("usage_unavailable", false)
 	}
 	// Negative allowance is retained by callers too, so it must share the
 	// same latest-query fence as a positive one-use permit.
 	if usage.Remaining == 0 {
-		r.mu.Unlock()
+		r.fenceOlderQuotaPermits(key, expectedOrganization, observedZero)
 		return usage, processError("rate_limited", false)
 	}
-	r.permit = &usagePermit{workspace: keyFor(workspace), issued: r.now()}
-	r.mu.Unlock()
+	if query.positiveFenced {
+		return Usage{}, processError("usage_unavailable", false)
+	}
+	r.permits[key] = &usagePermit{workspace: key, issued: r.now()}
 	return usage, nil
+}
+
+// fenceOlderQuotaPermits is called under r.mu. The runner owns a single
+// configured account; the validated repository and organization determine
+// which exact workspace admissions can share this exhaustion observation.
+// A read that started before the zero was captured may overlap it; its
+// eventual completion order cannot make that earlier read provably fresh.
+func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, observedZero uint64) {
+	for other, query := range r.usageGeneration {
+		if other != key && query.generation < observedZero && other.repositoryCanonical == key.repositoryCanonical && query.organization == organization {
+			if r.permits[other] != nil {
+				delete(r.permits, other)
+				delete(r.usageGeneration, other)
+			} else {
+				// Do not discard the latest in-flight read for this workspace:
+				// its own verified zero may be newer than this observation.
+				query.positiveFenced = true
+				r.usageGeneration[other] = query
+			}
+		}
+	}
+}
+
+func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, markCapture func()) (Usage, error) {
+	result := r.runWithCompletion(ctx, workspace.Directory, []string{"usage", "--agent"}, maxUsageOutput, maxErrorOutput, nil, func(result runResult) {
+		// Order the captured response before HOME writeback. The caller
+		// uses this boundary only for an admitted zero after validation.
+		if result.err == nil && result.capture.Started && result.capture.Exited {
+			markCapture()
+		}
+	})
+	return classifyUsageRun(result, repository, organization)
+}
+
+func classifyUsageRun(result runResult, repository, organization string) (Usage, error) {
+	if result.err == nil && result.capture.Started && result.capture.Exited && (result.capture.ExitCode == 0 || result.capture.ExitCode == 1) {
+		usage, err := parseUsage(result.capture.Stdout, repository, organization)
+		if errors.Is(err, errUsageLookupFailed) {
+			return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageLookupFailed}
+		}
+		if result.capture.ExitCode == 0 {
+			if err != nil {
+				return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageResponseUnproven}
+			}
+			return usage, nil
+		}
+	}
+	stage := FailureStageCommandFailed
+	if errors.Is(result.commandContextErr, context.DeadlineExceeded) {
+		stage = FailureStageTimeout
+	} else if !result.capture.Started {
+		stage = FailureStageCommandNotStarted
+	}
+	return Usage{}, &Error{Code: "usage_unavailable", FailureStage: stage}
 }
 
 // Review consumes the exact fresh usage permit before starting one process.
 // A returned capture is raw evidence for a caller-owned private journal; this
 // package does not classify success from exit status or inspect provider data.
 func (r *Runner) Review(ctx context.Context, workspace reviewworkspace.Workspace) (Capture, error) {
+	return r.ReviewWithStart(ctx, workspace, nil)
+}
+
+// ReviewWithStart reports successful OS process creation before waiting. A
+// non-nil callback runs synchronously and must return promptly; it must not
+// wait for the child or for ReviewWithStart to return. The notification is
+// not evidence that provider review work began.
+func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.Workspace, onStart func(time.Time)) (Capture, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return Capture{}, processError("process_failed", false)
 	}
@@ -190,43 +377,67 @@ func (r *Runner) Review(ctx context.Context, workspace reviewworkspace.Workspace
 	}
 	key := keyFor(workspace)
 	r.mu.Lock()
-	permit := r.permit
+	permit := r.permits[key]
+	if permit != nil {
+		delete(r.permits, key)
+		delete(r.usageGeneration, key)
+	}
+	r.mu.Unlock()
 	if permit == nil || permit.workspace != key || r.now().Before(permit.issued) || r.now().Sub(permit.issued) > permitLifetime {
-		r.permit = nil
-		r.mu.Unlock()
 		return Capture{}, processError("permit_required", false)
 	}
-	r.permit = nil
-	r.mu.Unlock()
 	commandCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
 	if commandCtx.Err() != nil {
 		return Capture{}, processError("process_failed", false)
 	}
-	result := r.run(commandCtx, workspace.Directory, []string{"review", "--agent", "--committed", "--base", workspace.ComparisonRef}, maxReviewOutput, maxErrorOutput)
+	result := r.run(commandCtx, workspace.Directory, []string{"review", "--agent", "--committed", "--base", workspace.ComparisonRef}, maxReviewOutput, maxErrorOutput, onStart)
 	if err := r.manager.Verify(ctx, workspace); err != nil {
 		if ctx.Err() != nil {
 			return result.capture, processError("process_failed", result.capture.Started)
 		}
 		return result.capture, processError("source_changed", result.capture.Started)
 	}
-	if result.err != nil {
+	// A terminal provider response does not prove that the owned group exited.
+	// Preserve the raw capture and leave the dispatch outcome uncertain.
+	if result.err != nil || result.capture.Started && !result.capture.Exited {
 		return result.capture, processError("process_failed", result.capture.Started)
 	}
 	return result.capture, nil
 }
 
 type runResult struct {
-	capture Capture
-	err     error
+	capture           Capture
+	err               error
+	commandContextErr error // At completion, before any deferred HOME work.
 }
 
-func (r *Runner) run(ctx context.Context, directory string, args []string, stdoutLimit, stderrLimit int) runResult {
+func (r *Runner) run(ctx context.Context, directory string, args []string, stdoutLimit, stderrLimit int, onStart ...func(time.Time)) runResult {
+	var started func(time.Time)
+	if len(onStart) > 0 {
+		started = onStart[0]
+	}
+	return r.runWithCompletion(ctx, directory, args, stdoutLimit, stderrLimit, started, nil)
+}
+
+func (r *Runner) runWithCompletion(ctx context.Context, directory string, args []string, stdoutLimit, stderrLimit int, onStart func(time.Time), onCompletion func(runResult)) (result runResult) {
 	commandCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	command := exec.CommandContext(commandCtx, r.executable, args...)
 	command.Dir = directory
-	command.Env = append([]string(nil), r.env...)
+	env, releaseHome, err := r.prepareHome(commandCtx)
+	if err != nil {
+		return runResult{capture: Capture{ExitCode: -1}, err: err, commandContextErr: commandCtx.Err()}
+	}
+	clean, removable := false, true // No child has started yet.
+	defer func() { releaseHome(clean, removable) }()
+	defer func() {
+		result.commandContextErr = commandCtx.Err()
+		if onCompletion != nil {
+			onCompletion(result)
+		}
+	}()
+	command.Env = env
 	command.WaitDelay = time.Second
 	cleanup, err := configureOwnedProcess(command)
 	if err != nil {
@@ -239,9 +450,27 @@ func (r *Runner) run(ctx context.Context, directory string, args []string, stdou
 	if err := command.Start(); err != nil {
 		return runResult{capture: Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: -1}, err: err}
 	}
+	removable = false
+	waited := false
+	defer func() {
+		if !waited {
+			// A start callback can unwind this stack before normal Wait.
+			// Cancel only our child group, reap once, and retain the home
+			// unless the same exit and cleanup evidence is available.
+			cancel()
+			_ = command.Wait()
+			groupAbsent, _ := cleanup()
+			removable = command.ProcessState != nil && groupAbsent
+		}
+	}()
 	started := true
+	startedAt := r.now().UTC()
+	if onStart != nil {
+		onStart(startedAt)
+	}
 	err = command.Wait()
-	cleanupErr := cleanup()
+	waited = true
+	groupAbsent, cleanupErr := cleanup()
 	code := 0
 	if err != nil {
 		var exit *exec.ExitError
@@ -251,10 +480,12 @@ func (r *Runner) run(ctx context.Context, directory string, args []string, stdou
 			code = -1
 		}
 	}
-	capture := Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: code, Started: started}
+	capture := Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: code, Started: started, Exited: command.ProcessState != nil && groupAbsent}
+	removable = capture.Exited
 	if cleanupErr != nil && !errors.Is(cleanupErr, os.ErrProcessDone) || out.overflow || stderr.overflow || commandCtx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) || err != nil && code < 0 {
 		return runResult{capture: capture, err: errOutputOrProcess}
 	}
+	clean = capture.Exited
 	return runResult{capture: capture}
 }
 
@@ -312,6 +543,8 @@ func validRepository(s string) bool {
 	return true
 }
 
+var errUsageLookupFailed = errors.New("provider reported an unavailable usage lookup")
+
 func parseUsage(data []byte, expectedRepository, expectedOrganization string) (Usage, error) {
 	var zero Usage
 	trimmed := bytes.TrimSpace(data)
@@ -328,16 +561,45 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 		Status       string `json:"status"`
 		Organization string `json:"organization"`
 	}
-	if json.Unmarshal(trimmed, &event) != nil || event.Type != "status" || event.Phase != "usage" || event.Status != "complete" || event.Organization != expectedOrganization {
+	// The provider can mark the whole report partial when its separate credits
+	// lookup is unavailable. Dispatch only uses the two independently validated
+	// sections below: inactive billing and included quota for this repository.
+	if json.Unmarshal(trimmed, &event) != nil || event.Type != "status" || event.Phase != "usage" || event.Organization != expectedOrganization {
 		return zero, processError("usage_unavailable", false)
 	}
 	var billing map[string]json.RawMessage
-	if json.Unmarshal(root["billingPeriod"], &billing) != nil || billing == nil || hasAliases(billing, "state", "usageBillingStatus") {
+	if json.Unmarshal(root["billingPeriod"], &billing) != nil || billing == nil || hasAliases(billing, "state", "reason", "usageBillingStatus") {
+		return zero, processError("usage_unavailable", false)
+	}
+	if event.Status == "unavailable" || event.Status == "partial" {
+		var quota map[string]json.RawMessage
+		// An explicit billing lookup failure can be reported without quota facts.
+		// Neither failure is allowance; it can only trigger the bounded recheck.
+		if usageLookupFailed(billing) ||
+			json.Unmarshal(root["includedReviews"], &quota) == nil && usageLookupFailed(quota) {
+			return zero, errUsageLookupFailed
+		}
+	}
+	if event.Status != "complete" && event.Status != "partial" {
 		return zero, processError("usage_unavailable", false)
 	}
 	var billingState, billingStatus string
 	if decodeExact(billing, "state", &billingState) != nil || decodeExact(billing, "usageBillingStatus", &billingStatus) != nil || billingState != "available" || billingStatus != "inactive" {
 		return zero, processError("usage_unavailable", false)
+	}
+	// The envelope already matches the configured owner. Legacy reports
+	// omit scope; if supplied, the supported user scope must corroborate
+	// that owner rather than refer to another account. Apply the same rule
+	// to complete and partial reports; the separate credits lookup is unused.
+	if hasAliases(billing, "scope") {
+		return zero, processError("usage_unavailable", false)
+	}
+	if _, scoped := billing["scope"]; scoped {
+		var scope, user string
+		if decodeExact(billing, "scope", &scope) != nil || scope != "user" ||
+			hasAliases(billing, "user") || decodeExact(billing, "user", &user) != nil || user != expectedOrganization {
+			return zero, processError("usage_unavailable", false)
+		}
 	}
 	var raw json.RawMessage
 	if raw = root["includedReviews"]; len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
@@ -353,6 +615,13 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 		return zero, processError("usage_unavailable", false)
 	}
 	return u, nil
+}
+
+func usageLookupFailed(fields map[string]json.RawMessage) bool {
+	var state, reason string
+	return !hasAliases(fields, "state", "reason") &&
+		decodeExact(fields, "state", &state) == nil && state == "unavailable" &&
+		decodeExact(fields, "reason", &reason) == nil && reason == "lookup_failed"
 }
 
 func hasAliases(fields map[string]json.RawMessage, names ...string) bool {

@@ -1,0 +1,131 @@
+package reviewworkspace
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+// removeFetchScratch cooperatively removes one owned, uniquely named scratch
+// tree. Keep work in the lease holder and leave any unfinished tree for a
+// later owner; the lease file is outside this subtree. Individual filesystem
+// calls are not necessarily interruptible.
+func removeFetchScratch(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	owner, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer owner.Close()
+	name := filepath.Base(path)
+	before, err := owner.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !before.IsDir() {
+		return errMaterialize
+	}
+	scratch, err := owner.OpenRoot(name)
+	if err != nil {
+		return err
+	}
+	opened, err := scratch.Stat(".")
+	if err != nil || !os.SameFile(before, opened) {
+		_ = scratch.Close()
+		return errMaterialize
+	}
+	if err := errors.Join(emptyFetchScratchDir(ctx, scratch, 0), scratch.Close()); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	after, err := owner.Lstat(name)
+	if err != nil || !after.IsDir() || !os.SameFile(before, after) {
+		return errMaterialize
+	}
+	return owner.Remove(name)
+}
+
+// Git's owned bare scratch layout needs only a few directory levels. Refuse
+// an unexpectedly deep tree without retaining unbounded directory handles.
+const fetchScratchCleanupMaxDepth = 32
+
+func removeFetchScratchEntry(ctx context.Context, root *os.Root, name string, depth int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		if depth >= fetchScratchCleanupMaxDepth {
+			return errMaterialize
+		}
+		child, err := root.OpenRoot(name)
+		if err != nil {
+			return err
+		}
+		opened, err := child.Stat(".")
+		if err != nil || !os.SameFile(info, opened) {
+			return errors.Join(errMaterialize, err, child.Close())
+		}
+		if err := errors.Join(emptyFetchScratchDir(ctx, child, depth+1), child.Close()); err != nil {
+			return err
+		}
+		current, err := root.Lstat(name)
+		if err != nil || !current.IsDir() || !os.SameFile(info, current) {
+			return errMaterialize
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := root.Remove(name); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// Read and remove through the same pinned directory root. A replacement at
+// its original path must never become the parent of this batch's entry names.
+func emptyFetchScratchDir(ctx context.Context, root *os.Root, depth int) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, done, err := readFetchScratchDirBatch(root)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if err := removeFetchScratchEntry(ctx, root, entry.Name(), depth); err != nil {
+				return err
+			}
+		}
+		if done {
+			return nil
+		}
+	}
+}
+
+func readFetchScratchDirBatch(root *os.Root) ([]os.DirEntry, bool, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, false, err
+	}
+	entries, readErr := dir.ReadDir(32)
+	done := errors.Is(readErr, io.EOF)
+	if done {
+		readErr = nil
+	}
+	return entries, done, errors.Join(readErr, dir.Close())
+}

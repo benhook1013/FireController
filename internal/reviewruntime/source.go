@@ -209,7 +209,7 @@ func prepareReviewWorkspace(ctx context.Context, fetch func(context.Context, int
 	if err := fetch(ctx, current.RepositoryID, plan.Repository.FullName, plan.Pull.HeadSHA, plan.Pull.BaseSHA, credential); err != nil {
 		return reviewworkspace.Workspace{}, 0, reviewHold("source_unavailable")
 	}
-	workspace, err := manager.Prepare(ctx, current.RepositoryID, attemptID, plan.Pull.HeadSHA, plan.Pull.BaseSHA)
+	workspace, err := manager.PrepareJournalAttempt(ctx, current.RepositoryID, attemptID, plan.Pull.HeadSHA, plan.Pull.BaseSHA)
 	if err != nil {
 		return reviewworkspace.Workspace{}, 0, reviewHold("workspace_unavailable")
 	}
@@ -220,11 +220,10 @@ func prepareReviewWorkspace(ctx context.Context, fetch func(context.Context, int
 	if err := verify(ctx, workspace); err != nil {
 		return reviewworkspace.Workspace{}, 0, reviewHold("workspace_changed")
 	}
-	paths, err := manager.ChangedFiles(ctx, workspace)
-	if err != nil || len(paths) == 0 {
+	count, err := manager.ReviewFileCount(ctx, workspace)
+	if err != nil || count <= 0 {
 		return reviewworkspace.Workspace{}, 0, reviewHold("comparison_unavailable")
 	}
-	count := int64(len(paths))
 	if ceiling := current.Policy.Policy.MaxReviewFiles; ceiling > 0 && count > ceiling {
 		return reviewworkspace.Workspace{}, 0, reviewHold("project_file_limit")
 	}

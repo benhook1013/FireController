@@ -129,6 +129,11 @@ func (f processFixture) runnerExecutable(t *testing.T, executable string) *Runne
 	return r
 }
 
+// shellPath quotes one literal path word for POSIX fixture scripts.
+func shellPath(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", "'\"'\"'") + "'"
+}
+
 func usageJSON(repository, organization string, remaining, limit, full, rolling int64) string {
 	return fmt.Sprintf(`{"type":"status","phase":"usage","status":"complete","organization":%q,"includedReviews":{"state":"available","repository":%q,"remaining":%d,"limit":%d,"fullCapacityInMs":%d,"rollingWindowMs":%d},"billingPeriod":{"state":"available","usageBillingStatus":"inactive"}}`, organization, repository, remaining, limit, full, rolling)
 }
@@ -137,9 +142,9 @@ func TestUsageAndReviewUseExactCommandsAndClosedEnvironment(t *testing.T) {
 	f := newProcessFixture(t)
 	log := filepath.Join(f.dir, "invocations.log")
 	envLog := filepath.Join(f.dir, "auth-env.log")
-	script := fmt.Sprintf(`printf '%%s\n' "$PWD" "$@" >> %q
-printf '%%s|%%s' "${GITHUB_TOKEN-unset}" "$HOME" >> %q
-if [ "$1" = usage ]; then printf '%%s' %q; else printf 'raw review capture'; printf 'private diagnostic' >&2; exit 7; fi`, log, envLog, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000))
+	script := fmt.Sprintf(`printf '%%s\n' "$PWD" "$@" >> %s
+printf '%%s|%%s' "${GITHUB_TOKEN-unset}" "$HOME" >> %s
+if [ "$1" = usage ]; then printf '%%s' %q; else printf 'raw review capture'; printf 'private diagnostic' >&2; exit 7; fi`, shellPath(log), shellPath(envLog), usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000))
 	r := f.runner(t, script)
 	u, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner")
 	if err != nil {
@@ -152,7 +157,7 @@ if [ "$1" = usage ]; then printf '%%s' %q; else printf 'raw review capture'; pri
 	if err != nil {
 		t.Fatalf("review: %v", err)
 	}
-	if !capture.Started || capture.ExitCode != 7 || string(capture.Stdout) != "raw review capture" || string(capture.Stderr) != "private diagnostic" {
+	if !capture.Started || !capture.Exited || capture.ExitCode != 7 || string(capture.Stdout) != "raw review capture" || string(capture.Stderr) != "private diagnostic" {
 		t.Fatalf("review capture: %+v", capture)
 	}
 	lines, err := os.ReadFile(log)
@@ -203,7 +208,7 @@ func TestUsageParserRejectsMissingAmbiguousAndUntrustedFacts(t *testing.T) {
 	}
 	future := strings.Replace(valid, `"type":"status"`, `"futureField":{"note":"ignored"},"type":"status"`, 1)
 	future = strings.Replace(future, `"rollingWindowMs":86400000`, `"rollingWindowMs":86400000,"billingPeriod":"not authorization"`, 1)
-	future = strings.Replace(future, `"usageBillingStatus":"inactive"`, `"usageBillingStatus":"inactive","scope":"user","user":"review-user","futureField":true`, 1)
+	future = strings.Replace(future, `"usageBillingStatus":"inactive"`, `"usageBillingStatus":"inactive","scope":"user","user":"owner","futureField":true`, 1)
 	if _, err := parseUsage([]byte(future), "owner/repo", "owner"); err != nil {
 		t.Fatalf("unrelated future fields were not ignored: %v", err)
 	}
@@ -213,6 +218,132 @@ func TestUsageParserRejectsMissingAmbiguousAndUntrustedFacts(t *testing.T) {
 				t.Fatalf("accepted repository selector %q", input)
 			}
 		})
+	}
+}
+
+func TestUsageParserAcceptsPartialReportWithProvenBillingAndQuota(t *testing.T) {
+	complete := usageJSON("owner/repo", "owner", 1, 3, 1000, 3600000)
+	partial := strings.Replace(complete, `"status":"complete"`, `"status":"partial","reviewCredits":null`, 1)
+	if usage, err := parseUsage([]byte(partial), "owner/repo", "owner"); err != nil || usage.Remaining != 1 {
+		t.Fatalf("valid partial report: %+v %v", usage, err)
+	}
+	for _, input := range []string{
+		strings.Replace(partial, `"remaining":1`, `"remaining":null`, 1),
+		strings.Replace(partial, `"usageBillingStatus":"inactive"`, `"usageBillingStatus":"active"`, 1),
+		strings.Replace(partial, `"repository":"owner/repo"`, `"repository":"owner/other"`, 1),
+		strings.Replace(partial, `"status":"partial"`, `"status":"error"`, 1),
+	} {
+		if _, err := parseUsage([]byte(input), "owner/repo", "owner"); !errorCode(err, "usage_unavailable") {
+			t.Fatalf("unsafe allowance accepted: %v", err)
+		}
+	}
+}
+
+func TestUsageParserBindsExplicitBillingScopeToOwner(t *testing.T) {
+	legacy := usageJSON("owner/repo", "owner", 1, 3, 1000, 3600000)
+	const inactive = `"usageBillingStatus":"inactive"`
+	const matching = inactive + `,"scope":"user","user":"owner"`
+	for _, status := range []string{"complete", "partial"} {
+		t.Run(status, func(t *testing.T) {
+			report := legacy
+			if status == "partial" {
+				report = strings.Replace(report, `"status":"complete"`, `"status":"partial","reviewCredits":{"state":"unavailable","reason":"lookup_failed"}`, 1)
+			}
+			for _, tc := range []struct {
+				name, billing string
+				valid         bool
+			}{
+				{"legacy no scope", inactive, true},
+				{"matching user", matching, true},
+				{"different user", inactive + `,"scope":"user","user":"other"`, false},
+				{"missing user", inactive + `,"scope":"user"`, false},
+				{"null user", inactive + `,"scope":"user","user":null`, false},
+				{"unknown scope", inactive + `,"scope":"organization"`, false},
+				{"null scope", inactive + `,"scope":null`, false},
+				{"aliased scope", inactive + `,"Scope":"user","user":"owner"`, false},
+				{"aliased user", matching + `,"User":"owner"`, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					input := strings.Replace(report, inactive, tc.billing, 1)
+					u, err := parseUsage([]byte(input), "owner/repo", "owner")
+					if tc.valid && (err != nil || u.Remaining != 1) {
+						t.Fatalf("valid selected-owner billing: %+v %v", u, err)
+					}
+					if !tc.valid && !errorCode(err, "usage_unavailable") {
+						t.Fatalf("expected unproven billing to be held: %+v %v", u, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestUsageRetriesOnlyReportedProviderLookupFailure(t *testing.T) {
+	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
+	valid := usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)
+	for _, test := range []struct {
+		name, first, second string
+		code, calls         int
+		stage               FailureStage
+	}{
+		{"recovered", unavailable, valid, 1, 2, ""},
+		{"verified exhaustion after retry", unavailable, usageJSON("owner/repo", "owner", 0, 3, 1000, 3600000), 1, 2, "rate_limited"},
+		{"persistent", unavailable, unavailable, 0, 2, FailureStageLookupFailed},
+		{"wrong organization", strings.ReplaceAll(unavailable, `"owner"`, `"other"`), valid, 0, 1, FailureStageResponseUnproven},
+		{"other provider refusal", strings.ReplaceAll(unavailable, "lookup_failed", "forbidden"), valid, 0, 1, FailureStageResponseUnproven},
+		{"valid payload with failed command", valid, valid, 1, 1, FailureStageCommandFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newProcessFixture(t)
+			log := filepath.Join(f.dir, "usage-invocations")
+			r := f.runner(t, fmt.Sprintf(`if [ "$1" != usage ]; then printf 'review'; exit 0; fi
+if [ -f %s ]; then printf '%%s\n' "$*" >> %s; printf '%%s' %q; exit 0; fi
+printf '%%s\n' "$*" >> %s; printf '%%s' %q; exit %d`, shellPath(log), shellPath(log), test.second, shellPath(log), test.first, test.code))
+			got, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
+			if test.stage == "" {
+				if err != nil || got.Remaining != 1 {
+					t.Fatal("second probe did not prove allowance", got, err)
+				}
+				if capture, err := r.Review(t.Context(), f.workspace); err != nil || !capture.Started {
+					t.Fatal("verified allowance did not grant a permit", err)
+				}
+			} else if test.stage == "rate_limited" {
+				if !errorCode(err, "rate_limited") || got.Limit != 3 || got.Remaining != 0 {
+					t.Fatal("second probe did not establish exhaustion", got, err)
+				}
+				if _, err = r.Review(t.Context(), f.workspace); !errorCode(err, "permit_required") {
+					t.Fatal("verified exhaustion granted a permit", err)
+				}
+			} else {
+				var failure *Error
+				if !errors.As(err, &failure) || failure.FailureStage != test.stage || got != (Usage{}) {
+					t.Fatal("wrong safe allowance failure", got, err)
+				}
+				if _, err = r.Review(t.Context(), f.workspace); !errorCode(err, "permit_required") {
+					t.Fatal("failed lookup granted a permit", err)
+				}
+			}
+			raw, err := os.ReadFile(log)
+			if err != nil || string(raw) != strings.Repeat("usage --agent\n", test.calls) {
+				t.Fatal("unexpected allowance calls", string(raw), err)
+			}
+		})
+	}
+}
+
+func TestUsageDeadlineDuringLookupRetryWaitIsTimeout(t *testing.T) {
+	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
+	f := newProcessFixture(t)
+	log := filepath.Join(f.dir, "usage-invocations")
+	r := f.runner(t, fmt.Sprintf("printf '%%s\\n' \"$*\" >> %s; printf '%%s' %q; exit 1", shellPath(log), unavailable))
+	r.usageTimeout = 600 * time.Millisecond
+	got, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
+	var failure *Error
+	if !errors.As(err, &failure) || failure.FailureStage != FailureStageTimeout || got != (Usage{}) {
+		t.Fatal("retry wait did not retain deadline classification", got, err)
+	}
+	if raw, err := os.ReadFile(log); err != nil || string(raw) != "usage --agent\n" {
+		t.Fatal("deadline during backoff should not start a second command", string(raw), err)
 	}
 }
 
@@ -257,7 +388,7 @@ func TestUnsafeBillingRefreshClearsPermitWithoutReview(t *testing.T) {
 	f := newProcessFixture(t)
 	usageFile := filepath.Join(f.dir, "usage.json")
 	count := filepath.Join(f.dir, "review.count")
-	r := f.runner(t, fmt.Sprintf(`if [ "$1" = usage ]; then cat %q; else echo review >> %q; fi`, usageFile, count))
+	r := f.runner(t, fmt.Sprintf(`if [ "$1" = usage ]; then cat %s; else echo review >> %s; fi`, shellPath(usageFile), shellPath(count)))
 	valid := usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)
 	for _, unsafe := range []string{
 		strings.Replace(valid, `"usageBillingStatus":"inactive"`, `"usageBillingStatus":"active"`, 1),
@@ -298,10 +429,9 @@ func TestUnsafeBillingRefreshClearsPermitWithoutReview(t *testing.T) {
 
 func TestZeroIncludedUsageIsExplicitRateLimited(t *testing.T) {
 	f := newProcessFixture(t)
-	r := f.runner(t, fmt.Sprintf(`printf '%%s' %q`, usageJSON("owner/repo", "owner", 0, 5, 0, 1)))
-	usage, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner")
-	if !errorCode(err, "rate_limited") || usage.Remaining != 0 || usage.Limit != 5 || usage.RollingWindowMS != 1 {
-		t.Fatalf("zero allowance lost validated facts: %+v %v", usage, err)
+	r := f.runner(t, fmt.Sprintf(`printf '%%s' %q`, usageJSON("owner/repo", "owner", 0, 5, 1250, 1)))
+	if got, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner"); !errorCode(err, "rate_limited") || got.Remaining != 0 || got.Limit != 5 || got.FullCapacityInMS != 1250 || got.RollingWindowMS != 1 {
+		t.Fatalf("zero allowance result: %v", err)
 	}
 	if _, err := r.Review(context.Background(), f.workspace); !errorCode(err, "permit_required") {
 		t.Fatalf("zero allowance authorized review: %v", err)
@@ -311,7 +441,7 @@ func TestZeroIncludedUsageIsExplicitRateLimited(t *testing.T) {
 func TestUsageMustAuthorizeOneExactFreshWorkspaceReview(t *testing.T) {
 	f := newProcessFixture(t)
 	count := filepath.Join(f.dir, "review.count")
-	script := fmt.Sprintf(`if [ "$1" = usage ]; then echo usage >> %q; printf '%%s' %q; else echo review >> %q; printf ok; fi`, count, usageJSON("owner/repo", "owner", 1, 1, 1, 1), count)
+	script := fmt.Sprintf(`if [ "$1" = usage ]; then echo usage >> %s; printf '%%s' %q; else echo review >> %s; printf ok; fi`, shellPath(count), usageJSON("owner/repo", "owner", 1, 1, 1, 1), shellPath(count))
 	r := f.runner(t, script)
 	if _, err := r.Review(context.Background(), f.workspace); !errorCode(err, "permit_required") {
 		t.Fatalf("review without usage ran: %v", err)
@@ -351,7 +481,7 @@ func TestUsageMustAuthorizeOneExactFreshWorkspaceReview(t *testing.T) {
 func TestUsagePermitExpiresAndInvalidConstructorFieldsAreRejected(t *testing.T) {
 	f := newProcessFixture(t)
 	count := filepath.Join(f.dir, "review.count")
-	r := f.runner(t, fmt.Sprintf(`if [ "$1" = usage ]; then printf '%%s' %q; else echo review >> %q; fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), count))
+	r := f.runner(t, fmt.Sprintf(`if [ "$1" = usage ]; then printf '%%s' %q; else echo review >> %s; fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), shellPath(count)))
 	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	r.now = func() time.Time { return clock }
 	if _, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner"); err != nil {
@@ -375,7 +505,7 @@ func TestUsagePermitExpiresAndInvalidConstructorFieldsAreRejected(t *testing.T) 
 func TestConcurrentReviewsConsumePermitExactlyOnce(t *testing.T) {
 	f := newProcessFixture(t)
 	count := filepath.Join(f.dir, "review.count")
-	r := f.runner(t, fmt.Sprintf(`if [ "$1" = usage ]; then printf '%%s' %q; else echo started >> %q; sleep 0.2; printf complete; fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), count))
+	r := f.runner(t, fmt.Sprintf(`if [ "$1" = usage ]; then printf '%%s' %q; else echo started >> %s; sleep 0.2; printf complete; fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), shellPath(count)))
 	if _, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner"); err != nil {
 		t.Fatal(err)
 	}
@@ -410,7 +540,7 @@ func TestConcurrentReviewsConsumePermitExactlyOnce(t *testing.T) {
 func TestReviewCancellationAndOutputBoundsAreUnknownAfterStart(t *testing.T) {
 	f := newProcessFixture(t)
 	started := filepath.Join(f.dir, "started")
-	r := f.runner(t, fmt.Sprintf(`if [ "$1" = usage ]; then printf '%%s' %q; else touch %q; sleep 30; fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), started))
+	r := f.runner(t, fmt.Sprintf(`if [ "$1" = usage ]; then printf '%%s' %q; else touch %s; sleep 30; fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), shellPath(started)))
 	if _, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner"); err != nil {
 		t.Fatal(err)
 	}
@@ -510,7 +640,7 @@ func TestReviewSourceChangeRetainsCaptureAndDescendantPipeIsBounded(t *testing.T
 
 	f2 := newProcessFixture(t)
 	pidFile := filepath.Join(f2.dir, "descendant.pid")
-	r2 := f2.runner(t, fmt.Sprintf(`if [ "$1" = usage ]; then printf '%%s' %q; else sleep 30 & echo $! > %q; exit 0; fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), pidFile))
+	r2 := f2.runner(t, fmt.Sprintf(`if [ "$1" = usage ]; then printf '%%s' %q; else sleep 30 & echo $! > %s; exit 0; fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), shellPath(pidFile)))
 	if _, err := r2.Usage(context.Background(), f2.workspace, "owner/repo", "owner"); err != nil {
 		t.Fatal(err)
 	}
@@ -608,8 +738,8 @@ func TestReviewOwnedProcessGroupStopsWorkersAcrossExitModes(t *testing.T) {
 			// This worker inherits the owned group, but closes all capture pipes.
 			// The wrapper's ordinary exit must still terminate it.
 			body := fmt.Sprintf(`sleep 30 </dev/null >/dev/null 2>&1 &
-echo $! > %q
-`, pidFile)
+echo $! > %s
+`, shellPath(pidFile))
 			switch mode {
 			case "wrapper-exit":
 				body += "printf 'wrapper capture'; exit 0"
@@ -650,8 +780,17 @@ fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), body))
 				t.Fatal("fixture never started")
 			}
 			if mode == "wrapper-exit" {
-				if result.err != nil || string(result.capture.Stdout) != "wrapper capture" || result.capture.ExitCode != 0 {
-					t.Fatal("ordinary wrapper result changed", result.err)
+				if string(result.capture.Stdout) != "wrapper capture" || result.capture.ExitCode != 0 {
+					t.Fatal("ordinary wrapper capture changed", result.capture, result.err)
+				}
+				// The stopped worker may remain observable until its new
+				// parent reaps it; that is not confirmed group absence.
+				if result.capture.Exited {
+					if result.err != nil {
+						t.Fatal("confirmed group exit was not reported", result.err)
+					}
+				} else if !errorCode(result.err, "process_failed") || !outcomeUnknown(result.err) {
+					t.Fatal("unconfirmed group exit was reported as complete", result.err)
 				}
 			} else if !outcomeUnknown(result.err) {
 				t.Fatal("interrupted review was falsely completed", result.err)
@@ -682,7 +821,7 @@ func TestOwnedProcessConfigurationRejectsUnsupportedAndStartFailureIsSafe(t *tes
 	if err = command.Start(); err == nil {
 		t.Fatal("missing executable started")
 	}
-	if err = cleanup(); !errors.Is(err, os.ErrProcessDone) {
+	if _, err = cleanup(); !errors.Is(err, os.ErrProcessDone) {
 		t.Fatal("start failure acquired a group", err)
 	}
 	if err = command.Cancel(); !errors.Is(err, os.ErrProcessDone) {
@@ -698,6 +837,157 @@ func TestOwnedProcessConfigurationRejectsUnsupportedAndStartFailureIsSafe(t *tes
 	}
 }
 
+func TestUsageFailureStagesPreserveSafeErrorsAndRevokePermit(t *testing.T) {
+	for _, tc := range []struct {
+		name, script string
+		stage        FailureStage
+	}{
+		{"not-started", "", FailureStageCommandNotStarted},
+		{"nonzero", "printf 'private provider token' >&2; exit 7", FailureStageCommandFailed},
+		{"overflow", "head -c 65537 /dev/zero", FailureStageCommandFailed},
+		{"timeout", "exec sleep 60", FailureStageTimeout},
+		{"malformed-response", "printf 'private invalid provider output'", FailureStageResponseUnproven},
+		{"caller-deadline", "exec sleep 60", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProcessFixture(t)
+			r := f.runner(t, fmt.Sprintf("printf '%%s' %q", usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)))
+			if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "not-started" {
+				if err := os.Remove(r.executable); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				f.executable(t, tc.script)
+			}
+			ctx := t.Context()
+			cancel := func() {}
+			if tc.name == "caller-deadline" {
+				ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+			}
+			defer cancel()
+			started := time.Now()
+			usage, err := r.Usage(ctx, f.workspace, "owner/repo", "owner")
+			var failure *Error
+			if !errors.As(err, &failure) || failure.Code != "usage_unavailable" || failure.FailureStage != tc.stage || failure.OutcomeUnknown || usage != (Usage{}) || err.Error() != "Included review allowance could not be verified." {
+				t.Fatalf("unsafe or missing usage stage: code=%v stage=%v", errorCode(err, "usage_unavailable"), failure)
+			}
+			if tc.name == "timeout" && (time.Since(started) < usageTimeout || time.Since(started) > usageTimeout+5*time.Second) {
+				t.Fatal("internal usage deadline changed")
+			}
+			if _, err := r.Review(t.Context(), f.workspace); !errorCode(err, "permit_required") {
+				t.Fatal("failed usage retained permission", err)
+			}
+		})
+	}
+}
+
+func TestUsagePrecommandContextKeepsUnclassifiedFailure(t *testing.T) {
+	f := newProcessFixture(t)
+	r := f.runner(t, "exit 99")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, current := range []context.Context{nil, ctx} {
+		_, err := r.Usage(current, f.workspace, "owner/repo", "owner")
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "usage_unavailable" || failure.FailureStage != "" || failure.OutcomeUnknown {
+			t.Fatal("context failure gained a command stage", err)
+		}
+	}
+	for _, stage := range []FailureStage{FailureStageCommandNotStarted, FailureStageTimeout, FailureStageCommandFailed, FailureStageResponseUnproven, "private_path_or_token"} {
+		if got := (&Error{Code: "usage_unavailable", FailureStage: stage}).Error(); got != "Included review allowance could not be verified." {
+			t.Fatal("stage exposed error details")
+		}
+	}
+}
+
+func TestUsageGenerationDoesNotRestartAfterPermitConsumption(t *testing.T) {
+	f := newProcessFixture(t)
+	r := f.runner(t, fmt.Sprintf("if [ \"$1\" = usage ]; then printf '%%s' %q; else printf review; fi", usageJSON("owner/repo", "owner", 2, 3, 0, 3600000)))
+	key := keyFor(f.workspace)
+	if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	first := r.usageGeneration[key].generation
+	if _, err := r.Review(t.Context(), f.workspace); err != nil {
+		t.Fatal(err)
+	}
+	if _, retained := r.usageGeneration[key]; retained {
+		t.Fatal("consumed permit retained a generation entry")
+	}
+	if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if after := r.usageGeneration[key].generation; after <= first {
+		t.Fatalf("generation reused after workspace entry cleanup: first %d, next %d", first, after)
+	}
+}
+
+func TestZeroUsageVerifiesSourceBeforeExposingFacts(t *testing.T) {
+	f := newProcessFixture(t)
+	r := f.runner(t, fmt.Sprintf("printf 'tamper' > source.txt; printf '%%s' %q", usageJSON("owner/repo", "owner", 0, 3, 1234, 3600000)))
+	got, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner")
+	if !errorCode(err, "source_changed") || got != (Usage{}) {
+		t.Fatal("changed workspace exposed trusted exhausted facts", got, err)
+	}
+	r.mu.Lock()
+	permit := r.permits[keyFor(f.workspace)]
+	r.mu.Unlock()
+	if permit != nil {
+		t.Fatal("zero observation issued permit")
+	}
+}
+
+func TestUsageTimeoutOverrideIsBoundedAndHonorsCancellation(t *testing.T) {
+	f := newProcessFixture(t)
+	exe := f.executable(t, "exec sleep 60")
+	for _, invalid := range []time.Duration{0, -time.Second, time.Millisecond, 61 * time.Second} {
+		if _, err := New(f.manager, exe, nil, WithUsageTimeout(invalid)); !errorCode(err, "configuration_invalid") {
+			t.Fatal("invalid timeout accepted", invalid, err)
+		}
+	}
+	r, err := New(f.manager, exe, nil, WithUsageTimeout(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	_, err = r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
+	var failure *Error
+	if !errors.As(err, &failure) || failure.FailureStage != FailureStageTimeout || time.Since(started) < time.Second || time.Since(started) > 3*time.Second {
+		t.Fatal("override did not bound command", err, time.Since(started))
+	}
+	r, err = New(f.manager, exe, nil, WithUsageTimeout(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	started = time.Now()
+	_, err = r.Usage(ctx, f.workspace, "owner/repo", "owner")
+	if !errors.As(err, &failure) || failure.FailureStage != "" || time.Since(started) > 2*time.Second {
+		t.Fatal("override ignored shorter caller", err, time.Since(started))
+	}
+	if _, err = r.Review(t.Context(), f.workspace); !errorCode(err, "permit_required") {
+		t.Fatal("failed check granted permission", err)
+	}
+}
+
+func TestUsageTimeoutOverrideAllowsSlowSuccessfulCheck(t *testing.T) {
+	f := newProcessFixture(t)
+	exe := f.executable(t, fmt.Sprintf("sleep 16\nprintf '%%s' %q", usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)))
+	r, err := New(f.manager, exe, nil, WithUsageTimeout(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	u, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
+	if err != nil || u.Remaining != 1 || time.Since(started) <= usageTimeout {
+		t.Fatal("valid check beyond default was lost", u, err)
+	}
+}
+
 func TestZeroUsageRejectsWorkspaceChangedByCommand(t *testing.T) {
 	f := newProcessFixture(t)
 	r := f.runner(t, fmt.Sprintf(`printf changed > source.txt; printf '%%s' %q`, usageJSON("owner/repo", "owner", 0, 5, 0, 1)))
@@ -707,5 +997,185 @@ func TestZeroUsageRejectsWorkspaceChangedByCommand(t *testing.T) {
 	}
 	if capture, err := r.Review(context.Background(), f.workspace); !errorCode(err, "source_changed") || capture.Started {
 		t.Fatalf("changed workspace authorized review: %v", err)
+	}
+}
+
+func TestUsageRetryRefusesChangedWorkspaceBeforeSecondSpawn(t *testing.T) {
+	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
+	f := newProcessFixture(t)
+	log := filepath.Join(f.dir, "usage-invocations")
+	r := f.runner(t, fmt.Sprintf(`printf '%%s\n' "$*" >> %s
+printf changed > source.txt
+printf '%%s' %q
+exit 1`, shellPath(log), unavailable))
+	got, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
+	if !errorCode(err, "source_changed") || got != (Usage{}) {
+		t.Fatalf("changed workspace returned unsafe usage facts: %+v %v", got, err)
+	}
+	if raw, err := os.ReadFile(log); err != nil || string(raw) != "usage --agent\n" {
+		t.Fatalf("usage retried after source changed: %q %v", raw, err)
+	}
+}
+
+func TestPermitMissKeepsPendingUsageGeneration(t *testing.T) {
+	f := newProcessFixture(t)
+	started := filepath.Join(f.dir, "usage-started")
+	release := filepath.Join(f.dir, "release-usage")
+	unblock := func() { _ = os.WriteFile(release, nil, 0600) }
+	t.Cleanup(unblock)
+	r := f.runner(t, fmt.Sprintf(`if [ "$1" != usage ]; then printf review; exit 0; fi
+touch %s
+while [ ! -f %s ]; do sleep 0.01; done
+printf '%%s' %q`, shellPath(started), shellPath(release), usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)))
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	type result struct {
+		u   Usage
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		u, err := r.Usage(ctx, f.workspace, "owner/repo", "owner")
+		done <- result{u, err}
+	}()
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("usage subprocess did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if capture, err := r.Review(ctx, f.workspace); !errorCode(err, "permit_required") || capture.Started {
+		t.Fatalf("review before permit: %+v %v", capture, err)
+	}
+	unblock()
+	select {
+	case got := <-done:
+		if got.err != nil || got.u.Remaining != 1 {
+			t.Fatalf("permit miss invalidated pending usage: %+v %v", got.u, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("usage did not complete")
+	}
+	if capture, err := r.Review(ctx, f.workspace); err != nil || !capture.Started {
+		t.Fatalf("completed usage did not grant review: %+v %v", capture, err)
+	}
+	if capture, err := r.Review(ctx, f.workspace); !errorCode(err, "permit_required") || capture.Started {
+		t.Fatalf("review permit was reusable: %+v %v", capture, err)
+	}
+}
+
+func TestUsageRetryReportsLocalVerificationUnavailable(t *testing.T) {
+	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
+	f := newProcessFixture(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	invocations := filepath.Join(f.dir, "usage-invocations")
+	gitWrapper := filepath.Join(f.dir, "git-wrapper")
+	if err := os.WriteFile(gitWrapper, []byte(fmt.Sprintf(`#!/bin/sh
+if [ -f %s ]; then exit 73; fi
+exec %s "$@"
+`, shellPath(invocations), shellPath(git))), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := f.runner(t, fmt.Sprintf(`printf '%%s\n' "$*" >> %s
+printf '%%s' %q
+exit 1`, shellPath(invocations), unavailable))
+	r.manager, err = reviewworkspace.New(filepath.Join(f.dir, "private-data"), gitWrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.manager.Verify(t.Context(), f.workspace); err != nil {
+		t.Fatalf("ordinary workspace failed before simulated local outage: %v", err)
+	}
+	got, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Code != "usage_unavailable" || failure.FailureStage != "" || got != (Usage{}) {
+		t.Fatalf("local verification outage incorrectly classified: %+v %v", got, err)
+	}
+	if raw, err := os.ReadFile(invocations); err != nil || string(raw) != "usage --agent\n" {
+		t.Fatalf("provider command should not retry without verification: %q %v", raw, err)
+	}
+	if err := os.Remove(invocations); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.manager.Verify(t.Context(), f.workspace); err != nil {
+		t.Fatalf("workspace did not recover unchanged: %v", err)
+	}
+}
+
+func TestUsageClassificationPreservesAllowanceAfterOwnedExit(t *testing.T) {
+	capture := Capture{Started: true, Exited: true, ExitCode: 0, Stdout: []byte(usageJSON("owner/repo", "owner", 2, 4, 0, 1))}
+	usage, err := classifyUsageRun(runResult{capture: capture}, "owner/repo", "owner")
+	if err != nil || usage.Remaining != 2 {
+		t.Fatal("proven exit did not preserve valid allowance", usage, err)
+	}
+}
+
+func TestUsageClassificationUsesOwnedCommandOutcome(t *testing.T) {
+	result := runResult{capture: Capture{Started: true, Exited: true, ExitCode: 7}}
+	_, err := classifyUsageRun(result, "owner/repo", "owner")
+	var failure *Error
+	if !errors.As(err, &failure) || failure.FailureStage != FailureStageCommandFailed {
+		t.Fatal("ordinary nonzero exit should remain a command failure", err)
+	}
+}
+
+func TestVerifiedExhaustionFencesOnlyOlderMatchingAdmissions(t *testing.T) {
+	key := func(dir, repo string) workspaceKey { return workspaceKey{directory: dir, repositoryCanonical: repo} }
+	issued, pending := key("issued", "owner/repo"), key("pending", "owner/repo")
+	newer, reading := key("newer", "owner/repo"), key("zero", "owner/repo")
+	otherRepo, otherOrg := key("other-repo", "owner/other"), key("other-org", "owner/repo")
+	r := &Runner{permits: map[workspaceKey]*usagePermit{issued: {workspace: issued}, newer: {workspace: newer}, otherRepo: {workspace: otherRepo}, otherOrg: {workspace: otherOrg}},
+		usageGeneration: map[workspaceKey]usageQuery{
+			issued: {generation: 1, organization: "owner"}, pending: {generation: 2, organization: "owner"},
+			newer: {generation: 6, organization: "owner"}, reading: {generation: 5, organization: "owner"},
+			otherRepo: {generation: 3, organization: "owner"}, otherOrg: {generation: 4, organization: "another"},
+		}}
+	r.fenceOlderQuotaPermits(reading, "owner", 5)
+	if r.usageGeneration[issued] != (usageQuery{}) || r.permits[issued] != nil {
+		t.Fatal("exhaustion allowed an older matching admission")
+	}
+	if got := r.usageGeneration[pending]; got.generation != 2 || !got.positiveFenced || r.permits[pending] != nil {
+		t.Fatal("exhaustion did not retain the pending read's identity while fencing its positive result", got)
+	}
+	for _, live := range []workspaceKey{newer, otherRepo, otherOrg} {
+		if r.usageGeneration[live] == (usageQuery{}) || r.permits[live] == nil {
+			t.Fatal("exhaustion disturbed an unrelated or newer admission")
+		}
+	}
+}
+
+func TestFreshExhaustionWithdrawsOlderSameQuotaWorkspacePermit(t *testing.T) {
+	f := newProcessFixture(t)
+	other, err := f.manager.Prepare(t.Context(), 991, "attempt_2", f.candidate, f.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err = f.manager.BindRepository(t.Context(), other, "owner/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only the harmless, synthetic usage command is invoked. The test
+	// inspects local admission state rather than launching review work.
+	r := f.runner(t, fmt.Sprintf(`[ "$1" = usage ] || exit 99
+if [ "$PWD" = %s ]; then printf '%%s' %q; else printf '%%s' %q; fi`,
+		shellPath(other.Directory), usageJSON("owner/repo", "owner", 0, 4, 5, 10), usageJSON("owner/repo", "owner", 1, 4, 0, 10)))
+	if allowance, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil || allowance.Remaining != 1 {
+		t.Fatal("positive local observation missing", allowance, err)
+	}
+	key := keyFor(f.workspace)
+	if r.permits[key] == nil {
+		t.Fatal("fresh positive observation did not authorize the pinned workspace")
+	}
+	if allowance, err := r.Usage(t.Context(), other, "owner/repo", "owner"); !errorCode(err, "rate_limited") || allowance.Remaining != 0 {
+		t.Fatal("verified exhaustion not recorded", allowance, err)
+	}
+	if r.permits[key] != nil || r.usageGeneration[key] != (usageQuery{}) {
+		t.Fatal("older admission remained after same-quota exhaustion")
 	}
 }

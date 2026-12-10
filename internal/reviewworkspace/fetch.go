@@ -5,22 +5,26 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 )
 
-const fetchBudget = 30 * time.Second
+const fetchBudget = 60 * time.Second
 const fetchOutputLimit = 64 << 10
+const maxQuarantinedFetches = 4
 
 // Fetch provisions or refreshes this manager's private bare cache from one
 // fixed GitHub repository URL. It fetches only the two caller-pinned commits;
 // no remote refs, credentials, or provider metadata are retained.
-func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalRepository, candidateSHA, baseSHA, token string) error {
+func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalRepository, candidateSHA, baseSHA, token string) (result error) {
 	if m == nil || ctx == nil || repositoryID <= 0 || !validCanonicalRepository(canonicalRepository) || !validSHA(candidateSHA) || !validSHA(baseSHA) || !validGitHubToken(token) {
 		return errInput
 	}
@@ -33,6 +37,14 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 	}
 	operationCtx, cancel := context.WithTimeout(ctx, fetchBudget)
 	defer cancel()
+	verified := false
+	defer func() {
+		// Successful provisioning already checked the operation deadline.
+		// Best-effort scratch cleanup must not overwrite that result.
+		if err := operationCtx.Err(); err != nil && !verified {
+			result = errors.Join(errMaterialize, result, err)
+		}
+	}()
 	select {
 	case m.fetchGate <- struct{}{}:
 		defer func() { <-m.fetchGate }()
@@ -41,6 +53,20 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 	}
 	if operationCtx.Err() != nil || m.layout() != nil {
 		return errMaterialize
+	}
+
+	quarantine := filepath.Join(m.root, "fetch-scratch")
+	if err := privateDirectory(quarantine, true); err != nil {
+		return err
+	}
+	lease, err := waitFetchScratch(operationCtx, quarantine)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	dirs, err := fetchScratchDirs(quarantine)
+	if err != nil {
+		return err
 	}
 
 	_, statErr := os.Lstat(cache)
@@ -66,7 +92,7 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 	// A failed initialization may leave only our empty private directory. Retry
 	// that case without deleting anything or reinitializing nonempty state.
 	if len(entries) == 0 {
-		if _, err = m.fetchOutput(operationCtx, m.root, token, "init", "--bare", "--template=", "--", cache); err != nil {
+		if _, err = m.fetchOutput(operationCtx, m.root, "", "init", "--bare", "--template=", "--", cache); err != nil {
 			return errMaterialize
 		}
 		if privateDirectory(cache, false) != nil {
@@ -74,22 +100,193 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		}
 	}
 	gitDir := "--git-dir=" + cache
-	bare, verifyErr := m.fetchOutput(operationCtx, cache, token, gitDir, "rev-parse", "--is-bare-repository")
+	bare, verifyErr := m.fetchOutput(operationCtx, cache, "", gitDir, "rev-parse", "--is-bare-repository")
 	if verifyErr != nil || bare != "true" {
 		return errMaterialize
 	}
 
-	remote := "https://github.com/" + canonicalRepository + ".git"
-	if _, err = m.fetchOutput(operationCtx, cache, token, gitDir, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", remote, candidateSHA, baseSHA); err != nil {
-		return errMaterialize
-	}
-	for _, sha := range []string{candidateSHA, baseSHA} {
-		commit, verifyErr := m.fetchOutput(operationCtx, cache, token, gitDir, "rev-parse", "--verify", sha+"^{commit}")
-		if verifyErr != nil || commit != sha {
+	if !m.completeFetchObjects(operationCtx, cache, gitDir, candidateSHA, baseSHA) {
+		cleanRetained := func() error {
+			return cleanFetchScratchDirs(operationCtx, quarantine, dirs, func(path string) error {
+				return removeFetchScratch(operationCtx, path)
+			})
+		}
+		if len(dirs) >= maxQuarantinedFetches {
+			// A full quarantine must make space before a new writer starts.
+			if err := cleanRetained(); err != nil {
+				return err
+			}
+		} else if len(dirs) != 0 {
+			// Existing residue does not compete with a new fetch for its
+			// deadline when a slot is available. Use only time left over
+			// after provisioning, still inside the same ownership lease.
+			defer func() {
+				if operationCtx.Err() == nil {
+					_ = cleanRetained()
+				}
+			}()
+		}
+		root, err := os.MkdirTemp(quarantine, "fetch-")
+		if err != nil {
 			return errMaterialize
 		}
+		// Failed removal leaves this exact unique path in quarantine; another
+		// invocation retries deletion, never using it as a Git alternate.
+		defer func() {
+			if operationCtx.Err() == nil {
+				_ = removeFetchScratch(operationCtx, root)
+			}
+		}()
+		plan := scratchFetchPlan{
+			scratchRoot: root, frozenObjects: filepath.Join(cache, "objects"),
+			packDir: filepath.Join(cache, "objects", "pack"), repository: canonicalRepository,
+			candidateSHA: candidateSHA, baseSHA: baseSHA, maxPackBytes: math.MaxInt64,
+		}
+		// Qualify the actual publication destination before downloading.
+		// The cache can be on a mount separate from the layout roots.
+		if err := qualifyFetchLinks(root, plan.packDir); err != nil {
+			return err
+		}
+		if !m.setProvenFetchNegotiation(operationCtx, cache, &plan) {
+			// Start from an empty local view: dropping refs alone would
+			// still let Git discover history through the alternate.
+			plan.frozenObjects = ""
+		}
+		if err := provisionVerifiedFetchScratch(operationCtx, plan, token, m.scratchFetchOutput, m.pinFetchObjects(cache)); err != nil {
+			if operationCtx.Err() == nil && errors.Is(err, errRetainedUnindexedPackLimit) {
+				return errors.Join(errMaterialize, errRetainedUnindexedPackLimit)
+			}
+			return errors.Join(errMaterialize, operationCtx.Err())
+		}
+	} else if err := m.pinFetchObjects(cache)(operationCtx, candidateSHA, baseSHA); err != nil {
+		return err
+	}
+	if operationCtx.Err() != nil {
+		return errMaterialize
+	}
+	verified = true
+	return nil
+}
+
+func waitFetchScratch(ctx context.Context, quarantine string) (*fetchScratchLease, error) {
+	retry := time.NewTicker(25 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		lease, err := lockFetchScratch(ctx, quarantine)
+		if !errors.Is(err, errFetchScratchLeaseBusy) {
+			return lease, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(err, ctx.Err())
+		case <-retry.C:
+		}
+	}
+}
+
+// Both retained pins must have complete closures before any cached object
+// store becomes a scratch alternate. Missing pins use ordinary cold fetch.
+func (m *Manager) setProvenFetchNegotiation(ctx context.Context, cache string, plan *scratchFetchPlan) bool {
+	gitDir := "--git-dir=" + cache
+	candidate, candidateErr := m.fetchOutput(ctx, cache, "", gitDir, "rev-parse", "--verify", "refs/firecontroller/cache/candidate^{commit}")
+	base, baseErr := m.fetchOutput(ctx, cache, "", gitDir, "rev-parse", "--verify", "refs/firecontroller/cache/base^{commit}")
+	if candidateErr != nil || baseErr != nil || !validSHA(candidate) || !validSHA(base) ||
+		!m.completeFetchObjects(ctx, cache, gitDir, candidate, base) {
+		return false
+	}
+	plan.priorCandidate, plan.priorBase = candidate, base
+	return true
+}
+
+func fetchScratchDirs(quarantine string) ([]string, error) {
+	f, err := os.Open(quarantine)
+	if err != nil {
+		return nil, errMaterialize
+	}
+	// Four owned scratch directories plus the permanent lease file are
+	// possible. Read one extra entry to refuse unexpected layout before
+	// deleting anything without unbounded enumeration.
+	entries, readErr := f.ReadDir(maxQuarantinedFetches + 2)
+	if closeErr := f.Close(); closeErr != nil || readErr != nil && !errors.Is(readErr, io.EOF) || len(entries) > maxQuarantinedFetches+1 {
+		return nil, errConfiguration
+	}
+	var dirs []string
+	for _, entry := range entries {
+		if entry.Name() == fetchScratchLeaseName && entry.Type().IsRegular() {
+			continue
+		}
+		if !strings.HasPrefix(entry.Name(), "fetch-") || !entry.IsDir() {
+			return nil, errConfiguration
+		}
+		dirs = append(dirs, entry.Name())
+	}
+	if len(dirs) > maxQuarantinedFetches {
+		return nil, errConfiguration
+	}
+	return dirs, nil
+}
+
+func cleanFetchScratchDirs(ctx context.Context, quarantine string, dirs []string, remove func(string) error) error {
+	left := 0
+	for _, dir := range dirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := remove(filepath.Join(quarantine, dir)); err != nil {
+			left++
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if left >= maxQuarantinedFetches {
+		return fmt.Errorf("%w: all %d fetch scratch quarantine slots are occupied", errMaterialize, maxQuarantinedFetches)
 	}
 	return nil
+}
+
+func (m *Manager) pinFetchObjects(cache string) func(context.Context, string, string) error {
+	return func(operationCtx context.Context, candidateSHA, baseSHA string) error {
+		gitDir := "--git-dir=" + cache
+		// Fixed private refs let a genuinely new pinned fetch negotiate retained
+		// ancestry. They never select source, track a remote branch or store a token.
+		for _, pin := range []struct{ ref, sha string }{{"refs/firecontroller/cache/candidate", candidateSHA}, {"refs/firecontroller/cache/base", baseSHA}} {
+			if _, err := m.fetchOutput(operationCtx, cache, "", gitDir, "update-ref", pin.ref, pin.sha); err != nil {
+				if operationCtx.Err() != nil {
+					return errMaterialize
+				}
+				// An interrupted Git update can leave a loose-ref lock. Its
+				// name does not establish ownership; leave it untouched. The
+				// exact objects are already verified, so a blocked negotiation
+				// hint need not prevent using them.
+				lock, statErr := os.Lstat(filepath.Join(cache, filepath.FromSlash(pin.ref)+".lock"))
+				if statErr != nil || !lock.Mode().IsRegular() {
+					return errMaterialize
+				}
+			}
+		}
+		if operationCtx.Err() != nil {
+			return errMaterialize
+		}
+		return nil
+	}
+}
+
+func (m *Manager) completeFetchObjects(ctx context.Context, cache, gitDir, candidateSHA, baseSHA string) bool {
+	shallow, err := m.fetchOutput(ctx, cache, "", gitDir, "rev-parse", "--is-shallow-repository")
+	if err != nil || shallow != "false" {
+		return false
+	}
+	for _, sha := range []string{candidateSHA, baseSHA} {
+		commit, err := m.fetchOutput(ctx, cache, "", gitDir, "rev-parse", "--verify", sha+"^{commit}")
+		if err != nil || commit != sha {
+			return false
+		}
+	}
+	// Quiet suppresses object/path output, but --missing=error still verifies
+	// reachable blobs as well as commits/trees. No implicit partial-clone fetch.
+	_, err = m.fetchOutput(ctx, cache, "", gitDir, "rev-list", "--objects", "--missing=error", "--quiet", candidateSHA, baseSHA)
+	return err == nil
 }
 
 func validCanonicalRepository(value string) bool {
@@ -126,17 +323,35 @@ func validGitHubToken(token string) bool {
 }
 
 func (m *Manager) fetchOutput(ctx context.Context, directory, token string, args ...string) (string, error) {
+	return m.boundedFetchOutput(ctx, directory, token, args...)
+}
+
+// scratchFetchOutput uses only bounded direct-child observation. CommandContext uses
+// the platform's direct-child process ownership; no numeric group signal or
+// post-reap cleanup is installed. A successful bounded command is evidence
+// about the invocation, not that detached writers have stopped. Only closed
+// copies can be submitted for independent verification.
+func (m *Manager) scratchFetchOutput(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
+	output, err := m.boundedFetchOutput(ctx, directory, token, args...)
+	if err != nil || ctx.Err() != nil {
+		return "", scratchFetchUnknown, errors.Join(err, ctx.Err())
+	}
+	return output, scratchFetchCompleted, nil
+}
+
+func (m *Manager) boundedFetchOutput(ctx context.Context, directory, token string, args ...string) (string, error) {
 	commandCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	fixed := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "credential.helper=", "-c", "http.followRedirects=false"}
+	fixed := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "fetch.unpackLimit=1", "-c", "pack.writeReverseIndex=false"}
 	command := exec.CommandContext(commandCtx, m.git, append(fixed, args...)...)
 	command.Dir = directory
-	command.Env = append([]string(nil), m.env...)
+	command.Env = append(append([]string(nil), m.env...), "GIT_NO_LAZY_FETCH=1")
 	if token != "" {
 		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
 		command.Env = append(command.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+basic)
 	}
 	command.WaitDelay = time.Second
+
 	var stdout bytes.Buffer
 	command.Stdout = &boundedWriter{writer: &stdout, remaining: fetchOutputLimit, cancel: cancel}
 	command.Stderr = &boundedWriter{writer: ioDiscard{}, remaining: fetchOutputLimit, cancel: cancel}
@@ -152,3 +367,257 @@ func (m *Manager) fetchOutput(ctx context.Context, directory, token string, args
 type ioDiscard struct{}
 
 func (ioDiscard) Write(p []byte) (int, error) { return len(p), nil }
+
+// scratchFetchCompletion reports the bounded invocation outcome, not physical
+// process-tree disposal. Zero is deliberately unknown; a clean direct-child
+// exit by itself is not a license to consume mutable scratch files.
+type scratchFetchCompletion uint8
+
+const (
+	scratchFetchUnknown scratchFetchCompletion = iota
+	scratchFetchCompleted
+)
+
+type scratchFetchPlan struct {
+	scratchRoot, frozenObjects, packDir string
+	repository, candidateSHA, baseSHA   string
+	priorCandidate, priorBase           string
+	maxPackBytes                        int64
+}
+
+type scratchPackPair struct{ pack, index string }
+
+type scratchFetchSteps struct {
+	run func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error)
+	// Seal copies only candidate pack pairs into a distinct private directory.
+	// It returns after closing and verifying those copies, never the source
+	// paths in the checkout passed to the Git process.
+	seal        func(ctx context.Context, packRoot *os.Root, sealed string) ([]scratchPackPair, error)
+	publish     func(ctx context.Context, packDir, pack, index string, maxBytes int64, verify func(context.Context, string, string) error) error
+	verifyPair  func(ctx context.Context, pack, index string) error
+	verifyExact func(ctx context.Context, candidate, base string) error
+	updatePins  func(ctx context.Context, candidate, base string) error
+}
+
+// provisionFetchScratch sequences closed-copy, exact verification, and publication. Callers must hold
+// the fetch gate and provide one existing operation deadline throughout.
+// A caller must only supply previously verified immutable objects as
+// alternates. The operator-provided Git executable remains trusted; the
+// alternates configuration is not an operating-system permission boundary.
+//
+// Production callers defer cleanup of the unique parent after this returns.
+// Neither cache nor workspaces references it; only independently verified
+// copies from the sealed view can be published.
+func provisionFetchScratch(ctx context.Context, p scratchFetchPlan, token string, steps scratchFetchSteps) error {
+	if ctx == nil || steps.run == nil || steps.seal == nil || steps.publish == nil ||
+		steps.verifyPair == nil || steps.verifyExact == nil || steps.updatePins == nil ||
+		!validCanonicalRepository(p.repository) || !validSHA(p.candidateSHA) || !validSHA(p.baseSHA) ||
+		!validGitHubToken(token) || p.maxPackBytes <= 0 || !filepath.IsAbs(p.scratchRoot) ||
+		!filepath.IsAbs(p.packDir) || fetchPathsOverlap(p.scratchRoot, p.packDir) ||
+		p.frozenObjects != "" && (!validFetchAlternatePath(p.frozenObjects) || fetchPathsOverlap(p.scratchRoot, p.frozenObjects)) ||
+		p.priorCandidate != "" && !validSHA(p.priorCandidate) || p.priorBase != "" && !validSHA(p.priorBase) ||
+		p.frozenObjects == "" && (p.priorCandidate != "" || p.priorBase != "") {
+		return errConfiguration
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := privateDirectory(p.scratchRoot, false); err != nil {
+		return err
+	}
+	scratch, err := os.MkdirTemp(p.scratchRoot, ".fetch-")
+	if err != nil {
+		return err
+	}
+	// Keep sealing tied to the directory created by this attempt.
+	scratchRoot, err := os.OpenRoot(scratch)
+	if err != nil {
+		return errMaterialize
+	}
+	defer scratchRoot.Close()
+	// Pin the freshly created pack directory before invoking any Git writer.
+	// Sealing must not resolve the writer's pack path after it has run.
+	packPath := filepath.Join("objects", "pack")
+	if err := scratchRoot.MkdirAll(packPath, 0o700); err != nil {
+		return errMaterialize
+	}
+	packRoot, err := scratchRoot.OpenRoot(packPath)
+	if err != nil {
+		return errMaterialize
+	}
+	defer packRoot.Close()
+	run := func(secret string, args ...string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		output, completion, err := steps.run(ctx, scratch, secret, args...)
+		if ctx.Err() != nil || err != nil || completion != scratchFetchCompleted {
+			return "", errors.Join(errMaterialize, ctx.Err())
+		}
+		return output, nil
+	}
+	if _, err := run("", "init", "--bare", "--template=", "--", scratch); err != nil {
+		return err
+	}
+	if p.frozenObjects != "" {
+		if err := writeFetchScratchAlternate(scratch, p.frozenObjects); err != nil {
+			return err
+		}
+	}
+	gitDir := "--git-dir=" + scratch
+	for _, pin := range []struct{ ref, sha string }{
+		{"refs/firecontroller/cache/candidate", p.priorCandidate}, {"refs/firecontroller/cache/base", p.priorBase},
+	} {
+		if pin.sha != "" {
+			if _, err := run("", gitDir, "update-ref", pin.ref, pin.sha); err != nil {
+				return err
+			}
+		}
+	}
+
+	remote := "https://github.com/" + p.repository + ".git"
+	fetchArgs := []string{gitDir, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head"}
+	for _, tip := range []string{p.priorCandidate, p.priorBase} {
+		if tip != "" {
+			fetchArgs = append(fetchArgs, "--negotiation-tip="+tip)
+		}
+	}
+	if _, err := run(token, append(fetchArgs, "--", remote, p.candidateSHA, p.baseSHA)...); err != nil {
+		return err
+	}
+	if err := checkFetchObjectClosure(func(args ...string) (string, error) {
+		return run("", args...)
+	}, scratch, p.candidateSHA, p.baseSHA); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sealed, err := os.MkdirTemp(p.scratchRoot, ".sealed-fetch-")
+	if err != nil {
+		return err
+	}
+	pairs, err := steps.seal(ctx, packRoot, sealed)
+	if ctx.Err() != nil || err != nil {
+		return errors.Join(errMaterialize, err, ctx.Err())
+	}
+	// Validate the entire handoff before publishing a single pair. The
+	// publisher must independently authenticate opened/closed copies; lexical
+	// containment here is only the path-level precondition.
+	for _, pair := range pairs {
+		if filepath.Dir(pair.pack) != sealed || pair.pack != filepath.Join(sealed, filepath.Base(pair.pack)) ||
+			filepath.Dir(pair.index) != sealed || pair.index != filepath.Join(sealed, filepath.Base(pair.index)) || pair.pack == pair.index {
+			return errVerification
+		}
+	}
+	for _, pair := range pairs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := steps.publish(ctx, p.packDir, pair.pack, pair.index, p.maxPackBytes, steps.verifyPair); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := steps.verifyExact(ctx, p.candidateSHA, p.baseSHA); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return steps.updatePins(ctx, p.candidateSHA, p.baseSHA)
+}
+
+// The alternates record is one filesystem path on one line.
+func validFetchAlternatePath(path string) bool {
+	return filepath.IsAbs(path) && !strings.ContainsAny(path, "\r\n\x00")
+}
+
+// qualifyFetchLinks checks the actual primitive required for publication.
+// The probe uses unique private names, never a Git-discoverable pack name.
+func qualifyFetchLinks(sourceDir, destinationDir string) error {
+	for _, dir := range []string{sourceDir, destinationDir} {
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return errConfiguration
+		}
+	}
+	probe, err := os.CreateTemp(sourceDir, ".link-probe-")
+	if err != nil {
+		return errConfiguration
+	}
+	name := probe.Name()
+	closeErr := probe.Close()
+	if closeErr != nil {
+		_ = os.Remove(name)
+		return errConfiguration
+	}
+	// The destination gets its own private namespace, so a failed link never
+	// grants ownership of another file at the same destination.
+	destination, err := os.MkdirTemp(destinationDir, ".link-probe-")
+	if err != nil {
+		_ = os.Remove(name)
+		return errConfiguration
+	}
+	target := filepath.Join(destination, "probe")
+	linkErr := os.Link(name, target)
+	var unlinkErr error
+	if linkErr == nil {
+		unlinkErr = os.Remove(target)
+	}
+	destErr := os.Remove(destination)
+	sourceErr := os.Remove(name)
+	if errors.Join(linkErr, unlinkErr, destErr, sourceErr) != nil {
+		return errConfiguration
+	}
+	return nil
+}
+
+func writeFetchScratchAlternate(scratch, objects string) error {
+	root, err := os.OpenRoot(scratch)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	f, err := root.OpenFile("objects/info/alternates", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(f, filepath.ToSlash(objects)+"\n")
+	return errors.Join(err, f.Close())
+}
+
+func fetchPathsOverlap(a, b string) bool {
+	within := func(root, child string) bool {
+		r, err := filepath.Rel(root, child)
+		return err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator))
+	}
+	return within(a, b) || within(b, a)
+}
+
+func checkFetchObjectClosure(output func(...string) (string, error), directory, candidate, base string) error {
+	gitDir := "--git-dir=" + directory
+	for _, check := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"rev-parse", "--is-bare-repository"}, "true"},
+		{[]string{"rev-parse", "--is-shallow-repository"}, "false"},
+		{[]string{"rev-parse", "--verify", candidate + "^{commit}"}, candidate},
+		{[]string{"rev-parse", "--verify", base + "^{commit}"}, base},
+	} {
+		value, err := output(append([]string{gitDir}, check.args...)...)
+		if err != nil {
+			return err
+		}
+		if value != check.want {
+			return errMaterialize
+		}
+	}
+	if _, err := output(gitDir, "rev-list", "--objects", "--missing=error", "--quiet", candidate, base); err != nil {
+		return err
+	}
+	return nil
+}
