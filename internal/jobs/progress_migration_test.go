@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -15,7 +16,30 @@ import (
 
 func oldProgressStore(t *testing.T) *core.Store {
 	t.Helper()
-	s, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "old-jobs"))
+	return oldProgressStoreWithEncoding(t, "")
+}
+
+func oldProgressStoreWithEncoding(t *testing.T, encoding string) *core.Store {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "old-jobs")
+	if encoding != "" {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "firecontroller.sqlite")
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, initErr := db.ExecContext(t.Context(), "PRAGMA encoding='"+encoding+"'; CREATE TABLE fixture_encoding(x); DROP TABLE fixture_encoding")
+		if err := db.Close(); initErr != nil || err != nil {
+			t.Fatal(initErr, err)
+		}
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := core.Open(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,6 +566,45 @@ func TestOpenJobListSeeksExactContinuation(t *testing.T) {
 					t.Fatalf("open list plan contains %d branches and %d continuation seeks, want %d and %d: %v",
 						branches, seeks, continuation.branches, continuation.seeks, plan)
 				}
+			}
+		})
+	}
+}
+
+func TestProgressConversionPreservesValidTextAcrossSQLiteEncodings(t *testing.T) {
+	for _, encoding := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(encoding, func(t *testing.T) {
+			s := oldProgressStoreWithEncoding(t, encoding)
+			ctx := t.Context()
+			const at = "2026-01-01T00:00:02Z"
+			done, next, blocker := strings.Repeat("d", 8192), strings.Repeat("n", 5000), strings.Repeat("b", 2500)
+			update := strings.Repeat("u", 8192)
+			seedLegacyCheckpoint(t, s, "legacy-encoded-checkpoint", done, next, blocker, at)
+			seedLegacyUpdate(t, s, "legacy-encoded-update", update, "[]", "2026-01-01T00:00:03Z")
+			if err := EnsureSchema(ctx, s); err != nil {
+				t.Fatal("convert legacy archive", err)
+			}
+			converted, _, err := readProgress(ctx, s.DB(), "project_old", "job_old", 4)
+			if err != nil || converted.Summary != update || converted.Next != next || converted.Blocker != blocker {
+				t.Fatal("converted progress did not preserve exact text", err)
+			}
+			var checkpointSummary string
+			if err := s.DB().QueryRowContext(ctx, `SELECT summary FROM job_progress_history WHERE job_id='job_old' AND job_revision=2`).Scan(&checkpointSummary); err != nil || checkpointSummary != done {
+				t.Fatal("checkpoint history did not preserve exact text", err)
+			}
+			tx, err := s.DB().BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			item := PreparedJob{SourceKey: "encoded-job", SourceRevision: 1, Title: "Prepared job", Brief: "Exact progress input", Status: "active", CreatedAt: at, UpdatedAt: at,
+				Checkpoints: []PreparedCheckpoint{{SourceKey: "encoded-checkpoint", ActorID: "original-actor", Done: done, Next: next, Blocker: blocker, CreatedAt: at}}}
+			if err := InsertPreparedJob(ctx, tx, "project_old", "job_prepared", item, []string{"prepared-encoded-checkpoint"}); err != nil {
+				t.Fatal("import valid prepared checkpoint", err)
+			}
+			imported, _, err := readProgress(ctx, tx, "project_old", "job_prepared", 1)
+			if err != nil || imported.Summary != done || imported.Next != next || imported.Blocker != blocker {
+				t.Fatal("prepared progress did not preserve exact text", err)
 			}
 		})
 	}
