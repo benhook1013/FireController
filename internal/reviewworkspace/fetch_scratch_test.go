@@ -204,10 +204,11 @@ func TestFetchScratchDoesNotPublishSourcePathsOrPinBeforeExactClosure(t *testing
 				return scratchFakeCommand(t, d, p, token, args)
 			},
 			seal: func(_ context.Context, source *os.Root, sealed string) ([]scratchPackPair, error) {
+				pairs := []scratchPackPair{{filepath.Join(sealed, "data.pack"), filepath.Join(sealed, "data.idx")}}
 				if wrongSource {
-					sealed = source.Name()
+					pairs = append(pairs, scratchPackPair{filepath.Join(source.Name(), "later.pack"), filepath.Join(source.Name(), "later.idx")})
 				}
-				return []scratchPackPair{{filepath.Join(sealed, "data.pack"), filepath.Join(sealed, "data.idx")}}, nil
+				return pairs, nil
 			},
 			publish: func(context.Context, string, string, string, int64, func(context.Context, string, string) error) error {
 				published = true

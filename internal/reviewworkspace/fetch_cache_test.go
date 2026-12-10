@@ -376,6 +376,38 @@ func TestFetchNewTipNegotiatesExistingPrivatePinsWithoutDuplicatingHistory(t *te
 	}
 }
 
+func TestFetchCanceledDuringCachedClosureDoesNotAllocateScratch(t *testing.T) {
+	f := realFetch(t, true, true)
+	wrapper := filepath.Join(t.TempDir(), "git")
+	marker := filepath.Join(filepath.Dir(wrapper), "entered")
+	script := "#!/bin/sh\nfor arg do\n if [ \"$arg\" = rev-list ]; then\n  : > " + workspaceFixtureShellQuote(marker) +
+		"\n  exec /bin/sleep 10\n fi\ndone\nexec " + workspaceFixtureShellQuote(f.manager.git) + " \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.manager.git = wrapper
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- f.manager.Fetch(ctx, 77, "owner/repo", f.candidate, f.base, "") }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_, entered := os.Stat(marker)
+	cancel()
+	if err := <-result; entered != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("did not cancel in cached object closure: %v, %v", entered, err)
+	}
+	dirs, err := fetchScratchDirs(filepath.Join(f.manager.root, "fetch-scratch"))
+	if err != nil || len(dirs) != 0 {
+		t.Fatalf("cancellation before a writer allocated a quarantine slot: %v %v", dirs, err)
+	}
+}
+
 func TestFetchScratchQuarantineRetriesAndBoundsRetention(t *testing.T) {
 	root := t.TempDir()
 	for i := range maxQuarantinedFetches {
@@ -391,6 +423,17 @@ func TestFetchScratchQuarantineRetriesAndBoundsRetention(t *testing.T) {
 	if err := cleanFetchScratchFixture(t, root, stillOpen); !errors.Is(err, errMaterialize) ||
 		tries != maxQuarantinedFetches || !strings.Contains(err.Error(), "quarantine slots are occupied") {
 		t.Fatalf("no capacity after %d cleanup attempts: %v", tries, err)
+	}
+	if err := cleanFetchScratchFixture(t, root, func(path string) error {
+		if filepath.Base(path) == "fetch-0" {
+			return errors.New("private fixture path")
+		}
+		return os.RemoveAll(path)
+	}); !errors.Is(err, errMaterialize) || !strings.Contains(err.Error(), "1 fetch scratch") || strings.Contains(err.Error(), "private fixture") {
+		t.Fatalf("partial cleanup did not report a safe diagnostic: %v", err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 || entries[0].Name() != "fetch-0" {
+		t.Fatalf("partial cleanup did not attempt every slot: %v %v", entries, err)
 	}
 	if err := cleanFetchScratchFixture(t, root, os.RemoveAll); err != nil {
 		t.Fatal(err)

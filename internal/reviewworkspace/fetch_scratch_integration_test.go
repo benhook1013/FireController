@@ -108,7 +108,7 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 				}
 				return os.WriteFile(dst, b, 0o600)
 			}
-			var attemptedSealed, sawStableCheck, updated bool
+			var enteredSealed, attemptedSealed, sawStableCheck, updated bool
 			run := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
 				if len(args) > 1 && args[1] == "fetch" {
 					if mode == "frozen-only" {
@@ -155,6 +155,7 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 					t.Fatal("local verification received a token")
 				}
 				if filepath.Base(directory) == "sealed.git" {
+					enteredSealed = true
 					if !reflect.DeepEqual(stableNames(), stableBefore) {
 						t.Fatal("stable objects changed before sealed preflight completed")
 					}
@@ -188,6 +189,9 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 			} else {
 				if err == nil || updated || sawStableCheck || !reflect.DeepEqual(stableNames(), stableBefore) {
 					t.Fatalf("incomplete sealed proof changed stable state: updated=%t stable=%v err=%v", updated, stableNames(), err)
+				}
+				if mode == "loose-only" && !enteredSealed {
+					t.Fatal("missing pack never reached the independent sealed view")
 				}
 				if mode == "missing-reachable" && !attemptedSealed {
 					t.Fatal("incomplete pack never reached the sealed reachable-object proof")

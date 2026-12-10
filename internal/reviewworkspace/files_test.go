@@ -285,7 +285,7 @@ func TestReviewFileCountEmptyAndCancelledReads(t *testing.T) {
 	cancel()
 	select {
 	case err := <-done:
-		if entered != nil || err == nil || strings.Contains(err.Error(), f.root) {
+		if entered != nil || !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), f.root) {
 			t.Fatal("rename-count pass did not cancel safely")
 		}
 	case <-time.After(time.Second):

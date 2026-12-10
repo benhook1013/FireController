@@ -8,11 +8,14 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 type scratchFetchRunner func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error)
 
 const maxSealedFetchPackEntries = 512
+
+var errFetchSealDiskFull = errors.New("review fetch volume lacks space for the independent sealed pack copy")
 
 // provisionVerifiedFetchScratch combines the production scratch sequencer
 // with its verifier and publisher.
@@ -210,6 +213,9 @@ func copyScratchFetchPack(ctx context.Context, root *os.Root, path, target strin
 	}
 	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
+		if errors.Is(err, syscall.ENOSPC) {
+			return 0, errFetchSealDiskFull
+		}
 		return 0, errMaterialize
 	}
 	reader := sealedPackReader{ctx, in}
@@ -219,6 +225,9 @@ func copyScratchFetchPack(ctx context.Context, root *os.Root, path, target strin
 	closeErr := out.Close()
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if errors.Is(copyErr, syscall.ENOSPC) || errors.Is(closeErr, syscall.ENOSPC) {
+		return 0, errFetchSealDiskFull
 	}
 	if copyErr != nil || !errors.Is(tailErr, io.EOF) || closeErr != nil || n != stat.Size() {
 		return 0, errVerification

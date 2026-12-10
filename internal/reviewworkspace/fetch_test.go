@@ -33,7 +33,10 @@ func TestFetchRetriesEmptyCacheWithoutDiscoveringParentRepository(t *testing.T) 
 	if err != nil {
 		t.Skip("controlled Git wrapper requires Python")
 	}
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	git := func(directory string, args ...string) string {
 		t.Helper()
 		command := exec.Command(executable, args...)
@@ -146,7 +149,10 @@ func newFetchFixture(t *testing.T, behavior string) fetchFixture {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake Git scripts require a Unix shell")
 	}
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	gitPath := filepath.Join(dir, "fake-git")
 	log := filepath.Join(dir, "args.log")
 	stock, err := exec.LookPath("git")
@@ -182,18 +188,36 @@ fi
   shift "$argc"
   printf '%%s\000' CALL "$auth" "$(pwd -P)" "$argc" "$@"
 ) >> %s
-case "$*" in
-  *"fetch --no-tags"*) %s
-    argc=$#
-    for arg do
-      [ "$arg" != fetch ] || break
-      set -- "$@" "$arg"
-    done
-    shift "$argc"
-    exec %s -c protocol.file.allow=always -c fetch.unpackLimit=1 -c pack.writeReverseIndex=false "$@" fetch --no-tags --no-recurse-submodules --no-write-fetch-head -- %s %q %q ;;
-  *) exec %s "$@" ;;
-esac
-`, wantAuth, syntheticFetchToken, shellQuoteFetchFixture(log), behavior, shellQuoteFetchFixture(stock), shellQuoteFetchFixture(source), candidate, base, shellQuoteFetchFixture(stock))
+argc=$#
+i=0
+found_fetch=false
+for arg do
+  if [ "$arg" = fetch ]; then
+    found_fetch=true
+    break
+  fi
+  set -- "$@" "$arg"
+  i=$((i+1))
+done
+if "$found_fetch"; then
+  [ "$((argc-i))" -eq 8 ] || exit 92
+  (
+    shift "$i"
+    [ "$1" = fetch ] && [ "$2" = --no-tags ] && [ "$3" = --no-recurse-submodules ] &&
+    [ "$4" = --no-write-fetch-head ] && [ "$5" = -- ] &&
+    { [ "$6" = https://github.com/owner/repo.git ] || [ "$6" = https://github.com/org_name/re.po.git ]; } &&
+    [ "$7" = %q ] && [ "$8" = %q ]
+  ) || exit 92
+  %s
+  shift "$argc"
+  exec %s -c protocol.file.allow=always -c fetch.unpackLimit=1 -c pack.writeReverseIndex=false "$@" fetch --no-tags --no-recurse-submodules --no-write-fetch-head -- %s %q %q
+fi
+shift "$argc"
+for arg do
+  case "$arg" in *://*) exit 93 ;; esac
+done
+exec %s "$@"
+`, wantAuth, syntheticFetchToken, shellQuoteFetchFixture(log), candidate, base, behavior, shellQuoteFetchFixture(stock), shellQuoteFetchFixture(source), candidate, base, shellQuoteFetchFixture(stock))
 	if err := os.WriteFile(gitPath, []byte("#!/bin/sh\nset -eu\n"+script+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +503,7 @@ func TestFetchFixtureForwardsBothGitDirectoryForms(t *testing.T) {
 		if split {
 			args = []string{"--git-dir", bare}
 		}
-		args = append(args, "fetch", "--no-tags", "--", "https://github.com/owner/repo.git", f.candidate, f.base)
+		args = append(args, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", "https://github.com/owner/repo.git", f.candidate, f.base)
 		// The wrapper substitutes its local fixture source: no network call.
 		if _, err := f.manager.fetchOutput(t.Context(), filepath.Dir(bare), "", args...); err != nil {
 			t.Fatalf("wrapper refused split=%v: %v", split, err)

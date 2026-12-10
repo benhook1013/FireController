@@ -106,6 +106,9 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 	}
 
 	if !m.completeFetchObjects(operationCtx, cache, gitDir, candidateSHA, baseSHA) {
+		if err := operationCtx.Err(); err != nil {
+			return err
+		}
 		if len(dirs) >= maxQuarantinedFetches {
 			// Free only the slot provisioning needs. Retrying the rest now
 			// could exhaust the operation budget after space is available.
@@ -117,15 +120,25 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 				return err
 			}
 		}
+		if err := operationCtx.Err(); err != nil {
+			return err
+		}
 		root, err := os.MkdirTemp(quarantine, "fetch-")
 		if err != nil {
 			return errMaterialize
 		}
 		// Failed removal leaves this exact unique path in quarantine; another
 		// invocation retries deletion, never using it as a Git alternate.
+		startedScratch := false
 		defer func() {
 			if operationCtx.Err() == nil {
 				_ = removeFetchScratch(operationCtx, root)
+			} else if !startedScratch {
+				// Only the manager's small setup tree can exist before
+				// the first Git writer. No child owns it to quarantine.
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(operationCtx), time.Second)
+				defer cancel()
+				_ = removeFetchScratch(cleanupCtx, root)
 			}
 		}()
 		plan := scratchFetchPlan{
@@ -143,9 +156,19 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 			// still let Git discover history through the alternate.
 			plan.frozenObjects = ""
 		}
-		if err := provisionVerifiedFetchScratch(operationCtx, plan, token, m.scratchFetchOutput, m.pinFetchObjects(cache)); err != nil {
+		if err := operationCtx.Err(); err != nil {
+			return err
+		}
+		runScratch := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
+			startedScratch = true
+			return m.scratchFetchOutput(ctx, directory, token, args...)
+		}
+		if err := provisionVerifiedFetchScratch(operationCtx, plan, token, runScratch, m.pinFetchObjects(cache)); err != nil {
 			if operationCtx.Err() == nil && errors.Is(err, errRetainedUnindexedPackLimit) {
 				return errors.Join(errMaterialize, errRetainedUnindexedPackLimit)
+			}
+			if operationCtx.Err() == nil && errors.Is(err, errFetchSealDiskFull) {
+				return errors.Join(errMaterialize, errFetchSealDiskFull)
 			}
 			return errors.Join(errMaterialize, operationCtx.Err())
 		}
@@ -252,6 +275,9 @@ func cleanFetchScratchDirs(ctx context.Context, quarantine string, dirs []string
 	}
 	if left >= maxQuarantinedFetches {
 		return fmt.Errorf("%w: all %d fetch scratch quarantine slots are occupied", errMaterialize, maxQuarantinedFetches)
+	}
+	if left > 0 {
+		return fmt.Errorf("%w: %d fetch scratch quarantine directories could not be removed", errMaterialize, left)
 	}
 	return nil
 }
