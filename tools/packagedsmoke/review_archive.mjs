@@ -532,11 +532,13 @@ try {
         await expect(moved.locator('.review-ci')).toHaveText('Required CI: Success, previous base');
         await expect(moved.locator('.review-ci')).toHaveCSS('background-color', successColor);
         await expect(moved.locator('.review-mergeability')).toHaveText('Merge: Waiting');
-        // The lane box's second line carries the round summary, its last part softer.
-        const summary = moved.locator('.review-lane-state-summary [role="button"]').filter({hasText:'Clean streak 1/2'});
+        // Adjudication is the lane's current obligation, not a duplicate summary count.
+        const hostedLane = moved.getByRole('region', {name:'Hosted CodeRabbit',exact:true});
+        await expect(hostedLane.locator('.review-lane-state-label')).toHaveText('1 review to adjudicate');
+        const summary = hostedLane.locator('.review-lane-state-summary [role="button"]').filter({hasText:'Clean streak 1/2'});
         await expect(summary).toBeVisible();
-        await expect(summary).toContainText('1 awaiting adjudication');
-        await expect(summary.locator('.review-detail-soft')).toHaveText('1 awaiting adjudication');
+        await expect(summary).not.toContainText(/awaiting adjudication|to adjudicate/u);
+        await expect(summary.locator('.review-detail-soft')).toHaveText('Clean streak 1/2');
         expect(await summary.evaluate(element => getComputedStyle(element).fontVariantNumeric)).toBe('tabular-nums');
         movedChecked = true;
       }
@@ -548,7 +550,7 @@ try {
         await expect(queue.locator('.review-queue-row')).toHaveCount(2);
         expect(await queue.locator('.review-queue-row').evaluateAll(rows=>rows.map(row=>row.id))).toEqual([`review-pr-${number}`,'review-pr-205']);
         await expect(queue.locator('.review-position-front, .review-position-queued')).toHaveCount(0);
-        await expect(moved.getByText('1 awaiting adjudication', {exact:true})).toBeVisible();
+        await expect(moved.getByRole('region', {name:'Hosted CodeRabbit',exact:true}).getByText('1 review to adjudicate', {exact:true})).toBeVisible();
       }
     }
     need(movedChecked);
