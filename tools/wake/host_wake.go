@@ -11,12 +11,12 @@ import (
 	"github.com/benhook1013/FireController/internal/profile"
 )
 
-const hostWakePoll = 5 * time.Second
 const hostWakeIdle = 48 * time.Hour
 const hostWakeLimit = 512
 
 type hostWakeService interface {
 	HostWakeAttention(context.Context, string, string, int) (client.HostWakeAttentionPage, error)
+	WaitForHostWake(context.Context, string, string, int, int) (client.HostWakeAttentionPage, error)
 	RevalidateHostWake(context.Context, string, string, int64) (client.HostWakeClaim, error)
 }
 
@@ -83,15 +83,24 @@ func followHostWake(ctx context.Context, config *Config, identity profile.Contex
 			p.cancel()
 		}
 	}()
+	// The feed is the same persistent event stream the per-worker profiles
+	// use (message-events/stream with host=), so hints arrive on commit and
+	// nothing polls. An empty cursor takes the current head first; a stale
+	// one never replays old inbox items.
 	retry := time.Second
 	for ctx.Err() == nil {
-		call, cancel := context.WithTimeout(ctx, 8*time.Second)
-		page, err := service.HostWakeAttention(call, config.Host, cursor, 50)
-		cancel()
+		var page client.HostWakeAttentionPage
+		var err error
+		if cursor == "" {
+			call, cancel := context.WithTimeout(ctx, 15*time.Second)
+			page, err = service.HostWakeAttention(call, config.Host, "", 1)
+			cancel()
+		} else {
+			page, err = service.WaitForHostWake(ctx, config.Host, cursor, 50, client.MessageWaitMaxSeconds)
+		}
 		if err != nil {
 			var ce *client.Error
-			if cursor != "" && errors.As(err, &ce) && ce.Code == "wake_cursor_unavailable" {
-				// A stale host cursor never replays old inbox items.
+			if cursor != "" && errors.As(err, &ce) && (ce.Code == "wake_cursor_unavailable" || ce.Code == "resync_required") {
 				cursor = ""
 				continue
 			}
@@ -99,8 +108,8 @@ func followHostWake(ctx context.Context, config *Config, identity profile.Contex
 				return err
 			}
 			// Keep coalesced wakes (including quiet-hour deferrals) through transient
-			// read failures. Delivery still independently revalidates the claim.
-			log.Printf("host wake poll: %s (retry in %s)", describe(err), retry)
+			// stream failures. Delivery still independently revalidates the claim.
+			log.Printf("host wake stream: %s (retry in %s)", describe(err), retry)
 			if !hostWakeWait(ctx, retry) {
 				break
 			}
@@ -151,9 +160,6 @@ func followHostWake(ctx context.Context, config *Config, identity profile.Contex
 		if page.NextCursor != "" {
 			cursor = page.NextCursor
 			cursors.set(cursorKey, cursor)
-		}
-		if !page.HasMore && !hostWakeWait(ctx, hostWakePoll) {
-			break
 		}
 	}
 	return ctx.Err()

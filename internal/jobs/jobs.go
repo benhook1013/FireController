@@ -84,6 +84,9 @@ func Register(mux apiroutes.Registrar, store *core.Store, options ...Option) {
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/pause/history", workerPauseHistory(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/wake-location", getWakeLocation(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/wake/attention", getHostWakeAttention(store))
+	store.SetHostWakeStream(func(ctx context.Context, scope core.Scope, host, cursor string, limit int, deliver func(string, []byte) error, heartbeat func() error) error {
+		return streamHostWakeAttention(ctx, store, scope, host, cursor, limit, deliver, heartbeat)
+	})
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/wake/claims/{worker_id}", getHostWakeClaim(store))
 	apiroutes.Client(mux).HandleFunc("PUT /api/v1/projects/{project_id}/workers/{worker_id}/wake-location", claimWakeLocation(store))
 	apiroutes.Client(mux).HandleFunc("DELETE /api/v1/projects/{project_id}/workers/{worker_id}/wake-location", clearWakeLocation(store))

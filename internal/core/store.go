@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -54,6 +55,7 @@ type Store struct {
 	workerContact    workerContactState
 	readerPool       readerPoolReport
 	dataDir          string
+	hostWakeStream   atomic.Pointer[HostWakeStreamFunc]
 
 	schemaMigrationTimeout time.Duration
 }

@@ -58,8 +58,17 @@ func (a *api) eventStream(w http.ResponseWriter, r *http.Request, project bool) 
 		core.WriteError(w, core.Fail("method_not_allowed", message, http.StatusMethodNotAllowed))
 		return
 	}
+	// A host wake helper reads enrolled Codex attention for its machine through
+	// this same stream with a project manager's bearer (docs/worker-wake.md).
+	hostWake := !project && r.URL.Query().Has("host")
 	authCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-	scope, err := a.store.ScopeWithLifetime(r.WithContext(authCtx), "read", r.Context())
+	var scope core.Scope
+	var err error
+	if hostWake {
+		scope, err = a.store.WakeManagerScope(r.WithContext(authCtx))
+	} else {
+		scope, err = a.store.ScopeWithLifetime(r.WithContext(authCtx), "read", r.Context())
+	}
 	cancel()
 	if err != nil {
 		core.WriteError(w, err)
@@ -69,7 +78,10 @@ func (a *api) eventStream(w http.ResponseWriter, r *http.Request, project bool) 
 	if project {
 		invalid = core.Fail("validation_failed", "Use one project snapshot cursor and optional limit 1-100.", 400)
 	}
-	if !project && scope.WorkerID == "" || len(r.URL.RawQuery) > 16<<10 {
+	if hostWake {
+		invalid = core.Fail("validation_failed", "Use one host, one host wake cursor and optional limit 1-100.", 400)
+	}
+	if !project && !hostWake && scope.WorkerID == "" || len(r.URL.RawQuery) > 16<<10 {
 		core.WriteError(w, invalid)
 		return
 	}
@@ -79,7 +91,7 @@ func (a *api) eventStream(w http.ResponseWriter, r *http.Request, project bool) 
 		return
 	}
 	for name, values := range query {
-		if len(values) != 1 || name != "cursor" && name != "limit" && (project || name != "include_assignments" && name != "include_ready") {
+		if len(values) != 1 || name != "cursor" && name != "limit" && (project || hostWake && name != "host" || !hostWake && name != "include_assignments" && name != "include_ready") {
 			core.WriteError(w, invalid)
 			return
 		}
@@ -156,7 +168,16 @@ func (a *api) eventStream(w http.ResponseWriter, r *http.Request, project bool) 
 		return write(b.Bytes())
 	}
 	heartbeat := func() error { return write([]byte(": keepalive\n\n")) }
-	if project {
+	if hostWake {
+		stream := a.store.HostWakeStream()
+		if stream == nil {
+			err = core.Fail("not_found", "Host wakes are not available on this service.", 404)
+		} else {
+			err = stream(r.Context(), scope, query.Get("host"), query.Get("cursor"), limit, func(cursor string, data []byte) error {
+				return frame("host-wake", cursor, data)
+			}, heartbeat)
+		}
+	} else if project {
 		err = a.store.StreamProjectEvents(r.Context(), scope, query.Get("cursor"), limit, func(page core.ProjectEventPage) error {
 			data, err := json.Marshal(page)
 			if err != nil {

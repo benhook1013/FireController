@@ -99,3 +99,46 @@ func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed stri
 	read:
 	}
 }
+
+// hostWakeAttentionTopic is the hint topic for every message.sent and job.ready
+// in a project. The host wake stream reads its own filtered projection on
+// each hint, through the same subscription and heartbeat path as the
+// selected-worker feed.
+const hostWakeAttentionTopic = "events:host-wake-attention"
+
+// StreamFeedPage is one durable read of a caller-owned feed projection.
+type StreamFeedPage struct {
+	Cursor  string
+	HasMore bool
+	Count   int
+	Deliver func() error
+}
+
+// StreamHostWakeAttention streams a project-wide attention projection whose
+// cursor is signed for feed. read returns the page after a position; it runs
+// on every project message.sent or job.ready commit hint, and the shared
+// stream loop owns subscription, delivery advancement and heartbeats.
+func (s *Store) StreamHostWakeAttention(ctx context.Context, scope Scope, cursor, feed string, read func(after int64) (StreamFeedPage, error), heartbeat func() error) error {
+	if scope.ProjectID == "" || cursor == "" || feed == "" || read == nil || heartbeat == nil {
+		return Fail("validation_failed", "Use a project, snapshot cursor and stream callbacks.", 400)
+	}
+	return s.streamEvents(ctx, scope, cursor, feed, messageTopic{project: scope.ProjectID, feed: hostWakeAttentionTopic}, func(after int64) (streamEventPage, error) {
+		page, err := read(after)
+		return streamEventPage{page.Cursor, page.HasMore, page.Count, page.Deliver}, err
+	}, heartbeat, 15*time.Second)
+}
+
+// HostWakeStreamFunc serves one host's enrolled Codex attention over the event
+// stream. The jobs domain owns the projection and registers it here, so the
+// transport (internal/server) needs no dependency on that domain.
+type HostWakeStreamFunc func(ctx context.Context, scope Scope, host, cursor string, limit int, deliver func(cursor string, data []byte) error, heartbeat func() error) error
+
+func (s *Store) SetHostWakeStream(f HostWakeStreamFunc) { s.hostWakeStream.Store(&f) }
+
+// HostWakeStream returns the registered host wake projection, or nil.
+func (s *Store) HostWakeStream() HostWakeStreamFunc {
+	if f := s.hostWakeStream.Load(); f != nil {
+		return *f
+	}
+	return nil
+}

@@ -62,11 +62,95 @@ func (c *Client) waitForMessages(ctx context.Context, cursor string, limit, wait
 	if waitSeconds == 0 {
 		waitSeconds = MessageWaitDefaultSeconds
 	}
-	if err := ValidateMessageWait(cursor, limit, waitSeconds); err != nil {
+	query := url.Values{"limit": {strconv.Itoa(limit)}, "include_assignments": {"true"}}
+	if includeReady {
+		query.Set("include_ready", "true")
+	}
+	var previous int64
+	var result MessageEventPage
+	last, timedOut, err := c.waitOnStream(ctx, cursor, limit, waitSeconds, query, func(frame messageWaitFrame) (string, bool, error) {
+		if frame.event != "message-events" {
+			return "", false, invalidResponse()
+		}
+		var page MessageEventPage
+		if decodeResponse([]byte(frame.data), &page) != nil || page.Items == nil || len(page.Items) > limit || !validOpaqueCursor(page.Cursor) || page.Cursor != frame.id || page.TimedOut || page.HasMore && len(page.Items) == 0 || c.hasSensitive(&page) {
+			return "", false, invalidResponse()
+		}
+		sent := make([]MessageEvent, 0, len(page.Items))
+		for _, item := range page.Items {
+			if !c.validMessageEvent(item) || item.Sequence <= previous {
+				return "", false, invalidResponse()
+			}
+			previous = item.Sequence
+			if item.Type == "message.sent" || item.Type == "job.assigned" || item.Type == "job.unassigned" || includeReady && item.Type == "job.ready" {
+				sent = append(sent, item)
+			}
+		}
+		if len(sent) == 0 {
+			return page.Cursor, false, nil
+		}
+		page.Items = sent
+		result = page
+		return page.Cursor, true, nil
+	})
+	if err != nil {
 		return MessageEventPage{}, err
 	}
+	if timedOut {
+		return MessageEventPage{Items: []MessageEvent{}, Cursor: last, TimedOut: true}, nil
+	}
+	return result, nil
+}
+
+// WaitForHostWake holds this machine's host wake stream (a project manager's
+// bearer) until a page with enrolled Codex attention or a quiet timeout. The
+// cursor comes from HostWakeAttention with an empty cursor. It shares the
+// selected-worker stream's transport, reconnects and bounds.
+func (c *Client) WaitForHostWake(ctx context.Context, host, cursor string, limit, waitSeconds int) (HostWakeAttentionPage, error) {
+	if !wakeToken(host, 253) {
+		return HostWakeAttentionPage{}, validation()
+	}
+	var last int64
+	var result HostWakeAttentionPage
+	next, timedOut, err := c.waitOnStream(ctx, cursor, limit, waitSeconds, url.Values{"host": {host}, "limit": {strconv.Itoa(limit)}}, func(frame messageWaitFrame) (string, bool, error) {
+		if frame.event != "host-wake" {
+			return "", false, invalidResponse()
+		}
+		var page HostWakeAttentionPage
+		if decodeResponse([]byte(frame.data), &page) != nil || page.Items == nil || !validOpaqueCursor(page.NextCursor) || page.NextCursor != frame.id || len(page.Items) > limit || page.HasMore && len(page.Items) != limit {
+			return "", false, invalidResponse()
+		}
+		for _, item := range page.Items {
+			if !validHostWakeClaim(HostWakeClaim{WorkerID: item.WorkerID, Kind: item.Kind, Target: item.Target, ClaimGeneration: item.ClaimGeneration}) || item.Sequence <= max(last, item.ClaimGeneration) || item.EventType != "message.sent" && item.EventType != "job.ready" {
+				return "", false, invalidResponse()
+			}
+			last = item.Sequence
+		}
+		if len(page.Items) == 0 {
+			return page.NextCursor, false, nil
+		}
+		result = page
+		return page.NextCursor, true, nil
+	})
+	if err != nil {
+		return HostWakeAttentionPage{}, err
+	}
+	if timedOut {
+		return HostWakeAttentionPage{Items: []HostWakeAttentionItem{}, NextCursor: next}, nil
+	}
+	return result, nil
+}
+
+// waitOnStream owns one event stream (message-events/stream with query) until
+// onFrame reports a deliverable page or a quiet timeout after readiness. It
+// never acknowledges anything and reconnects within the original call budget
+// from the last accepted cursor; the caller retains its cursor on any error.
+func (c *Client) waitOnStream(ctx context.Context, cursor string, limit, waitSeconds int, query url.Values, onFrame func(messageWaitFrame) (string, bool, error)) (string, bool, error) {
+	if err := ValidateMessageWait(cursor, limit, waitSeconds); err != nil {
+		return "", false, err
+	}
 	if err := ctx.Err(); err != nil {
-		return MessageEventPage{}, contextError(err)
+		return "", false, contextError(err)
 	}
 	outer, cancelOuter := context.WithTimeout(ctx, MessageWaitBudget(waitSeconds))
 	defer cancelOuter()
@@ -82,30 +166,29 @@ func (c *Client) waitForMessages(ctx context.Context, cursor string, limit, wait
 	}()
 	ready, attached := false, false
 	lastCursor := cursor
-	var previous int64
 	wireTotal := 0
 	var interruption error
 	// A selected timeout is a successful result only after a validated readiness
 	// page. Earlier caller cancellation/deadlines always remain errors.
-	interrupted := func() (MessageEventPage, error) {
+	interrupted := func() (string, bool, error) {
 		if err := ctx.Err(); err != nil {
-			return MessageEventPage{}, contextError(err)
+			return "", false, contextError(err)
 		}
 		if err := outer.Err(); err != nil {
-			return MessageEventPage{}, contextError(err)
+			return "", false, contextError(err)
 		}
 		if ready && errors.Is(context.Cause(stream), errMessageWaitExpired) {
 			if !attached && interruption != nil {
-				return MessageEventPage{}, interruption
+				return "", false, interruption
 			}
-			return MessageEventPage{Items: []MessageEvent{}, Cursor: lastCursor, TimedOut: true}, nil
+			return lastCursor, true, nil
 		}
 		if !ready && interruption != nil && errors.Is(context.Cause(stream), context.DeadlineExceeded) {
 			// Establishment expired after reconnectable failures; retain the last
 			// safe cause and saved-cursor guidance. Caller/outer expiry wins above.
-			return MessageEventPage{}, interruption
+			return "", false, interruption
 		}
-		return MessageEventPage{}, contextError(context.Cause(stream))
+		return "", false, contextError(context.Cause(stream))
 	}
 
 	// One owned transport is reused only by this call's bounded reconnects.
@@ -115,7 +198,7 @@ func (c *Client) waitForMessages(ctx context.Context, cursor string, limit, wait
 	ownedClient.Timeout = 0
 	ownedClient.Transport = ownedTransport
 
-	readConnection := func() (MessageEventPage, error) {
+	readConnection := func() (string, bool, error) {
 		attached = false
 		u := *c.base
 		escaped := strings.TrimRight(u.EscapedPath(), "/")
@@ -124,14 +207,14 @@ func (c *Client) waitForMessages(ctx context.Context, cursor string, limit, wait
 		}
 		u.Path, _ = url.PathUnescape(escaped)
 		u.RawPath = escaped
-		query := url.Values{"cursor": {lastCursor}, "limit": {strconv.Itoa(limit)}, "include_assignments": {"true"}}
-		if includeReady {
-			query.Set("include_ready", "true")
+		q := url.Values{"cursor": {lastCursor}}
+		for name, values := range query {
+			q[name] = values
 		}
-		u.RawQuery = query.Encode()
+		u.RawQuery = q.Encode()
 		r, err := http.NewRequestWithContext(stream, http.MethodGet, u.String(), nil)
 		if err != nil {
-			return MessageEventPage{}, validation()
+			return "", false, validation()
 		}
 		r.Header.Set("Accept", "text/event-stream")
 		r.Header.Set("X-FC-Inbox-Origin", "controller-v1")
@@ -145,24 +228,24 @@ func (c *Client) waitForMessages(ctx context.Context, cursor string, limit, wait
 				return interrupted()
 			}
 			if tlsVerificationFailure(err) {
-				return MessageEventPage{}, fail("tls_verification_failed", "The service certificate could not be verified.", "Check the configured service address, TLS and transport before resuming with the saved cursor; messages remain unacknowledged.", 0)
+				return "", false, fail("tls_verification_failed", "The service certificate could not be verified.", "Check the configured service address, TLS and transport before resuming with the saved cursor; messages remain unacknowledged.", 0)
 			}
-			return MessageEventPage{}, messageWaitConnectionFailure("The service connection failed.")
+			return "", false, messageWaitConnectionFailure("The service connection failed.")
 		}
 		defer response.Body.Close()
 		if response.StatusCode >= 300 && response.StatusCode < 400 {
-			return MessageEventPage{}, fail("redirect_rejected", "The service attempted an unsupported redirect.", "Configure the final service address; credentials are not forwarded through redirects.", response.StatusCode)
+			return "", false, fail("redirect_rejected", "The service attempted an unsupported redirect.", "Configure the final service address; credentials are not forwarded through redirects.", response.StatusCode)
 		}
 		media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 		if response.StatusCode >= 500 && response.StatusCode < 600 && (err != nil || media != "application/json" || response.Header.Get("Content-Encoding") != "") {
-			return MessageEventPage{}, fail("service_unavailable", "The service returned an HTTP server error.", "Retry the wait using the saved cursor, or read the bound-worker inbox; messages remain unacknowledged.", response.StatusCode)
+			return "", false, fail("service_unavailable", "The service returned an HTTP server error.", "Retry the wait using the saved cursor, or read the bound-worker inbox; messages remain unacknowledged.", response.StatusCode)
 		}
 		if err != nil || response.Header.Get("Content-Encoding") != "" {
-			return MessageEventPage{}, invalidResponse()
+			return "", false, invalidResponse()
 		}
 		if response.StatusCode != http.StatusOK {
 			if media != "application/json" {
-				return MessageEventPage{}, invalidResponse()
+				return "", false, invalidResponse()
 			}
 			// Error responses consume the same call-wide wire budget as SSE
 			// frames; reconnecting cannot reset either bound.
@@ -172,16 +255,16 @@ func (c *Client) waitForMessages(ctx context.Context, cursor string, limit, wait
 				return interrupted()
 			}
 			if wireTotal > maxResponseBytes || len(data) > 64<<10 {
-				return MessageEventPage{}, invalidResponse()
+				return "", false, invalidResponse()
 			}
 			if err != nil {
-				return MessageEventPage{}, invalidResponse()
+				return "", false, invalidResponse()
 			}
 			failure := c.messageWaitError(data, response.StatusCode)
-			return MessageEventPage{}, failure
+			return "", false, failure
 		}
 		if media != "text/event-stream" {
-			return MessageEventPage{}, invalidResponse()
+			return "", false, invalidResponse()
 		}
 		reader := messageWaitReader{reader: bufio.NewReader(response.Body), total: wireTotal}
 		defer func() { wireTotal = reader.total }()
@@ -193,55 +276,41 @@ func (c *Client) waitForMessages(ctx context.Context, cursor string, limit, wait
 			if err != nil {
 				var invalid *Error
 				if errors.As(err, &invalid) {
-					return MessageEventPage{}, invalidResponse()
+					return "", false, invalidResponse()
 				}
-				return MessageEventPage{}, messageWaitConnectionFailure("The message connection was lost.")
+				return "", false, messageWaitConnectionFailure("The message connection was lost.")
 			}
 			if frame.event == "error" {
 				if frame.id != "" {
-					return MessageEventPage{}, invalidResponse()
+					return "", false, invalidResponse()
 				}
 				failure := c.messageWaitError([]byte(frame.data), 0)
-				return MessageEventPage{}, failure
+				return "", false, failure
 			}
-			if frame.event != "message-events" {
-				return MessageEventPage{}, invalidResponse()
-			}
-			var page MessageEventPage
-			if decodeResponse([]byte(frame.data), &page) != nil || page.Items == nil || len(page.Items) > limit || !validOpaqueCursor(page.Cursor) || page.Cursor != frame.id || page.TimedOut || page.HasMore && len(page.Items) == 0 || c.hasSensitive(&page) {
-				return MessageEventPage{}, invalidResponse()
-			}
-			sent := make([]MessageEvent, 0, len(page.Items))
-			for _, item := range page.Items {
-				if !c.validMessageEvent(item) || item.Sequence <= previous {
-					return MessageEventPage{}, invalidResponse()
-				}
-				previous = item.Sequence
-				if item.Type == "message.sent" || item.Type == "job.assigned" || item.Type == "job.unassigned" || includeReady && item.Type == "job.ready" {
-					sent = append(sent, item)
-				}
+			next, done, err := onFrame(frame)
+			if err != nil {
+				return "", false, err
 			}
 			if stream.Err() != nil {
 				return interrupted()
 			}
-			lastCursor = page.Cursor
+			lastCursor = next
 			attached = true
 			if !ready {
 				readyTimer.Stop()
 				ready = true
 				waitTimer = time.AfterFunc(time.Duration(waitSeconds)*time.Second, func() { cancelStream(errMessageWaitExpired) })
 			}
-			if len(sent) > 0 {
-				page.Items = sent
-				return page, nil
+			if done {
+				return next, false, nil
 			}
 		}
 	}
 	delay := 250 * time.Millisecond
 	for {
-		page, err := readConnection()
+		next, timedOut, err := readConnection()
 		if err == nil || !resultWaitReconnectFailure(err) {
-			return page, err
+			return next, timedOut, err
 		}
 		interruption = err
 		attached = false

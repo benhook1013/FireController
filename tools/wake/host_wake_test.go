@@ -17,6 +17,10 @@ func (s hostWakeTestService) HostWakeAttention(context.Context, string, string, 
 	panic("unexpected feed lookup")
 }
 
+func (s hostWakeTestService) WaitForHostWake(context.Context, string, string, int, int) (client.HostWakeAttentionPage, error) {
+	panic("unexpected stream wait")
+}
+
 func (s hostWakeTestService) RevalidateHostWake(_ context.Context, host, worker string, generation int64) (client.HostWakeClaim, error) {
 	return s.lookup(host, worker, generation)
 }
