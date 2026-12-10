@@ -31,6 +31,8 @@ func TestJobsInventoryOperationalReadFailureIsUnavailable(t *testing.T) {
 		}
 	}
 	requireCode(validateJobsOwnedRows(ctx, tx, map[string]int{"jobs": 7}), "backup_unavailable")
+	requireCode(validateUnifiedJobProgressPhysicalSchema(ctx, tx, true), "backup_unavailable")
+	requireCode(validateJobsWorkerStatusIndex(ctx, tx, 10), "backup_unavailable")
 	requireCode(jobsInventoryReadError(ctx, invalid()), "backup_invalid")
 	requireCode(jobsInventoryReadError(ctx, core.Fail("storage_unavailable", "invalid retained job", 500)), "backup_invalid")
 }

@@ -196,8 +196,16 @@ func currentProgressHistory(store *core.Store) http.HandlerFunc {
 			return
 		}
 		id := r.PathValue("job_id")
-		filter := "job-progress:" + scope.ProjectID + ":" + id + ":sequence-desc"
-		before, err := progressCursor(store, scope, filter, r)
+		legacy := "job-progress:" + scope.ProjectID + ":" + id + ":sequence-desc"
+		cursorScope := boundedJobsCursorScope(scope)
+		filter := legacy
+		if cursorScope.ProjectID != scope.ProjectID {
+			filter = "job-progress-compact:" + id + ":sequence-desc"
+		}
+		before, err := progressCursor(store, cursorScope, filter, r)
+		if err != nil && cursorScope.ProjectID != scope.ProjectID {
+			before, err = progressCursor(store, scope, legacy, r)
+		}
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -236,7 +244,7 @@ func currentProgressHistory(store *core.Store) http.HandlerFunc {
 				if err != nil {
 					return progressUnavailable()
 				}
-				cursor := store.Cursor(scope, filter, strconv.FormatInt(v.Sequence, 10))
+				cursor := store.Cursor(cursorScope, filter, strconv.FormatInt(v.Sequence, 10))
 				// Reserve the exact continuation envelope, array separators,
 				// and trailing newline. A terminal page omits the cursor.
 				envelope, err := json.Marshal(progressPage{Items: []progressEntry{}, HasMore: true, Cursor: cursor})

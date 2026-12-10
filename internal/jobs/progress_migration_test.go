@@ -116,6 +116,11 @@ func TestUnifiedProgressMigrationReplaysActualTimesAndPreservesArchives(t *testi
 	seedLegacyCheckpoint(t, s, "checkpoint-new", "checkpoint summary", "next unchanged", "blocker unchanged", "2026-01-01T00:00:02Z")
 	seedLegacyCheckpoint(t, s, "checkpoint-old", "earlier", "earlier next", "earlier blocker", "2026-01-01T01:00:01+01:00")
 	seedLegacyUpdate(t, s, "update-final", "new narrative", "[\"original-ref\"]", "2026-01-01T00:00:03Z")
+	// The predecessor wrote authenticated worker identities unchanged.
+	if _, err := s.DB().Exec(`UPDATE job_checkpoints SET worker_id='legacy/worker';
+		UPDATE job_updates SET worker_id='retained worker'`); err != nil {
+		t.Fatal(err)
+	}
 	before := progressSourceRows(t, s)
 	if err := EnsureSchema(t.Context(), s); err != nil {
 		t.Fatal(err)
@@ -141,6 +146,13 @@ func TestUnifiedProgressMigrationReplaysActualTimesAndPreservesArchives(t *testi
 	var firstSummary string
 	if err := s.DB().QueryRow(`SELECT summary FROM job_progress_history ORDER BY sequence LIMIT 1`).Scan(&firstSummary); err != nil || firstSummary != "earlier" {
 		t.Fatal("timezone/input sequence selected wrong chronological source", firstSummary, err)
+	}
+	var checkpointWorker, updateWorker string
+	if err := s.DB().QueryRow(`SELECT
+		(SELECT worker_id FROM job_progress_history WHERE summary='checkpoint summary'),
+		(SELECT worker_id FROM job_progress_history WHERE summary='new narrative')`).Scan(&checkpointWorker, &updateWorker); err != nil ||
+		checkpointWorker != "legacy/worker" || updateWorker != "retained worker" {
+		t.Fatal("conversion lost exact predecessor worker attribution", checkpointWorker, updateWorker, err)
 	}
 	validateProgressStore(t, s)
 	if err := EnsureSchema(t.Context(), s); err != nil {

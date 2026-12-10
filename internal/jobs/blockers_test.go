@@ -1,6 +1,7 @@
 package jobs_test
 
 import (
+	"fmt"
 	"math"
 	"net/http"
 	"reflect"
@@ -122,10 +123,17 @@ func TestJobBlockerCompletionReleasesOnlyReadyDependentsInOrder(t *testing.T) {
 	first, second, waiting := create("first", retainedWorker), create("second", ""), create("waiting", "")
 	edit("wait-first", first, map[string]any{"blocked_by": []string{shared}})
 	edit("wait-second", second, map[string]any{"blocked_by": []string{shared}})
+	ready := []string{first, second}
+	for i := range 31 {
+		label := fmt.Sprintf("ready-%d", i)
+		id := create(label, "")
+		edit("wait-"+label, id, map[string]any{"blocked_by": []string{shared}})
+		ready = append(ready, id)
+	}
 	edit("wait-both", waiting, map[string]any{"blocked_by": []string{shared, other}})
 	edit("complete-shared", shared, map[string]any{"status": "completed"})
 
-	for _, id := range []string{first, second, waiting} {
+	for _, id := range append(slices.Clone(ready), waiting) {
 		r := a.call(http.MethodGet, base+"/"+id, a.admin, "", nil)
 		progressOK(t, r, http.StatusOK)
 		var got jobValue
@@ -160,7 +168,7 @@ func TestJobBlockerCompletionReleasesOnlyReadyDependentsInOrder(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{first, second}
+	want := ready
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Fatalf("release order = %v, want %v", got, want)

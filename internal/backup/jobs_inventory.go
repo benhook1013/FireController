@@ -53,23 +53,29 @@ func validateUnifiedJobProgressPhysicalSchema(ctx context.Context, db sqlReader,
 	}
 	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name END,CASE WHEN length(CAST(sql AS BLOB))<=8192 THEN sql END FROM sqlite_schema WHERE tbl_name IN ('job_progress','job_progress_history') AND (type='table' OR (type='index' AND sql IS NOT NULL)) LIMIT ?`, len(expected)+1)
 	if err != nil {
-		return mismatch()
+		return jobsInventoryReadError(ctx, err)
 	}
 	defer rows.Close()
 	seen := map[string]bool{}
 	for rows.Next() {
-		var kind, name string
-		var definition sql.NullString
-		if rows.Scan(&kind, &name, &definition) != nil || !definition.Valid || seen[name] {
+		var kind string
+		var name, definition sql.NullString
+		if err := rows.Scan(&kind, &name, &definition); err != nil {
+			return jobsInventoryReadError(ctx, err)
+		}
+		if !name.Valid || !definition.Valid || seen[name.String] {
 			return mismatch()
 		}
-		wanted, ok := expected[name]
+		wanted, ok := expected[name.String]
 		if !ok || kind != wanted.kind || historyDefinitionSQL(definition.String) != wanted.definition {
 			return mismatch()
 		}
-		seen[name] = true
+		seen[name.String] = true
 	}
-	if rows.Err() != nil || len(seen) != len(expected) {
+	if err := rows.Err(); err != nil {
+		return jobsInventoryReadError(ctx, err)
+	}
+	if len(seen) != len(expected) {
 		return mismatch()
 	}
 	return nil
@@ -84,10 +90,16 @@ func validateJobsWorkerStatusIndex(ctx context.Context, db sqlReader, version in
 	if ctx.Err() != nil {
 		return unavailable()
 	}
-	if version < 10 && errors.Is(err, sql.ErrNoRows) {
-		return nil
+	if errors.Is(err, sql.ErrNoRows) {
+		if version < 10 {
+			return nil
+		}
+		return invalid()
 	}
-	if err != nil || version < 10 || table != "jobs" || kind != "index" || !definition.Valid || historyDefinitionSQL(definition.String) != historyDefinitionSQL(jobs.WorkerStatusIndexSQL) {
+	if err != nil {
+		return jobsInventoryReadError(ctx, err)
+	}
+	if version < 10 || table != "jobs" || kind != "index" || !definition.Valid || historyDefinitionSQL(definition.String) != historyDefinitionSQL(jobs.WorkerStatusIndexSQL) {
 		return invalid()
 	}
 	return nil
@@ -213,6 +225,20 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 	if version >= 7 {
 		if err := validateDomainPhysicalSchema(ctx, db, jobs.BackupOwnedMigrationSQL(7), "job_summaries", "job_summary_history"); err != nil {
 			return err
+		}
+	}
+	if version < 7 {
+		// Other object kinds share SQLite's table/index namespace. The
+		// ordinary table inventory cannot detect an older layout occupying
+		// one of the summary tables' names before the v7 migration.
+		var exists bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
+			WHERE type IN ('table','view','index') AND name COLLATE NOCASE IN ('job_summaries','job_summary_history'))`).Scan(&exists)
+		if err != nil {
+			return jobsInventoryReadError(ctx, err)
+		}
+		if exists {
+			return invalid()
 		}
 	}
 	if version >= 8 {

@@ -211,7 +211,7 @@ func convertLegacyProgress(ctx context.Context, q progressWriter, j job, current
 			current = progress{Summary: body, Evidence: evidence}
 		}
 	}
-	if !validPrimaryID(actor) || worker != "" && !validPrimaryID(worker) || !contextTime(at) || revision < 1 || revision > j.Revision || !validProgress(current) {
+	if !validPrimaryID(actor) || !ValidSummaryWorkerID(worker) || !contextTime(at) || revision < 1 || revision > j.Revision || !validProgress(current) {
 		return current, progressUnavailable()
 	}
 	recorded := j
