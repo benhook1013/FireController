@@ -2,7 +2,7 @@
 
 ## Current compatibility
 
-Write current progress using the [normal job PATCH](local-api.md#edit-current-job-progress). The legacy `POST /checkpoints` and `POST /updates` routes only recover original successful receipts. Replay with the same authenticated principal, project/worker binding, idempotency key and request body, with current write authorization. A valid request with no retained receipt for that principal and key returns `job_append_retired` (HTTP 410), even if a different authorized principal originally used the key. A retained key for the same principal with a different request returns `idempotency_conflict` (HTTP 409). Neither case writes to an archive. Do not generate a new key to recover an uncertain append.
+Write current progress using the [normal job PATCH](local-api.md#edit-current-job-progress). The legacy `POST /checkpoints` and `POST /updates` routes only recover original successful receipts. Replay with the same authenticated principal, project/worker binding, idempotency key and request body, with current write authorization. A valid request with no retained receipt for that principal, project, append operation, job and key returns `job_append_retired` (HTTP 410), even if the key was used in another scope. A different request under the same receipt scope returns `idempotency_conflict` (HTTP 409). Neither case writes to an archive. Do not generate a new key to recover an uncertain append.
 
 Checklist replacement, current reads and checklist history remain supported. The narrative-update description and append examples below describe the original source checkpoint, not a current append feature. Retained narrative-update history remains readable.
 
