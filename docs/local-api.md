@@ -72,7 +72,7 @@ Statuses are `active`, `parked`, `blocked` and `completed`; creation defaults to
 
 ### Edit job prerequisites
 
-On job PATCH, `blocked_by` replaces the entire prerequisite list with an array of up to 20 unique job IDs from the same project. Omit it to leave the list unchanged, or send `[]` to clear it. Unknown jobs, self-dependencies, and cycles are rejected. Clearing the list does not itself mark a blocked job active; request `status: "active"` in the same edit if that is the intended status.
+On job PATCH, `blocked_by` replaces the entire prerequisite list with an array of up to 20 unique job IDs from the same project. Omit it to leave the list unchanged, or send `[]` to clear it. Unknown jobs, self-dependencies, and cycles are rejected. If an edit would leave the job `active` while any prerequisite is still open, the service stores it as `blocked` instead. The compact receipt does not include the resulting status; read the job to confirm it. Clearing the list does not itself mark a blocked job active; request `status: "active"` in the same edit if that is the intended status.
 
 A blocked job with configured prerequisites returns to `active` when its last open prerequisite completes, even if it was explicitly marked blocked. Use `parked` for a hold that must survive prerequisite completion. Reopening a completed prerequisite changes each of its active direct dependents to `blocked` and advances each changed dependent's revision in the same transaction. An edit using a previously read dependent revision can then return `revision_conflict`.
 

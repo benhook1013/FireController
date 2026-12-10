@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -296,7 +297,8 @@ func TestJobsInventoryUTF16PreservesValidProgressAndSummary(t *testing.T) {
 					found = true
 					projected := item["progress"].(map[string]any)
 					summary, ok := projected["summary"].(string)
-					if !ok || summary == "" || !strings.HasPrefix(progress, summary) || projected["summary_truncated"] != true {
+					// Both wire views project the same 240-byte ASCII preview.
+					if !ok || len(summary) != 240 || !strings.HasPrefix(progress, summary) || projected["summary_truncated"] != true {
 						t.Fatal("delivery did not return a bounded preview of the exact progress")
 					}
 				}
@@ -361,7 +363,23 @@ func TestJobsInventoryUTF16PreservesWideProjectHistory(t *testing.T) {
 			// Use a scoped bearer and the resolved handle, as a normal caller does.
 			f.worker = ""
 			jobsPath := "/api/v1/projects/" + handle + "/jobs"
-			created := f.request(t, "POST", jobsPath, map[string]any{"title": "Wide history"})
+			workersPath := "/api/v1/projects/" + handle + "/workers"
+			peer := f.request(t, "POST", workersPath, map[string]any{"name": "Retained owner"})["id"].(string)
+			f.request(t, "POST", workersPath, map[string]any{"name": "Next worker"})
+			f.request(t, "POST", jobsPath, map[string]any{"title": "Other open job"})
+			created := f.request(t, "POST", jobsPath, map[string]any{"title": "Wide history", "worker_id": peer})
+			delivery := "/api/v1/projects/" + handle + "/delivery"
+			for _, singular := range []string{"job", "worker"} {
+				collection := singular + "s"
+				firstPath := delivery + "?collection=" + collection + "&" + singular + "_limit=1"
+				first := f.request(t, "GET", firstPath, nil)[collection].(map[string]any)
+				token := first["cursor"].(string)
+				next := f.request(t, "GET", firstPath+"&"+singular+"_cursor="+url.QueryEscape(token), nil)[collection].(map[string]any)
+				if len(token) > 4096 || len(next["items"].([]any)) != 1 ||
+					first["items"].([]any)[0].(map[string]any)["id"] == next["items"].([]any)[0].(map[string]any)["id"] {
+					t.Fatal("delivery cursor did not bound and resume after the wide project")
+				}
+			}
 			jobID := created["id"].(string)
 			path := jobsPath + "/" + jobID
 			f.request(t, "PATCH", path, map[string]any{"expected_revision": 1, "progress": map[string]any{"summary": "Native progress"}})
@@ -384,6 +402,17 @@ func TestJobsInventoryUTF16PreservesWideProjectHistory(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "inactive")
 			if result, err := Restore(ctx, bundle.Path, dest); err != nil || result.State != "inactive" {
 				t.Fatal(result, err)
+			}
+			db, err := openSnapshot(ctx, filepath.Join(dest, "firecontroller.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			for _, table := range []string{"projects", "job_history"} {
+				q := "SELECT * FROM " + table + " ORDER BY rowid"
+				if want, got := restoreRows(t, f.store.DB(), q), restoreRows(t, db, q); !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s did not round trip exactly", table)
+				}
 			}
 		})
 	}

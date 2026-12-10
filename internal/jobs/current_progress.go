@@ -196,8 +196,16 @@ func currentProgressHistory(store *core.Store) http.HandlerFunc {
 			return
 		}
 		id := r.PathValue("job_id")
-		filter := "job-progress:" + scope.ProjectID + ":" + id + ":sequence-desc"
-		before, err := progressCursor(store, scope, filter, r)
+		legacy := "job-progress:" + scope.ProjectID + ":" + id + ":sequence-desc"
+		cursorScope := boundedJobsCursorScope(scope)
+		filter := legacy
+		if cursorScope.ProjectID != scope.ProjectID {
+			filter = "job-progress-compact:" + id + ":sequence-desc"
+		}
+		before, err := progressCursor(store, cursorScope, filter, r)
+		if err != nil && cursorScope.ProjectID != scope.ProjectID {
+			before, err = progressCursor(store, scope, legacy, r)
+		}
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -236,7 +244,7 @@ func currentProgressHistory(store *core.Store) http.HandlerFunc {
 				if err != nil {
 					return progressUnavailable()
 				}
-				cursor := store.Cursor(scope, filter, strconv.FormatInt(v.Sequence, 10))
+				cursor := store.Cursor(cursorScope, filter, strconv.FormatInt(v.Sequence, 10))
 				// Reserve the exact continuation envelope, array separators,
 				// and trailing newline. A terminal page omits the cursor.
 				envelope, err := json.Marshal(progressPage{Items: []progressEntry{}, HasMore: true, Cursor: cursor})
@@ -413,6 +421,16 @@ type currentJob struct {
 	BlockedBy []string           `json:"blocked_by"`
 }
 
+func currentJobResponseLimit(projectID string) int {
+	if len(projectID) <= 128 {
+		return maxJobContext
+	}
+	// Allow just the exact JSON expansion of the authoritative top-level ID.
+	// The typed HTTP transport still caps the full reply at four MiB.
+	encoded, _ := json.Marshal(projectID)
+	return min(maxJobContext+len(encoded)-2, maxProgressHistory)
+}
+
 func readCurrentJob(ctx context.Context, tx *sql.Tx, store *core.Store, scope core.Scope, id string) (currentJob, error) {
 	var result currentJob
 	var err error
@@ -442,6 +460,12 @@ func readCurrentJob(ctx context.Context, tx *sql.Tx, store *core.Store, scope co
 			result.Checklist.Remaining = append(result.Checklist.Remaining, item)
 		}
 	}
-	result.Notes, err = readNotePage(ctx, tx, store, scope, noteListFilter{Route: "notes-current", JobID: id, Status: "pending"}, 5, nil)
+	result.Notes = notePage{Items: []noteSummary{}}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return result, err
+	}
+	budget := min(maxNotePageResponse, currentJobResponseLimit(scope.ProjectID)-len(encoded)-1)
+	result.Notes, err = readNotePage(ctx, tx, store, scope, noteListFilter{Route: "notes-current", JobID: id, Status: "pending"}, 5, nil, budget)
 	return result, err
 }

@@ -120,6 +120,9 @@ func TestJobReadsPreserveRetainedWorkerOwnersWithoutBroadeningSelectors(t *testi
 		case "/api/v1/instance":
 			write(w, 200, map[string]any{"instance_id": "instance-one"})
 		case "/api/v1/projects/project-one/jobs":
+			if r.URL.Query().Get("status") == "open" && r.URL.Query().Get("worker_id") != *owner.Load() {
+				t.Error("open owner filter was not transmitted exactly")
+			}
 			write(w, 200, client.Page[client.JobSummary]{Items: []client.JobSummary{{ID: job.ID, Title: job.Title, Status: job.Status, Revision: job.Revision, WorkerID: *owner.Load()}}})
 		case "/api/v1/projects/project-one/jobs/" + jobID:
 			value := job
@@ -136,7 +139,7 @@ func TestJobReadsPreserveRetainedWorkerOwnersWithoutBroadeningSelectors(t *testi
 	}))
 	defer server.Close()
 	c := newClient(t, server)
-	for _, retained := range []string{"ops %/ west", strings.Repeat("b", 129), strings.Repeat("c", 300)} {
+	for _, retained := range []string{" owner ", "ops %/ west", strings.Repeat("b", 129), strings.Repeat("c", 3400)} {
 		owner.Store(&retained)
 		items, err := c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{})
 		if err != nil || len(items.Items) != 1 || items.Items[0].WorkerID != retained {
@@ -149,6 +152,10 @@ func TestJobReadsPreserveRetainedWorkerOwnersWithoutBroadeningSelectors(t *testi
 		history, err := c.JobHistory(t.Context(), jobID, client.PageOptions{})
 		if err != nil || len(history.Items) != 1 || history.Items[0].State.WorkerID != retained {
 			t.Fatal(history, err)
+		}
+		matching, err := c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{WorkerID: retained, Status: "open"})
+		if err != nil || len(matching.Items) != 1 || matching.Items[0].WorkerID != retained {
+			t.Fatal("exact open owner filter", matching, err)
 		}
 		_, err = c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{WorkerID: retained})
 		checkError(t, err, "validation_failed")
@@ -361,5 +368,31 @@ func TestJobContextClientLocalValidationAndCancellation(t *testing.T) {
 	var failure *client.Error
 	if !errors.As(err, &failure) || failure.Code != "deadline_exceeded" || failure.OutcomeUnknown || requests.Load() != 1 {
 		t.Fatal("read cancellation/retry", err, requests.Load())
+	}
+}
+
+func TestJobReadAcceptsRestoredNoteOffsetTimestamps(t *testing.T) {
+	job := emptyJobContextResponse().Job
+	job.Progress = &client.JobProgress{Evidence: []string{}}
+	job.Checklist = &client.JobReadChecklist{Remaining: []client.ChecklistItem{}}
+	blockers := []string{}
+	job.BlockedBy = &blockers
+	const restored = "2026-12-01T12:00:00+01:00"
+	job.Notes = &client.Page[client.NoteSummary]{Items: []client.NoteSummary{{
+		ID: "note-one", ProjectID: job.ProjectID, JobID: job.ID, Kind: "reminder", Status: "pending",
+		Revision: 1, CreatedAt: restored, UpdatedAt: restored, BodyPreview: "Retained note",
+	}}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/instance" {
+			write(w, 200, map[string]any{"instance_id": "instance-one"})
+			return
+		}
+		write(w, 200, job)
+	}))
+	defer server.Close()
+	c := newClient(t, server)
+	actual, err := c.Job(t.Context(), job.ID)
+	if err != nil || actual.Notes == nil || len(actual.Notes.Items) != 1 || actual.Notes.Items[0].CreatedAt != restored {
+		t.Fatal("retained notes could not be read through Job", actual.Notes, err)
 	}
 }

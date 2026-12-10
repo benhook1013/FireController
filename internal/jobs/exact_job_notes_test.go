@@ -93,6 +93,11 @@ func TestExactJobNotesKeepStatusFilterCursorAndAuthorizationBoundaries(t *testin
 	if len(consumed.Items) != 1 || consumed.Items[0].Status != "consumed" {
 		t.Fatal("exact-job selection lost remaining explicit filters", consumed)
 	}
+	for _, filters := range []string{"phase=other&kind=reminder", "phase=proof&kind=source"} {
+		if none := noteList(t, a, query+"&status=consumed&"+filters, token); len(none.Items) != 0 {
+			t.Fatalf("exact-job selection ignored %s: %+v", filters, none)
+		}
+	}
 	cursor := "&cursor=" + url.QueryEscape(pending.Cursor)
 	for _, changed := range []string{base + "?worker_id=" + worker, base + "?job_id=job-missing", query + "&status=all", query + "&phase=proof", query + "&kind=source"} {
 		noteError(t, noteCall(a, "GET", changed+cursor, token, worker, "", nil), 400, "validation_failed")

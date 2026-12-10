@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/jobs"
 )
 
 func TestJobsInventoryOperationalReadFailureIsUnavailable(t *testing.T) {
@@ -31,6 +32,10 @@ func TestJobsInventoryOperationalReadFailureIsUnavailable(t *testing.T) {
 		}
 	}
 	requireCode(validateJobsOwnedRows(ctx, tx, map[string]int{"jobs": 7}), "backup_unavailable")
+	requireCode(validateJobsOwnedSchema(ctx, tx, map[string]int{"jobs": 7}), "backup_unavailable")
+	requireCode(validateDomainPhysicalSchemaMode(ctx, tx, true, jobs.BackupOwnedMigrationSQL(9), false, jobsInventoryReadError, "job_blockers"), "backup_unavailable")
+	requireCode(validateUnifiedJobProgressPhysicalSchema(ctx, tx, true), "backup_unavailable")
+	requireCode(validateJobsWorkerStatusIndex(ctx, tx, 10), "backup_unavailable")
 	requireCode(jobsInventoryReadError(ctx, invalid()), "backup_invalid")
 	requireCode(jobsInventoryReadError(ctx, core.Fail("storage_unavailable", "invalid retained job", 500)), "backup_invalid")
 }

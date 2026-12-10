@@ -23,10 +23,11 @@ func appendAssignmentEvents(ctx context.Context, tx *sql.Tx, scope core.Scope, p
 	// prior owner captured before its guarded write, or absence on creation.
 	// Stage one immutable transition before either event; a failed event
 	// insert rolls back this row, history, ownership, and receipt together.
+	sender := core.AssignmentNoticeSender(scope.WorkerID, previousWorker, next.WorkerID)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO job_assignment_provenance
- (project_id,job_id,revision,actor_principal_id,actor_worker_id,previous_worker_id,next_worker_id)
- VALUES(?,?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''))`,
-		scope.ProjectID, next.ID, next.Revision, scope.PrincipalID, scope.WorkerID, previousWorker, next.WorkerID); err != nil {
+ (project_id,job_id,revision,actor_principal_id,actor_worker_id,previous_worker_id,next_worker_id,sender_omitted)
+ VALUES(?,?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?)`,
+		scope.ProjectID, next.ID, next.Revision, scope.PrincipalID, scope.WorkerID, previousWorker, next.WorkerID, scope.WorkerID != "" && sender == ""); err != nil {
 		return core.NormalizeStorageError(err)
 	}
 	for _, change := range []struct{ kind, worker string }{{"job.unassigned", previousWorker}, {"job.assigned", next.WorkerID}} {
@@ -36,7 +37,7 @@ func appendAssignmentEvents(ctx context.Context, tx *sql.Tx, scope core.Scope, p
 		payload := struct {
 			RecipientWorkerID string `json:"recipient_worker_id"`
 			SenderWorkerID    string `json:"sender_worker_id,omitempty"`
-		}{change.worker, scope.WorkerID}
+		}{change.worker, sender}
 		if err := core.AppendEvent(ctx, tx, scope, change.kind, next.ID, next.Revision, payload); err != nil {
 			return err
 		}

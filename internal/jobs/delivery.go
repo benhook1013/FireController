@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -125,7 +126,12 @@ func delivery(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		jobAfterRaw, err := store.ParseCursor(scope, "delivery-open-jobs:status-id:v1", query.Get("job_cursor"))
+		cursorScope := boundedJobsCursorScope(scope)
+		jobToken := query.Get("job_cursor")
+		jobAfterRaw, err := store.ParseCursor(cursorScope, "delivery-open-jobs:status-id:v1", jobToken)
+		if err != nil && cursorScope.ProjectID != scope.ProjectID {
+			jobAfterRaw, err = store.ParseCursor(scope, "delivery-open-jobs:status-id:v1", jobToken)
+		}
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -193,42 +199,102 @@ func readDeliveryWorkers(ctx context.Context, tx *sql.Tx, project, cursor string
 	// authorized read snapshot. A v1 cursor did not bind the order and
 	// cannot safely continue a v2 display walk.
 	cursorKind := presentation.WorkerOrderCursorKind("delivery-workers", order)
-	after, err := store.ParseDeliveryWorkerCursor(scope, cursorKind, cursor)
+	cursorScope := boundedJobsCursorScope(scope)
+	after, err := store.ParseDeliveryWorkerCursor(cursorScope, cursorKind, cursor)
+	if err != nil && cursorScope.ProjectID != scope.ProjectID {
+		after, err = store.ParseDeliveryWorkerCursor(scope, cursorKind, cursor)
+	}
 	if err != nil || !validRetainedJobOwner(after) {
 		return core.Fail("invalid_cursor", "Start a fresh delivery worker page, or use its current cursor.", http.StatusBadRequest)
 	}
-	rows, err := tx.QueryContext(ctx, presentation.WorkerOrderCTE+`SELECT w.id,w.project_id,w.name,COALESCE(p.job_id,''),COALESCE(s.paused,0),COALESCE(s.reason,'')
-		FROM ordered_workers w
-		LEFT JOIN worker_primary_jobs p ON p.project_id=w.project_id AND p.worker_id=w.id
-		LEFT JOIN worker_pause_state s ON s.project_id=w.project_id AND s.worker_id=w.id`+strings.Replace(presentation.WorkerOrderTail, " WHERE ", " WHERE NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) AND ", 1), order, project, after, after, limit+1)
-	if err != nil {
+	var hasActiveDisplay bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata
+  WHERE key='schema:project_presentation' AND value='3')`).Scan(&hasActiveDisplay); err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var item deliveryWorker
-		var paused int
-		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.PrimaryJobID, &paused, &item.PauseReason); err != nil {
+	anchorRank := -1
+	var anchorName string
+	if after != "" {
+		// Read through workers rather than the active projection: a retired
+		// anchor still defines the same exact position as on its earlier page.
+		err := tx.QueryRowContext(ctx, `SELECT lower(w.name),
+   COALESCE((SELECT CAST(p.key AS INTEGER) FROM json_each(?) p WHERE p.value=w.id),?)
+   FROM workers w WHERE w.project_id=? AND w.id=?`, order, presentation.UnconfiguredWorkerRank, project, after).Scan(&anchorName, &anchorRank)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-		if len(page.Items) == limit {
-			page.HasMore = true
-			break
-		}
-		// Worker names use their admission bounds, not checkpoint control rules.
-		validName := item.Name != "" && item.Name == strings.TrimSpace(item.Name) && len(item.Name) <= 200 && utf8.ValidString(item.Name)
-		if item.ProjectID != project || item.ID == "" || !validRetainedJobOwner(item.ID) || !validName || item.PrimaryJobID != "" && !validPrimaryID(item.PrimaryJobID) || paused != 0 && paused != 1 || !validPauseReason(paused == 1, item.PauseReason) {
-			return core.Fail("storage_unavailable", "Stored delivery worker state is unavailable.", http.StatusInternalServerError)
-		}
-		item.Paused = paused == 1
-		item.PauseReason, item.PauseReasonTruncated = deliveryPreview(item.PauseReason)
-		page.Items = append(page.Items, item)
 	}
-	if err := rows.Err(); err != nil {
+	scan := func(selection, ordering string, args ...any) error {
+		// Finish the bounded candidate selection before reading display state.
+		rows, err := tx.QueryContext(ctx, `WITH candidates AS MATERIALIZED (`+selection+`)
+   SELECT w.id,w.project_id,w.name,COALESCE(p.job_id,''),COALESCE(s.paused,0),COALESCE(s.reason,'')
+   FROM candidates w
+   LEFT JOIN worker_primary_jobs p ON p.project_id=w.project_id AND p.worker_id=w.id
+   LEFT JOIN worker_pause_state s ON s.project_id=w.project_id AND s.worker_id=w.id
+   ORDER BY `+ordering, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item deliveryWorker
+			var paused int
+			if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.PrimaryJobID, &paused, &item.PauseReason); err != nil {
+				return err
+			}
+			if len(page.Items) == limit {
+				page.HasMore = true
+				break
+			}
+			// Worker names use their admission bounds, not checkpoint control rules.
+			validName := item.Name != "" && item.Name == strings.TrimSpace(item.Name) && len(item.Name) <= 200 && utf8.ValidString(item.Name)
+			if item.ProjectID != project || item.ID == "" || !validRetainedJobOwner(item.ID) || !validName || item.PrimaryJobID != "" && !validPrimaryID(item.PrimaryJobID) || paused != 0 && paused != 1 || !validPauseReason(paused == 1, item.PauseReason) {
+				return core.Fail("storage_unavailable", "Stored delivery worker state is unavailable.", http.StatusInternalServerError)
+			}
+			item.Paused = paused == 1
+			item.PauseReason, item.PauseReasonTruncated = deliveryPreview(item.PauseReason)
+			page.Items = append(page.Items, item)
+		}
+		return rows.Err()
+	}
+	if order != "[]" && anchorRank < presentation.UnconfiguredWorkerRank {
+		// Reapply ordering outside the bounded CTE; SQL does not promise to
+		// retain the inner order through joins.
+		if err := scan(presentation.ConfiguredWorkerPageSQL,
+			"(SELECT CAST(key AS INTEGER) FROM json_each(?) p WHERE p.value=w.id)",
+			order, project, anchorRank, false, limit+1, order); err != nil {
+			return err
+		}
+	}
+	scanAlphabetical := func(seek *presentation.WorkerDisplaySeek) error {
+		if page.HasMore {
+			return nil
+		}
+		remaining := limit + 1 - len(page.Items)
+		var statement string
+		var args []any
+		if hasActiveDisplay {
+			statement, args = presentation.ActiveAlphabeticalWorkerPageSQL(project, seek, remaining, order)
+		} else {
+			statement, args = presentation.AlphabeticalWorkerPageSQL(project, false, seek, remaining, order)
+		}
+		return scan(statement, "lower(w.name),w.id", args...)
+	}
+	if anchorRank == presentation.UnconfiguredWorkerRank {
+		if err := scanAlphabetical(&presentation.WorkerDisplaySeek{Name: anchorName, After: after}); err != nil {
+			return err
+		}
+		if err := scanAlphabetical(&presentation.WorkerDisplaySeek{Name: anchorName}); err != nil {
+			return err
+		}
+	} else if err := scanAlphabetical(nil); err != nil {
 		return err
 	}
 	if page.HasMore {
-		page.Cursor = store.Cursor(scope, cursorKind, page.Items[len(page.Items)-1].ID)
+		page.Cursor = store.Cursor(cursorScope, cursorKind, page.Items[len(page.Items)-1].ID)
 	}
 	return nil
 }
@@ -275,6 +341,10 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 	defer rows.Close()
 	lastID, lastStatus := "", ""
 	for rows.Next() {
+		if len(page.Items) == limit {
+			page.HasMore = true
+			break
+		}
 		var item deliveryJob
 		var progressRevision sql.NullInt64
 		var summary, next, blocker sql.NullString
@@ -285,10 +355,6 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 		var summaryTitle, summaryBody sql.NullString
 		if err := rows.Scan(&item.ID, &item.Title, &item.WorkerID, &item.WorkerName, &item.Status, &item.Revision, &brief, &item.UpdatedAt, &progressRevision, &summary, &next, &blocker, &checklistRevision, &checklistJobRevision, &checklistRaw, &checklistAt, &summaryRevision, &summaryJobRevision, &summaryTitle, &summaryBody); err != nil {
 			return err
-		}
-		if len(page.Items) == limit {
-			page.HasMore = true
-			break
 		}
 		// Keep titles and joined names exact under their existing write contracts.
 		validTitle := item.Title != "" && item.Title == strings.TrimSpace(item.Title) && len(item.Title) <= maxTitle && utf8.ValidString(item.Title)
@@ -334,7 +400,7 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 	}
 	if page.HasMore && lastID != "" {
 		position, _ := json.Marshal([]string{lastStatus, lastID})
-		page.Cursor = store.Cursor(scope, "delivery-open-jobs:status-id:v1", string(position))
+		page.Cursor = store.Cursor(boundedJobsCursorScope(scope), "delivery-open-jobs:status-id:v1", string(position))
 	}
 	return nil
 }

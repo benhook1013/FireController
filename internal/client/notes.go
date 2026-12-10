@@ -205,7 +205,7 @@ func noteTimes(created, updated string) bool {
 	return e == nil && f == nil && !a.IsZero() && !b.IsZero() && strings.HasSuffix(created, "Z") && strings.HasSuffix(updated, "Z")
 }
 func (c *Client) validNote(in Note, id string) bool {
-	return in.ID == id && validID(id) && in.ProjectID == c.identity.ProjectID && in.Revision >= 1 && (in.Revision != 1 || in.Status == "pending") && noteTimes(in.CreatedAt, in.UpdatedAt) && ValidateCreateNoteRequest(CreateNoteRequest{in.WorkerID, in.JobID, in.Phase, in.Kind, in.Body}) == nil && noteStatus(in.Status) && noteText(in.StatusReason, 1024, in.Status == "dismissed", true) && (in.Status == "dismissed" || in.StatusReason == "")
+	return in.ID == id && validID(id) && in.ProjectID == c.identity.ProjectID && in.Revision >= 1 && (in.Revision != 1 || in.Status == "pending") && validRetainedNoteTimes(in.CreatedAt, in.UpdatedAt) && ValidateCreateNoteRequest(CreateNoteRequest{in.WorkerID, in.JobID, in.Phase, in.Kind, in.Body}) == nil && noteStatus(in.Status) && noteText(in.StatusReason, 1024, in.Status == "dismissed", true) && (in.Status == "dismissed" || in.StatusReason == "")
 }
 func (c *Client) Note(ctx context.Context, id string) (Note, error) {
 	if !validID(id) {
@@ -247,8 +247,12 @@ func notePage(options PageOptions) (PageOptions, url.Values, error) {
 	}
 	return options, q, nil
 }
+func validRetainedNoteTimes(created, updated string) bool {
+	return validJobProgressTime(created) && validJobProgressTime(updated)
+}
+
 func (c *Client) validNoteSummary(in NoteSummary) bool {
-	return validID(in.ID) && in.ProjectID == c.identity.ProjectID && in.Revision >= 1 && (in.Revision != 1 || in.Status == "pending") && noteScope(in.WorkerID, in.JobID, in.Phase) && noteKind(in.Kind) && noteStatus(in.Status) && noteTimes(in.CreatedAt, in.UpdatedAt) && noteText(in.BodyPreview, 240, false, true) && in.BodyPreview != "" && (!in.BodyTruncated || len(in.BodyPreview) >= 237) && (in.BodyTruncated || strings.TrimSpace(in.BodyPreview) != "")
+	return validID(in.ID) && in.ProjectID == c.identity.ProjectID && in.Revision >= 1 && (in.Revision != 1 || in.Status == "pending") && noteScope(in.WorkerID, in.JobID, in.Phase) && noteKind(in.Kind) && noteStatus(in.Status) && validRetainedNoteTimes(in.CreatedAt, in.UpdatedAt) && noteText(in.BodyPreview, 240, false, true) && in.BodyPreview != "" && (!in.BodyTruncated || len(in.BodyPreview) >= 237) && (in.BodyTruncated || strings.TrimSpace(in.BodyPreview) != "")
 }
 func (c *Client) Notes(ctx context.Context, options PageOptions, filter NoteFilter) (Page[NoteSummary], error) {
 	options, q, err := notePage(options)
@@ -280,12 +284,9 @@ func (c *Client) Notes(ctx context.Context, options PageOptions, filter NoteFilt
 		if !c.validNoteSummary(*v) || seen[v.ID] || filter.JobID != "" && v.JobID != filter.JobID || filter.Phase != "" && v.Phase != filter.Phase || filter.Kind != "" && v.Kind != filter.Kind || filter.Status != "all" && v.Status != defaultNoteStatus(filter.Status) || filter.JobID == "" && filter.WorkerID != "" && !filter.IncludeAssignedJobs && v.WorkerID != filter.WorkerID {
 			return Page[NoteSummary]{}, invalidResponse()
 		}
-		if prev != nil {
-			a, _ := time.Parse(time.RFC3339Nano, prev.CreatedAt)
-			b, _ := time.Parse(time.RFC3339Nano, v.CreatedAt)
-			if b.After(a) || b.Equal(a) && v.ID >= prev.ID {
-				return Page[NoteSummary]{}, invalidResponse()
-			}
+		// Server ordering and its cursor use the stored timestamp text, not the instant.
+		if prev != nil && (v.CreatedAt > prev.CreatedAt || v.CreatedAt == prev.CreatedAt && v.ID >= prev.ID) {
+			return Page[NoteSummary]{}, invalidResponse()
 		}
 		seen[v.ID] = true
 		prev = v

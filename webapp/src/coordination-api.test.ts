@@ -79,14 +79,18 @@ describe('explicit coordination API reads', () => {
     f.api.close();
   });
 
-  it('accepts exact-job notes independently of a simultaneous worker scope', async () => {
+  it('keeps exact-job note reads independent of the worker filter', async () => {
     const f = fixture(); await f.api.connect();
     const answer = { ...summary, job_id: 'job_one', worker_id: 'another_worker' };
     f.set(page([answer]));
-    await expect(f.api.notes({ job_id: 'job_one', worker_id: worker })).resolves.toMatchObject({ items: [answer] });
+    await expect(f.api.notes({ job_id: 'job_one', worker_id: worker })).resolves.toEqual(page([answer]));
     expect(f.calls.at(-1)?.url.searchParams.get('worker_id')).toBe(worker);
+    await expect(f.api.notes({ job_id: 'job_one', worker_id: worker, include_assigned_jobs: true })).resolves.toMatchObject({ items: [answer] });
     await expect(f.api.notes({ worker_id: worker })).rejects.toMatchObject({ code: 'invalid_response' });
+    const matching = { ...answer, worker_id: worker };
+    f.set(page([matching]));
     await expect(f.api.notes({ job_id: 'job_other', worker_id: worker })).rejects.toMatchObject({ code: 'invalid_response' });
+    await expect(f.api.notes({ job_id: 'job_one', worker_id: worker })).resolves.toMatchObject({ items: [matching] });
     f.api.close();
   });
 

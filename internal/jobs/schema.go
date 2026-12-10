@@ -311,6 +311,7 @@ const assignmentProvenanceDDL = `CREATE TABLE job_assignment_provenance (
  actor_worker_id TEXT,
  previous_worker_id TEXT,
  next_worker_id TEXT,
+ sender_omitted INTEGER NOT NULL DEFAULT 0 CHECK(sender_omitted IN (0,1) AND (sender_omitted=0 OR actor_worker_id IS NOT NULL)),
  PRIMARY KEY(project_id,job_id,revision),
  FOREIGN KEY(project_id,job_id) REFERENCES jobs(project_id,id),
  FOREIGN KEY(project_id,actor_worker_id) REFERENCES workers(project_id,id),
@@ -336,6 +337,9 @@ const assignmentProvenanceUpdateDDL = `CREATE TRIGGER job_assignment_provenance_
 // No old binary can generate a new assignment notice merely by ignoring the
 // new domain stamp. The writer must first stage an exact transition, and the
 // physical event sequence (available AFTER INSERT) must follow the cutover.
+// The writer stages the joint sender budget decision using canonical Go JSON;
+// this guard enforces its exact envelope, while snapshot/replay independently
+// recompute that decision from the witnessed immutable identities.
 const assignmentProvenanceEventDDL = `CREATE TRIGGER job_assignment_provenance_event AFTER INSERT ON events
  WHEN NEW.event_type IN ('job.assigned','job.unassigned') AND NOT EXISTS(
   SELECT 1 FROM job_assignment_cutover c
@@ -349,8 +353,8 @@ const assignmentProvenanceEventDDL = `CREATE TRIGGER job_assignment_provenance_e
    AND json_extract(NEW.payload_json,'$.recipient_worker_id')=CASE NEW.event_type
     WHEN 'job.assigned' THEN p.next_worker_id ELSE p.previous_worker_id END
    AND json_extract(NEW.payload_json,'$.recipient_worker_id') IS NOT p.actor_worker_id
-   AND (SELECT count(*) FROM json_each(NEW.payload_json))=CASE WHEN p.actor_worker_id IS NULL THEN 1 ELSE 2 END
-   AND CASE WHEN p.actor_worker_id IS NULL THEN json_type(NEW.payload_json,'$.sender_worker_id') IS NULL
+   AND (SELECT count(*) FROM json_each(NEW.payload_json))=CASE WHEN p.actor_worker_id IS NULL OR p.sender_omitted=1 THEN 1 ELSE 2 END
+   AND CASE WHEN p.actor_worker_id IS NULL OR p.sender_omitted=1 THEN json_type(NEW.payload_json,'$.sender_worker_id') IS NULL
     ELSE json_type(NEW.payload_json,'$.sender_worker_id')='text'
      AND json_extract(NEW.payload_json,'$.sender_worker_id')=p.actor_worker_id END
   ELSE 0 END
