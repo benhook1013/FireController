@@ -2563,6 +2563,9 @@ func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, install
 		var occupied bool
 		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
  WHERE type IN ('table','index','view') AND name COLLATE NOCASE IN (`+placeholders+`))`, reserved...).Scan(&occupied)
+		if err != nil && readFailure != nil {
+			return readFailure(ctx, err)
+		}
 		if err != nil || occupied {
 			return schemaInventoryError(ctx)
 		}
