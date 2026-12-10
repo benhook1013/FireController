@@ -262,14 +262,18 @@ func (e *Engine) pendingSchedulingCandidatesWithQuotaBudget(ctx context.Context,
 	}
 	bindings := 0
 	for _, capability := range ordered {
-		held, err := quotaHeldFor(capability)
-		if err != nil {
-			return nil, err
+		var held bool
+		if capability.legacyCLIAvailable() {
+			held, err = quotaHeldFor(capability)
+			if err != nil {
+				return nil, err
+			}
 		}
 		args = append(args, capability.ID, capability.Provider, capability.Account, capability.Fingerprint, e.sourceReadGroups[capability.ID], held, false)
 		bindings++
 		if capability.cliPoolFingerprint != "" {
-			for _, login := range capability.cliAccounts(true)[1:] {
+			held = true
+			for _, login := range capability.cliAccounts(true) {
 				if !held {
 					break
 				}

@@ -182,7 +182,8 @@ func (e *Engine) readQueueSlotHolders(ctx context.Context, tx *sql.Tx, operation
 			return nil
 		}
 		if pooled {
-			for _, login := range capability.CLIAlternates {
+			accounts = accounts[:0]
+			for _, login := range capability.CLIAccounts {
 				accounts = append(accounts, login.Account)
 			}
 		}

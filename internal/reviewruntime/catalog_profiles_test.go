@@ -190,48 +190,67 @@ func TestNamedCLIProfileCannotAliasInlineAccountContext(t *testing.T) {
 	}
 }
 
-func TestCLIAdditionalProfilesRequireDistinctAuthorizedLogins(t *testing.T) {
+func TestCLICredentialListResolvesEveryAccount(t *testing.T) {
+	input := profileCatalogFixture(t)
+	first := input["capabilities"].([]any)[0].(map[string]any)
+	delete(first, "cli_authentication_profile")
+	delete(first, "account")
+	ids := []string{"developer-b", "developer-a"}
+	profiles := input["cli_authentication_profiles"].([]any)
+	for i := len(profiles); i < 32; i++ {
+		id := fmt.Sprintf("developer-%d", i)
+		ids = append(ids, id)
+		profiles = append(profiles, map[string]any{
+			"id": id, "account": id, "organization": "team",
+			"authentication_environment": map[string]any{"HOME": filepath.Join(t.TempDir(), id)},
+		})
+	}
+	input["cli_authentication_profiles"] = profiles
+	first["cli_profiles"] = ids
+	catalog, err := loadProfileCatalog(t, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logins := catalog.Capabilities[0].CLIAccounts
+	if len(logins) != 32 || logins[0].Account != "account-b" || logins[1].Account != "account-a" || logins[31].Account != "developer-31" {
+		t.Fatal("ordered account list lost its first, middle or last entries", len(logins))
+	}
+	if logins[0].AuthenticationEnvironment["HOME"] == logins[1].AuthenticationEnvironment["HOME"] || logins[0].Fingerprint == logins[1].Fingerprint {
+		t.Fatal("independent accounts inherited the same login")
+	}
+}
+
+func TestCLICredentialListRejectsAmbiguousOrUnauthorizedAccounts(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		ids  []string
-		edit func(map[string]any)
-		ok   bool
+		edit func(map[string]any, map[string]any)
 	}{
-		{name: "second login", ids: []string{"developer-b"}, ok: true},
-		{name: "same account", ids: []string{"developer-a"}},
-		{name: "duplicate", ids: []string{"developer-b", "developer-b"}},
+		{name: "duplicate account", ids: []string{"developer-b", "developer-a", "developer-b"}},
 		{name: "unknown", ids: []string{"missing"}},
 		{name: "empty list", ids: []string{}},
 		{name: "null list"},
-		{name: "different organization", ids: []string{"developer-b"}, edit: func(input map[string]any) {
+		{name: "singular and list", ids: []string{"developer-a"}, edit: func(_, cap map[string]any) {
+			cap["cli_authentication_profile"] = "developer-a"
+		}},
+		{name: "inline and list", ids: []string{"developer-a"}, edit: func(input, cap map[string]any) {
+			cap["authentication_environment"] = input["cli_authentication_profiles"].([]any)[0].(map[string]any)["authentication_environment"]
+		}},
+		{name: "different organization", ids: []string{"developer-b"}, edit: func(input, _ map[string]any) {
 			input["cli_authentication_profiles"].([]any)[1].(map[string]any)["organization"] = "other-team"
 			input["capabilities"].([]any)[2].(map[string]any)["organization"] = "other-team"
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := profileCatalogFixture(t)
-			original, err := loadProfileCatalog(t, input)
-			if err != nil {
-				t.Fatal(err)
-			}
-			input["capabilities"].([]any)[0].(map[string]any)["cli_additional_profiles"] = tc.ids
+			cap := input["capabilities"].([]any)[0].(map[string]any)
+			delete(cap, "cli_authentication_profile")
+			cap["cli_profiles"] = tc.ids
 			if tc.edit != nil {
-				tc.edit(input)
+				tc.edit(input, cap)
 			}
-			catalog, err := loadProfileCatalog(t, input)
-			if tc.ok != (err == nil) {
-				t.Fatal("unexpected additional login validation", err)
-			}
-			if !tc.ok {
-				return
-			}
-			primary := catalog.Capabilities[0]
-			if primary.Fingerprint != original.Capabilities[0].Fingerprint || len(primary.CLIAlternates) != 1 {
-				t.Fatal("extra login changed the primary binding")
-			}
-			second := primary.CLIAlternates[0]
-			if second.ID != primary.ID || second.Account != "account-b" || second.AuthenticationEnvironment["HOME"] != catalog.Capabilities[2].AuthenticationEnvironment["HOME"] || second.Fingerprint == primary.Fingerprint {
-				t.Fatal("alternate account was not independently bound")
+			if _, err := loadProfileCatalog(t, input); err == nil {
+				t.Fatal("invalid CLI credential list accepted")
 			}
 		})
 	}

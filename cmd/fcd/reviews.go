@@ -29,8 +29,8 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 		digest := sha256.Sum256([]byte("firecontroller-source-read-v1\x00" + capability.GitHubCredential()))
 		groups[capability.ID] = hex.EncodeToString(digest[:])
 		binding := reviewexec.Capability{ID: capability.ID, Provider: "coderabbit", Account: capability.Account, Channels: capability.Channels, Fingerprint: capability.Fingerprint}
-		for _, alternate := range capability.CLIAlternates {
-			binding.CLIAlternates = append(binding.CLIAlternates, reviewexec.CLIAccount{Account: alternate.Account, Fingerprint: alternate.Fingerprint})
+		for _, account := range capability.CLIAccounts {
+			binding.CLIAccounts = append(binding.CLIAccounts, reviewexec.CLIAccount{Account: account.Account, Fingerprint: account.Fingerprint})
 		}
 		capabilities = append(capabilities, binding)
 	}
@@ -84,7 +84,7 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 		provider.SetQuotaTelemetry(quotas[group])
 		provider.SetReadGate(func(ctx context.Context) error { return engine.SourceReadGate(ctx, group) })
 		var cli *reviewruntime.CLIDriver
-		var alternates map[string]*reviewruntime.CLIDriver
+		var cliAccounts map[string]*reviewruntime.CLIDriver
 		var hosted *reviewruntime.HostedDriver
 		if slices.Contains(capability.Channels, "cli") {
 			if captures == nil {
@@ -93,19 +93,23 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 					return nil, nil, err
 				}
 			}
-			cli, err = buildCLIDriver(store, engine, capability, manager, captures, provider, filepath.Join(root, "review-cli-homes", capability.ID))
-			if err != nil {
-				return nil, nil, err
-			}
-			if len(capability.CLIAlternates) > 0 {
-				alternates = make(map[string]*reviewruntime.CLIDriver, len(capability.CLIAlternates))
-				for _, alternate := range capability.CLIAlternates {
-					driver, err := buildCLIDriver(store, engine, alternate, manager, captures, provider, filepath.Join(root, "review-cli-account-homes", capability.ID, alternate.Account))
+			if len(capability.CLIAccounts) == 0 {
+				cli, err = buildCLIDriver(store, engine, capability, manager, captures, provider, filepath.Join(root, "review-cli-homes", capability.ID))
+				if err != nil {
+					return nil, nil, err
+				}
+			} else {
+				cliAccounts = make(map[string]*reviewruntime.CLIDriver, len(capability.CLIAccounts))
+				for _, account := range capability.CLIAccounts {
+					driver, err := buildCLIDriver(store, engine, account, manager, captures, provider, filepath.Join(root, "review-cli-account-homes", capability.ID, account.Account))
 					if err != nil {
 						return nil, nil, err
 					}
-					alternates[alternate.Account] = driver
+					cliAccounts[account.Account] = driver
 				}
+				// All accounts share the same source reader and retained
+				// workspace, so recovery and maintenance need one worker.
+				cli = cliAccounts[capability.CLIAccounts[0].Account]
 			}
 		}
 		if slices.Contains(capability.Channels, "hosted") {
@@ -122,10 +126,10 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 		}
 		switch {
 		case cli != nil && hosted != nil:
-			drivers[capability.ID] = &reviewChannelDriver{cli: cli, hosted: hosted, alternates: alternates}
-		case cli != nil && len(alternates) > 0:
+			drivers[capability.ID] = &reviewChannelDriver{cli: cli, hosted: hosted, cliAccounts: cliAccounts}
+		case cli != nil && len(cliAccounts) > 0:
 			// The CLI-only wrapper exposes only its actual recovery workers.
-			drivers[capability.ID] = cliOnlyReviewDriver{&reviewChannelDriver{cli: cli, alternates: alternates}}
+			drivers[capability.ID] = cliOnlyReviewDriver{&reviewChannelDriver{cli: cli, cliAccounts: cliAccounts}}
 		case cli != nil:
 			drivers[capability.ID] = cli
 		case hosted != nil:
@@ -164,9 +168,9 @@ type cliReviewDriver interface {
 type cliOnlyReviewDriver struct{ cliReviewDriver }
 
 type reviewChannelDriver struct {
-	cli        *reviewruntime.CLIDriver
-	hosted     *reviewruntime.HostedDriver
-	alternates map[string]*reviewruntime.CLIDriver
+	cli         *reviewruntime.CLIDriver
+	hosted      *reviewruntime.HostedDriver
+	cliAccounts map[string]*reviewruntime.CLIDriver
 }
 
 // The capability has one configured provider even when both review channels
@@ -184,8 +188,11 @@ func (d *reviewChannelDriver) SourceReader() reviewexec.TargetReader {
 func (d *reviewChannelDriver) selectChannel(channel, account string) reviewexec.Driver {
 	switch channel {
 	case "cli":
-		if alternate := d.alternates[account]; alternate != nil {
-			return alternate
+		if d.cliAccounts != nil {
+			if driver := d.cliAccounts[account]; driver != nil {
+				return driver
+			}
+			return nil
 		}
 		if d.cli != nil {
 			return d.cli

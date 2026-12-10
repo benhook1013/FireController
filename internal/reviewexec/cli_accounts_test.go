@@ -15,7 +15,7 @@ func TestCLIAccountPoolUsesIndependentAllowanceAndKeepsOneOperation(t *testing.T
 
 	capabilities := slices.Clone(attemptCapabilities)
 	primary, alternate := capabilities[0].Account, capabilities[1].Account
-	capabilities[0].CLIAlternates = []CLIAccount{{alternate, strings.Repeat("f", 64)}}
+	capabilities[0].CLIAccounts = []CLIAccount{{primary, strings.Repeat("a", 64)}, {alternate, strings.Repeat("f", 64)}}
 	now := time.Now().UTC()
 	var err error
 	f.e, err = New(f.store, capabilities, WithExecutionClock(func() time.Time { return now }))
@@ -118,7 +118,7 @@ func TestCLIAccountPoolDispatchesAlternateBeforePrimaryCooldownExpires(t *testin
 
 	capabilities := slices.Clone(attemptCapabilities)
 	primary, alternate := capabilities[0].Account, capabilities[1].Account
-	capabilities[0].CLIAlternates = []CLIAccount{{alternate, strings.Repeat("f", 64)}}
+	capabilities[0].CLIAccounts = []CLIAccount{{primary, strings.Repeat("a", 64)}, {alternate, strings.Repeat("f", 64)}}
 	var err error
 	f.e, err = New(f.store, capabilities)
 	if err != nil {
@@ -137,5 +137,30 @@ func TestCLIAccountPoolDispatchesAlternateBeforePrimaryCooldownExpires(t *testin
 	}
 	if a, err := f.e.StartAttempt(t.Context(), attemptProject, legacy.ID); err != nil || a.ID != "" {
 		t.Fatal("previously queued CLI work silently inherited the new account", a, err)
+	}
+}
+
+func TestCLIAccountPoolDoesNotDispatchUnlistedLegacyAccount(t *testing.T) {
+	f := roundFixture(t)
+	legacy := f.enqueue(t, attemptProject, "unlisted-cli", "cli", 4, 1)
+
+	capabilities := slices.Clone(attemptCapabilities)
+	alternate := capabilities[1].Account
+	capabilities[0].CLIAccounts = []CLIAccount{{alternate, strings.Repeat("f", 64)}}
+	var err error
+	f.e, err = New(f.store, capabilities)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempt, err := f.e.StartAttempt(t.Context(), attemptProject, legacy.ID); err != nil || attempt.ID != "" {
+		t.Fatal("a login outside the list received a new attempt", attempt, err)
+	}
+	if op := cliWaitRead(t, f, legacy.ID); op.State != "held" || op.Reason != "capability_changed" {
+		t.Fatal("removed binding did not receive a capability hold", op.State, op.Reason)
+	}
+
+	queued := f.enqueue(t, attemptProject, "listed-cli", "cli", 2, 1)
+	if attempt := f.start(t, attemptProject, queued); attempt.Account != alternate {
+		t.Fatal("did not select the listed account", attempt.Account)
 	}
 }

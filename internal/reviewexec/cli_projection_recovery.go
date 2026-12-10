@@ -84,7 +84,7 @@ func (e *Engine) RecoverInvalidCLIProjection(ctx context.Context, project, attem
 			return conflict()
 		}
 		capability, ok := e.capabilities[configuration.CapabilityID]
-		if !ok || !capability.matchesAttempt(o, a) || !slices.Contains(capability.Channels, "cli") {
+		if !ok || !capability.matchesCLIRecovery(o, a) || !slices.Contains(capability.Channels, "cli") {
 			return conflict()
 		}
 		old, state, err := loadReviewAdjudication(ctx, tx, project, id)
