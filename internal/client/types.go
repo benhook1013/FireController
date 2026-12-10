@@ -29,8 +29,10 @@ type EditJobRequest struct {
 	Progress         *JobProgressPatch `json:"progress,omitempty"`
 }
 
-// JobProgressPatch changes only supplied fields. An empty string or slice
-// explicitly clears a field; a nil field leaves its current value unchanged.
+// JobProgressPatch changes only supplied fields. A nil pointer leaves the
+// field unchanged. Point a text field at an empty string to clear it, or
+// set Evidence to a pointer to a non-nil empty []string{} to clear evidence.
+// A pointer to a nil slice is invalid because it would send JSON null.
 type JobProgressPatch struct {
 	Summary  *string   `json:"summary,omitempty"`
 	Next     *string   `json:"next,omitempty"`
