@@ -109,10 +109,15 @@ type HostWakeClaim struct {
 	ClaimGeneration int64  `json:"claim_generation"`
 }
 
+// Keep the wire fields explicit: the strict client decoder verifies exact
+// declared JSON fields and does not expand anonymous embedded structs.
 type HostWakeAttentionItem struct {
-	HostWakeClaim
-	Sequence  int64  `json:"sequence"`
-	EventType string `json:"event_type"`
+	WorkerID        string `json:"worker_id"`
+	Kind            string `json:"kind"`
+	Target          string `json:"target"`
+	ClaimGeneration int64  `json:"claim_generation"`
+	Sequence        int64  `json:"sequence"`
+	EventType       string `json:"event_type"`
 }
 
 type HostWakeAttentionPage struct {
@@ -141,7 +146,7 @@ func (c *Client) HostWakeAttention(ctx context.Context, host, cursor string, lim
 	}
 	var last int64
 	for _, item := range page.Items {
-		if !validHostWakeClaim(item.HostWakeClaim) || item.Sequence <= max(last, item.ClaimGeneration) ||
+		if !validHostWakeClaim(HostWakeClaim{WorkerID: item.WorkerID, Kind: item.Kind, Target: item.Target, ClaimGeneration: item.ClaimGeneration}) || item.Sequence <= max(last, item.ClaimGeneration) ||
 			item.EventType != "message.sent" && item.EventType != "job.ready" {
 			return HostWakeAttentionPage{}, invalidResponse()
 		}
