@@ -626,6 +626,22 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 			t.Fatal("malformed signed position accepted", position, response.Code)
 		}
 	}
+	// A retained pre-digest exact filter must still continue on its original ID order.
+	legacyFilter, _ := json.Marshal([]string{project, "", "active"})
+	active := make([]jobValue, 0)
+	for _, item := range expected {
+		if item.Status == "active" {
+			active = append(active, item)
+		}
+	}
+	oldActiveCursor := a.store.Cursor(scope, string(legacyFilter), active[0].ID)
+	legacyPage, _, _ := read(prefix+"?status=active&limit=1&cursor="+url.QueryEscape(oldActiveCursor), token)
+	if len(legacyPage) != 1 || legacyPage[0].ID != active[1].ID {
+		t.Fatalf("legacy current-scope cursor returned %v, want next active job %s", legacyPage, active[1].ID)
+	}
+	if response := a.call(http.MethodGet, prefix+"?status=blocked&cursor="+url.QueryEscape(oldActiveCursor), token, "", nil); response.Code != 400 {
+		t.Fatalf("legacy cursor escaped its exact status filter: %d", response.Code)
+	}
 	// Existing no-filter and exact-state lists keep their original global ID order.
 	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
 	allIDs, blockedIDs := []string{}, []string{}
