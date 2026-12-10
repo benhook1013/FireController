@@ -479,19 +479,21 @@ func listNotes(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, core.Fail("invalid_query", "Use valid exact note filters; assignment expansion requires a worker.", 400))
 			return
 		}
+		requestedFilter := filter
 		filter = filter.canonical()
 		limit, err := core.PageLimit(r)
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
-		filterBytes, _ := json.Marshal(filter)
-		filterKey := string(filterBytes)
 		cursor := q.Get("cursor")
-		cursorScope, cursorKey := noteCursorBinding(scope, filterKey)
-		after, err := store.ParseCursor(cursorScope, cursorKey, cursor)
-		if err != nil && cursorKey != filterKey {
-			after, err = store.ParseCursor(scope, filterKey, cursor)
+		after, err := parseNoteCursor(store, scope, filter, cursor)
+		if err != nil && requestedFilter != filter {
+			// Older cursors signed the requested worker filter. Follow
+			// that same narrower query for the entire continuation.
+			if legacyAfter, legacyErr := parseNoteCursor(store, scope, requestedFilter, cursor); legacyErr == nil {
+				after, err, filter = legacyAfter, nil, requestedFilter
+			}
 		}
 		if err != nil {
 			core.WriteError(w, err)
@@ -534,10 +536,20 @@ func noteCursorBinding(scope core.Scope, filter string) (core.Scope, string) {
 	return scope, filter
 }
 
-// readNotePage uses the caller's authorized snapshot and ordinary list cursor
-// identity. Resume context and explicit notes reads share this bounded selection.
+func parseNoteCursor(store *core.Store, scope core.Scope, filter noteListFilter, token string) (string, error) {
+	filterBytes, _ := json.Marshal(filter)
+	filterKey := string(filterBytes)
+	cursorScope, cursorKey := noteCursorBinding(scope, filterKey)
+	after, err := store.ParseCursor(cursorScope, cursorKey, token)
+	if err != nil && cursorKey != filterKey {
+		return store.ParseCursor(scope, filterKey, token)
+	}
+	return after, err
+}
+
+// readNotePage uses the caller's authorized snapshot and the exact filter that
+// was bound to this traversal. Resume context and explicit list reads share it.
 func readNotePage(ctx context.Context, tx *sql.Tx, store *core.Store, scope core.Scope, filter noteListFilter, limit int, position *notePosition, budget int) (notePage, error) {
-	filter = filter.canonical()
 	filterBytes, _ := json.Marshal(filter)
 	cursorScope, cursorKey := noteCursorBinding(scope, string(filterBytes))
 	result := notePage{Items: make([]noteSummary, 0, limit)}
