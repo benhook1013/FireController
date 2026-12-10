@@ -164,15 +164,25 @@ type progressPage struct {
 	HasMore bool            `json:"has_more"`
 }
 
-const progressHistoryColumns = `id,project_id,job_id,job_revision,sequence,actor_id,worker_id,CASE WHEN typeof(summary)='text' AND octet_length(summary)<=8192*octet_length('a') THEN summary END,CASE WHEN typeof(next)='text' AND octet_length(next)<=8192*octet_length('a') THEN next END,CASE WHEN typeof(blocker)='text' AND octet_length(blocker)<=4096*octet_length('a') THEN blocker END,CASE WHEN typeof(evidence_json)='text' AND octet_length(evidence_json)<=65536*octet_length('a') THEN evidence_json END,created_at`
+const progressHistoryColumns = `CASE WHEN typeof(id)='text' AND octet_length(id)<=128*octet_length('a') THEN id END,
+	project_id,CASE WHEN typeof(job_id)='text' AND octet_length(job_id)<=128*octet_length('a') THEN job_id END,job_revision,sequence,
+	CASE WHEN typeof(actor_id)='text' AND octet_length(actor_id)<=128*octet_length('a') THEN actor_id END,
+	CASE WHEN typeof(worker_id)='text' AND octet_length(worker_id)<=4096*octet_length('a') THEN worker_id END,
+	CASE WHEN typeof(summary)='text' AND octet_length(summary)<=8192*octet_length('a') THEN summary END,CASE WHEN typeof(next)='text' AND octet_length(next)<=8192*octet_length('a') THEN next END,CASE WHEN typeof(blocker)='text' AND octet_length(blocker)<=4096*octet_length('a') THEN blocker END,CASE WHEN typeof(evidence_json)='text' AND octet_length(evidence_json)<=65536*octet_length('a') THEN evidence_json END,
+	CASE WHEN typeof(created_at)='text' AND octet_length(created_at)<=64*octet_length('a') THEN created_at END`
 
 func scanProgressEntry(row checkpointScanner, jobRevision int64) (progressEntry, error) {
 	var v progressEntry
+	var id, jobID, actor, worker, createdAt sql.NullString
 	var summary, next, blocker, refs sql.NullString
-	err := row.Scan(&v.ID, &v.ProjectID, &v.JobID, &v.JobRevision, &v.Sequence, &v.ActorID, &v.WorkerID, &summary, &next, &blocker, &refs, &v.CreatedAt)
+	err := row.Scan(&id, &v.ProjectID, &jobID, &v.JobRevision, &v.Sequence, &actor, &worker, &summary, &next, &blocker, &refs, &createdAt)
 	if err != nil {
 		return v, err
 	}
+	if !id.Valid || !jobID.Valid || !actor.Valid || !worker.Valid || !createdAt.Valid {
+		return v, progressUnavailable()
+	}
+	v.ID, v.JobID, v.ActorID, v.WorkerID, v.CreatedAt = id.String, jobID.String, actor.String, worker.String, createdAt.String
 	if !validPrimaryID(v.ID) || !validStoredJobProjectID(v.ProjectID) || !validPrimaryID(v.JobID) || !validPrimaryID(v.ActorID) || !validRetainedJobOwner(v.WorkerID) || v.JobRevision < 1 || v.JobRevision > jobRevision || v.Sequence < 1 || !contextTime(v.CreatedAt) || !summary.Valid || !next.Valid || !blocker.Valid || !refs.Valid {
 		return v, progressUnavailable()
 	}

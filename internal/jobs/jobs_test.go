@@ -645,6 +645,17 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 	}
 	filter, _ := json.Marshal([]string{project, "", "open"})
 	filterKey := fmt.Sprintf("jobs-list-v2:%x", sha256.Sum256(filter))
+	// The same signing fixture must admit an ordinary position, or the
+	// invalid cases could all be rejected before position validation.
+	position, err := json.Marshal([]string{expected[0].Status, expected[0].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	validSigned := a.store.Cursor(scope, filterKey, string(position))
+	validPage, _, _ := read(prefix+"?status=open&limit=1&cursor="+url.QueryEscape(validSigned), token)
+	if len(validPage) != 1 || validPage[0].ID != expected[1].ID {
+		t.Fatalf("valid hand-signed position returned %v, want next open job %s", validPage, expected[1].ID)
+	}
 	for _, position := range []string{`["completed","job_one"]`, `["active"]`, `["active",""]`, `["active","job_one","extra"]`, `null`} {
 		signed := a.store.Cursor(scope, filterKey, position)
 		if response := a.call(http.MethodGet, prefix+"?status=open&cursor="+url.QueryEscape(signed), token, "", nil); response.Code != 400 {
