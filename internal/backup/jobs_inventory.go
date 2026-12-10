@@ -256,6 +256,8 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 		if err := validateJobAssignmentPhysicalSchema(ctx, db); err != nil {
 			return err
 		}
+	} else if err := validateDomainPhysicalSchemaMode(ctx, db, false, jobs.AssignmentProvenanceSchemaSQL(), false, jobsInventoryReadError, "job_assignment_cutover", "job_assignment_provenance"); err != nil {
+		return err
 	}
 	return validateJobsWorkerStatusIndex(ctx, db, version)
 }
