@@ -728,7 +728,7 @@ func (e *Engine) planAutomaticProject(ctx context.Context, tx *sql.Tx, project, 
 	capability := e.capabilities[c.CapabilityID]
 	var providerBusy bool
 	if channel == "cli" {
-		account, retryAt, err := e.availableCLIAccount(ctx, tx, capability, capability.cliPoolFingerprint != "", e.sampleExecutionTime())
+		account, retryAt, err := e.availableCLIAccount(ctx, tx, capability, capability.cliPoolFingerprint != "", e.sampleExecutionTime(), project)
 		if err != nil {
 			return nil, err
 		}

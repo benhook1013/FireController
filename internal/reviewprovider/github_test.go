@@ -1134,3 +1134,27 @@ func TestGitHubPaginationAcceptsThreeAdjacentPagesOnOriginalCollection(t *testin
 		}
 	}
 }
+
+func TestGitHubRepositoryRequiresExplicitPublicVisibility(t *testing.T) {
+	for _, c := range []struct {
+		fields string
+		want   bool
+	}{
+		{"", false},
+		{",\"private\":false", false},
+		{",\"visibility\":\"public\"", false},
+		{",\"private\":true,\"visibility\":\"public\"", false},
+		{",\"private\":false,\"visibility\":\"internal\"", false},
+		{",\"private\":null,\"visibility\":\"public\"", false},
+		{",\"private\":false,\"visibility\":\"public\"", true},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, "{\"id\":42,\"full_name\":\"owner/repo\",\"default_branch\":\"main\"%s}", c.fields)
+		}))
+		repo, err := testGitHub(server, "").Repository(t.Context(), 42)
+		server.Close()
+		if err != nil || repo.Public != c.want {
+			t.Fatalf("%s: public=%v err=%v", c.fields, repo.Public, err)
+		}
+	}
+}

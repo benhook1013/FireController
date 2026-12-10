@@ -1086,3 +1086,67 @@ func TestCLIDriverKnownEndedIncompleteScopeFailsPreservingFindingsWithoutCredit(
 		t.Fatal("raw ended execution lost", err)
 	}
 }
+
+func TestPublicRepositoryCLIDriverRechecksVisibilityBeforeUsageAndReview(t *testing.T) {
+	for _, mode := range []string{"wrong repo", "private before preparation", "private before usage", "private before dispatch", "public"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newCLIDriverFixture(t)
+			f.driver.capability.PublicRepositoryID = 901
+			f.reader.repository.Public = true
+			if mode == "wrong repo" {
+				f.driver.capability.PublicRepositoryID = 902
+			}
+			if mode == "private before preparation" {
+				f.reader.repository.Public = false
+			}
+			var fetches int
+			f.driver.fetch = func(_ context.Context, id int64, repo, _, _, token string) error {
+				fetches++
+				if id != 901 || repo != "owner/repo" || token != "" {
+					t.Fatal("public-only path used a credential or a different repository")
+				}
+				if mode == "private before usage" {
+					f.reader.repository.Public = false
+				}
+				return nil
+			}
+			op, a, c := f.start(t, 2, 1, "public-review-driver")
+			p, err := f.driver.Prepare(t.Context(), op, c, a)
+			if mode == "wrong repo" || mode == "private before preparation" || mode == "private before usage" {
+				wantFetches := 0
+				if mode == "private before usage" {
+					wantFetches = 1
+				}
+				if fetches != wantFetches || err == nil || !strings.Contains(fmt.Sprintf("%#v", err), "public_repository_not_verified") {
+					t.Fatalf("blocked mode %q: fetches=%d err=%#v", mode, fetches, err)
+				}
+				if _, err := os.Stat(f.log); !os.IsNotExist(err) {
+					t.Fatal("blocked mode invoked the CodeRabbit CLI")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err = f.engine.Admit(t.Context(), f.project, a.ID, a.Revision, p.Anchor, p.Intent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "private before dispatch" {
+				f.reader.repository.Public = false
+			}
+			result, err := f.driver.Dispatch(t.Context(), op, a, nil)
+			log, readErr := os.ReadFile(f.log)
+			if err != nil || readErr != nil {
+				t.Fatal(err, readErr)
+			}
+			if mode == "private before dispatch" {
+				if result.State != "failed" || string(log) != "usage --agent\n" {
+					t.Fatal("visibility loss did not prevent CodeRabbit review", result, string(log))
+				}
+			} else if result.State != "completed" || !strings.Contains(string(log), "review --agent") {
+				t.Fatal("valid public review did not finish", result, string(log))
+			}
+		})
+	}
+}

@@ -15,7 +15,7 @@ func TestCLIAccountPoolUsesIndependentAllowanceAndKeepsOneOperation(t *testing.T
 
 	capabilities := slices.Clone(attemptCapabilities)
 	primary, alternate := capabilities[0].Account, capabilities[1].Account
-	capabilities[0].CLIAccounts = []CLIAccount{{primary, strings.Repeat("a", 64)}, {alternate, strings.Repeat("f", 64)}}
+	capabilities[0].CLIAccounts = []CLIAccount{{Account: primary, Fingerprint: strings.Repeat("a", 64)}, {Account: alternate, Fingerprint: strings.Repeat("f", 64)}}
 	now := time.Now().UTC()
 	var err error
 	f.e, err = New(f.store, capabilities, WithExecutionClock(func() time.Time { return now }))
@@ -118,7 +118,7 @@ func TestCLIAccountPoolDispatchesAlternateBeforePrimaryCooldownExpires(t *testin
 
 	capabilities := slices.Clone(attemptCapabilities)
 	primary, alternate := capabilities[0].Account, capabilities[1].Account
-	capabilities[0].CLIAccounts = []CLIAccount{{primary, strings.Repeat("a", 64)}, {alternate, strings.Repeat("f", 64)}}
+	capabilities[0].CLIAccounts = []CLIAccount{{Account: primary, Fingerprint: strings.Repeat("a", 64)}, {Account: alternate, Fingerprint: strings.Repeat("f", 64)}}
 	var err error
 	f.e, err = New(f.store, capabilities)
 	if err != nil {
@@ -146,7 +146,7 @@ func TestCLIAccountPoolDoesNotDispatchUnlistedLegacyAccount(t *testing.T) {
 
 	capabilities := slices.Clone(attemptCapabilities)
 	alternate := capabilities[1].Account
-	capabilities[0].CLIAccounts = []CLIAccount{{alternate, strings.Repeat("f", 64)}}
+	capabilities[0].CLIAccounts = []CLIAccount{{Account: alternate, Fingerprint: strings.Repeat("f", 64)}}
 	var err error
 	f.e, err = New(f.store, capabilities)
 	if err != nil {
@@ -162,5 +162,42 @@ func TestCLIAccountPoolDoesNotDispatchUnlistedLegacyAccount(t *testing.T) {
 	queued := f.enqueue(t, attemptProject, "listed-cli", "cli", 2, 1)
 	if attempt := f.start(t, attemptProject, queued); attempt.Account != alternate {
 		t.Fatal("did not select the listed account", attempt.Account)
+	}
+}
+
+func TestPublicCLIAccountDispatchIsScopedToExactRepository(t *testing.T) {
+	for _, tc := range []struct {
+		publicID int64
+		dispatch bool
+	}{{801, true}, {802, false}} {
+		f := roundFixture(t)
+		roundGrant(t, f, 2, "cli", 0, 2, 8, "cli-public-rounds")
+		caps := slices.Clone(attemptCapabilities)
+		primary, alternate := caps[0].Account, caps[1].Account
+		caps[0].CLIAccounts = []CLIAccount{
+			{Account: primary, Fingerprint: strings.Repeat("a", 64)},
+			{Account: alternate, Fingerprint: strings.Repeat("f", 64), PublicRepositoryID: tc.publicID},
+		}
+		var err error
+		f.e, err = New(f.store, caps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queued := f.enqueue(t, attemptProject, "public-cli", "cli", 2, 1)
+		driver := &cliPoolTestDriver{engine: f.e, exhaustAccount: primary}
+		drivers := map[string]Driver{caps[0].ID: driver}
+		for range 2 {
+			if err := f.e.processNext(t.Context(), drivers); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tc.dispatch {
+			if !slices.Equal(driver.dispatched, []string{alternate}) {
+				t.Fatal("public scoped alternate did not dispatch", driver.prepared)
+			}
+		} else if len(driver.dispatched) != 0 || !slices.Equal(driver.prepared, []string{primary}) ||
+			cliWaitRead(t, f, queued.ID).State != "queued" {
+			t.Fatal("a different repository tried the public scoped login", driver.prepared, driver.dispatched)
+		}
 	}
 }

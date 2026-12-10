@@ -70,6 +70,7 @@ type Author struct {
 }
 
 type Repository struct {
+	Public        bool // True only after an explicit public GitHub repository response.
 	ID            int64
 	FullName      string
 	DefaultBranch string

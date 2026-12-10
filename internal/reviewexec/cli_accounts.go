@@ -55,9 +55,34 @@ func (c Capability) cliAccounts(pooled bool) []Capability {
 	return result
 }
 
-func (e *Engine) availableCLIAccount(ctx context.Context, q EvidenceQuery, capability Capability, pooled bool, now time.Time) (string, time.Time, error) {
+// Project-specific selection never offers a restricted login for another
+// repository. The backup solver can inspect all accounts for its coarse scan;
+// only the exact project path can reserve a login.
+func cliAccountsForProject(ctx context.Context, q EvidenceQuery, capability Capability, pooled bool, project string) ([]Capability, error) {
+	if !pooled || project == "" || !slices.ContainsFunc(capability.CLIAccounts, func(login CLIAccount) bool { return login.PublicRepositoryID != 0 }) {
+		return capability.cliAccounts(pooled), nil
+	}
+	var repository int64
+	if err := q.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, project).Scan(&repository); err != nil {
+		return nil, err
+	}
+	eligible := capability
+	eligible.CLIAccounts = make([]CLIAccount, 0, len(capability.CLIAccounts))
+	for _, login := range capability.CLIAccounts {
+		if login.PublicRepositoryID == 0 || login.PublicRepositoryID == repository {
+			eligible.CLIAccounts = append(eligible.CLIAccounts, login)
+		}
+	}
+	return eligible.cliAccounts(true), nil
+}
+
+func (e *Engine) availableCLIAccount(ctx context.Context, q EvidenceQuery, capability Capability, pooled bool, now time.Time, project string) (string, time.Time, error) {
+	logins, err := cliAccountsForProject(ctx, q, capability, pooled, project)
+	if err != nil {
+		return "", time.Time{}, err
+	}
 	var retryAt time.Time
-	for _, login := range capability.cliAccounts(pooled) {
+	for _, login := range logins {
 		due, err := cliAccountRetryDeadline(ctx, q, login, now)
 		if err != nil {
 			return "", time.Time{}, err
@@ -110,7 +135,7 @@ func (e *Engine) operationWaitView(ctx context.Context, q EvidenceQuery, o Opera
 	if !ok {
 		return wait, nil
 	}
-	_, retryAt, err := e.availableCLIAccount(ctx, q, capability, true, e.sampleExecutionTime())
+	_, retryAt, err := e.availableCLIAccount(ctx, q, capability, true, e.sampleExecutionTime(), o.ProjectID)
 	if err != nil {
 		return nil, err
 	}

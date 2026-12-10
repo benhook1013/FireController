@@ -3,6 +3,7 @@ package reviewruntime
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -253,5 +254,52 @@ func TestCLICredentialListRejectsAmbiguousOrUnauthorizedAccounts(t *testing.T) {
 				t.Fatal("invalid CLI credential list accepted")
 			}
 		})
+	}
+}
+
+func TestPublicRepositoryCLIProfileKeepsPrimaryAndHostedBinding(t *testing.T) {
+	input := profileCatalogFixture(t)
+	caps := input["capabilities"].([]any)
+	primary := caps[0].(map[string]any)
+	primary["channels"] = []string{"cli", "hosted"}
+	primary["hosted"] = map[string]any{"provider_actor_id": 101, "provider_login": "coderabbitai[bot]", "progress_mode": "commit_status", "progress_app_id": 0}
+	delete(primary, "cli_authentication_profile")
+	primary["cli_profiles"] = []string{"developer-a"}
+	token := filepath.Join(t.TempDir(), "repo-credential")
+	if err := os.WriteFile(token, []byte("fixture-github-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	primary["github_credential_file"] = token
+	base, err := loadProfileCatalog(t, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input["capabilities"] = caps[:2]
+	secondary := input["cli_authentication_profiles"].([]any)[1].(map[string]any)
+	secondary["organization"] = "other-login-context"
+	primary["cli_profiles"] = []string{"developer-a", "developer-b"}
+	if _, err := loadProfileCatalog(t, input); err == nil {
+		t.Fatal("an unrelated login without a public scope was accepted")
+	}
+	for _, invalid := range []any{nil, 0, -1} {
+		secondary["public_repository_id"] = invalid
+		if _, err := loadProfileCatalog(t, input); err == nil {
+			t.Fatalf("accepted invalid public repository: %v", invalid)
+		}
+	}
+	secondary["public_repository_id"] = 42
+	result, err := loadProfileCatalog(t, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, after := base.Capabilities[0], result.Capabilities[0]
+	login := after.CLIAccounts[1]
+	if before.Fingerprint != after.Fingerprint || before.CLIAccounts[0].Fingerprint != after.CLIAccounts[0].Fingerprint ||
+		login.PublicRepositoryID != 42 || login.Organization != "other-login-context" || login.Hosted != nil {
+		t.Fatal("public-only login changed either primary fingerprint or escaped its own binding")
+	}
+	primary["cli_profiles"] = []string{"developer-b", "developer-a"}
+	if _, err := loadProfileCatalog(t, input); err == nil {
+		t.Fatal("public-only login cannot be primary")
 	}
 }

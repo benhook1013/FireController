@@ -143,7 +143,14 @@ func (d *CLIDriver) Prepare(ctx context.Context, operation reviewexec.Operation,
 	if err != nil {
 		return preparation, reviewexec.PreparationFailureAt("source_resolution", err)
 	}
-	workspace, changedFiles, err := prepareReviewWorkspace(ctx, d.fetch, d.verify, d.manager, d.capability.GitHubCredential(), current, plan, attempt.ID)
+	if !d.publicRepositoryAllowed(plan.Repository) {
+		return preparation, reviewHold("public_repository_not_verified")
+	}
+	credential := d.capability.GitHubCredential()
+	if d.capability.PublicRepositoryID != 0 {
+		credential = ""
+	}
+	workspace, changedFiles, err := prepareReviewWorkspace(ctx, d.fetch, d.verify, d.manager, credential, current, plan, attempt.ID)
 	if err != nil {
 		return preparation, reviewexec.PreparationFailureAt("workspace", err)
 	}
@@ -157,6 +164,12 @@ func (d *CLIDriver) Prepare(ctx context.Context, operation reviewexec.Operation,
 	}
 	if baseline != nil && !sameHostedRetryComparison(*baseline, anchor) {
 		return preparation, reviewHold("source_changed")
+	}
+	if d.capability.PublicRepositoryID != 0 {
+		repository, err := d.reader.Repository(ctx, current.RepositoryID)
+		if err != nil || repository != plan.Repository || !d.publicRepositoryAllowed(repository) {
+			return preparation, reviewHold("public_repository_not_verified")
+		}
 	}
 	usage, err := d.usage(ctx, workspace, plan.Repository.FullName, d.capability.Organization)
 	if err != nil {
@@ -241,6 +254,10 @@ func retryCLIPreparationSource(ctx context.Context, operationID, stage string, r
 		return reviewexec.SourcePlan{}, err
 	}
 	return read()
+}
+
+func (d *CLIDriver) publicRepositoryAllowed(repo reviewprovider.Repository) bool {
+	return d.capability.PublicRepositoryID == 0 || repo.ID == d.capability.PublicRepositoryID && repo.Public
 }
 
 func (d *CLIDriver) Dispatch(ctx context.Context, operation reviewexec.Operation, attempt reviewexec.Attempt, _ func(context.Context, string) error) (reviewexec.Result, error) {

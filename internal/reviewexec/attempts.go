@@ -176,7 +176,7 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 			return nil
 		}
 		if o.Channel == "cli" {
-			account, retryAt, err := e.availableCLIAccount(ctx, tx, capability, pooled, now)
+			account, retryAt, err := e.availableCLIAccount(ctx, tx, capability, pooled, now, project)
 			if err != nil {
 				return err
 			}

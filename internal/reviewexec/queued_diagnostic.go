@@ -140,7 +140,7 @@ func (e *Engine) queuedDiagnosticDetails(ctx context.Context, scope core.Scope, 
 		var available string
 		if op.Channel == "cli" && ok && capability.matchesOperation(op.Channel, op.CapabilityFingerprint) {
 			var retryAt time.Time
-			available, retryAt, err = e.availableCLIAccount(ctx, tx, capability, pooled, e.sampleExecutionTime())
+			available, retryAt, err = e.availableCLIAccount(ctx, tx, capability, pooled, e.sampleExecutionTime(), scope.ProjectID)
 			if err != nil {
 				return err
 			}

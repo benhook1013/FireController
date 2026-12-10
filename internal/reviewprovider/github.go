@@ -131,6 +131,7 @@ func (g *GitHub) Repository(ctx context.Context, id int64) (Repository, error) {
 	if err != nil {
 		return Repository{}, invalidResponse(false, 200)
 	}
+	repository.Public = raw.Private != nil && !*raw.Private && raw.Visibility == "public"
 	return repository, nil
 }
 
@@ -869,6 +870,8 @@ type githubActor struct {
 }
 
 type githubRepository struct {
+	Private       *bool  `json:"private"`
+	Visibility    string `json:"visibility"`
 	ID            int64  `json:"id,required"`
 	FullName      string `json:"full_name,required"`
 	DefaultBranch string `json:"default_branch,required"`

@@ -31,6 +31,7 @@ type Capability struct {
 
 type CLIAccount struct {
 	Account, Fingerprint string
+	PublicRepositoryID   int64 `json:",omitempty"`
 }
 
 type Configuration struct {
@@ -295,7 +296,9 @@ func (e *Engine) MatchesCapability(expected Capability) bool {
 	if current.Fingerprint == normalized.Fingerprint {
 		return true
 	}
-	return slices.Equal(normalized.Channels, []string{"cli"}) && slices.Contains(current.CLIAccounts, CLIAccount{expected.Account, expected.Fingerprint})
+	return slices.Equal(normalized.Channels, []string{"cli"}) && slices.ContainsFunc(current.CLIAccounts, func(account CLIAccount) bool {
+		return account.Account == expected.Account && account.Fingerprint == expected.Fingerprint
+	})
 }
 
 func normalizedCapability(c Capability) (Capability, error) {
@@ -328,7 +331,7 @@ func normalizedCapability(c Capability) (Capability, error) {
 		c.CLIAccounts = slices.Clone(c.CLIAccounts)
 		seen := make(map[string]bool, len(c.CLIAccounts))
 		for _, login := range c.CLIAccounts {
-			if !identifier.MatchString(login.Account) || !hash.MatchString(login.Fingerprint) || seen[login.Account] {
+			if !identifier.MatchString(login.Account) || !hash.MatchString(login.Fingerprint) || seen[login.Account] || login.PublicRepositoryID < 0 || login.PublicRepositoryID > 0 && login.Account == c.Account {
 				return Capability{}, invalid()
 			}
 			seen[login.Account] = true

@@ -223,7 +223,7 @@ func (e *Engine) ReadFronts(ctx context.Context, scope core.Scope) (FrontSnapsho
 			// every CLI lane, so report it for the channel, and a ready or
 			// first-in-line front would otherwise read as up next.
 			if capability, ok := e.capabilities[c.CapabilityID]; ok && channel == "cli" {
-				account, retryAt, err := e.availableCLIAccount(ctx, tx, capability, capability.cliPoolFingerprint != "", e.sampleExecutionTime())
+				account, retryAt, err := e.availableCLIAccount(ctx, tx, capability, capability.cliPoolFingerprint != "", e.sampleExecutionTime(), scope.ProjectID)
 				if err != nil {
 					return err
 				}

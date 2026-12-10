@@ -177,13 +177,17 @@ func (e *Engine) readQueueSlotHolders(ctx context.Context, tx *sql.Tx, operation
 	accounts := []string{capability.Account}
 	if operation.Channel == "cli" {
 		pooled := capability.usesCLIPool(operation.Channel, operation.CapabilityFingerprint)
-		account, _, err := e.availableCLIAccount(ctx, tx, capability, pooled, e.sampleExecutionTime())
+		account, _, err := e.availableCLIAccount(ctx, tx, capability, pooled, e.sampleExecutionTime(), operation.ProjectID)
 		if err != nil || account != "" {
 			return nil
 		}
 		if pooled {
 			accounts = accounts[:0]
-			for _, login := range capability.CLIAccounts {
+			eligible, err := cliAccountsForProject(ctx, tx, capability, true, operation.ProjectID)
+			if err != nil {
+				return nil
+			}
+			for _, login := range eligible {
 				accounts = append(accounts, login.Account)
 			}
 		}
