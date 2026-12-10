@@ -43,6 +43,10 @@ type Config struct {
 	RoutineRuns []string `json:"routine_runs,omitempty"`
 	// Skip lists profile names not to watch.
 	Skip []string `json:"skip,omitempty"`
+	// HostWakeProfiles opts this helper into one existing project-manager
+	// profile per project. Host claims replace individual worker profiles.
+	HostWakeProfiles []string `json:"host_wake_profiles,omitempty"`
+	hostWakeSources  []profileRef
 
 	Workers []*Worker `json:"-"`
 }
@@ -227,7 +231,38 @@ func (c *Config) discover(dir string) error {
 				len(w.candidates), w.key, strings.Join(w.candidateNames(), ", "))
 		}
 	}
-	if len(c.Workers) == 0 {
+	requested := map[string]bool{}
+	for _, name := range c.HostWakeProfiles {
+		if name == "" || requested[name] {
+			return errors.New("host_wake_profiles must list unique nonempty profile names")
+		}
+		requested[name] = true
+	}
+	projects := map[string]bool{}
+	for _, file := range files {
+		for name := range requested {
+			binding, err := profile.LoadBinding(file, name)
+			if err != nil {
+				continue
+			}
+			if !requested[name] {
+				return errors.New("host wake profile name exists in more than one file")
+			}
+			key := binding.Context.InstanceID + "/" + binding.Context.ProjectID
+			if projects[key] {
+				return errors.New("configure only one host wake profile per project")
+			}
+			projects[key] = true
+			requested[name] = false
+			c.hostWakeSources = append(c.hostWakeSources, profileRef{file, name})
+		}
+	}
+	for _, missing := range requested {
+		if missing {
+			return errors.New("configured host wake profile was not found")
+		}
+	}
+	if len(c.Workers) == 0 && len(c.hostWakeSources) == 0 {
 		return fmt.Errorf("no worker profiles found under %s", dir)
 	}
 	return nil

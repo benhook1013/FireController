@@ -14,18 +14,21 @@ import (
 // wakeLocation is where a worker's agent last said it lives, so a local wake
 // helper knows which chat to wake. Last claim wins; see docs/worker-wake.md.
 type wakeLocation struct {
-	WorkerID  string `json:"worker_id"`
-	Revision  int64  `json:"revision"`
-	Kind      string `json:"kind,omitempty"`
-	Host      string `json:"host,omitempty"`
-	Target    string `json:"target,omitempty"`
-	ClaimedAt string `json:"claimed_at,omitempty"`
+	WorkerID      string `json:"worker_id"`
+	Revision      int64  `json:"revision"`
+	Kind          string `json:"kind,omitempty"`
+	Host          string `json:"host,omitempty"`
+	Target        string `json:"target,omitempty"`
+	ClaimedAt     string `json:"claimed_at,omitempty"`
+	HostWake      bool   `json:"host_wake,omitempty"`
+	ActorWorkerID string `json:"-"`
 }
 
 type wakeLocationClaim struct {
-	Kind   string `json:"kind"`
-	Host   string `json:"host"`
-	Target string `json:"target"`
+	Kind     string `json:"kind"`
+	Host     string `json:"host"`
+	Target   string `json:"target"`
+	HostWake bool   `json:"host_wake,omitempty"`
 }
 
 const wakeLocationSchemaSQL = `CREATE TABLE worker_wake_locations (
@@ -40,6 +43,16 @@ const wakeLocationSchemaSQL = `CREATE TABLE worker_wake_locations (
  claimed_at TEXT NOT NULL,
  PRIMARY KEY (project_id,worker_id),
  FOREIGN KEY (project_id,worker_id) REFERENCES workers(project_id,id)
+);`
+
+// HostWakeClaimSchemaSQL is the canonical v13 opt-in table. Existing workers are not enrolled on
+// upgrade. The event sequence is the claim generation and its replay floor.
+const HostWakeClaimSchemaSQL = `CREATE TABLE worker_host_wake_claims (
+ project_id TEXT NOT NULL,
+ worker_id TEXT NOT NULL,
+ generation INTEGER NOT NULL CHECK (generation >= 1),
+ PRIMARY KEY (project_id,worker_id),
+ FOREIGN KEY (project_id,worker_id) REFERENCES worker_wake_locations(project_id,worker_id) ON DELETE CASCADE
 );`
 
 func wakeToken(value string, max int) bool {
@@ -57,6 +70,9 @@ func wakeToken(value string, max int) bool {
 // validWakeClaim: a Codex or Claude Code chat names its machine; a claude.ai
 // routine has no machine, since any helper holding its token can fire it.
 func validWakeClaim(c wakeLocationClaim) bool {
+	if c.HostWake && c.Kind != "codex" {
+		return false
+	}
 	switch c.Kind {
 	case "codex", "claude":
 		return wakeToken(c.Host, 253) && wakeToken(c.Target, 200)
@@ -68,14 +84,16 @@ func validWakeClaim(c wakeLocationClaim) bool {
 
 func readWakeLocation(ctx context.Context, tx *sql.Tx, project, worker string) (wakeLocation, error) {
 	result := wakeLocation{WorkerID: worker}
-	err := tx.QueryRowContext(ctx, `SELECT revision,kind,host,target,claimed_at FROM worker_wake_locations WHERE project_id=? AND worker_id=?`, project, worker).Scan(&result.Revision, &result.Kind, &result.Host, &result.Target, &result.ClaimedAt)
+	err := tx.QueryRowContext(ctx, `SELECT revision,kind,host,target,claimed_at,actor_worker_id,EXISTS(
+            SELECT 1 FROM worker_host_wake_claims h WHERE h.project_id=l.project_id AND h.worker_id=l.worker_id)
+            FROM worker_wake_locations l WHERE project_id=? AND worker_id=?`, project, worker).Scan(&result.Revision, &result.Kind, &result.Host, &result.Target, &result.ClaimedAt, &result.ActorWorkerID, &result.HostWake)
 	if errors.Is(err, sql.ErrNoRows) {
 		return wakeLocation{WorkerID: worker}, nil
 	}
 	if err != nil {
 		return wakeLocation{}, err
 	}
-	if result.Revision < 1 || !validWakeClaim(wakeLocationClaim{result.Kind, result.Host, result.Target}) {
+	if result.Revision < 1 || !validWakeClaim(wakeLocationClaim{Kind: result.Kind, Host: result.Host, Target: result.Target, HostWake: result.HostWake}) {
 		return wakeLocation{}, core.Fail("storage_unavailable", "Stored wake location is unavailable.", http.StatusInternalServerError)
 	}
 	return result, nil
@@ -139,8 +157,17 @@ func claimWakeLocation(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
+		if req.HostWake {
+			// AdminScope causes Mutate to reauthorize management before both
+			// receipt replay and the callback in the same write transaction.
+			scope, err = store.WakeManagerScope(r)
+			if err != nil {
+				core.WriteError(w, err)
+				return
+			}
+		}
 		if !validWakeClaim(req) {
-			core.WriteError(w, core.Fail("validation_failed", "Supply kind codex or claude with host and chat target, or kind routine with a trig_ target and no host. Use letters, digits and . _ - : only.", 400))
+			core.WriteError(w, core.Fail("validation_failed", "Supply kind codex or claude with host and chat target, or kind routine with a trig_ target and no host. Host wakes are for Codex only. Use letters, digits and . _ - : only.", 400))
 			return
 		}
 		key, err := core.IdempotencyKey(r, "idempotency_key_required")
@@ -156,13 +183,41 @@ func claimWakeLocation(store *core.Store) http.HandlerFunc {
 			if err != nil {
 				return nil, err
 			}
+			managerApproval := req.HostWake && scope.WorkerID != worker
+			if managerApproval && (current.ActorWorkerID != worker || current.Kind != req.Kind ||
+				current.Host != req.Host || current.Target != req.Target) {
+				return nil, core.Fail("forbidden", "A manager may enroll only the worker's matching current self-claimed location.", http.StatusForbidden)
+			}
 			value := receipt{ID: worker, Revision: current.Revision, Outcome: "unchanged"}
-			if current.Kind == req.Kind && current.Host == req.Host && current.Target == req.Target {
+			// Re-registering the same self-claimed chat with an ordinary client
+			// keeps enrollment. Clearing or moving it revokes the old routing.
+			sameLocation := current.Kind == req.Kind && current.Host == req.Host && current.Target == req.Target
+			if sameLocation && (current.HostWake == req.HostWake || current.HostWake && scope.WorkerID == worker) {
 				return value, nil
 			}
 			value.Revision = current.Revision + 1
 			value.Outcome = "updated"
-			_, err = tx.ExecContext(ctx, `INSERT INTO worker_wake_locations(project_id,worker_id,revision,kind,host,target,actor_id,actor_worker_id,claimed_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,worker_id) DO UPDATE SET revision=excluded.revision,kind=excluded.kind,host=excluded.host,target=excluded.target,actor_id=excluded.actor_id,actor_worker_id=excluded.actor_worker_id,claimed_at=excluded.claimed_at`, scope.ProjectID, worker, value.Revision, req.Kind, req.Host, req.Target, scope.PrincipalID, scope.WorkerID, timestamp())
+			if managerApproval {
+				// Keep the worker's original location and its attribution intact.
+				_, err = tx.ExecContext(ctx, `UPDATE worker_wake_locations SET revision=? WHERE project_id=? AND worker_id=?`, value.Revision, scope.ProjectID, worker)
+			} else {
+				_, err = tx.ExecContext(ctx, `INSERT INTO worker_wake_locations(project_id,worker_id,revision,kind,host,target,actor_id,actor_worker_id,claimed_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,worker_id) DO UPDATE SET revision=excluded.revision,kind=excluded.kind,host=excluded.host,target=excluded.target,actor_id=excluded.actor_id,actor_worker_id=excluded.actor_worker_id,claimed_at=excluded.claimed_at`, scope.ProjectID, worker, value.Revision, req.Kind, req.Host, req.Target, scope.PrincipalID, scope.WorkerID, timestamp())
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !req.HostWake {
+				if current.HostWake {
+					_, err = tx.ExecContext(ctx, `DELETE FROM worker_host_wake_claims WHERE project_id=? AND worker_id=?`, scope.ProjectID, worker)
+				}
+				return value, err
+			}
+			if err = core.AppendEvent(ctx, tx, scope, "worker.host_wake_claimed", worker, value.Revision, struct{}{}); err != nil {
+				return nil, err
+			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO worker_host_wake_claims(project_id,worker_id,generation)
+                SELECT ?,?,max(sequence) FROM events WHERE project_id=?
+                ON CONFLICT(project_id,worker_id) DO UPDATE SET generation=excluded.generation`, scope.ProjectID, worker, scope.ProjectID)
 			return value, err
 		})
 		if err != nil {

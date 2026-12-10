@@ -112,6 +112,27 @@ func (s *Store) AdminScope(r *http.Request) (Scope, error) {
 	return scope, nil
 }
 
+// WakeManagerScope authenticates a project manager's native bearer without
+// recording a worker contact on every host poll. It also binds reauthorization
+// inside Read and Mutate to the same management permission.
+func (s *Store) WakeManagerScope(r *http.Request) (Scope, error) {
+	if len(r.Header.Values("X-FC-Browser-Session")) != 0 {
+		return Scope{}, Fail("unauthorized", "Host wakes require bearer authentication.", 401)
+	}
+	scope, err := s.authenticate(r)
+	if err != nil {
+		return Scope{}, err
+	}
+	if scope.ProjectID == "" {
+		return Scope{}, Fail("validation_failed", "A project identity is required.", 400)
+	}
+	if err = s.authorize(r.Context(), s.db, scope, "admin"); err != nil {
+		return Scope{}, err
+	}
+	scope.admin = true
+	return scope, nil
+}
+
 func (s *Store) authenticate(r *http.Request) (Scope, error) {
 	selectors := r.Header.Values("X-FC-Browser-Session")
 	if len(selectors) != 0 {

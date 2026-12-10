@@ -7,12 +7,18 @@ import (
 	"log"
 	"sync"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/client"
 )
 
 // notifier coalesces one worker's attention signals into wakes: it waits for a
 // burst to settle, holds wakes through quiet hours, spaces wakes by the minimum
 // interval and skips workers whose coordination pause is on.
 type notifier struct {
+	// hostLookup is used only by explicitly enrolled project host streams.
+	// It grants no access to the target worker's inbox or write endpoints.
+	hostLookup func(context.Context) (client.WakeLocation, error)
+
 	config *Config
 	worker *Worker
 	now    func() time.Time
@@ -126,18 +132,22 @@ func (n *notifier) run(ctx context.Context) {
 func (n *notifier) fire(ctx context.Context) {
 	w := n.worker
 	messages, jobs := n.take()
-	c := w.client.Load()
-	if c == nil {
-		log.Printf("worker %s: not connected, wake dropped", w.name())
-		return
-	}
-	readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	pause, pauseErr := c.WorkerPause(readCtx)
-	location, err := c.WakeLocation(readCtx)
-	cancel()
-	if pauseErr == nil && pause.Paused {
-		log.Printf("worker %s: paused, wake skipped", w.name())
-		return
+	var location client.WakeLocation
+	var err error
+	if n.hostLookup == nil {
+		c := w.client.Load()
+		if c == nil {
+			log.Printf("worker %s: not connected, wake dropped", w.name())
+			return
+		}
+		readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		pause, pauseErr := c.WorkerPause(readCtx)
+		location, err = c.WakeLocation(readCtx)
+		cancel()
+		if pauseErr == nil && pause.Paused {
+			log.Printf("worker %s: paused, wake skipped", w.name())
+			return
+		}
 	}
 	if err != nil {
 		log.Printf("worker %s: wake location unreadable, wake dropped: %v", w.name(), describe(err))
@@ -148,6 +158,14 @@ func (n *notifier) fire(ctx context.Context) {
 	n.mu.Unlock()
 	text := n.config.wakeText(w, messages, jobs, backlog, capped)
 	for attempt, delay := 1, 5*time.Second; attempt <= 3; attempt, delay = attempt+1, delay*4 {
+		if n.hostLookup != nil {
+			readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			location, err = n.hostLookup(readCtx)
+			cancel()
+			if err != nil {
+				break
+			}
+		}
 		callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		err = deliver(callCtx, n.config, location, text)
 		cancel()
@@ -168,7 +186,7 @@ func (n *notifier) fire(ctx context.Context) {
 		if backlog > 0 {
 			n.signalBacklog(backlog, capped)
 		}
-		if location.Kind == "codex" {
+		if location.Kind == "codex" && n.hostLookup == nil {
 			n.watchCodex(location.Target)
 		}
 	case errors.Is(err, errElsewhere):
@@ -177,11 +195,15 @@ func (n *notifier) fire(ctx context.Context) {
 		log.Printf("worker %s: %v", w.name(), err)
 	case err != nil:
 		log.Printf("worker %s: wake not delivered: %v", w.name(), err)
-		openProblems.raise(w, "wake_failed", err.Error())
+		if n.hostLookup == nil {
+			openProblems.raise(w, "wake_failed", err.Error())
+		}
 	default:
 		log.Printf("worker %s: woke %s %s (%d messages, %d jobs)", w.name(), location.Kind, location.Target, messages, jobs)
-		openProblems.resolve(w, "wake_failed")
-		if location.Kind == "codex" {
+		if n.hostLookup == nil {
+			openProblems.resolve(w, "wake_failed")
+		}
+		if location.Kind == "codex" && n.hostLookup == nil {
 			n.watchCodex(location.Target)
 		}
 	}

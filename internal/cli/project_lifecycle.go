@@ -20,7 +20,7 @@ import (
 //	credentials add CREDENTIAL_ID --permission P... [--worker W]... [--project ID] --key KEY
 //	workers restore WORKER_ID [--project ID] --key KEY
 //	workers wake-clear [WORKER_ID] --key KEY
-//	workers wake-claim [WORKER_ID] --kind K [--host H] --target T --key KEY
+//	workers wake-claim [WORKER_ID] --kind K [--host H] --target T [--host-wake] --key KEY
 //
 // --project addresses another project the same credential manages, such as
 // one just created; it sends no acting worker there.
@@ -68,7 +68,7 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 	case "workers wake-clear":
 		positions = -1
 	case "workers wake-claim":
-		allowed["--kind"], allowed["--host"], allowed["--target"] = true, true, true
+		allowed["--kind"], allowed["--host"], allowed["--target"], allowed["--host-wake"] = true, true, true, true
 		positions = -1
 	default:
 		return nil, false
@@ -84,7 +84,7 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 		if !allowed[flag] || len(values[flag]) > 0 && !repeat[flag] {
 			return nil, false
 		}
-		if flag == "--archived" || flag == "--clear" {
+		if flag == "--archived" || flag == "--clear" || flag == "--host-wake" {
 			if assigned {
 				return nil, false
 			}
@@ -145,7 +145,7 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 			return nil, false
 		}
 		if operation == "workers wake-claim" {
-			in.claim = client.WakeLocationClaim{Kind: first("--kind"), Host: first("--host"), Target: first("--target")}
+			in.claim = client.WakeLocationClaim{Kind: first("--kind"), Host: first("--host"), Target: first("--target"), HostWake: first("--host-wake") != ""}
 			if client.ValidateWakeLocationClaim(in.claim) != nil {
 				return nil, false
 			}
@@ -271,8 +271,8 @@ func lifecycleHelp(operation string) (operationHelpResponse, bool) {
 		out.Required, out.Optional = []string{"WORKER_ID", "--key KEY"}, []string{project}
 		out.Semantics = append(out.Semantics, "Project writer: undo a worker retirement if no active worker has its name.")
 	case "workers wake-claim":
-		out.Usage += " [WORKER_ID] --kind codex|claude|routine [--host HOST] --target TARGET [--project PROJECT_ID] --key KEY"
-		out.Required, out.Optional = []string{"--kind codex|claude|routine", "--target (Codex thread ID, Claude Code session ID, or trig_ routine ID)", "--key KEY"}, []string{"--host HOST (hostname; required for codex and claude, omitted for routine)", "WORKER_ID (default: the bound worker; required with --project)", project}
+		out.Usage += " [WORKER_ID] --kind codex|claude|routine [--host HOST] --target TARGET [--host-wake] [--project PROJECT_ID] --key KEY"
+		out.Required, out.Optional = []string{"--kind codex|claude|routine", "--target (Codex thread ID, Claude Code session ID, or trig_ routine ID)", "--key KEY"}, []string{"--host HOST (hostname; required for codex and claude, omitted for routine)", "WORKER_ID (default: the bound worker; required with --project)", "--host-wake (Codex only; project manager opt-in for an enrolled host helper)", project}
 		out.Semantics = []string{"Project writer: say which chat this worker's agent lives in, so the local wake helper wakes it. The newest claim wins. See docs/worker-wake.md."}
 		out.Documentation = "docs/worker-wake.md"
 	case "workers wake-clear":

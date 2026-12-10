@@ -2,8 +2,8 @@
 // FireController workers receives a message or a job ready to start.
 //
 // It is not a worker and holds no credential of its own. It watches every
-// worker profile already on this machine with that worker's own incoming-message
-// stream, and wakes the chat the worker last claimed in FireController
+// worker profile on this machine with its own stream, plus explicitly configured
+// host projects, and wakes the chat the worker last claimed in FireController
 // (worker_wake_location_claim) when that chat lives here. The wake text only
 // asks the agent to read its inbox and assigned jobs. See docs/worker-wake.md.
 package main
@@ -57,7 +57,11 @@ func main() {
 		go func() { defer wg.Done(); listen(ctx, w, n) }()
 		go func() { defer wg.Done(); n.run(ctx) }()
 	}
-	log.Printf("watching %d workers as host %s", len(config.Workers), config.Host)
+	for _, source := range config.hostWakeSources {
+		wg.Add(1)
+		go func() { defer wg.Done(); listenHostWake(ctx, config, source) }()
+	}
+	log.Printf("watching %d local workers and %d host wake projects as host %s", len(config.Workers), len(config.hostWakeSources), config.Host)
 	wg.Wait()
 }
 
@@ -103,6 +107,20 @@ func oneShot(config *Config, check bool, name string) int {
 			}
 		}
 		cancel()
+	}
+	if check {
+		for _, source := range config.hostWakeSources {
+			found = true
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err := checkHostWake(ctx, config.Host, source)
+			cancel()
+			if err != nil {
+				fmt.Printf("host wake profile %s: %s\n", source.name, describe(err))
+				code = 1
+			} else {
+				fmt.Printf("host wake profile %s: ready on %s\n", source.name, config.Host)
+			}
+		}
 	}
 	if !found {
 		fmt.Printf("no worker profile named %q\n", name)

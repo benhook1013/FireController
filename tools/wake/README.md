@@ -23,11 +23,14 @@ On a `message.sent` or `job.ready` event it waits for the burst to settle (`sett
   "quiet_hours": {"start": "23:30", "end": "07:00"},
   "routine_tokens": {"trig_...": "/home/me/.config/firecontroller/wake/coordinator.token"},
   "routine_runs": ["trig_..."],
-  "skip": ["firemud-dot"]
+  "skip": ["firemud-dot"],
+  "host_wake_profiles": ["my-existing-project-manager"]
 }
 ```
 
 `host` overrides the machine name (default `hostname`), and `skip` lists profile names not to watch. Quiet hours use the machine's local time zone.
+
+`host_wake_profiles` is optional. List the name of one existing local manager profile per project you want this host to watch. It authorizes a metadata-only feed for explicitly enrolled Codex claims on this host, so plugin-only Codex workers need no local profile. A project manager must opt in the exact worker and chat with `host_wake: true`. The ordinary local profile takes priority when present. `-check` probes project authorization without waking a chat; `-test-wake` remains a manual test for named local worker profiles only.
 
 ## Run
 

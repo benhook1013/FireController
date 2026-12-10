@@ -4,7 +4,7 @@
 
 ## Implementation status
 
-The wake location store, its API, typed client and MCP tools are implemented. The local helper `fc-wake` in [tools/wake](../tools/wake/README.md) wakes Codex chats, Claude Code sessions and claude.ai sessions. Sharing one plugin login across several workers is not implemented yet.
+The wake location store, its API, typed client and MCP tools are implemented. The local helper `fc-wake` in [tools/wake](../tools/wake/README.md) wakes Codex chats, Claude Code sessions and claude.ai sessions. Codex workers can also use an explicitly enrolled host helper without a local profile for every worker.
 
 ## Wake location
 
@@ -21,6 +21,12 @@ Values use letters, digits and `. _ - :` only. The agent claims its location its
 ## Waking
 
 A wake helper on a machine watches the workers whose profiles it holds, through each worker's own [incoming-message stream](message-events.md#persistent-transport). On a message, or a job of that worker becoming ready to start (`job.ready`: active; see [message events](message-events.md)), it reads the worker's pause state and wake location. It wakes a `codex` or `claude` chat only when the host is its own machine, and a `routine` only when it holds that routine's token or lists it in `routine_runs` (run with the machine's Claude Code login; see `tools/wake/README.md`), so helpers on several machines never compete for one worker. A paused worker is not woken. The wake text only asks the agent to read its inbox and assigned jobs; it carries no instructions and changes no message state.
+
+### Codex host enrollment without a worker profile
+
+Configure one existing project-manager profile per project in the host helper. A project manager opts a selected worker's existing self-claimed Codex location into host delivery with `host_wake: true`. The manager cannot change the chat or host while doing this. Ordinary worker claims still work with the worker's own local profile. The project manager must verify the selected chat and host before opting in; a hostname alone is not proof of ownership. The host helper must run under the same local user as Codex, with access to its chat queue.
+
+The helper receives only attention metadata scoped to its project and host, not inbox content or worker credentials. Before delivery it rechecks that the exact claim is still current and the worker is active and unpaused. The worker reads its own inbox through the plugin. An existing per-worker watcher takes priority, so enabling the host feed does not double-wake it. The first poll starts at the current head; it does not replay messages already waiting. If the host feed cursor expires, the helper resumes from the new head rather than replaying old attention. Host delivery failures are logged locally; the helper does not write health issues as the worker.
 
 A chat that has never claimed its location is not woken. A worker used from several chats wakes only the chat that claimed last, so only the chat meant to receive wakes claims; a short-lived chat that shares its worker with a main chat does not.
 

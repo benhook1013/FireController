@@ -88,7 +88,7 @@ func TestInventorySnapshotSchemaCompatibilityWithoutMigration(t *testing.T) {
 	if err = jobs.EnsureSchema(t.Context(), store); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE worker_wake_locations; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE worker_primary_job_history; DROP TABLE worker_primary_jobs; DROP TABLE job_updates; DROP TABLE job_checklists; DROP TABLE job_checklist_history; DROP TABLE job_checkpoints; UPDATE metadata SET value='1' WHERE key='schema:jobs'`); err != nil {
+	if _, err = store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE IF EXISTS worker_host_wake_claims; DROP TABLE worker_wake_locations; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE worker_primary_job_history; DROP TABLE worker_primary_jobs; DROP TABLE job_updates; DROP TABLE job_checklists; DROP TABLE job_checklist_history; DROP TABLE job_checkpoints; UPDATE metadata SET value='1' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal(err)
 	}
 	created, err = Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
@@ -677,7 +677,7 @@ func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testi
 			var statements []string
 			switch test.domain {
 			case "jobs":
-				statements = []string{`DROP INDEX IF EXISTS jobs_project_worker_status_order`, `DELETE FROM metadata WHERE key='schema:job_progress_retention'`, `DROP TABLE IF EXISTS worker_role_briefs`, `DROP TABLE worker_wake_locations`, `DROP TABLE IF EXISTS job_blockers`, `DROP TABLE job_progress_history`, `DROP TABLE job_progress`, `DROP TABLE job_summary_history`, `DROP TABLE job_summaries`, `DROP TABLE note_revisions`, `DROP TABLE notes`}
+				statements = []string{`DROP INDEX IF EXISTS jobs_project_worker_status_order`, `DELETE FROM metadata WHERE key='schema:job_progress_retention'`, `DROP TABLE IF EXISTS worker_role_briefs`, `DROP TABLE IF EXISTS worker_host_wake_claims`, `DROP TABLE worker_wake_locations`, `DROP TABLE IF EXISTS job_blockers`, `DROP TABLE job_progress_history`, `DROP TABLE job_progress`, `DROP TABLE job_summary_history`, `DROP TABLE job_summaries`, `DROP TABLE note_revisions`, `DROP TABLE notes`}
 				if test.version < 5 {
 					statements = append(statements, `DROP TABLE worker_pause_history`, `DROP TABLE worker_pause_state`)
 				}
@@ -1245,7 +1245,7 @@ func TestJobsWorkerStatusIndexSignedLayoutAndPredecessor(t *testing.T) {
 		backupCode(t, err, "backup_invalid")
 	}
 
-	if _, err := f.store.DB().Exec(`DROP INDEX job_progress_history_retention; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE worker_wake_locations; DROP INDEX jobs_project_worker_status_order; UPDATE metadata SET value='9' WHERE key='schema:jobs'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP INDEX job_progress_history_retention; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE IF EXISTS worker_host_wake_claims; DROP TABLE worker_wake_locations; DROP INDEX jobs_project_worker_status_order; UPDATE metadata SET value='9' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal(err)
 	}
 	legacy := restoreBundle(t, f)

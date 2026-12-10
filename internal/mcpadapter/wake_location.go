@@ -81,15 +81,16 @@ func wakeLocationArguments(name string, data json.RawMessage) (arguments, error)
 		return args, nil
 	}
 	var in struct {
-		Key    string `json:"idempotency_key"`
-		Kind   string `json:"kind"`
-		Host   string `json:"host,omitempty"`
-		Target string `json:"target"`
+		Key      string `json:"idempotency_key"`
+		Kind     string `json:"kind"`
+		Host     string `json:"host,omitempty"`
+		Target   string `json:"target"`
+		HostWake bool   `json:"host_wake,omitempty"`
 	}
 	if strictjson.Decode(cleaned, &in) != nil || !validKey(in.Key) {
 		return args, invalidArguments()
 	}
-	args.wakeLocation = client.WakeLocationClaim{Kind: in.Kind, Host: in.Host, Target: in.Target}
+	args.wakeLocation = client.WakeLocationClaim{Kind: in.Kind, Host: in.Host, Target: in.Target, HostWake: in.HostWake}
 	if client.ValidateWakeLocationClaim(args.wakeLocation) != nil {
 		return args, invalidArguments()
 	}
@@ -123,12 +124,13 @@ func wakeLocationDefinitions() []definition {
 			"cursor": map[string]any{"type": "string", "minLength": 1, "maxLength": 32},
 		}, "required": []string{"role"}, "additionalProperties": false}},
 		{"worker_wake_location_read", "Read where the selected same-project worker (default bound worker) last said its agent lives, so a local wake helper can wake that chat. Revision 0 means no claim.", map[string]any{"type": "object", "properties": map[string]any{"worker_id": worker}, "additionalProperties": false}},
-		{"worker_wake_location_claim", "Say where this worker's agent lives now so FireController messages and job assignments can wake this chat. Call it once at chat start. Codex: kind codex, target $CODEX_THREAD_ID, host from `hostname`. Claude Code: kind claude, target $CLAUDE_CODE_SESSION_ID, host from `hostname`. claude.ai session: kind routine, target the trig_ id of the routine pinned to this session, no host. The newest claim wins and replaces any other chat; repeating the current claim is unchanged.", map[string]any{"type": "object", "properties": map[string]any{
+		{"worker_wake_location_claim", "Say where this worker's agent lives now so FireController messages and job assignments can wake this chat. Call it once at chat start. Codex: kind codex, target $CODEX_THREAD_ID, host from `hostname`. Claude Code: kind claude, target $CLAUDE_CODE_SESSION_ID, host from `hostname`. claude.ai session: kind routine, target the trig_ id of the routine pinned to this session, no host. When the machine has explicitly enabled a project host wake helper, a project manager may opt in their own Codex claim or approve another worker's matching self-claimed location with host_wake=true. The newest claim wins and replaces any other chat; repeating the current claim is unchanged.", map[string]any{"type": "object", "properties": map[string]any{
 			"worker_id":       worker,
 			"idempotency_key": map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
 			"kind":            map[string]any{"type": "string", "enum": []string{"codex", "claude", "routine"}},
 			"host":            token(253),
 			"target":          token(200),
+			"host_wake":       map[string]any{"type": "boolean"},
 		}, "required": []string{"idempotency_key", "kind", "target"}, "additionalProperties": false}},
 	}
 }
