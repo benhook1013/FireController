@@ -80,7 +80,7 @@ A blocked job with configured prerequisites returns to `active` when its last op
 
 Send a normal job PATCH with the current `expected_revision`, an `Idempotency-Key`, and a `progress` object containing at least one of `summary`, `next`, `blocker`, and `evidence`. An empty object returns `empty_edit` even when another job field changes. Omitted members keep their current values. An empty string clears a text member and `[]` clears evidence; `null` is not accepted for the object or its members. Summary and next are each limited to 8 KiB and blocker to 4 KiB. Evidence allows at most ten nonblank references of up to 1,024 bytes each. The combined stored text and references must fit in 16 KiB. Text fields and evidence references reject C0 controls (U+0000–U+001F) except tab, carriage return and line feed, and reject DEL (U+007F).
 
-Use `fc jobs edit ID --key KEY --expect-revision N --progress '{"summary":"Worked through the queue"}'`, or send the same progress object in MCP `job_edit` with its required job ID, revision and key.
+Use `fc jobs edit ID --key KEY --expect-revision N --progress '{"summary":"Worked through the queue"}'`, or send the same progress object in MCP `job_edit` with its required job ID, revision and key. For a larger CLI edit, replace inline `--progress` with `--progress-file PATH` (a regular JSON file up to 128 KiB). It uses the same validation and sends the edit under the same single revision guard and key.
 
 A changed progress value advances the job revision and records history atomically with other fields in the same edit. If nothing changes, the receipt reports `unchanged` at the existing revision. A stale revision returns `revision_conflict` without writing. Retry an uncertain edit with its original key and body.
 

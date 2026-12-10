@@ -130,7 +130,7 @@ Quick local mutations use the same private profile and a five-second operation b
 | `fc workers pause --reason TEXT --key KEY --expect-revision N` | Guarded bound-worker coordination pause; reason is explicit, including an empty string. |
 | `fc workers resume --key KEY --expect-revision N` | Explicitly clear the pause and reason without changing jobs or focus. |
 | `fc jobs create --key KEY --title TITLE` | Optional `--brief TEXT`, `--worker ID`, `--status STATUS`; defaults to active. |
-| `fc jobs edit ID --key KEY --expect-revision N` | At least one of `--title`, `--brief`, `--worker`, `--status`, `--progress JSON`; empty brief or worker explicitly clears that field. See [current progress edits](local-api.md#edit-current-job-progress). |
+| `fc jobs edit ID --key KEY --expect-revision N` | At least one of `--title`, `--brief`, `--worker`, `--status`, `--progress JSON`, `--progress-file PATH`; use only one progress option; empty brief or worker explicitly clears that field. See [current progress edits](local-api.md#edit-current-job-progress). |
 | `fc jobs checkpoint ID --key KEY --expect-revision N --done TEXT --next TEXT` | [Legacy receipt recovery only](job-progress.md#current-compatibility); original optional `--blocker TEXT` and repeatable `--evidence REF` are accepted. |
 | `fc jobs update ID --key KEY --expect-revision N --body TEXT` | [Legacy receipt recovery only](job-progress.md#current-compatibility); original repeatable `--evidence REF` is accepted. |
 | `fc jobs checklist-set ID --key KEY --expect-revision N --expect-checklist-revision C` | Exactly one of `--items JSON` or `--items-file PATH`; guarded ordered replacement, with unchanged content reported explicitly. |
