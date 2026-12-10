@@ -998,17 +998,7 @@ func activeQueue(store *core.Store) http.HandlerFunc {
 				}
 			}
 
-			if len(out.Items) != 0 {
-				limits, limitsErr := readSizeLimits(ctx, tx, scope.ProjectID)
-				for i := range out.Items {
-					item := &out.Items[i]
-					if limitsErr != nil {
-						item.ReviewSize = reviewsize.Unavailable(item.Number)
-						continue
-					}
-					item.ReviewSize = reviewSizeWithLimits(ctx, tx, scope.ProjectID, meta.SnapshotID, item.Number, "", limits)
-				}
-			}
+			attachActiveQueueReviewSizes(ctx, tx, scope.ProjectID, meta.SnapshotID, out.Items)
 			if out.HasMore {
 				next := encodePosition(meta.SnapshotID, out.Items[len(out.Items)-1].Position)
 				if enabled {
@@ -1023,6 +1013,26 @@ func activeQueue(store *core.Store) http.HandlerFunc {
 			return
 		}
 		core.WriteJSON(w, 200, out)
+	}
+}
+
+func attachActiveQueueReviewSizes(ctx context.Context, tx *sql.Tx, project, snapshot string, items []ActiveQueueItem) {
+	if len(items) == 0 {
+		return
+	}
+	sizeCtx, cancel := optionalReviewSizeContext(ctx)
+	if sizeCtx == nil {
+		return
+	}
+	defer cancel()
+	limits, err := readSizeLimits(sizeCtx, tx, project)
+	for i := range items {
+		item := &items[i]
+		if err != nil {
+			item.ReviewSize = reviewsize.Unavailable(item.Number)
+			continue
+		}
+		item.ReviewSize = reviewSizeWithLimits(sizeCtx, tx, project, snapshot, item.Number, "", limits)
 	}
 }
 
