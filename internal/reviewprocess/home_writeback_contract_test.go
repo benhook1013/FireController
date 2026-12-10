@@ -2,7 +2,6 @@ package reviewprocess
 
 import (
 	"bytes"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,10 +31,10 @@ func TestHomeWritebackWarnsOnlyForFailedPrivateRead(t *testing.T) {
 			}
 		}
 		var logs bytes.Buffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-		release(true, true)
-		slog.SetDefault(previous)
+		func() {
+			defer captureHomeLogs(&logs)()
+			release(true, true)
+		}()
 		if warned := strings.Contains(logs.String(), "reason=login_writeback_failed"); warned != unavailable {
 			t.Fatalf("unexpected writeback diagnostic: %q", logs.String())
 		}

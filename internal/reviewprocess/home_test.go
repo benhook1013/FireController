@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -15,6 +16,18 @@ import (
 	"testing"
 	"time"
 )
+
+// captureHomeLogs redirects both package loggers until the test restores them.
+func captureHomeLogs(logs *bytes.Buffer) func() {
+	previous, writer, flags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	return func() {
+		// SetDefault can overwrite the standard logger, so restore its settings last.
+		slog.SetDefault(previous)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	}
+}
 
 func newIsolatedHomeFixture(t *testing.T) processFixture {
 	t.Helper()
@@ -314,9 +327,7 @@ exit 0`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), shellPath(filep
 	}
 
 	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
+	defer captureHomeLogs(&logs)()
 
 	if _, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner"); err != nil {
 		t.Fatal("usage fixture did not establish a review permit", err)
@@ -388,9 +399,7 @@ exit 0`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000))
 	}
 
 	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
+	defer captureHomeLogs(&logs)()
 
 	if _, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner"); err != nil {
 		t.Fatal("usage fixture did not establish a review permit", err)
@@ -598,9 +607,7 @@ func TestIsolatedHomeTreatsObservedSharedLoginLinksAsReadOnly(t *testing.T) {
 			}
 
 			var logs bytes.Buffer
-			prior := slog.Default()
-			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-			defer slog.SetDefault(prior)
+			defer captureHomeLogs(&logs)()
 			done(true, true)
 			if !test.removed {
 				if current, err := os.Readlink(link); err != nil || current != bound {
