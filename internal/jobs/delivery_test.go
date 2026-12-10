@@ -640,3 +640,43 @@ func TestDeliveryWorkerCursorRequiresSameDisplayOrderAndRoute(t *testing.T) {
 	fresh := read("", bravo, true)
 	read(continuation(fresh), zulu, true)
 }
+
+func TestDeliveryRetainedOpaqueWorkerCanEndAPageAndOwnAJob(t *testing.T) {
+	a, project, token, _, jobPath := progressFixture(t)
+	// This ordinary retained identity exceeds the generic cursor wire bound
+	// after base64 encoding. It is data, never a writable worker selector.
+	worker := strings.Repeat("w", 3500)
+	ctx := t.Context()
+	if _, err := a.store.DB().ExecContext(ctx, `INSERT INTO workers(project_id,id,name) VALUES(?,?,?)`, project, worker, "A retained owner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.DB().ExecContext(ctx, `UPDATE jobs SET worker_id=? WHERE project_id=? AND id=?`, worker, project, jobPath[strings.LastIndex(jobPath, "/")+1:]); err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/projects/" + project + "/delivery?"
+	// Delivery can return the retained owner in both response views.
+	for _, view := range []string{"", "&view=cards"} {
+		r := a.call(http.MethodGet, base+"collection=jobs"+view, token, "", nil)
+		progressOK(t, r, http.StatusOK)
+		var page deliveryValue
+		decodeResponse(t, r, &page)
+		if len(page.Jobs.Items) != 1 || page.Jobs.Items[0].WorkerID != worker {
+			t.Fatal("delivery did not preserve the exact retained owner")
+		}
+	}
+	delivery := base + "collection=workers&worker_limit=1"
+	r := a.call(http.MethodGet, delivery, token, "", nil)
+	progressOK(t, r, http.StatusOK)
+	var page deliveryValue
+	decodeResponse(t, r, &page)
+	if len(page.Workers.Items) != 1 || page.Workers.Items[0].ID != worker || !page.Workers.HasMore || len(page.Workers.Cursor) <= 4096 {
+		t.Fatal("retained worker did not produce its expected continuation")
+	}
+	r = a.call(http.MethodGet, delivery+"&worker_cursor="+url.QueryEscape(page.Workers.Cursor), token, "", nil)
+	progressOK(t, r, http.StatusOK)
+	page = deliveryValue{}
+	decodeResponse(t, r, &page)
+	if len(page.Workers.Items) != 1 || page.Workers.Items[0].ID == worker {
+		t.Fatal("delivery did not resume after the exact retained worker")
+	}
+}

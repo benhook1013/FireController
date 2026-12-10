@@ -409,6 +409,23 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 			}
 		}
 	}
+	// Model a retained owner; newer revisions may prohibit new assignments
+	// to such an ID while still preserving and listing existing assignments.
+	retained := strings.Repeat("w", 3400)
+	if _, err := a.store.DB().ExecContext(t.Context(), `INSERT INTO workers(project_id,id,name) VALUES(?,?,?)`, project, retained, "Retained selected owner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.DB().ExecContext(t.Context(), `UPDATE jobs SET worker_id=? WHERE project_id=? AND worker_id=?`, retained, project, worker); err != nil {
+		t.Fatal(err)
+	}
+	for _, rows := range [][]jobValue{all, expected} {
+		for i := range rows {
+			if rows[i].WorkerID == worker {
+				rows[i].WorkerID = retained
+			}
+		}
+	}
+	worker = retained
 	completed := a.call(http.MethodPost, "/api/v1/projects/"+other+"/jobs", otherToken, "complete-only", map[string]any{"title": "Completed elsewhere", "status": "completed"})
 	if completed.Code != http.StatusCreated {
 		t.Fatal(completed.Code)
@@ -602,8 +619,9 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	filter, _ := json.Marshal([]string{project, "", "open"})
+	filterKey := fmt.Sprintf("jobs-list-v2:%x", sha256.Sum256(filter))
 	for _, position := range []string{`["completed","job_one"]`, `["active"]`, `["active",""]`, `["active","job_one","extra"]`, `null`} {
-		signed := a.store.Cursor(scope, "jobs-open-v1:"+string(filter), position)
+		signed := a.store.Cursor(scope, filterKey, position)
 		if response := a.call(http.MethodGet, prefix+"?status=open&cursor="+url.QueryEscape(signed), token, "", nil); response.Code != 400 {
 			t.Fatal("malformed signed position accepted", position, response.Code)
 		}

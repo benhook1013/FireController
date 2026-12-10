@@ -496,9 +496,11 @@ func TestControllerInboxProjectionPagingEventsAndOldCursorRecovery(t *testing.T)
 	mixed := controllerRead(t, f, f.path(f.a, "message-events")+"?cursor="+url.QueryEscape(snapshot.EventCursor)+"&limit=1", false)
 	var mixedFeed struct {
 		Items   []map[string]any `json:"items"`
+		Cursor  string           `json:"cursor"`
 		HasMore bool             `json:"has_more"`
 	}
-	if mixed.Code != http.StatusOK || json.Unmarshal(mixed.Body.Bytes(), &mixedFeed) != nil || len(mixedFeed.Items) != 1 || mixedFeed.Items[0]["resource_id"] != first.ID || !mixedFeed.HasMore {
+	if mixed.Code != http.StatusOK || json.Unmarshal(mixed.Body.Bytes(), &mixedFeed) != nil || len(mixedFeed.Items) != 1 ||
+		mixedFeed.Items[0]["resource_id"] != first.ID || !mixedFeed.HasMore || mixedFeed.Cursor == "" || mixedFeed.Cursor == snapshot.EventCursor {
 		t.Fatal("event feed did not filter before limiting the mixed page", mixed.Code, mixed.Body.String())
 	}
 	path := f.path(f.a, "inbox/"+f.recipient) + "?limit=1"
@@ -527,11 +529,11 @@ func TestControllerInboxProjectionPagingEventsAndOldCursorRecovery(t *testing.T)
 	if oldEvents.Code != 200 || json.Unmarshal(oldEvents.Body.Bytes(), &oldFeed) != nil || len(oldFeed.Items) != 1 || oldFeed.Items[0]["resource_id"] != first.ID || oldFeed.Cursor == "" || oldFeed.Cursor == start {
 		t.Fatal("old event feed did not resume at first worker event", oldEvents.Code, oldEvents.Body.String())
 	}
-	start = oldFeed.Cursor
+	start = mixedFeed.Cursor
 	oldFeed.Items, oldFeed.Cursor = nil, ""
 	oldEvents = controllerRead(t, f, f.path(f.a, "message-events")+"?cursor="+url.QueryEscape(start)+"&limit=1", false)
 	if oldEvents.Code != 200 || json.Unmarshal(oldEvents.Body.Bytes(), &oldFeed) != nil || len(oldFeed.Items) != 1 || oldFeed.Items[0]["resource_id"] != second.ID {
-		t.Fatal("old event feed did not resume at second worker event", oldEvents.Code, oldEvents.Body.String())
+		t.Fatal("mixed event feed did not resume at second worker event", oldEvents.Code, oldEvents.Body.String())
 	}
 }
 

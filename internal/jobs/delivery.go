@@ -193,8 +193,8 @@ func readDeliveryWorkers(ctx context.Context, tx *sql.Tx, project, cursor string
 	// authorized read snapshot. A v1 cursor did not bind the order and
 	// cannot safely continue a v2 display walk.
 	cursorKind := presentation.WorkerOrderCursorKind("delivery-workers", order)
-	after, err := store.ParseCursor(scope, cursorKind, cursor)
-	if err != nil || after != "" && !validPrimaryID(after) {
+	after, err := store.ParseDeliveryWorkerCursor(scope, cursorKind, cursor)
+	if err != nil || !validRetainedJobOwner(after) {
 		return core.Fail("invalid_cursor", "Start a fresh delivery worker page, or use its current cursor.", http.StatusBadRequest)
 	}
 	rows, err := tx.QueryContext(ctx, presentation.WorkerOrderCTE+`SELECT w.id,w.project_id,w.name,COALESCE(p.job_id,''),COALESCE(s.paused,0),COALESCE(s.reason,'')
@@ -217,7 +217,7 @@ func readDeliveryWorkers(ctx context.Context, tx *sql.Tx, project, cursor string
 		}
 		// Worker names use their admission bounds, not checkpoint control rules.
 		validName := item.Name != "" && item.Name == strings.TrimSpace(item.Name) && len(item.Name) <= 200 && utf8.ValidString(item.Name)
-		if item.ProjectID != project || !validPrimaryID(item.ID) || !validName || item.PrimaryJobID != "" && !validPrimaryID(item.PrimaryJobID) || paused != 0 && paused != 1 || !validPauseReason(paused == 1, item.PauseReason) {
+		if item.ProjectID != project || item.ID == "" || !validRetainedJobOwner(item.ID) || !validName || item.PrimaryJobID != "" && !validPrimaryID(item.PrimaryJobID) || paused != 0 && paused != 1 || !validPauseReason(paused == 1, item.PauseReason) {
 			return core.Fail("storage_unavailable", "Stored delivery worker state is unavailable.", http.StatusInternalServerError)
 		}
 		item.Paused = paused == 1
@@ -258,8 +258,9 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 		selected AS (SELECT id,status FROM candidates ORDER BY status,id LIMIT ?)
 		SELECT j.id,j.title,COALESCE(j.worker_id,''),COALESCE(w.name,''),j.status,j.revision,j.brief,j.updated_at,
 		p.job_revision,CASE WHEN typeof(p.summary)='text' AND length(CAST(p.summary AS BLOB))<=8192 THEN p.summary END,CASE WHEN typeof(p.next)='text' AND length(CAST(p.next AS BLOB))<=8192 THEN p.next END,CASE WHEN typeof(p.blocker)='text' AND length(CAST(p.blocker AS BLOB))<=4096 THEN p.blocker END,
-		l.revision,l.job_revision,l.items_json,l.created_at,
-		s.revision,s.job_revision,s.title,s.body
+		l.revision,l.job_revision,CASE WHEN typeof(l.items_json)='text' AND octet_length(l.items_json)<=131072*octet_length('a') THEN l.items_json END,l.created_at,
+		s.revision,s.job_revision,CASE WHEN typeof(s.title)='text' AND octet_length(s.title)<=240*octet_length('a') THEN s.title END,
+		CASE WHEN typeof(s.body)='text' AND octet_length(s.body)<=2000*octet_length('a') THEN s.body END
 		FROM selected x JOIN jobs j ON j.project_id=? AND j.id=x.id
 		LEFT JOIN workers w ON w.project_id=j.project_id AND w.id=j.worker_id
         LEFT JOIN job_progress p ON p.project_id=j.project_id AND p.job_id=j.id
@@ -292,7 +293,7 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 		// Keep titles and joined names exact under their existing write contracts.
 		validTitle := item.Title != "" && item.Title == strings.TrimSpace(item.Title) && len(item.Title) <= maxTitle && utf8.ValidString(item.Title)
 		validWorkerName := item.WorkerName == "" || item.WorkerName == strings.TrimSpace(item.WorkerName) && len(item.WorkerName) <= 200 && utf8.ValidString(item.WorkerName)
-		if !validPrimaryID(item.ID) || !validTitle || !validWorkerName || item.WorkerID != "" && !validPrimaryID(item.WorkerID) || !validStatuses[item.Status] || item.Status == "completed" || item.Revision < 1 || item.WorkerID == "" && item.WorkerName != "" || item.WorkerID != "" && item.WorkerName == "" || len(brief) > maxBrief || !utf8.ValidString(brief) || !contextTime(item.UpdatedAt) {
+		if !validPrimaryID(item.ID) || !validTitle || !validWorkerName || !validRetainedJobOwner(item.WorkerID) || !validStatuses[item.Status] || item.Status == "completed" || item.Revision < 1 || item.WorkerID == "" && item.WorkerName != "" || item.WorkerID != "" && item.WorkerName == "" || len(brief) > maxBrief || !utf8.ValidString(brief) || !contextTime(item.UpdatedAt) {
 			return core.Fail("storage_unavailable", "Stored delivery job state is unavailable.", http.StatusInternalServerError)
 		}
 		item.BriefPreview, item.BriefPreviewTruncated = deliveryPreview(brief)

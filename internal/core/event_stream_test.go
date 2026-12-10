@@ -775,6 +775,20 @@ func TestSplitAssignmentFreshnessProofRechecksNewlyAgedRows(t *testing.T) {
 	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != before {
 		t.Fatalf("expected the existing scoped interval proof: %#v, found=%t", proof, ok)
 	}
+	// Exercise the inclusive proof boundary, retaining the cursor to retry
+	// the same page after the cutoff advances.
+	var boundary string
+	if err := s.DB().QueryRowContext(ctx, "SELECT created_at FROM events WHERE project_id=? AND resource_id=?",
+		scope.ProjectID, "next-normal-assignment").Scan(&boundary); err != nil {
+		t.Fatal(err)
+	}
+	atBoundary, err := s.readMessageEventsAtCutoff(ctx, scope, next, 1, true, func() string { return boundary })
+	if err != nil || len(atBoundary.Items) != 1 || atBoundary.Items[0].ResourceID != "next-normal-assignment" {
+		t.Fatalf("assignment was not replayable at the inclusive proof boundary: %#v %v", atBoundary, err)
+	}
+	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != boundary {
+		t.Fatalf("expected proof at the inclusive boundary: %#v, found=%t", proof, ok)
+	}
 	after := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
 	followup, err := s.readMessageEventsAtCutoff(ctx, scope, next, 1, true, func() string { return after })
 	var failure *Error
@@ -782,7 +796,7 @@ func TestSplitAssignmentFreshnessProofRechecksNewlyAgedRows(t *testing.T) {
 		len(followup.Items) != 0 || followup.Cursor != "" {
 		t.Fatalf("newly aged normal assignment escaped recovery: %#v %v", followup, err)
 	}
-	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != before {
+	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != boundary {
 		t.Fatalf("an expired page must not extend the freshness proof: %#v, found=%t", proof, ok)
 	}
 }

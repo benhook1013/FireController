@@ -40,16 +40,23 @@ func TestRetainedJobPreviewValidatesBeforeTruncating(t *testing.T) {
 func TestRetainedJobDeliveryEmptyCursorMatchesOmission(t *testing.T) {
 	a, project, token, _, _ := progressFixture(t)
 	base := "/api/v1/projects/" + project + "/delivery?collection="
-	for collection, other := range map[string]string{"jobs": "worker", "workers": "job"} {
-		omitted := a.call("GET", base+collection, token, "", nil)
-		empty := a.call("GET", base+collection+"&"+other+"_cursor=", token, "", nil)
+	for _, tc := range []struct{ collection, selected, other string }{
+		{"jobs", "job", "worker"},
+		{"workers", "worker", "job"},
+	} {
+		path := base + tc.collection
+		selected, other := tc.selected+"_cursor", tc.other+"_cursor"
+		omitted := a.call("GET", path, token, "", nil)
 		progressOK(t, omitted, 200)
-		progressOK(t, empty, 200)
-		if omitted.Body.String() != empty.Body.String() {
-			t.Fatalf("%s: empty cursor changed selected page", collection)
+		for _, extra := range []string{selected + "=", other + "=", selected + "=&" + other + "="} {
+			empty := a.call("GET", path+"&"+extra, token, "", nil)
+			progressOK(t, empty, 200)
+			if omitted.Body.String() != empty.Body.String() {
+				t.Fatalf("%s: %s changed selected page", tc.collection, extra)
+			}
 		}
-		for _, extra := range []string{"_cursor=not-empty", "_limit=1", "_cursor=&" + other + "_cursor="} {
-			progressOK(t, a.call("GET", base+collection+"&"+other+extra, token, "", nil), 400)
+		for _, extra := range []string{other + "=not-empty", tc.other + "_limit=1", selected + "=&" + other + "=not-empty"} {
+			progressOK(t, a.call("GET", path+"&"+extra, token, "", nil), 400)
 		}
 	}
 }

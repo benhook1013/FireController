@@ -19,19 +19,17 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		if err := reconcileReviewSchemaLineage(ctx, conn, version); err != nil {
 			return err
 		}
-		if version == ReviewTopologySchemaVersion {
-			// The stamp proves the objects exist, not that their retained
-			// claims agree with the current journal or its readable history.
-			return ValidateReviewTopologyHistory(ctx, conn)
-		}
-		if version == ReviewSizeCompletionSchemaVersion {
-			// This predecessor already owns its retained witness. Prove it from
-			// canonical history before the topology migration changes the stamp;
-			// rebuilding malformed data here would conceal a damaged predecessor.
+		if version >= ReviewSizeCompletionSchemaVersion {
+			// Both installed versions own the retained size witness.
 			if err := ValidateHistoryReferences(ctx, conn); err != nil {
 				return err
 			}
-			return ValidateReviewSizeCompletion(ctx, conn)
+			if err := ValidateReviewSizeCompletion(ctx, conn); err != nil {
+				return err
+			}
+		}
+		if version == ReviewTopologySchemaVersion {
+			return ValidateReviewTopologyHistory(ctx, conn)
 		}
 		return nil
 	}, func(ctx context.Context, conn *sql.Conn) error {

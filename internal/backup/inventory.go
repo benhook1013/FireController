@@ -692,20 +692,20 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		return nil, invalid()
 	}
 	if err := core.ValidateEventAssignmentIndex(ctx, db, versions["event_assignment_index"] > 0); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	assignmentExpiryIndexed := versions["event_assignment_expiry_index"] > 0
 	if assignmentExpiryIndexed && versions["event_assignment_index"] == 0 {
 		return nil, invalid()
 	}
 	if err := core.ValidateEventAssignmentExpiryIndex(ctx, db, assignmentExpiryIndexed); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	if err := core.ValidateEventMessageSendIndex(ctx, db, versions["event_message_send_index"] > 0); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	if err := core.ValidateEventReviewObservedIndex(ctx, db, versions["event_review_observed_index"] > 0); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	workerDisplayOrderStamped := versions["worker_display_order"] > 0
 	if version < 6 && workerDisplayOrderStamped {
@@ -1133,7 +1133,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, invalid()
 		}
 		if err := presentation.ValidateActiveWorkerDisplaySchema(ctx, db); err != nil {
-			return nil, schemaInventoryError(ctx)
+			return nil, validatedSchemaInventoryError(ctx, err)
 		}
 	} else if err := presentation.ValidateActiveWorkerDisplayPredecessor(ctx, db); err != nil {
 		return nil, schemaInventoryError(ctx)
@@ -1461,7 +1461,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	}
 	if versions["project_presentation"] >= 3 {
 		if err = presentation.ValidateActiveWorkerDisplayRows(ctx, db); err != nil {
-			return nil, schemaInventoryError(ctx)
+			return nil, validatedSchemaInventoryError(ctx, err)
 		}
 	}
 	if err := inbox.ValidateNativeWorkerHandlingBoundary(ctx, db, versions["inbox"]); err != nil {
@@ -1546,7 +1546,13 @@ func validateReviewOperationalProofSnapshot(ctx context.Context, db reviews.Hist
 		if contextErr := checkContext(ctx); contextErr != nil {
 			return contextErr
 		}
-		return invalid()
+		// The validator uses the stored-review error for invalid proof
+		// bodies, but preserves SQL read errors as storage failures.
+		var stored *core.Error
+		if errors.As(err, &stored) && stored.Code == "storage_unavailable" {
+			return invalid()
+		}
+		return unavailable()
 	}
 	if version >= reviews.ReviewSizeCompletionSchemaVersion {
 		// Reconcile each retained run revision with its own finding revisions.
@@ -2809,6 +2815,18 @@ func validateBaseMigrationNamespace(ctx context.Context, db sqlReader, version i
 	return nil
 }
 
+// Only a confirmed mismatch proves that the validated schema is invalid.
+func validatedSchemaInventoryError(ctx context.Context, err error) error {
+	if contextErr := checkContext(ctx); contextErr != nil {
+		return contextErr
+	}
+	var failure *core.Error
+	if errors.As(err, &failure) && failure.Code == "schema_invalid" {
+		return invalid()
+	}
+	return unavailable()
+}
+
 func inboxSchemaInventoryError(ctx context.Context, err error, version int) error {
 	if version == inbox.WorkerCreationSchemaVersion && inbox.IsSnapshotReadUnavailable(err) {
 		return unavailable()
@@ -2846,13 +2864,16 @@ func validateHostedRequestTimes(ctx context.Context, db sqlReader, checkRun bool
 	}
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
-		return schemaInventoryError(ctx)
+		return unavailable()
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var requestedAt, finishedAt, project, runID, sourceID sql.NullString
 		var hasRun bool
-		if err = rows.Scan(&requestedAt, &hasRun, &finishedAt, &project, &runID, &sourceID); err != nil || !requestedAt.Valid {
+		if err = rows.Scan(&requestedAt, &hasRun, &finishedAt, &project, &runID, &sourceID); err != nil {
+			return unavailable()
+		}
+		if !requestedAt.Valid {
 			return schemaInventoryError(ctx)
 		}
 		if checkRun && (!project.Valid || !runID.Valid || !sourceID.Valid ||
@@ -2871,7 +2892,7 @@ func validateHostedRequestTimes(ctx context.Context, db sqlReader, checkRun bool
 		}
 	}
 	if rows.Err() != nil {
-		return schemaInventoryError(ctx)
+		return unavailable()
 	}
 	return nil
 }

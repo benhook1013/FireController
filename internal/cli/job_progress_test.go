@@ -96,6 +96,16 @@ func TestJobProgressCommandsUseExplicitIndependentState(t *testing.T) {
 	if json.Unmarshal([]byte(invoke("jobs", "updates", job, "--limit", "1")), &updates) != nil || len(updates.Items) != 1 || updates.Items[0].Body != "-- Heading\nText" {
 		t.Fatal("dash-prefixed narrative was not preserved")
 	}
+	edit := []string{"jobs", "edit", job, "--key", "write-progress", "--expect-revision", "2", "--progress", `{"summary":"Completed","blocker":"Waiting","evidence":["proof:three"]}`}
+	var edited, editReplay client.JobReceipt
+	if json.Unmarshal([]byte(invoke(edit...)), &edited) != nil || edited.Revision != 3 || edited.Outcome != "updated" || json.Unmarshal([]byte(invoke(edit...)), &editReplay) != nil || edited != editReplay {
+		t.Fatal("normal edit did not write and replay progress")
+	}
+	invoke("jobs", "edit", job, "--key", "clear-progress", "--expect-revision", "3", "--progress", `{"blocker":"","evidence":[]}`)
+	if json.Unmarshal([]byte(invoke("jobs", "read", job)), &current) != nil || current.Revision != 4 || current.Progress == nil || current.Progress.Summary != "Completed" || current.Progress.Blocker != "" || current.Progress.Evidence == nil || len(current.Progress.Evidence) != 0 {
+		t.Fatal("normal edit did not preserve omitted progress and clear explicit empty fields")
+	}
+
 }
 
 func TestJobProgressRejectsInvalidRequestsBeforeProfiles(t *testing.T) {

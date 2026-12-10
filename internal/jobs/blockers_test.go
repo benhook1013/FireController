@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -66,8 +67,26 @@ func TestJobBlockersBlockAndReleaseOnCompletion(t *testing.T) {
 	if r := edit("done-2", other, map[string]any{"status": "completed"}); r.code != http.StatusOK {
 		t.Fatalf("complete other: %d %s", r.code, r.body)
 	}
-	if got, _ := read(dependent); got.Status != "active" {
-		t.Fatalf("not released after all blockers completed: %+v", got)
+	released, edges := read(dependent)
+	if released.Status != "active" {
+		t.Fatalf("not released after all blockers completed: %+v", released)
+	}
+	done, _ := read(blocker)
+	reopen := map[string]any{"status": "active", "expected_revision": done.Revision}
+	progressOK(t, a.call(http.MethodPatch, base+"/"+blocker, a.admin, "reopen", reopen), http.StatusOK)
+	if got, ids := read(dependent); got.Status != "blocked" || got.Revision != released.Revision+1 || !slices.Equal(edges, ids) {
+		t.Fatalf("reopened prerequisite did not reblock dependent: %+v %v", got, ids)
+	}
+	beforeReplay := contextState(t, a, "job_blockers")
+	progressOK(t, a.call(http.MethodPatch, base+"/"+blocker, a.admin, "reopen", reopen), http.StatusOK)
+	if !reflect.DeepEqual(beforeReplay, contextState(t, a, "job_blockers")) {
+		t.Fatal("replay rewrote job state")
+	}
+	if r := edit("finish-again", blocker, map[string]any{"status": "completed"}); r.code != http.StatusOK {
+		t.Fatalf("recomplete: %d %s", r.code, r.body)
+	}
+	if got, _ := read(dependent); got.Status != "active" || got.Revision != released.Revision+2 {
+		t.Fatalf("recompleting prerequisite did not release dependent: %+v", got)
 	}
 	// Clearing the list is an ordinary edit.
 	if r := edit("clear", dependent, map[string]any{"blocked_by": []string{}}); r.code != http.StatusOK {
@@ -93,8 +112,24 @@ func TestJobBlockerCompletionReleasesOnlyReadyDependentsInOrder(t *testing.T) {
 		body["expected_revision"] = 1
 		progressOK(t, a.call(http.MethodPatch, base+"/"+id, a.admin, key, body), http.StatusOK)
 	}
+	// The active event can fit this retained owner, but the implicit change to
+	// "blocked" cannot. Automatic release also needs room for the blocker ID.
+	retainedWorker := strings.Repeat("w", 4062)
+	if _, err := a.store.DB().ExecContext(t.Context(), `INSERT INTO workers(project_id,id,name) VALUES(?,?,?)`, project, retainedWorker, "Retained worker"); err != nil {
+		t.Fatal(err)
+	}
 	shared, other := create("shared"), create("other")
 	first, second, waiting := create("first"), create("second"), create("waiting")
+	// Simulate retained pre-cutover ownership: new assignments intentionally
+	// reject this worker ID, but an existing owner still needs blocker release.
+	for _, stmt := range []string{
+		`UPDATE jobs SET worker_id=? WHERE project_id=? AND id=?`,
+		`UPDATE job_history SET state_json=json_set(state_json,'$.worker_id',?) WHERE project_id=? AND job_id=? AND revision=1`,
+	} {
+		if _, err := a.store.DB().ExecContext(t.Context(), stmt, retainedWorker, project, first); err != nil {
+			t.Fatal(err)
+		}
+	}
 	edit("wait-first", first, map[string]any{"blocked_by": []string{shared}})
 	edit("wait-second", second, map[string]any{"blocked_by": []string{shared}})
 	edit("wait-both", waiting, map[string]any{"blocked_by": []string{shared, other}})
@@ -111,6 +146,9 @@ func TestJobBlockerCompletionReleasesOnlyReadyDependentsInOrder(t *testing.T) {
 		}
 		if got.Status != wantStatus || got.Revision != wantRevision {
 			t.Fatalf("job %s = %s/%d, want %s/%d", id, got.Status, got.Revision, wantStatus, wantRevision)
+		}
+		if id == first && got.WorkerID != retainedWorker {
+			t.Fatal("automatic release did not preserve the retained worker")
 		}
 	}
 
@@ -193,9 +231,14 @@ func TestJobBlockerCompletionAtDependentRevisionLimit(t *testing.T) {
 	}
 	assertActive(dependents[0], 3)
 	assertActive(dependents[1], math.MaxInt64)
-	progressOK(t, a.call(http.MethodPatch, base+"/"+blocker, a.admin, "reopen", map[string]any{
+	beforeReopen := contextState(t, a, "job_blockers")
+	r = a.call(http.MethodPatch, base+"/"+blocker, a.admin, "reopen", map[string]any{
 		"expected_revision": 2, "status": "active",
-	}), http.StatusOK)
+	})
+	primaryError(t, r, http.StatusConflict, "revision_conflict")
+	if !reflect.DeepEqual(beforeReopen, contextState(t, a, "job_blockers")) {
+		t.Fatal("exhausted dependent did not roll back the reopen and earlier sibling reblock")
+	}
 	assertActive(dependents[0], 3)
 	assertActive(dependents[1], math.MaxInt64)
 }

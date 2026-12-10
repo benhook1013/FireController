@@ -155,9 +155,13 @@ func TestUnifiedProgressMigrationMalformedSourceRollsBackSchemaAndRetries(t *tes
 		t.Fatal("malformed original accepted")
 	}
 	var version string
-	s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version)
+	if err := s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
 	var tables int
-	s.DB().QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name IN ('job_progress','job_progress_history')`).Scan(&tables)
+	if err := s.DB().QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name IN ('job_progress','job_progress_history')`).Scan(&tables); err != nil {
+		t.Fatal(err)
+	}
 	if version != "7" || tables != 0 || !reflect.DeepEqual(before, progressSourceRows(t, s)) {
 		t.Fatal("failed migration partially upgraded or rewrote source", version, tables)
 	}

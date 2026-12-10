@@ -21,11 +21,21 @@ type CreateJobRequest struct {
 }
 
 type EditJobRequest struct {
-	ExpectedRevision int64   `json:"expected_revision"`
-	Title            *string `json:"title,omitempty"`
-	Brief            *string `json:"brief,omitempty"`
-	WorkerID         *string `json:"worker_id,omitempty"`
-	Status           *string `json:"status,omitempty"`
+	ExpectedRevision int64             `json:"expected_revision"`
+	Title            *string           `json:"title,omitempty"`
+	Brief            *string           `json:"brief,omitempty"`
+	WorkerID         *string           `json:"worker_id,omitempty"`
+	Status           *string           `json:"status,omitempty"`
+	Progress         *JobProgressPatch `json:"progress,omitempty"`
+}
+
+// JobProgressPatch changes only supplied fields. An empty string or slice
+// explicitly clears a field; a nil field leaves its current value unchanged.
+type JobProgressPatch struct {
+	Summary  *string   `json:"summary,omitempty"`
+	Next     *string   `json:"next,omitempty"`
+	Blocker  *string   `json:"blocker,omitempty"`
+	Evidence *[]string `json:"evidence,omitempty"`
 }
 
 type SendMessageRequest struct {

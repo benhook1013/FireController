@@ -3,6 +3,7 @@ package jobs
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -289,13 +290,19 @@ func jobsListQuery(projectID, workerID, status, after string, limit int) (string
 		query += ` ORDER BY id LIMIT ?`
 		args = append(args, limit+1)
 	}
-	query = `WITH selected AS (` + query + `) SELECT s.id,s.title,s.worker_id,s.status,s.revision,CASE WHEN typeof(p.summary)='text' AND length(CAST(p.summary AS BLOB))<=8192 THEN p.summary END,CASE WHEN typeof(p.blocker)='text' AND length(CAST(p.blocker AS BLOB))<=4096 THEN p.blocker END,p.job_revision FROM selected s LEFT JOIN job_progress p ON p.project_id=s.project_id AND p.job_id=s.id`
+	query = `WITH selected AS (` + query + `) SELECT s.id,s.title,s.worker_id,s.status,s.revision,CASE WHEN typeof(p.summary)='text' AND octet_length(p.summary)<=8192*octet_length('a') THEN p.summary END,CASE WHEN typeof(p.blocker)='text' AND octet_length(p.blocker)<=4096*octet_length('a') THEN p.blocker END,p.job_revision FROM selected s LEFT JOIN job_progress p ON p.project_id=s.project_id AND p.job_id=s.id`
 	if status == "open" {
 		query += ` ORDER BY s.status,s.id`
 	} else {
 		query += ` ORDER BY s.id`
 	}
 	return query, args, nil
+}
+
+// Keep continuation tokens bounded even when listing a retained long worker ID.
+func jobListCursorKey(projectID, workerID, status string) string {
+	filter, _ := json.Marshal([]string{projectID, workerID, status})
+	return fmt.Sprintf("jobs-list-v2:%x", sha256.Sum256(filter))
 }
 
 func listJobs(store *core.Store) http.HandlerFunc {
@@ -320,15 +327,7 @@ func listJobs(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, core.Fail("invalid_status", "status is not supported", http.StatusBadRequest))
 			return
 		}
-		filter, err := json.Marshal([]string{scope.ProjectID, workerID, status})
-		if err != nil {
-			core.WriteError(w, core.Fail("invalid_filter", "job filter is invalid", http.StatusBadRequest))
-			return
-		}
-		filterKey := string(filter)
-		if status == "open" {
-			filterKey = "jobs-open-v1:" + filterKey
-		}
+		filterKey := jobListCursorKey(scope.ProjectID, workerID, status)
 		after, err := store.ParseCursor(scope, filterKey, r.URL.Query().Get("cursor"))
 		if err != nil {
 			core.WriteError(w, err)
@@ -439,6 +438,10 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 		result, err := store.Mutate(r.Context(), scope, core.Mutation{
 			Operation: "jobs.edit", Target: jobID, Key: key, Request: req,
 		}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			// Existing receipts replay before this callback, including historical empty patches.
+			if p := req.Progress; p != nil && p.Summary == nil && p.Next == nil && p.Blocker == nil && p.Evidence == nil {
+				return nil, core.Fail("empty_edit", "progress must include at least one editable field", http.StatusBadRequest)
+			}
 			current, err := readJob(ctx, tx, scope.ProjectID, jobID)
 			if err != nil {
 				return nil, err
@@ -542,8 +545,7 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 			if err := appendHistory(ctx, tx, scope, next); err != nil {
 				return nil, err
 			}
-			if err := core.AppendEvent(ctx, tx, scope, "job.updated", next.ID, next.Revision,
-				map[string]string{"status": next.Status, "worker_id": next.WorkerID}); err != nil {
+			if err := appendJobUpdatedEvent(ctx, tx, scope, next, ""); err != nil {
 				return nil, err
 			}
 			if err := appendAssignmentEvents(ctx, tx, scope, current.WorkerID, next); err != nil {
@@ -551,6 +553,10 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 			}
 			if current.Status != "completed" && next.Status == "completed" {
 				if err := releaseDependents(ctx, tx, scope, next.ID, projection); err != nil {
+					return nil, err
+				}
+			} else if current.Status == "completed" && next.Status != "completed" {
+				if err := reblockDependents(ctx, tx, scope, next.ID, projection); err != nil {
 					return nil, err
 				}
 			}

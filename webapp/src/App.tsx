@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import type { FormEvent } from 'react';
 import { Link, NavLink, Route, Routes, matchPath, useBlocker, useLocation, useMatch, useNavigate, useParams, useSearchParams } from 'react-router';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { Api, ApiError } from './api';
 import { WorkspaceContext, useWorkspace, signalFor, usePaging, Pager, ReadState, errorText } from './workspace';
 import type { Session } from './workspace';
@@ -158,7 +158,7 @@ function PrivateApp() {
   const metadataAttempt = metadataRetry?.lifetime === projectLifetime ? metadataRetry?.attempt ?? 0 : 0;
   function reconnectProjectUpdates() {
     const live = current.current;
-    if (!live || metadataStatus !== 'closed' || !isCurrentProjectView(live.project.id, route.current.pathname, live.projectController, projectLifetime)) return;
+    if (!live || !canRecoverWorkerOrder(metadataStatus) || !isCurrentProjectView(live.project.id, route.current.pathname, live.projectController, projectLifetime)) return;
     setMetadataStatus('connecting');
     setMetadataRetry(previous => ({ lifetime: live.projectController, attempt: previous?.lifetime === live.projectController ? previous.attempt + 1 : 1 }));
   }
@@ -238,6 +238,41 @@ export function ProjectUpdateNotice({ status, reconnect }: { status: LiveStatus;
   return <p className="notice" role="status">Project updates {status === 'connecting' ? 'connecting' : 'disconnected'}. Displayed project data may be stale. {status === 'closed' && <button type="button" onClick={reconnect}>Reconnect project updates</button>}</p>;
 }
 
+export function canRecoverWorkerOrder(status: LiveStatus): boolean {
+  return status === 'closed' || status === 'reconnecting';
+}
+
+export async function refreshVisibleProjectData(client: QueryClient, key: QueryKey, orderKey: string, signal: AbortSignal, reconnect: () => void, readOrder?: (signal: AbortSignal) => Promise<string | undefined>): Promise<void> {
+  let orderConflict = false, possibleStaleContinuation = false;
+  try {
+    await refreshEventQueries(client, key, signal, false, failures => {
+      for (const { queryKey, error } of failures) {
+        if (queryKey.length !== key.length + 3 || queryKey[key.length] !== 'workers'
+          || queryKey[key.length + 1] !== orderKey || !(error instanceof ApiError)) continue;
+        const cursor = queryKey.at(-1);
+        if (cursor === '' && error.status === 409 && error.code === 'project_presentation_revision_conflict') orderConflict = true;
+        if (typeof cursor === 'string' && cursor !== '' && error.status === 400 && error.code === 'validation_failed') possibleStaleContinuation = true;
+      }
+    });
+  } catch (error) {
+    // The server uses the same 400 for other validation errors. Only a
+    // verified order change is grounds to replace the visible pager.
+    if (!orderConflict && possibleStaleContinuation && readOrder && !signal.aborted && !terminal(error)) {
+      try {
+        const currentOrder = await readOrder(signal);
+        orderConflict = currentOrder !== undefined && currentOrder !== orderKey;
+      } catch (orderError) {
+        if (!signal.aborted && terminal(orderError)) throw orderError;
+        // Preserve the original refresh error if the order cannot be verified.
+      }
+    }
+    // Keep successful independent refreshes. The project owner will take a
+    // fresh snapshot only if its stream is closed or reconnecting and its route is still current.
+    if (orderConflict && !signal.aborted && !terminal(error)) reconnect();
+    throw error;
+  }
+}
+
 function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWorker, disconnect, fail }: { session: Session; metadataStatus: LiveStatus; reconnectProjectUpdates(): void; selectWorker(worker: Worker): void; disconnect(): void; fail(error: unknown): void }) {
   const presentation = usePresentation();
   const jobsHeading = useProjectHeading('jobs'), workersHeading = useProjectHeading('workers'), inboxHeading = useProjectHeading('inbox'), reviewsHeading = useProjectHeading('reviews'), mapHeading = useProjectHeading('map');
@@ -254,7 +289,9 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
   const [unresolved, setUnresolved] = useState(session.actions.unresolved);
   useEffect(() => session.actions.subscribe(() => setUnresolved(session.actions.unresolved)), [session.actions]);
   const failRef = useRef(fail);
+  const metadataRef = useRef({ status: metadataStatus, reconnect: reconnectProjectUpdates });
   useEffect(() => { failRef.current = fail; }, [fail]);
+  useLayoutEffect(() => { metadataRef.current = { status: metadataStatus, reconnect: reconnectProjectUpdates }; }, [metadataStatus, reconnectProjectUpdates]);
   const onFailure = useCallback((error: unknown) => failRef.current(error), []);
   useEffect(() => {
     if (!session.worker) return;
@@ -287,7 +324,12 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
   }, [session, key, queryClient, onFailure, attempt]);
   async function refresh() {
     setRefreshing(true);
-    try { await refreshEventQueries(queryClient, key, session.controller.signal); }
+    try {
+      await refreshVisibleProjectData(queryClient, key, workerOrderKey(presentation), session.controller.signal, () => metadataRef.current.reconnect(),
+        async signal => canRecoverWorkerOrder(metadataRef.current.status)
+          ? workerOrderKey((await session.api.presentation(signal)).presentation)
+          : undefined);
+    }
     catch (error) { onFailure(error); }
     finally { if (!session.controller.signal.aborted) setRefreshing(false); }
   }

@@ -6,7 +6,7 @@
 
 [Worker pause](worker-pause.md) is explicit coordination state and does not stop agents or change jobs, focus, messages or review execution.
 
-[Job resume context](job-context.md) combines authoritative current state and selected pending coordination in one deliberate read; it never substitutes previews for full bodies or hides omitted pages.
+[Job detail](job-context.md) returns current state and one bounded page of pending job-note previews. Read worker inbox, primary job and pause separately.
 
 [Deferred notes](notes.md) own reminder/source scope, explicit consumption, compact previews and immutable revisions. Note operations perform no provider work and never expand a job read.
 
@@ -64,9 +64,9 @@ Startup validates configuration without opening the credential or contacting the
 | `worker_pause_history` | Optional limit/cursor; one explicit newest-first pause-history page. |
 | `jobs_list` | Optional worker_id/status/limit/cursor; one compact job page. |
 | `jobs_assigned` | Optional status/limit/cursor; one compact page assigned to the bound worker. |
-| `job_context` | Required job_id, optional limit; full current brief/checkpoint/checklist plus bound-worker focus/pause and compact pending notes/messages, with explicit omissions and replay watermark. |
-| `job_read` | Required job_id; explicit full job detail and brief. |
-| `job_history` | Required job_id and optional limit/cursor; explicit full-state history page. |
+| `job_read` | Required job_id; current job detail, brief, progress, remaining checklist and one bounded page of pending job-note previews. |
+| `job_context` | Legacy tool for older daemons; required job_id, optional limit. The current daemon no longer serves the combined context endpoint. Use `job_read` and separate inbox, primary-job and pause reads. |
+| `job_history` | Required job_id and optional limit/cursor; explicit page of retained job revisions; historical blocker IDs are not recorded. |
 | `job_checkpoint_latest` | Required job_id; explicit latest checkpoint and current job revision, including null when none exists. |
 | `job_checkpoint_history` | Required job_id and optional limit/cursor; explicit newest-first checkpoint archive. |
 | `job_primary_read` | No fields; bound worker’s optional primary job and independent focus revision. |
@@ -128,11 +128,11 @@ Startup validates configuration without opening the credential or contacting the
 | `review_checkpoint_recover` | Required idempotency_key/publication_id/expected_revision; optional retry_unposted (default false) and wait_seconds. Observation-only recovery by default; uncertain posts are never blindly repeated. |
 | `review_source_readiness` | Required pull_number; compact retained observations evaluated with current local policy, without provider work or merge authorization. |
 | `jobs_create` | Required idempotency_key/title; optional brief/worker_id/status; compact job receipt. |
-| `job_edit` | Required idempotency_key/job_id/expected_revision plus selected title/brief/worker_id/status fields; compact receipt. |
-| `job_checkpoint_append` | Required idempotency_key/job_id/expected_job_revision/done/next; optional blocker/evidence; compact checkpoint receipt. |
+| `job_edit` | Required idempotency_key/job_id/expected_revision plus selected title/brief/worker_id/status fields or a [progress object](local-api.md#edit-current-job-progress); compact receipt. |
+| `job_checkpoint_append` | Recover an original retained checkpoint receipt only. Reuse its principal, binding, key and request; use `job_edit.progress` for new progress. |
 | `worker_pause_replace` | Required idempotency_key/expected_revision/paused/reason; guarded bound-worker pause, with empty reason required for resume. |
 | `job_primary_replace` | Required idempotency_key/expected_revision/job_id; bound worker’s guarded focus replacement, empty job ID clears. |
-| `job_update_append` | Required idempotency_key/job_id/expected_job_revision/body; optional evidence; immutable narrative update and compact receipt. |
+| `job_update_append` | Recover an original retained narrative-update receipt only. Reuse its principal, binding, key and request; use `job_edit.progress` for new progress. |
 | `job_checklist_replace` | Required idempotency_key/job_id/expected_job_revision/expected_revision/items; guarded ordered replacement and compact changed/unchanged receipt. |
 | `note_create` | Required idempotency_key/body; optional worker_id/job_id/phase/kind; compact creation receipt. |
 | `note_update` | Required idempotency_key/note_id/expected_revision plus selected scope/kind/body/status/status_reason fields; compact changed/unchanged receipt. |

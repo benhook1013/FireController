@@ -44,6 +44,24 @@ func TestUnifiedProgressReplaysLegacyNullOptionalFields(t *testing.T) {
 		})
 	}
 }
+func TestUnifiedEditRejectsEmptyProgressWithoutMutatingSiblingFields(t *testing.T) {
+	a, _, token, _, base := progressFixture(t)
+	for i, fields := range []map[string]any{
+		{"expected_revision": 1, "progress": map[string]any{}},
+		{"expected_revision": 1, "progress": map[string]any{}, "title": "not written"},
+	} {
+		rejected := a.call("PATCH", base, token, fmt.Sprintf("empty-progress-%d", i), fields)
+		progressOK(t, rejected, 400)
+		if !strings.Contains(rejected.Body.String(), "empty_edit") {
+			t.Fatalf("unexpected empty progress error: %s", rejected.Body.String())
+		}
+	}
+	// Revision one is unchanged and explicit empty values still clear progress.
+	progressOK(t, a.call("PATCH", base, token, "clear-explicit-progress", map[string]any{
+		"expected_revision": 1, "progress": map[string]any{"summary": "", "evidence": []string{}},
+	}), 200)
+}
+
 func TestRetainedJobProgressHistoryBudgetsEncodedContinuation(t *testing.T) {
 	a, _, token, _, base := progressFixture(t)
 	const records = 43

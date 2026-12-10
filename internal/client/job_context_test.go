@@ -110,6 +110,55 @@ func TestJobReadClientOneSnapshotAndExplicitContinuation(t *testing.T) {
 	}
 }
 
+func TestJobReadsPreserveRetainedWorkerOwnersWithoutBroadeningSelectors(t *testing.T) {
+	const jobID = "job-one"
+	job := emptyJobContextResponse().Job
+	job.ID = jobID
+	var owner atomic.Pointer[string]
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/instance":
+			write(w, 200, map[string]any{"instance_id": "instance-one"})
+		case "/api/v1/projects/project-one/jobs":
+			write(w, 200, client.Page[client.JobSummary]{Items: []client.JobSummary{{ID: job.ID, Title: job.Title, Status: job.Status, Revision: job.Revision, WorkerID: *owner.Load()}}})
+		case "/api/v1/projects/project-one/jobs/" + jobID:
+			value := job
+			value.WorkerID = *owner.Load()
+			write(w, 200, value)
+		case "/api/v1/projects/project-one/jobs/" + jobID + "/history":
+			value := job
+			value.WorkerID = *owner.Load()
+			write(w, 200, client.Page[client.JobHistoryEntry]{Items: []client.JobHistoryEntry{{Revision: job.Revision, ActorID: "principal-one", CreatedAt: job.CreatedAt, State: value}}})
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	c := newClient(t, server)
+	for _, retained := range []string{"ops %/ west", strings.Repeat("b", 129), strings.Repeat("c", 300)} {
+		owner.Store(&retained)
+		items, err := c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{})
+		if err != nil || len(items.Items) != 1 || items.Items[0].WorkerID != retained {
+			t.Fatal(items, err)
+		}
+		got, err := c.Job(t.Context(), jobID)
+		if err != nil || got.WorkerID != retained {
+			t.Fatal(got, err)
+		}
+		history, err := c.JobHistory(t.Context(), jobID, client.PageOptions{})
+		if err != nil || len(history.Items) != 1 || history.Items[0].State.WorkerID != retained {
+			t.Fatal(history, err)
+		}
+		_, err = c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{WorkerID: retained})
+		checkError(t, err, "validation_failed")
+	}
+	// JSON escaping makes this short ID too large for a retained assignment event.
+	owner.Store(ptr(strings.Repeat("<", 700)))
+	_, err := c.Job(t.Context(), jobID)
+	checkError(t, err, "invalid_response")
+}
+
 func TestJobContextClientRetainedInboxTimestamp(t *testing.T) {
 	const retained = "0001-01-01T00:00:00.0000000001Z"
 	f := newMutationFixture(t)
