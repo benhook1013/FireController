@@ -1,0 +1,86 @@
+name: Rerun CI on base change
+
+# Reusable: rerun a pull request's latest CI run after its base branch changes,
+# so its required checks test the merge with the new base. Title and body edits
+# never reach this workflow when the caller gates on github.event.changes.base.
+# See tools/ci/README.md#rerun-ci-on-base-change for the caller and CI contract.
+on:
+  workflow_call:
+    inputs:
+      workflow:
+        description: File name of the CI workflow whose latest pull request run is rerun.
+        type: string
+        default: ci.yml
+
+permissions: {}
+
+jobs:
+  rerun:
+    name: Rerun CI for the new base
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Wait for the new merge commit, then rerun CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_ACTION: ${{ github.event.action }}
+          BASE_CHANGED: ${{ github.event.changes.base != null }}
+          PULL: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          WORKFLOW: ${{ inputs.workflow }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] || [ "$EVENT_ACTION" != edited ] || [ "$BASE_CHANGED" != true ]; then
+            echo "Not a base change; nothing to rerun." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # GitHub rebuilds refs/pull/N/merge after a retarget. Wait until its
+          # merge commit sits on the new base, so the rerun tests that merge.
+          ready=''
+          for _ in $(seq 1 36); do
+            pr="$(gh api "repos/$GH_REPO/pulls/$PULL")"
+            head="$(jq -r .head.sha <<<"$pr")"
+            base="$(jq -r .base.sha <<<"$pr")"
+            mergeable="$(jq -r '.mergeable // "unknown"' <<<"$pr")"
+            merge="$(jq -r '.merge_commit_sha // empty' <<<"$pr")"
+            if [ "$head" != "$HEAD_SHA" ] || [ "$base" != "$BASE_SHA" ]; then
+              echo "The pull request moved again (head $head, base $base); the newer event owns CI." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [ "$mergeable" = false ]; then
+              echo "The pull request conflicts with its new base; CI runs again once the conflict is resolved and pushed." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [ "$mergeable" = true ] && [ -n "$merge" ] &&
+              gh api "repos/$GH_REPO/commits/$merge" --jq '.parents[].sha' | grep -qx "$BASE_SHA"; then
+              ready=1
+              break
+            fi
+            sleep 5
+          done
+          if [ -z "$ready" ]; then
+            echo "GitHub did not rebuild the merge commit within 3 minutes." >&2
+            exit 1
+          fi
+          run="$(gh api "repos/$GH_REPO/actions/workflows/$WORKFLOW/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=1" --jq '.workflow_runs[0] // empty')"
+          if [ -z "$run" ]; then
+            echo "No $WORKFLOW run exists for head $HEAD_SHA yet; nothing to rerun." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          id="$(jq -r .id <<<"$run")"
+          if [ "$(jq -r .status <<<"$run")" != completed ]; then
+            # A run in progress tests the old base; replace it.
+            gh api -X POST "repos/$GH_REPO/actions/runs/$id/cancel" >/dev/null || true
+            for _ in $(seq 1 36); do
+              [ "$(gh api "repos/$GH_REPO/actions/runs/$id" --jq .status)" = completed ] && break
+              sleep 5
+            done
+          fi
+          gh api -X POST "repos/$GH_REPO/actions/runs/$id/rerun" >/dev/null
+          printf 'Reran %s run %s for head `%s` on new base `%s`.\n' "$WORKFLOW" "$id" "$HEAD_SHA" "$BASE_SHA" >> "$GITHUB_STEP_SUMMARY"

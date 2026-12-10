@@ -1,0 +1,20 @@
+name: Base change
+
+# Rerun CI only when a pull request's base branch changes. Title and body edits
+# skip the job before any runner starts, so they never touch required checks.
+on:
+  pull_request:
+    types: [edited]
+
+permissions: {}
+
+jobs:
+  rerun-ci:
+    if: github.event.changes.base != null
+    uses: ./.github/workflows/rerun-ci-on-base-change.yml
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    with:
+      workflow: ci.yml

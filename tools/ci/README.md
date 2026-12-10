@@ -12,6 +12,36 @@ The [CI scheduling contract](scheduling.md) owns this workflow's job inventory, 
 
 `make test-cohort-integration` runs the explicit `cohortintegration`-tagged lifecycle provider/publication fixtures with the race detector. The existing packaged-qualification job runs it without adding a job or concurrency lane. These loopback-only fixtures are deliberately excluded from production builds and ordinary test discovery; the CI contract test requires every tagged top-level test to appear in the anchored selection. They cover actual publication, CI batching, metadata pairing, qualification, late watchers and provider-limit handling without external credentials or provider calls.
 
+## Rerun CI on base change
+
+A pull request's CI runs on `opened`, `synchronize` and `reopened`, so changing only its base branch leaves the required checks testing the old base. The controller reports such results as stale (CI from another base), report-only. [`rerun-ci-on-base-change.yml`](../../.github/workflows/rerun-ci-on-base-change.yml) is a reusable workflow that reruns the pull request's latest CI run after a base change: it waits until GitHub has rebuilt `refs/pull/N/merge` on the new base (up to 3 minutes), cancels a run still in progress, and reruns it, so the same required check names update on the PR head. It does nothing when the PR moved again, conflicts with the new base (the next push runs CI), or has no CI run yet. FireController calls it from [`base-change.yml`](../../.github/workflows/base-change.yml).
+
+Another repository adopts it with a caller workflow and one change to its CI:
+
+```yaml
+name: Base change
+on:
+  pull_request:
+    types: [edited]
+permissions: {}
+jobs:
+  rerun-ci:
+    if: github.event.changes.base != null
+    uses: benhook1013/FireController/.github/workflows/rerun-ci-on-base-change.yml@main
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    with:
+      workflow: ci.yml # the CI workflow file whose run is rerun
+```
+
+- The job-level `if` skips title and body edits before a runner starts, so they cost nothing and never create or replace a required check.
+- A rerun reuses the original event, whose `GITHUB_SHA` is the old merge commit. The CI must check out the live merge on reruns, for example with `ref: ${{ github.event_name == 'pull_request' && github.run_attempt != '1' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}` on every `actions/checkout`, and must not trust `github.event.pull_request.base.sha` on a rerun (FireController selects full checks then).
+- Pull requests from forks get a read-only token, so the rerun call fails for them; push to the fork instead.
+
+Cost: one full CI run per base change (about 13 minutes of `check` wall time on FireController, the same as a push) plus a job of under a minute that mostly waits for the merge ref; title and body edits cost nothing.
+
 ## Machine lock
 
 Several agents often share one development machine. Two race suites, or a race suite and a deploy image build, starve each other, and deadline-bound tests then fail for load reasons unrelated to the change. `make check`, `make check-predeploy`, every `go-tests.py run` and `tools/deploy/deploy.py` therefore take one user-wide exclusive lock, `${XDG_CACHE_HOME:-~/.cache}/firecontroller/heavy-work.lock`, and wait for it however long it takes. While waiting they print the holder's PID, start time, directory and command once a minute; `python3 tools/ci/machine_lock.py status` shows it on demand. Steps started under a holder (for example `go-tests.py` inside `make check-predeploy`) reuse its lock. The kernel releases the lock when the holder exits, so a crashed run never leaves it stuck. CI (`CI=true`) never takes it; `FIRECONTROLLER_MACHINE_LOCK=off` disables it for one command and `FIRECONTROLLER_MACHINE_LOCK_PATH` points it elsewhere. Focused `go test` runs are not locked.

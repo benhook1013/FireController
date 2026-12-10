@@ -133,7 +133,7 @@ class DevelopmentChecksTests(unittest.TestCase):
         for job in ("linux", "qualification", "native-smoke") + (("container",) if "container" in jobs else ()):
             self.assertRegex(jobs[job], r"(?m)^    needs: \[changes\]\n    if: .*needs\.changes\.outputs\.docs_only != 'true'")
 
-    def run_selector(self, event, ref, gh_out="", gh_code=0, fetch_code=0, pr_base=""):
+    def run_selector(self, event, ref, gh_out="", gh_code=0, fetch_code=0, pr_base="", checkout_ref=""):
         """Execute the workflow's source-selection step with stubbed gh and git."""
         workflow = (SCRIPT.parents[2] / ".github/workflows/ci.yml").read_text()
         step = workflow.split("      - name: Select checks against a successfully qualified source\n", 1)[1]
@@ -149,7 +149,7 @@ class DevelopmentChecksTests(unittest.TestCase):
             for stub in ("bin/gh", "bin/git"):
                 (root / stub).chmod(0o755)
             env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", GH_TOKEN="x", GH_REPO="o/r",
-                       EVENT_NAME=event, SOURCE_REF=ref, PR_BASE_SHA=pr_base, GITHUB_SHA="h" * 40,
+                       EVENT_NAME=event, SOURCE_REF=ref, PR_BASE_SHA=pr_base, GITHUB_SHA="h" * 40, CHECKOUT_REF=checkout_ref,
                        GITHUB_OUTPUT=str(root / "out"), GITHUB_STEP_SUMMARY=str(root / "summary"))
             subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env, check=True)
             args = (root / "out").read_text().split("args=", 1)[1].split()
@@ -170,6 +170,8 @@ class DevelopmentChecksTests(unittest.TestCase):
         self.assertEqual(self.run_selector("pull_request", "refs/pull/7/merge", gh_out="", gh_code=1, pr_base=good)[0], "")
         self.assertEqual(self.run_selector("pull_request", "refs/pull/7/merge", gh_out=good, pr_base="bad")[0], "")
         self.assertEqual(self.run_selector("pull_request", "refs/pull/7/merge", gh_out=good, pr_base=good, fetch_code=1)[0], "")
+        # A rerun tests the live merge; the event's base is stale, so full checks.
+        self.assertEqual(self.run_selector("pull_request", "refs/pull/7/merge", gh_out=good, pr_base=good, checkout_ref="refs/pull/7/merge")[0], "")
 
     def test_actual_git_diff_selects_docs_only(self):
         with tempfile.TemporaryDirectory() as directory:

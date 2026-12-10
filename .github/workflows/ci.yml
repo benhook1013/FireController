@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# A rerun of a pull request run (rerun-ci-on-base-change.yml, or a manual
+# rerun) tests the current merge with the base, not the event's old merge
+# commit, and selects full checks.
+env:
+  CHECKOUT_REF: ${{ github.event_name == 'pull_request' && github.run_attempt != '1' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+
 # Supersede a PR or branch push independently. The jobs below share the runner budget.
 concurrency:
   group: firecontroller-ci-${{ github.event_name }}-${{ github.ref }}
@@ -35,6 +41,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
       - name: Let the develop push run stand in for the develop pull request
         id: stand_in
         env:
@@ -50,7 +57,7 @@ jobs:
           # Only a same-repository PR whose head is develop, and only while its
           # base is contained in develop, so the merge it tests is the head that
           # the develop push run tests in full.
-          if [ "$EVENT_NAME" = pull_request ] && [ "$HEAD_REF" = develop ] && [ "$HEAD_REPO" = "$GH_REPO" ]; then
+          if [ "$EVENT_NAME" = pull_request ] && [ "$HEAD_REF" = develop ] && [ "$HEAD_REPO" = "$GH_REPO" ] && [ -z "${CHECKOUT_REF:-}" ]; then
             behind="$(timeout 20s gh api "repos/$GH_REPO/compare/$BASE_SHA...$HEAD_SHA" --jq .behind_by || echo unknown)"
             if [ "$behind" = 0 ]; then
               echo develop_stand_in=true >> "$GITHUB_OUTPUT"
@@ -76,7 +83,7 @@ jobs:
             # The latest successful push run on the same branch.
             base="$(timeout 20s gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=${SOURCE_REF#refs/heads/}&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)"
             if [ "$SOURCE_REF" = refs/heads/develop ]; then website=--website; fi
-          elif [ "$EVENT_NAME" = pull_request ] && [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          elif [ "$EVENT_NAME" = pull_request ] && [ -z "${CHECKOUT_REF:-}" ] && [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             # The PR merge commit against its base tip, only when a push run
             # already succeeded for exactly that base commit.
             found="$(timeout 20s gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=push&status=success&head_sha=$PR_BASE_SHA&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)"
@@ -107,6 +114,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
@@ -176,6 +184,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
       - name: Isolate the race build cache
         run: printf 'GOCACHE=%s/firecontroller-go-race\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -215,6 +224,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
@@ -291,6 +301,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
       - name: Build and check provider container runtime
         run: |
           docker build --platform linux/amd64 \
@@ -356,6 +367,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod

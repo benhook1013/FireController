@@ -45,7 +45,10 @@ def inventory(text):
     for job, block in jobs.items():
         assert f'    name: {expected_names[job]}\n' in block
         assert 'continue-on-error:' not in block
-        assert not re.search(r'^\s+ref:', block, re.M), 'Checkout must retain the event revision'
+        # A first run checks out the event revision; only a rerun of a pull
+        # request run checks out the live merge (CHECKOUT_REF).
+        refs = re.findall(r'^\s+ref:.*$', block, re.M)
+        assert all(r.strip() == 'ref: ${{ env.CHECKOUT_REF }}' for r in refs), 'Checkout must retain the event revision'
         assert not re.search(r'^\s+max-parallel:', block, re.M)
         if job == 'validate':
             block = block.replace('group: ' + GATE_GROUP + '\n', 'group: firecontroller-ci-slot-19\n', 1)
