@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -192,9 +193,13 @@ func pruneCheckouts(ctx context.Context, root *os.Root, c *pruneCursor, disposab
 			attempted++
 			if err := removeRetiredTree(ctx, root, retired, after); err != nil {
 				if stopErr := ctx.Err(); stopErr != nil {
-					// A partially deleted retired tree takes priority over
-					// continuing either candidate scan on the next pass.
-					c.scans[0].close()
+					// Retry the exact retired name once with fresh journal
+					// authorization, without rewinding either scan. Use the
+					// post-rename entry even if this pass began in ordinary
+					// workspaces. A second timeout yields to other entries.
+					if !resuming || !retrying {
+						c.scans[0].pending = fs.FileInfoToDirEntry(after)
+					}
 					return removed, withCleanupErr(stopErr)
 				}
 				if errors.Is(err, errVerification) {

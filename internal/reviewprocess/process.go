@@ -485,7 +485,7 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	if cleanupErr != nil && !errors.Is(cleanupErr, os.ErrProcessDone) || out.overflow || stderr.overflow || commandCtx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) || err != nil && code < 0 {
 		return runResult{capture: capture, err: errOutputOrProcess}
 	}
-	clean = capture.Exited
+	clean = capture.Exited && code == 0
 	return runResult{capture: capture}
 }
 
