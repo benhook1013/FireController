@@ -509,3 +509,30 @@ func TestUnifiedProgressMaximumCombinedEscapedPatchAndEncodedLimit(t *testing.T)
 		t.Fatal("valid PATCH at the encoded limit did not apply")
 	}
 }
+
+func TestUnifiedProgressHistoryRetainsOpaqueWorkerAttribution(t *testing.T) {
+	a, project, token, _, base := progressFixture(t)
+	const retained = "legacy/worker"
+	if _, err := a.store.DB().ExecContext(t.Context(), `INSERT INTO workers(project_id,id,name) VALUES(?,?,?)`, project, retained, "Retained worker"); err != nil {
+		t.Fatal(err)
+	}
+	progressOK(t, a.callWorker("PATCH", base, token, retained, "retained-progress", map[string]any{
+		"expected_revision": 1,
+		"progress":          map[string]any{"summary": "Retained attribution"},
+	}), 200)
+	r := a.call("GET", base+"/progress/history", token, "", nil)
+	progressOK(t, r, 200)
+	var page struct {
+		Items []struct {
+			JobRevision int64  `json:"job_revision"`
+			WorkerID    string `json:"worker_id"`
+		} `json:"items"`
+	}
+	decodeResponse(t, r, &page)
+	if len(page.Items) != 1 || page.Items[0].JobRevision != 2 || page.Items[0].WorkerID != retained {
+		t.Fatalf("unexpected progress attribution: %+v", page.Items)
+	}
+	if err := progressSnapshot(t, a); err != nil {
+		t.Fatal(err)
+	}
+}

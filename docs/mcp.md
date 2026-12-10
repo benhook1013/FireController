@@ -6,7 +6,7 @@
 
 [Worker pause](worker-pause.md) is explicit coordination state and does not stop agents or change jobs, focus, messages or review execution.
 
-[Job resume context](job-context.md) combines authoritative current state and selected pending coordination in one deliberate read; it never substitutes previews for full bodies or hides omitted pages.
+[Job detail](job-context.md) returns current state and one bounded page of pending job-note previews. Read worker inbox, primary job and pause separately.
 
 [Deferred notes](notes.md) own reminder/source scope, explicit consumption, compact previews and immutable revisions. Note operations perform no provider work and never expand a job read.
 
@@ -64,8 +64,7 @@ Startup validates configuration without opening the credential or contacting the
 | `worker_pause_history` | Optional limit/cursor; one explicit newest-first pause-history page. |
 | `jobs_list` | Optional worker_id/status/limit/cursor; one compact job page. |
 | `jobs_assigned` | Optional status/limit/cursor; one compact page assigned to the bound worker. |
-| `job_context` | Required job_id, optional limit; full current brief/checkpoint/checklist plus bound-worker focus/pause and compact pending notes/messages, with explicit omissions and replay watermark. |
-| `job_read` | Required job_id; explicit full job detail and brief. |
+| `job_read` | Required job_id; current job detail, brief, progress, remaining checklist and one bounded page of pending job-note previews. |
 | `job_history` | Required job_id and optional limit/cursor; explicit full-state history page. |
 | `job_checkpoint_latest` | Required job_id; explicit latest checkpoint and current job revision, including null when none exists. |
 | `job_checkpoint_history` | Required job_id and optional limit/cursor; explicit newest-first checkpoint archive. |

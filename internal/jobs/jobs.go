@@ -534,6 +534,10 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 				if err := releaseDependents(ctx, tx, scope, next.ID, projection); err != nil {
 					return nil, err
 				}
+			} else if current.Status == "completed" && next.Status != "completed" {
+				if err := reblockDependents(ctx, tx, scope, next.ID, projection); err != nil {
+					return nil, err
+				}
 			}
 			if (current.WorkerID != next.WorkerID || current.Status != next.Status) && projection != nil {
 				if err := projection(ctx, tx, scope.ProjectID, jobID); err != nil {

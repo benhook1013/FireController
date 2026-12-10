@@ -399,8 +399,8 @@ func testLifecycleRetainedReopenCadence(t *testing.T, lane lifecycleLane) {
 	if claimed == nil || claimed.comparison.state != "closed" {
 		t.Fatal("expected closed comparison before the provider read", claimed)
 	}
-	if state := f.e.lifecycleProviderRetryState(t.Context(), *claimed, "closed"); state != "closed" {
-		t.Fatalf("unchanged closed comparison lost its cadence: %q", state)
+	if state, err := f.e.lifecycleProviderRetryState(t.Context(), *claimed, "closed"); err != nil || state != "closed" {
+		t.Fatalf("unchanged closed comparison lost its cadence: %q, %v", state, err)
 	}
 	r.pull = func(ctx context.Context, _ string, _ int64) (reviewprovider.Pull, error) {
 		reopened := lifecyclePull(2)
@@ -424,8 +424,8 @@ func testLifecycleRetainedReopenCadence(t *testing.T, lane lifecycleLane) {
 	if got := lifecycleRead(t, f); got.State != "open" || got.Title != "Reopened by another observer" || !due.successAt.Equal(closedDue.successAt) {
 		t.Fatal("superseded publication overwrote the new row or marked itself successful", got, due)
 	}
-	if state := f.e.lifecycleProviderRetryState(t.Context(), *claimed, "closed"); state != "open" {
-		t.Fatalf("reopened comparison kept its prior cadence: %q", state)
+	if state, err := f.e.lifecycleProviderRetryState(t.Context(), *claimed, "closed"); err != nil || state != "open" {
+		t.Fatalf("reopened comparison kept its prior cadence: %q, %v", state, err)
 	}
 	clock.Add(s.options.OpenInterval)
 	if next := claim(lane); next == nil || next.comparison.state != "open" {

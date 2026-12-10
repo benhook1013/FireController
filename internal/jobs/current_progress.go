@@ -173,7 +173,7 @@ func scanProgressEntry(row checkpointScanner, jobRevision int64) (progressEntry,
 	if err != nil {
 		return v, err
 	}
-	if !validPrimaryID(v.ID) || !validPrimaryID(v.ProjectID) || !validPrimaryID(v.JobID) || !validPrimaryID(v.ActorID) || v.WorkerID != "" && !validPrimaryID(v.WorkerID) || v.JobRevision < 1 || v.JobRevision > jobRevision || v.Sequence < 1 || !contextTime(v.CreatedAt) || !summary.Valid || !next.Valid || !blocker.Valid || !refs.Valid {
+	if !validPrimaryID(v.ID) || !validPrimaryID(v.ProjectID) || !validPrimaryID(v.JobID) || !validPrimaryID(v.ActorID) || !validRetainedJobOwner(v.WorkerID) || v.JobRevision < 1 || v.JobRevision > jobRevision || v.Sequence < 1 || !contextTime(v.CreatedAt) || !summary.Valid || !next.Valid || !blocker.Valid || !refs.Valid {
 		return v, progressUnavailable()
 	}
 	v.Progress, err = decodeProgress(summary.String, next.String, blocker.String, refs.String)

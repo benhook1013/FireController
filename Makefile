@@ -2,6 +2,7 @@ GO ?= go
 GOFMT ?= gofmt
 GO_TEST_PACKAGES ?= ./...
 GO_TEST_RUN ?= .
+GO_TEST_TIMEOUT ?= 20m
 ACTIONLINT ?= $(GO) run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
 .PHONY: check workflow-check ci-selection-check fmt-check test test-race vet build docs-check browser-check browser-build smoke browser-smoke
@@ -23,7 +24,7 @@ test: test-race
 	$(MAKE) vet
 
 test-race:
-	$(GO) test -race -p=2 -timeout=20m -run '$(GO_TEST_RUN)' $(GO_TEST_PACKAGES)
+	$(GO) test -race -p=2 -timeout='$(GO_TEST_TIMEOUT)' -run '$(GO_TEST_RUN)' $(GO_TEST_PACKAGES)
 
 vet:
 	$(GO) vet $(GO_TEST_PACKAGES)

@@ -2,7 +2,7 @@
 
 ## Implemented boundary
 
-`fc version` and `fc context` are local commands: they contact no service or provider and write no configuration. `context` validates a selected profile and returns its configured identity, excluding the credential reference. It does not verify server identity, authenticate, or establish a connection. The coordination slice also implements the loopback `fcd` service, scoped projects/workers and access grants, basic jobs with revision history, and durable messages with explicit seen/acknowledgment. These operations are available through the [local API](local-api.md). The profile-bound CLI implements the read commands and explicit-key mutations documented below. The embedded [browser](browser-guide.md) consumes the same API and persistent message stream, with session-authorized messaging and administrator appearance controls. [Job checkpoints](job-checkpoints.md) implement guarded progress records, latest reads and explicit archives. The optional native CLI/hosted review pipelines, private operator catalog and bound agent tools are described in [review execution](review-execution.md), including their executed proof and live-provider limits. Local operator [backup bundles and inactive restore](backups.md) and managed scheduling, retention and read-only operator status are implemented with full checks and packaged proof. [Narrative updates and checklist state](job-progress.md) are available through the same API and agent clients. [Optional primary-job focus](worker-focus.md) is available through bound API/client/CLI/MCP operations. [Worker pause](worker-pause.md) and [deferred notes](notes.md) have API/client/CLI/MCP implementations; each owner records executed proof and remaining boundaries. [Job resume context](job-context.md) combines current state and selected pending coordination through an explicit read; its owner records validation status. The [quiet message wait](message-wait.md) provides one bounded CLI/MCP subscription per call; across-turn host delivery remains unproved.
+`fc version` and `fc context` are local commands: they contact no service or provider and write no configuration. `context` validates a selected profile and returns its configured identity, excluding the credential reference. It does not verify server identity, authenticate, or establish a connection. The coordination slice also implements the loopback `fcd` service, scoped projects/workers and access grants, basic jobs with revision history, and durable messages with explicit seen/acknowledgment. These operations are available through the [local API](local-api.md). The profile-bound CLI implements the read commands and explicit-key mutations documented below. The embedded [browser](browser-guide.md) consumes the same API and persistent message stream, with session-authorized messaging and administrator appearance controls. [Job checkpoints](job-checkpoints.md) implement guarded progress records, latest reads and explicit archives. The optional native CLI/hosted review pipelines, private operator catalog and bound agent tools are described in [review execution](review-execution.md), including their executed proof and live-provider limits. Local operator [backup bundles and inactive restore](backups.md) and managed scheduling, retention and read-only operator status are implemented with full checks and packaged proof. [Narrative updates and checklist state](job-progress.md) are available through the same API and agent clients. [Optional primary-job focus](worker-focus.md) is available through bound API/client/CLI/MCP operations. [Worker pause](worker-pause.md) and [deferred notes](notes.md) have API/client/CLI/MCP implementations; each owner records executed proof and remaining boundaries. [Job detail](job-context.md) returns current state and one bounded page of pending job notes; read worker inbox, primary job and pause separately. The [quiet message wait](message-wait.md) provides one bounded CLI/MCP subscription per call; across-turn host delivery remains unproved.
 
 ## Build and checks
 
@@ -76,7 +76,6 @@ Supply `FC_PROFILE` through the agent host's process environment or select `--pr
 | --- | --- |
 | `fc doctor` | Verified instance/project/worker binding, without credentials or a PR scan. |
 | `fc workers list` | One compact active-worker page in the bound project; `--include-retired` also includes retired workers. |
-| `fc jobs context JOB_ID [--limit N]` | Complete current brief/checkpoint/checklist plus bound-worker focus/pause and pending previews, explicit omissions, continuation cursors and incoming-event watermark. |
 | `fc notes read NOTE_ID` | One full current note. |
 | `fc notes list` | One compact pending page for the bound worker and its currently assigned jobs; explicit scope/filter flags narrow or broaden selection. |
 | `fc notes history NOTE_ID` | One compact immutable-revision page. |
@@ -87,7 +86,7 @@ Supply `FC_PROFILE` through the agent host's process environment or select `--pr
 | `fc jobs primary` | Bound worker’s compact primary-job selection and independent revision. |
 | `fc jobs primary-history` | One explicit bounded page of primary-job changes. |
 | `fc jobs assigned` | One compact page filtered to the bound worker; optional status filter. |
-| `fc jobs read ID` | Explicit full job detail and brief. |
+| `fc jobs read ID` | Current job detail, brief, progress, remaining checklist and one bounded page of pending job-note previews. |
 | `fc jobs history ID` | Explicit bounded revision-history page. |
 | `fc jobs checkpoint-latest ID` | Explicit latest checkpoint with current job revision, or an explicit null checkpoint. |
 | `fc jobs checkpoints ID` | Explicit newest-first checkpoint archive page. |
@@ -145,7 +144,7 @@ A disconnected, timed-out or canceled write can already have committed. Such dia
 
 This slice does not persist a client retry journal. Callers retain the key, request and originating binding; changing a profile or rebinding to a restored instance is not recovery of that pending action.
 
-The [project-map agent commands](project-map.md#agent-commands) add explicit compact map reads, full guarded editorial replacements and independent job/workstream references. Ordinary job/context reads do not expand map content.
+The [project-map agent commands](project-map.md#agent-commands) add explicit compact map reads, full guarded editorial replacements and independent job/workstream references. Ordinary job reads do not expand map content.
 
 ## Incoming message replay
 

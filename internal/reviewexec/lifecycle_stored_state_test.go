@@ -200,6 +200,42 @@ func TestLifecycleDatabaseAndSharedAuthorityFailuresRemainFatal(t *testing.T) {
 	}
 }
 
+func TestLifecycleRetryReadStorageFailureRemainsFatal(t *testing.T) {
+	f, s, clock := lifecycleFixture(t)
+	pull := lifecyclePull(2)
+	pull.State = "closed"
+	r := &refreshTestReader{pull: func(_ context.Context, _ string, _ int64) (reviewprovider.Pull, error) {
+		return pull, nil
+	}}
+	readers := map[string]TargetReader{"test-capability": r}
+	target, err := f.e.claimLifecycle(t.Context(), readers, s)
+	if err != nil || target == nil {
+		t.Fatal(target, err)
+	}
+	if err := f.e.observeLifecycle(t.Context(), *target, s); err != nil {
+		t.Fatal(err)
+	}
+
+	clock.Add(s.options.ClosedInterval)
+	target, err = f.e.claimLifecycle(t.Context(), readers, s)
+	if err != nil || target == nil || target.comparison.state != "closed" {
+		t.Fatal("expected closed target", target, err)
+	}
+	r.pull = func(_ context.Context, _ string, _ int64) (reviewprovider.Pull, error) {
+		admissionSQL(t, f, `ALTER TABLE review_pull_versions RENAME TO unavailable_pull_versions`)
+		return reviewprovider.Pull{}, &reviewprovider.Error{Code: "provider_invalid_response"}
+	}
+	before := s.due[lifecycleKey{attemptProject, 2}].successAt
+	err = f.e.observeLifecycle(t.Context(), *target, s)
+	var failure *core.Error
+	if !errors.As(err, &failure) || failure.Code != "storage_unavailable" || lifecycleStoredStateCode(err, attemptProject, 2) != "" {
+		t.Fatal("provider failure masked genuine storage failure", err)
+	}
+	if got := s.due[lifecycleKey{attemptProject, 2}].successAt; !got.Equal(before) {
+		t.Fatal("failed observation changed last success", got)
+	}
+}
+
 func TestLifecycleStoredStateClassificationDoesNotMaskCancellation(t *testing.T) {
 	f, s, _ := lifecycleFixture(t)
 	r := &refreshTestReader{}
