@@ -237,16 +237,16 @@ func (s *CaptureStore) readCapture(ctx context.Context, attemptID string) ([]byt
 	}
 	data, _, err := readPrivateFile(path, maxCaptureFile)
 	var envelope captureEnvelope
-	if err != nil || strictjson.Decode(data, &envelope) != nil || (envelope.Version != 2 && envelope.Version != 3) || envelope.AttemptID != attemptID || !requiredNonNullObject(data, "version", "attempt_id", "started_at", "finished_at", "capture") {
+	if err != nil || strictjson.Decode(data, &envelope) != nil || (envelope.Version != 2 && envelope.Version != 3) || envelope.AttemptID != attemptID {
 		return nil, empty, captureError("capture_unavailable")
 	}
-	var root map[string]json.RawMessage
-	_ = json.Unmarshal(data, &root)
-	if !requiredNonNullObject(root["capture"], "stdout", "stderr", "exit_code", "started") {
+	var root, wireFields map[string]json.RawMessage
+	if json.Unmarshal(data, &root) != nil || !nonNull(root, "version") || !nonNull(root, "attempt_id") ||
+		!nonNull(root, "started_at") || !nonNull(root, "finished_at") || !nonNull(root, "capture") ||
+		json.Unmarshal(root["capture"], &wireFields) != nil || !nonNull(wireFields, "stdout") ||
+		!nonNull(wireFields, "stderr") || !nonNull(wireFields, "exit_code") || !nonNull(wireFields, "started") {
 		return nil, empty, captureError("capture_unavailable")
 	}
-	var wireFields map[string]json.RawMessage
-	_ = json.Unmarshal(root["capture"], &wireFields)
 	exit, present := wireFields["exited"]
 	if envelope.Version == 2 && present || envelope.Version == 3 && (!present || string(exit) != "true") {
 		return nil, empty, captureError("capture_unavailable")
