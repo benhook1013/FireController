@@ -95,14 +95,24 @@ func TestJobProgressToolsRoundTripAndRecoverUncertainWrites(t *testing.T) {
 	if current.Revision != 1 || current.Brief != "Standing instructions" || f.providers.Load() != 1 {
 		t.Fatal("progress changed brief/revision or performed provider calls")
 	}
-	progress := map[string]any{"job_id": job.ID, "idempotency_key": "write-current-progress", "expected_revision": 1, "progress": map[string]any{"summary": "Completed", "evidence": []string{}}}
+	progress := map[string]any{"job_id": job.ID, "idempotency_key": "write-current-progress", "expected_revision": 1, "progress": map[string]any{"summary": "Completed", "next": "continue", "blocker": "review", "evidence": []string{"proof:kept"}}}
 	var edited client.JobReceipt
 	decodeResult(t, call(t, session, "job_edit", progress), &edited)
 	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": job.ID}), &current)
-	if edited.Revision != 2 || current.Progress == nil || current.Progress.Summary != "Completed" || current.Progress.Evidence == nil || len(current.Progress.Evidence) != 0 {
+	if edited.Revision != 2 || current.Progress == nil || current.Progress.Summary != "Completed" || current.Progress.Next != "continue" || current.Progress.Blocker != "review" || len(current.Progress.Evidence) != 1 {
 		t.Fatal("MCP normal edit did not write current progress")
 	}
 	progress["expected_revision"] = 2
+	progress["idempotency_key"] = "clear-selected-progress"
+	progress["progress"] = map[string]any{"next": "", "evidence": []string{}}
+	decodeResult(t, call(t, session, "job_edit", progress), &edited)
+	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": job.ID}), &current)
+	if edited.Revision != 3 || current.Revision != 3 || current.Progress == nil ||
+		current.Progress.Next != "" || current.Progress.Evidence == nil || len(current.Progress.Evidence) != 0 ||
+		current.Progress.Summary != "Completed" || current.Progress.Blocker != "review" {
+		t.Fatal("MCP normal edit lost explicit clears or overwrote omitted fields")
+	}
+	progress["expected_revision"] = 3
 	progress["idempotency_key"] = "bad-current-progress"
 	progress["progress"] = map[string]any{"summary": "Must not write", "evidence": nil}
 	diagnosticResult(t, call(t, session, "job_edit", progress), "invalid_arguments", false)
