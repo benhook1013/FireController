@@ -195,6 +195,8 @@ jobs:
         env:
           GO_TEST_PACKAGES: ${{ steps.packages.outputs.packages }}
           GO_TEST_RUN: ${{ steps.partition.outputs.run || '.' }}
+          # Temporary headroom for the older backup shard layout until CI is rebalanced.
+          GO_TEST_TIMEOUT: ${{ startsWith(matrix.shard, 'backup-') && '30m' || '20m' }}
         run: make test-race
 
   qualification:

@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 )
@@ -215,6 +216,33 @@ func TestActiveQueueReviewSizeProjectsLimitsAndPullFacts(t *testing.T) {
 		if item.ReviewSize != nil {
 			t.Fatalf("a missing row should omit review size for pull %d: %+v", item.Number, item.ReviewSize)
 		}
+	}
+}
+
+func TestActiveQueueReviewSizesReservePageBudget(t *testing.T) {
+	parent, cancel := context.WithTimeout(t.Context(), time.Hour)
+	defer cancel()
+	sizeCtx, cancelSize := optionalReviewSizeContext(parent)
+	if sizeCtx == nil {
+		t.Fatal("sizing skipped with ample page budget")
+	}
+	defer cancelSize()
+	deadline, ok := sizeCtx.Deadline()
+	if !ok || time.Until(deadline) > 100*time.Millisecond {
+		t.Fatal("optional read is not independently bounded")
+	}
+	cancelSize()
+	if parent.Err() != nil || sizeCtx.Err() != context.Canceled {
+		t.Fatal("cancelling optional work cancelled the page")
+	}
+
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	items := []ActiveQueueItem{{Number: 3, Position: 2}}
+	// A nil transaction must not be touched after the page budget is spent.
+	attachActiveQueueReviewSizes(expired, nil, "project", "snapshot", items)
+	if items[0].Number != 3 || items[0].Position != 2 || items[0].ReviewSize != nil {
+		t.Fatal("optional sizing changed the selected page")
 	}
 }
 
