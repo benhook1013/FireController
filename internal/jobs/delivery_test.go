@@ -287,6 +287,41 @@ func TestDeliveryDoesNotDecodeJobOutsideSelectedPage(t *testing.T) {
 	progressOK(t, r, http.StatusInternalServerError)
 }
 
+func TestDeliveryDoesNotDecodeWorkerOutsideSelectedPage(t *testing.T) {
+	a := setupAPI(t)
+	project := a.createProject("delivery-workers", "synthetic/delivery-workers")
+	first := a.createWorker(project, "First")
+	second := a.createWorker(project, "Second")
+	// Use a private fixture transaction to emulate a previously unreadable
+	// stored pause value; the live schema and its constraints stay intact.
+	tx, err := a.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(t.Context(), `PRAGMA ignore_check_constraints=ON`); err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := tx.ExecContext(t.Context(), `INSERT INTO worker_pause_state
+		(project_id,worker_id,revision,paused,reason) VALUES(?,?,1,'unreadable','')`, project, second)
+	if _, err = tx.ExecContext(t.Context(), `PRAGMA ignore_check_constraints=OFF`); err != nil || writeErr != nil {
+		t.Fatal(err, writeErr)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	route := "/api/v1/projects/" + project + "/delivery?collection=workers&worker_limit=1"
+	r := a.call(http.MethodGet, route, a.admin, "", nil)
+	progressOK(t, r, http.StatusOK)
+	var page deliveryValue
+	decodeResponse(t, r, &page)
+	if len(page.Workers.Items) != 1 || page.Workers.Items[0].ID != first || !page.Workers.HasMore || page.Workers.Cursor == "" {
+		t.Fatal("healthy worker page lost its continuation", page)
+	}
+	r = a.call(http.MethodGet, route+"&worker_cursor="+url.QueryEscape(page.Workers.Cursor), a.admin, "", nil)
+	progressOK(t, r, http.StatusInternalServerError)
+}
+
 func TestDeliveryQueryCursorFilterBinding(t *testing.T) {
 	a := setupAPI(t)
 	project := a.createProject("delivery-cursor", "synthetic/delivery-cursor")

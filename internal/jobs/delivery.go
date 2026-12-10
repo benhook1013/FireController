@@ -240,14 +240,14 @@ func readDeliveryWorkers(ctx context.Context, tx *sql.Tx, project, cursor string
 		}
 		defer rows.Close()
 		for rows.Next() {
+			if len(page.Items) == limit {
+				page.HasMore = true
+				break
+			}
 			var item deliveryWorker
 			var paused int
 			if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.PrimaryJobID, &paused, &item.PauseReason); err != nil {
 				return err
-			}
-			if len(page.Items) == limit {
-				page.HasMore = true
-				break
 			}
 			// Worker names use their admission bounds, not checkpoint control rules.
 			validName := item.Name != "" && item.Name == strings.TrimSpace(item.Name) && len(item.Name) <= 200 && utf8.ValidString(item.Name)
