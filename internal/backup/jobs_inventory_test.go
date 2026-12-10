@@ -360,6 +360,17 @@ func TestJobsInventoryUTF16PreservesWideProjectHistory(t *testing.T) {
 			if result, err := Restore(ctx, bundle.Path, dest); err != nil || result.State != "inactive" {
 				t.Fatal(result, err)
 			}
+			db, err := openSnapshot(ctx, filepath.Join(dest, "firecontroller.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			for _, table := range []string{"projects", "job_history"} {
+				q := "SELECT * FROM " + table + " ORDER BY rowid"
+				if want, got := restoreRows(t, f.store.DB(), q), restoreRows(t, db, q); !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s did not round trip exactly", table)
+				}
+			}
 		})
 	}
 }

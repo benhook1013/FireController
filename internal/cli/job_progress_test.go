@@ -129,10 +129,18 @@ func TestJobProgressRejectsInvalidRequestsBeforeProfiles(t *testing.T) {
 		append(append([]string{}, base...), "--items", `[{"id":"a","text":"x","done":false,"done":true}]`),
 		append(append([]string{}, base...), "--items", `[{"id":"a","text":"x","done":false},{"id":"a","text":"y","done":true}]`),
 	}
+	edit := []string{"jobs", "edit", "job-one", "--key", "explicit", "--expect-revision", "1"}
+	for _, input := range []string{`{"summary":`, `null`, `{}`, `{"unknown":"value"}`, `{"summary":"first","summary":"second"}`, `{"summary":"first"} {}`} {
+		cases = append(cases, append(append([]string{}, edit...), "--progress", input))
+	}
+	cases = append(cases,
+		append(append([]string{}, edit...), "--progress", `{"summary":"first"}`, "--progress", `{"summary":"second"}`),
+		append(append([]string{}, edit...), "--title", "Renamed", "--progress", `{}`),
+	)
 	for _, args := range cases {
 		code, out, err := run(append([]string{"--profile", "absent", "--profiles-file", "/unavailable/profiles.json"}, args...), nil)
 		if code != cli.ExitUsage || out != "" || !strings.Contains(err, "invalid_arguments") {
-			t.Fatalf("validation precedence for %q: %d %s %s", args[:2], code, out, err)
+			t.Fatalf("validation precedence for %q: %d %s %s", args, code, out, err)
 		}
 	}
 }

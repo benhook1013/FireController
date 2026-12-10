@@ -41,16 +41,17 @@ func TestChecklistItemPreservesPlanAndIgnoresUnrelatedJobRevision(t *testing.T) 
 	if !reflect.DeepEqual(after, progressState(t, a)) {
 		t.Fatal("stale or key conflict wrote state")
 	}
+	beforeNoop := contextState(t, a)
 	noop := a.call("PATCH", path, token, "noop", itemPatch(2, true))
 	progressOK(t, noop, 200)
 	if !strings.Contains(noop.Body.String(), `"outcome":"unchanged"`) {
 		t.Fatal("same completion state changed checklist")
 	}
-	noopState := progressState(t, a)
-	delete(after, "receipts")
+	noopState := contextState(t, a)
+	delete(beforeNoop, "receipts")
 	delete(noopState, "receipts")
-	if !reflect.DeepEqual(after, noopState) {
-		t.Fatal("no-op emitted history/event")
+	if !reflect.DeepEqual(beforeNoop, noopState) {
+		t.Fatal("no-op changed rows other than its receipt")
 	}
 	var current progressChecklist
 	decodeResponse(t, a.call("GET", base+"/checklist", token, "", nil), &current)
