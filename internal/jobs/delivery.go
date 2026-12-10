@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -199,13 +200,28 @@ func readDeliveryWorkers(ctx context.Context, tx *sql.Tx, project, cursor string
 	// authorized read snapshot. A v1 cursor did not bind the order and
 	// cannot safely continue a v2 display walk.
 	cursorKind := presentation.WorkerOrderCursorKind("delivery-workers", order)
+	compactKind := cursorKind + ":compact-id"
 	cursorScope := boundedJobsCursorScope(scope)
-	after, err := store.ParseDeliveryWorkerCursor(cursorScope, cursorKind, cursor)
-	if err != nil && cursorScope.ProjectID != scope.ProjectID {
-		after, err = store.ParseDeliveryWorkerCursor(scope, cursorKind, cursor)
+	parse := func(kind string) (string, error) {
+		position, err := store.ParseDeliveryWorkerCursor(cursorScope, kind, cursor)
+		if err != nil && cursorScope.ProjectID != scope.ProjectID {
+			position, err = store.ParseDeliveryWorkerCursor(scope, kind, cursor)
+		}
+		return position, err
 	}
-	if err != nil || !validRetainedJobOwner(after) {
-		return core.Fail("invalid_cursor", "Start a fresh delivery worker page, or use its current cursor.", http.StatusBadRequest)
+	var after string
+	if cursor != "" {
+		position, err := parse(compactKind)
+		if err == nil {
+			raw, decodeErr := base64.RawURLEncoding.DecodeString(position)
+			after, err = string(raw), decodeErr
+		} else {
+			// Keep existing raw-ID continuations for the same worker layout.
+			after, err = parse(cursorKind)
+		}
+		if err != nil || core.ValidateRetainedWorkerID(after) != nil {
+			return core.Fail("invalid_cursor", "Start a fresh delivery worker page, or use its current cursor.", http.StatusBadRequest)
+		}
 	}
 	var hasActiveDisplay bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata
@@ -251,7 +267,7 @@ func readDeliveryWorkers(ctx context.Context, tx *sql.Tx, project, cursor string
 			}
 			// Worker names use their admission bounds, not checkpoint control rules.
 			validName := item.Name != "" && item.Name == strings.TrimSpace(item.Name) && len(item.Name) <= 200 && utf8.ValidString(item.Name)
-			if item.ProjectID != project || item.ID == "" || !validRetainedJobOwner(item.ID) || !validName || item.PrimaryJobID != "" && !validPrimaryID(item.PrimaryJobID) || paused != 0 && paused != 1 || !validPauseReason(paused == 1, item.PauseReason) {
+			if item.ProjectID != project || core.ValidateRetainedWorkerID(item.ID) != nil || !validName || item.PrimaryJobID != "" && !validPrimaryID(item.PrimaryJobID) || paused != 0 && paused != 1 || !validPauseReason(paused == 1, item.PauseReason) {
 				return core.Fail("storage_unavailable", "Stored delivery worker state is unavailable.", http.StatusInternalServerError)
 			}
 			item.Paused = paused == 1
@@ -294,7 +310,10 @@ func readDeliveryWorkers(ctx context.Context, tx *sql.Tx, project, cursor string
 		return err
 	}
 	if page.HasMore {
-		page.Cursor = store.Cursor(cursorScope, cursorKind, page.Items[len(page.Items)-1].ID)
+		// ASCII framing avoids accumulating JSON-escape overhead before the
+		// outer signed cursor encodes the position.
+		position := base64.RawURLEncoding.EncodeToString([]byte(page.Items[len(page.Items)-1].ID))
+		page.Cursor = store.Cursor(cursorScope, compactKind, position)
 	}
 	return nil
 }
@@ -322,7 +341,7 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 	}
 	query := `WITH candidates AS (` + strings.Join(branches, ` UNION ALL `) + `),
 		selected AS (SELECT id,status FROM candidates ORDER BY status,id LIMIT ?)
-		SELECT j.id,j.title,COALESCE(j.worker_id,''),COALESCE(w.name,''),j.status,j.revision,j.brief,j.updated_at,
+		SELECT j.id,j.title,COALESCE(j.worker_id,''),COALESCE(w.name,''),j.status,j.revision,CASE WHEN typeof(j.brief)='text' AND octet_length(j.brief)<=?*octet_length('a') THEN j.brief END,j.updated_at,
 		p.job_revision,CASE WHEN typeof(p.summary)='text' AND octet_length(p.summary)<=8192*octet_length('a') THEN p.summary END,CASE WHEN typeof(p.next)='text' AND octet_length(p.next)<=8192*octet_length('a') THEN p.next END,CASE WHEN typeof(p.blocker)='text' AND octet_length(p.blocker)<=4096*octet_length('a') THEN p.blocker END,
 		l.revision,l.job_revision,CASE WHEN typeof(l.items_json)='text' AND octet_length(l.items_json)<=131072*octet_length('a') THEN l.items_json END,l.created_at,
 		s.revision,s.job_revision,CASE WHEN typeof(s.title)='text' AND octet_length(s.title)<=240*octet_length('a') THEN s.title END,
@@ -333,7 +352,7 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 		LEFT JOIN job_checklists l ON l.project_id=j.project_id AND l.job_id=j.id
 		LEFT JOIN job_summaries s ON s.project_id=j.project_id AND s.job_id=j.id
 		ORDER BY x.status,x.id`
-	args = append(args, limit+1, project)
+	args = append(args, limit+1, maxBrief, project)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -348,7 +367,7 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 		var item deliveryJob
 		var progressRevision sql.NullInt64
 		var summary, next, blocker sql.NullString
-		var brief string
+		var brief sql.NullString
 		var checklistRevision, checklistJobRevision sql.NullInt64
 		var checklistRaw, checklistAt sql.NullString
 		var summaryRevision, summaryJobRevision sql.NullInt64
@@ -359,10 +378,10 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 		// Keep titles and joined names exact under their existing write contracts.
 		validTitle := item.Title != "" && item.Title == strings.TrimSpace(item.Title) && len(item.Title) <= maxTitle && utf8.ValidString(item.Title)
 		validWorkerName := item.WorkerName == "" || item.WorkerName == strings.TrimSpace(item.WorkerName) && len(item.WorkerName) <= 200 && utf8.ValidString(item.WorkerName)
-		if !validPrimaryID(item.ID) || !validTitle || !validWorkerName || !validRetainedJobOwner(item.WorkerID) || !validStatuses[item.Status] || item.Status == "completed" || item.Revision < 1 || item.WorkerID == "" && item.WorkerName != "" || item.WorkerID != "" && item.WorkerName == "" || len(brief) > maxBrief || !utf8.ValidString(brief) || !contextTime(item.UpdatedAt) {
+		if !validPrimaryID(item.ID) || !validTitle || !validWorkerName || !validRetainedJobOwner(item.WorkerID) || !validStatuses[item.Status] || item.Status == "completed" || item.Revision < 1 || item.WorkerID == "" && item.WorkerName != "" || item.WorkerID != "" && item.WorkerName == "" || !brief.Valid || len(brief.String) > maxBrief || !utf8.ValidString(brief.String) || !contextTime(item.UpdatedAt) {
 			return core.Fail("storage_unavailable", "Stored delivery job state is unavailable.", http.StatusInternalServerError)
 		}
-		item.BriefPreview, item.BriefPreviewTruncated = deliveryPreview(brief)
+		item.BriefPreview, item.BriefPreviewTruncated = deliveryPreview(brief.String)
 		if !progressRevision.Valid || progressRevision.Int64 < 1 || progressRevision.Int64 > item.Revision || !summary.Valid || !next.Valid || !blocker.Valid || !validCheckpointText(summary.String, 8<<10, false) || !validCheckpointText(next.String, 8<<10, false) || !validCheckpointText(blocker.String, 4<<10, false) {
 			return progressUnavailable()
 		}

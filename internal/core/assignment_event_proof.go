@@ -150,17 +150,26 @@ func validAssignmentIdentity(s string) bool {
 // adjacent rows cannot supply evidence, and are not used as a substitute for
 // a missing witness. The validator for legacy snapshots still requires them.
 func matchesAssignmentHistory(state sql.NullString, e Event, revision int64, owner string) bool {
-	var old struct {
-		Project  string  `json:"project_id"`
-		Job      string  `json:"id"`
-		Revision int64   `json:"revision"`
-		Worker   *string `json:"worker_id"`
-	}
 	extra := len(state.String) - RetainedJobHistoryFixedBytes
 	fits := extra <= 0 || (extra-1)/6 < len(e.ProjectID)
-	return state.Valid && fits && strictjson.Validate([]byte(state.String)) == nil &&
-		json.Unmarshal([]byte(state.String), &old) == nil && old.Worker != nil &&
-		old.Project == e.ProjectID && old.Job == e.ResourceID && old.Revision == revision && *old.Worker == owner
+	if !state.Valid || !fits {
+		return false
+	}
+	data := []byte(state.String)
+	var fields map[string]json.RawMessage
+	if strictjson.Validate(data) != nil || json.Unmarshal(data, &fields) != nil {
+		return false
+	}
+	// History carries other job fields, but only these exact, canonical keys
+	// form evidence. Struct field matching would fold key case.
+	var project, job string
+	var storedRevision int64
+	var worker *string
+	return json.Unmarshal(fields["project_id"], &project) == nil &&
+		json.Unmarshal(fields["id"], &job) == nil &&
+		json.Unmarshal(fields["revision"], &storedRevision) == nil &&
+		json.Unmarshal(fields["worker_id"], &worker) == nil && worker != nil &&
+		project == e.ProjectID && job == e.ResourceID && storedRevision == revision && *worker == owner
 }
 
 type assignmentDelivery struct {

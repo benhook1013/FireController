@@ -737,3 +737,30 @@ func TestDeliveryRetainedOpaqueWorkerCanEndAPageAndOwnAJob(t *testing.T) {
 		t.Fatal("delivery did not resume after the exact retained worker")
 	}
 }
+
+func TestDeliveryListsRetainedWorkerAtPresenceLimitWithoutAssignment(t *testing.T) {
+	a, project, token, _, _ := progressFixture(t)
+	worker := "team&" + strings.Repeat("w", 4091)
+	if _, err := a.store.DB().ExecContext(t.Context(), `INSERT INTO workers(project_id,id,name) VALUES(?,?,?)`, project, worker, "A retained worker"); err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/projects/" + project + "/delivery?worker_limit=1"
+	for _, collection := range []string{"", "&collection=workers"} {
+		read := func(cursor string) deliveryValue {
+			t.Helper()
+			r := a.call(http.MethodGet, base+collection+cursor, token, "", nil)
+			progressOK(t, r, http.StatusOK)
+			var page deliveryValue
+			decodeResponse(t, r, &page)
+			return page
+		}
+		first := read("")
+		if len(first.Workers.Items) != 1 || first.Workers.Items[0].ID != worker || !first.Workers.HasMore || first.Workers.Cursor == "" {
+			t.Fatal("retained worker did not finish the first page")
+		}
+		next := read("&worker_cursor=" + url.QueryEscape(first.Workers.Cursor))
+		if len(next.Workers.Items) != 1 || next.Workers.Items[0].ID == worker {
+			t.Fatal("worker continuation did not resume at the exact retained ID")
+		}
+	}
+}
