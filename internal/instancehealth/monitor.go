@@ -179,6 +179,17 @@ func (m *Monitor) Check(ctx context.Context) error {
 	if m.config.RestoreProofFile != "" {
 		findings = append(findings, m.restoreProof(now))
 	}
+	// The owner-idle scan reads stored review results for many PRs. Do it in
+	// a read snapshot so the single writer is held only for reconciliation.
+	// Only this monitor writes owner-idle issues, so the snapshot's open set
+	// stays current until the write below.
+	idle := finding{kind: reviewIdleKind}
+	if err := m.store.BackgroundRead(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		idle = finding{kind: reviewIdleKind}
+		return m.collectReviewIdle(ctx, tx, now, &idle)
+	}); err != nil {
+		return err
+	}
 	var verifiedIdle []string
 	err := m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		local, err := m.local(ctx, tx, now)
@@ -193,8 +204,12 @@ func (m *Monitor) Check(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := m.collectReviewIdle(ctx, tx, now, &blocked); err != nil {
-			return err
+		blocked.problems = append(blocked.problems, idle.problems...)
+		if len(idle.keep) > 0 && blocked.keep == nil {
+			blocked.keep = map[string]bool{}
+		}
+		for subject := range idle.keep {
+			blocked.keep[subject] = true
 		}
 		for _, o := range blocked.problems {
 			if isReviewIdle(o.kind, o.subject) {
