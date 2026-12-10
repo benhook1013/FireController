@@ -71,24 +71,40 @@ var controllerNoticeSendEvidenceSQL = `SELECT count(*),COALESCE(min(CASE
 // a retired recipient was skipped.
 // Scope retains the actual service actor; it does not impersonate a worker.
 func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope, key, recipientWorkerID, body string) (string, error) {
-	return publishControllerMessage(ctx, tx, scope, key, recipientWorkerID, body, true)
+	return publishControllerMessage(ctx, tx, scope, key, recipientWorkerID, body, true, nil)
 }
 
 // PublishControllerMessageOnce is for a trusted observation with an immutable
-// event key but mutable presentation. A replay keeps the first message body.
+// project-wide event key but mutable presentation or routing. A replay keeps
+// the first message body and recipient.
 // Producers whose keys identify immutable content use PublishControllerMessage.
 func PublishControllerMessageOnce(ctx context.Context, tx *sql.Tx, scope core.Scope, key, recipientWorkerID, body string) (string, error) {
-	return publishControllerMessage(ctx, tx, scope, key, recipientWorkerID, body, false)
+	return publishControllerMessage(ctx, tx, scope, key, recipientWorkerID, body, false, nil)
 }
 
-func publishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope, key, recipientWorkerID, body string, matchBody bool) (string, error) {
-	if ctx == nil || tx == nil || !cleanID(scope.ProjectID) || !validReplayActor(scope.PrincipalID) || !core.ValidMessageReplayID(recipientWorkerID) || len(key) < 1 || len(key) > 512 || !utf8.ValidString(key) || strings.TrimSpace(key) != key || strings.TrimSpace(body) == "" || len(body) > MaxBodyBytes || !utf8.ValidString(body) {
+// PublishControllerMessageForEvent binds a stable project-wide event key to
+// immutable content. Resolve the current recipient only on first delivery;
+// replay verifies the original message and leaves it with that recipient.
+func PublishControllerMessageForEvent(ctx context.Context, tx *sql.Tx, scope core.Scope, key, body string, selectRecipient func() (string, error)) (string, error) {
+	if selectRecipient == nil {
+		return "", core.Fail("validation_failed", "Controller notification input is invalid.", 400)
+	}
+	return publishControllerMessage(ctx, tx, scope, key, "", body, true, selectRecipient)
+}
+
+func publishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope, key, recipientWorkerID, body string, matchBody bool, selectRecipient func() (string, error)) (string, error) {
+	matchRecipient := matchBody && selectRecipient == nil
+	if ctx == nil || tx == nil || !cleanID(scope.ProjectID) || !validReplayActor(scope.PrincipalID) || selectRecipient == nil && !core.ValidMessageReplayID(recipientWorkerID) || len(key) < 1 || len(key) > 512 || !utf8.ValidString(key) || strings.TrimSpace(key) != key || strings.TrimSpace(body) == "" || len(body) > MaxBodyBytes || !utf8.ValidString(body) {
 		return "", core.Fail("validation_failed", "Controller notification input is invalid.", 400)
 	}
 	if err := core.RequireCommitAwareWrite(ctx, tx); err != nil {
 		return "", err
 	}
-	framed, _ := json.Marshal([]string{scope.ProjectID, recipientWorkerID, key})
+	identity := []string{scope.ProjectID, recipientWorkerID, key}
+	if !matchRecipient {
+		identity = []string{scope.ProjectID, key}
+	}
+	framed, _ := json.Marshal(identity)
 	digest := sha256.Sum256(framed)
 	suffix := hex.EncodeToString(digest[:16])
 	id, conversation := "msg_"+suffix, "conv_"+suffix
@@ -106,11 +122,11 @@ func publishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope,
 	 FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id
 	 WHERE m.project_id=? AND m.id=?`, MaxBodyBytes, scope.ProjectID, id).Scan(&storedBody, &storedCreatedAt, &storedConversation, &storedRecipient, &origin, &sender, &reply, &validRoot, &seen, &acknowledged, &revision)
 	if err == nil {
-		if storedConversation != conversation || storedRecipient != recipientWorkerID || origin != "controller" || sender.Valid || reply.Valid {
+		if storedConversation != conversation || (matchRecipient && storedRecipient != recipientWorkerID) || origin != "controller" || sender.Valid || reply.Valid {
 			return "", core.Fail("idempotency_conflict", "The Controller notification key already identifies different immutable content.", 409)
 		}
 		_, validTime := preparedMessageTime(storedCreatedAt.String)
-		if !storedBody.Valid || !validStoredBody(storedBody.String) || !storedCreatedAt.Valid || !validTime {
+		if !core.ValidMessageReplayID(storedRecipient) || !storedBody.Valid || !validStoredBody(storedBody.String) || !storedCreatedAt.Valid || !validTime {
 			return "", core.Fail("storage_unavailable", "Stored Controller notification content is unavailable.", http.StatusInternalServerError)
 		}
 		if matchBody && storedBody.String != body {
@@ -136,6 +152,15 @@ func publishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope,
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
+	}
+	if selectRecipient != nil {
+		recipientWorkerID, err = selectRecipient()
+		if err != nil || recipientWorkerID == "" {
+			return "", err
+		}
+		if !core.ValidMessageReplayID(recipientWorkerID) {
+			return "", core.Fail("validation_failed", "Controller notification input is invalid.", 400)
+		}
 	}
 	if err = core.CheckActiveWorker(ctx, tx, scope.ProjectID, recipientWorkerID); err != nil {
 		var failure *core.Error
