@@ -510,6 +510,9 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 				if err != nil {
 					return nil, err
 				}
+				// Normalize only the comparison: SQLite's text order can
+				// differ from Go's on UTF-16 stores. Read order is unchanged.
+				slices.Sort(existing)
 				blockersChanged = !slices.Equal(existing, blockers)
 				if blockersChanged {
 					if err := replaceBlockers(ctx, tx, scope.ProjectID, jobID, blockers); err != nil {
