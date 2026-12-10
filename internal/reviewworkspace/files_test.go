@@ -72,6 +72,15 @@ func TestReviewFileCountRenameThresholdAtOneHundredAndCanonicalPatchUnchanged(t 
 			if err != nil || qualified != wantCoverage {
 				t.Fatal("rename-aware coverage qualification disagrees with materialized threshold", qualified, err)
 			}
+			if tc.name == "exact" {
+				oldOnly := slices.DeleteFunc(slices.Clone(raw), func(path string) bool { return path == "renamed.ignore" })
+				if len(oldOnly) != int(count) {
+					t.Fatal("fixture did not preserve the logical claim count")
+				}
+				if qualified, err := f.manager.QualifyChangedFileCoverage(t.Context(), w, oldOnly); err != nil || qualified != reviewworkspace.ChangedFileCoveragePartial {
+					t.Fatal("coverage accepted the old path in place of the rename destination", qualified, err)
+				}
+			}
 			if covered, err := f.manager.CoversChangedFiles(t.Context(), w, raw); err != nil || !covered {
 				t.Fatal("complete raw coverage was lost", covered, err)
 			}
@@ -276,23 +285,37 @@ func TestReviewFileCountEmptyAndCancelledReads(t *testing.T) {
 	commitChangedFiles(t, &f)
 	w = prepare(t, f, "cancel_rename_count")
 	marker := filepath.Join(t.TempDir(), "entered")
-	m := reviewCountGit(t, f, "printf entered > "+reviewCountShellQuote(marker)+"\nexec /bin/sleep 5")
-	ctx, cancel = context.WithTimeout(t.Context(), 3*time.Second)
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("cancellation fixture requires sleep")
+	}
+	m := reviewCountGit(t, f, "printf entered > "+reviewCountShellQuote(marker)+" || exit 73\nexec "+reviewCountShellQuote(sleep)+" 10")
+	ctx, cancel = context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { _, err := m.ReviewFileCount(ctx, w); done <- err }()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	// Give setup its own watchdog; measure cancellation only after the
+	// wrapper has reached the rename pass.
+	startup := time.NewTimer(8 * time.Second)
+	defer startup.Stop()
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for {
 		if _, err := os.Stat(marker); err == nil {
 			break
 		}
-		time.Sleep(5 * time.Millisecond)
+		select {
+		case err := <-done:
+			t.Fatalf("rename-count pass returned before starting: %v", err)
+		case <-startup.C:
+			t.Fatal("rename-count pass did not start")
+		case <-poll.C:
+		}
 	}
-	_, entered := os.Stat(marker)
 	cancel()
 	select {
 	case err := <-done:
-		if entered != nil || !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), f.root) {
+		if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), f.root) {
 			t.Fatal("rename-count pass did not cancel safely")
 		}
 	case <-time.After(time.Second):
