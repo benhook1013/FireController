@@ -136,7 +136,7 @@ func TestJobBlockerCompletionReleasesOnlyReadyDependentsInOrder(t *testing.T) {
 	ready := []string{first, second}
 	for i := range 31 {
 		label := fmt.Sprintf("ready-%d", i)
-		id := create(label)
+		id := create(label, "")
 		edit("wait-"+label, id, map[string]any{"blocked_by": []string{shared}})
 		ready = append(ready, id)
 	}

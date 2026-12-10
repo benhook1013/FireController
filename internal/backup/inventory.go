@@ -2409,10 +2409,13 @@ func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version in
 // Query only explicitly owned tables, bounding the read to detect one extra
 // physical object without trusting the incoming database schema.
 func validatePhysicalSchemaObjects(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string) error {
-	return validateNamedPhysicalSchemaObjects(ctx, db, expected, names, false)
+	return validateNamedPhysicalSchemaObjects(ctx, db, expected, names, false, nil)
 }
 
-func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string, allowLookupIndexes bool) error {
+func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string, allowLookupIndexes bool, readFailure func(context.Context, error) error) error {
+	if readFailure == nil {
+		readFailure = func(ctx context.Context, _ error) error { return schemaInventoryError(ctx) }
+	}
 	if len(expected) == 0 || len(names) == 0 {
 		return invalid()
 	}
@@ -2436,29 +2439,32 @@ func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expec
 	}
 	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE `+ownedObjects+` LIMIT `+strconv.Itoa(len(expected)+1), args...)
 	if err != nil {
-		if contextErr := checkContext(ctx); contextErr != nil {
-			return contextErr
-		}
-		return invalid()
+		return readFailure(ctx, err)
 	}
 	defer rows.Close()
 	seen := map[string]bool{}
 	for rows.Next() {
-		var kind, name string
-		var definition sql.NullString
-		if rows.Scan(&kind, &name, &definition) != nil || !definition.Valid || seen[name] {
+		var kind string
+		var name, definition sql.NullString
+		if err := rows.Scan(&kind, &name, &definition); err != nil {
+			return readFailure(ctx, err)
+		}
+		if !name.Valid || !definition.Valid || seen[name.String] {
 			return invalid()
 		}
-		want, known := expected[name]
-		if !known || kind != want.kind || !physicalSchemaDefinitionMatches(name, definition.String, want.definition) {
+		want, known := expected[name.String]
+		if !known || kind != want.kind || !physicalSchemaDefinitionMatches(name.String, definition.String, want.definition) {
 			return invalid()
 		}
-		seen[name] = true
+		seen[name.String] = true
 	}
 	if contextErr := checkContext(ctx); contextErr != nil {
 		return contextErr
 	}
-	if rows.Err() != nil || len(seen) != len(expected) {
+	if err := rows.Err(); err != nil {
+		return readFailure(ctx, err)
+	}
+	if len(seen) != len(expected) {
 		return invalid()
 	}
 	return nil
@@ -2496,14 +2502,14 @@ func validateDomainPhysicalSchema(ctx context.Context, db sqlReader, statements 
 }
 
 func validateProjectMapImportPhysicalSchema(ctx context.Context, db sqlReader, version int, statements []string, name string) error {
-	return validateDomainPhysicalSchemaMode(ctx, db, true, statements, version >= 12, name)
+	return validateDomainPhysicalSchemaMode(ctx, db, true, statements, version >= 12, nil, name)
 }
 
 func validateDomainPhysicalSchemaPresence(ctx context.Context, db sqlReader, installed bool, statements []string, names ...string) error {
-	return validateDomainPhysicalSchemaMode(ctx, db, installed, statements, false, names...)
+	return validateDomainPhysicalSchemaMode(ctx, db, installed, statements, false, nil, names...)
 }
 
-func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, installed bool, statements []string, allowLookupIndexes bool, names ...string) error {
+func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, installed bool, statements []string, allowLookupIndexes bool, readFailure func(context.Context, error) error, names ...string) error {
 	expected := map[string]physicalSchemaObject{}
 	var reserved []any
 	tables := map[string]bool{}
@@ -2562,7 +2568,7 @@ func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, install
 		}
 		return nil
 	}
-	return validateNamedPhysicalSchemaObjects(ctx, db, expected, names, allowLookupIndexes)
+	return validateNamedPhysicalSchemaObjects(ctx, db, expected, names, allowLookupIndexes, readFailure)
 }
 
 // Only schema four owns these exact JSON identity indexes. Older evidence
