@@ -37,7 +37,9 @@ func TestChecklistItemPreservesPlanAndIgnoresUnrelatedJobRevision(t *testing.T) 
 		t.Fatal("exact replay repeated effects", got.Body.String())
 	}
 	progressOK(t, a.call("PATCH", path, token, "stale-noop", itemPatch(1, true)), 409)
-	conflict := a.call("PATCH", base+"/checklist/items/last", token, "complete", itemPatch(2, true))
+	// Reuse the exact first body with a different item path. The specific
+	// conflict code below distinguishes receipt identity from the stale CAS.
+	conflict := a.call("PATCH", base+"/checklist/items/last", token, "complete", itemPatch(1, true))
 	progressOK(t, conflict, 409)
 	if !strings.Contains(conflict.Body.String(), `"code":"idempotency_conflict"`) {
 		t.Fatal("different item did not report key reuse", conflict.Body.String())
