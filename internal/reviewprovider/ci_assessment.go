@@ -30,12 +30,13 @@ type RequiredCIAssessmentCheck struct {
 }
 
 type ciAssessmentFacts struct {
-	latest   map[int64]ActionsHeadRun
-	suites   map[int64]ActionsHeadRun
-	attempts map[int64]ActionsAttempt
-	jobs     map[int64]map[int64]ActionsJob
-	checks   map[string][]CICheckRun
-	statuses map[string]CICommitStatus
+	latest             map[int64]ActionsHeadRun
+	suites             map[int64]ActionsHeadRun
+	attempts           map[int64]ActionsAttempt
+	jobs               map[int64]map[int64]ActionsJob
+	checks             map[string][]CICheckRun
+	statuses           map[string]CICommitStatus
+	lateRerunWorkflows map[int64]bool
 }
 
 // AssessRequiredCI is pure: it neither fetches nor retries any provider work.
@@ -45,10 +46,10 @@ func AssessRequiredCI(authority RequiredCheckAuthority, inventory CIResultInvent
 	return assessRequiredCI(authority, inventory, actions, attempts, false, false)
 }
 
-// ValidRetainedRequiredCIAssessment accepts exact current facts, or the exact
-// older conservative App-bound status-origin or same-suite ambiguity hold.
-// It never upgrades retained results or accepts an arbitrary unknown assessment
-// in place of source proof.
+// ValidRetainedRequiredCIAssessment accepts exact current facts or an exact
+// legacy reduction of the same typed inventory. A validated legacy positive
+// can remain as historical storage but must be projected through the current
+// assessment when its facts expose a competing rerun.
 func ValidRetainedRequiredCIAssessment(authority RequiredCheckAuthority, inventory CIResultInventory, actions ActionsHeadInventory, attempts []ActionsAttempt, retained RequiredCIAssessment) bool {
 	current, err := AssessRequiredCI(authority, inventory, actions, attempts)
 	if err != nil {
@@ -56,6 +57,10 @@ func ValidRetainedRequiredCIAssessment(authority RequiredCheckAuthority, invento
 	}
 	if reflect.DeepEqual(current, retained) {
 		return true
+	}
+	if retained.State == "satisfied" && hasCIRerunAmbiguity(current) {
+		legacy, err := assessRequiredCIWithPolicy(authority, inventory, actions, attempts, false, false, true)
+		return err == nil && reflect.DeepEqual(legacy, retained)
 	}
 	if retained.State != "unproven" || retained.Reason != "ci_required_checks_unproven" {
 		return false
@@ -69,15 +74,31 @@ func ValidRetainedRequiredCIAssessment(authority RequiredCheckAuthority, invento
 	}
 	// Preserve the exact status-origin hold already accepted with current
 	// rerun selection, as well as the parent's earlier ambiguous reduction.
-	origin, err := assessRequiredCI(authority, inventory, actions, attempts, true, false)
+	origin, err := assessRequiredCIWithPolicy(authority, inventory, actions, attempts, true, false, true)
 	if err == nil && reflect.DeepEqual(origin, retained) {
 		return true
 	}
-	parent, err := assessRequiredCI(authority, inventory, actions, attempts, true, true)
+	parent, err := assessRequiredCIWithPolicy(authority, inventory, actions, attempts, true, true, true)
 	return err == nil && reflect.DeepEqual(parent, retained)
 }
 
+func hasCIRerunAmbiguity(result RequiredCIAssessment) bool {
+	if result.State != "unproven" || result.Reason != "ci_required_checks_unproven" {
+		return false
+	}
+	for _, check := range result.Checks {
+		if check.State == "unproven" && check.Reason == "ci_later_rerun_unproven" {
+			return true
+		}
+	}
+	return false
+}
+
 func assessRequiredCI(authority RequiredCheckAuthority, inventory CIResultInventory, actions ActionsHeadInventory, attempts []ActionsAttempt, retainedStatusOrigin, retainedSameSuite bool) (RequiredCIAssessment, error) {
+	return assessRequiredCIWithPolicy(authority, inventory, actions, attempts, retainedStatusOrigin, retainedSameSuite, false)
+}
+
+func assessRequiredCIWithPolicy(authority RequiredCheckAuthority, inventory CIResultInventory, actions ActionsHeadInventory, attempts []ActionsAttempt, retainedStatusOrigin, retainedSameSuite, retainedCrossRun bool) (RequiredCIAssessment, error) {
 	result := RequiredCIAssessment{State: "unproven", Reason: "ci_authority_unproven", Checks: []RequiredCIAssessmentCheck{}}
 	bad := func() (RequiredCIAssessment, error) {
 		return RequiredCIAssessment{State: "unproven", Reason: "ci_facts_invalid", Checks: []RequiredCIAssessmentCheck{}}, invalidResponse(false, http.StatusOK)
@@ -161,11 +182,30 @@ func assessRequiredCI(authority RequiredCheckAuthority, inventory CIResultInvent
 			result.State, result.Reason = entry.State, "ci_required_checks_"+entry.State
 		}
 	}
+	if !retainedCrossRun && result.State == "satisfied" {
+		// Preserve definite failures or pending checks. Only an otherwise
+		// positive assessment can mistake overlapping evidence for proof.
+		for i := range result.Checks {
+			entry := &result.Checks[i]
+			if entry.CheckRunID == 0 {
+				continue
+			}
+			// Bind the witness to the proven app and workflow of this exact
+			// required check; an unrelated workflow cannot affect the gate.
+			for _, check := range facts.checks[entry.Context] {
+				if check.ID == entry.CheckRunID && facts.lateRerunWorkflows[facts.suites[check.SuiteID].WorkflowID] {
+					entry.State, entry.Reason = "unproven", "ci_later_rerun_unproven"
+					result.State, result.Reason = "unproven", "ci_required_checks_unproven"
+					break
+				}
+			}
+		}
+	}
 	return result, nil
 }
 
 func assessmentFacts(inventory CIResultInventory, actions, latest ActionsHeadInventory, attempts []ActionsAttempt, required int) (ciAssessmentFacts, error) {
-	facts := ciAssessmentFacts{latest: map[int64]ActionsHeadRun{}, suites: map[int64]ActionsHeadRun{}, attempts: map[int64]ActionsAttempt{}, jobs: map[int64]map[int64]ActionsJob{}, checks: map[string][]CICheckRun{}, statuses: map[string]CICommitStatus{}}
+	facts := ciAssessmentFacts{latest: map[int64]ActionsHeadRun{}, suites: map[int64]ActionsHeadRun{}, attempts: map[int64]ActionsAttempt{}, jobs: map[int64]map[int64]ActionsJob{}, checks: map[string][]CICheckRun{}, statuses: map[string]CICommitStatus{}, lateRerunWorkflows: map[int64]bool{}}
 	bad := func() (ciAssessmentFacts, error) { return ciAssessmentFacts{}, invalidResponse(false, http.StatusOK) }
 	items := required + len(inventory.Checks) + len(inventory.Statuses) + len(actions.Runs) + len(attempts)
 	if items > githubMaxItems {
@@ -176,6 +216,9 @@ func assessmentFacts(inventory CIResultInventory, actions, latest ActionsHeadInv
 	}
 	for _, run := range actions.Runs {
 		facts.suites[run.CheckSuiteID] = run
+		if overlappingNonPassingPRRerun(run, facts.latest[run.WorkflowID]) {
+			facts.lateRerunWorkflows[run.WorkflowID] = true
+		}
 	}
 	checkIDs, statusIDs := map[int64]bool{}, map[int64]bool{}
 	for _, check := range inventory.Checks {
@@ -256,6 +299,23 @@ func validCIStateFacts(status, conclusion string, start, end time.Time) bool {
 		return false
 	}
 	return true
+}
+
+// An Actions PR run records the broad pull_request event, not its action. A
+// newer run might be a real validation or only a metadata edit with a preserved
+// required gate. An older run's nonpassing rerun advancing during or after that
+// newer run is therefore a conflicting witness, not substitutable CI evidence.
+// Use provider run numbers only for distinct run identity/order; the current
+// attempt number and provider time bound the overlap. Equality has no proven
+// order because the REST timestamps may have only second precision.
+func overlappingNonPassingPRRerun(older, latest ActionsHeadRun) bool {
+	if older.Event != "pull_request" || latest.Event != "pull_request" ||
+		older.RunNumber >= latest.RunNumber || older.RunAttempt < 2 ||
+		older.UpdatedAt.Before(latest.CreatedAt) {
+		return false
+	}
+	state, _ := ciCheckOutcome(older.Status, older.Conclusion)
+	return state == "pending" || state == "failed"
 }
 
 func assessRequiredEntry(required RequiredCheck, facts ciAssessmentFacts, retainedStatusOrigin, retainedSameSuite bool) RequiredCIAssessmentCheck {

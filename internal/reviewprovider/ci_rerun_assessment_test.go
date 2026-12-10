@@ -76,3 +76,58 @@ func TestAssessRequiredCISameSuiteRerunCannotGuessMissingOrAmbiguousCurrentness(
 		})
 	}
 }
+
+// Both runs belong to the same exact observed commit. The API's pull_request
+// event cannot tell whether the current successful check ran source validation
+// or only preserved a result from a metadata edit.
+func TestAssessRequiredCIAmbiguousLateCrossRunRerun(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		editOlder  func(*ActionsHeadRun)
+		editNewest func(*ciAssessmentFixture)
+		want       string
+	}{
+		{"pending rerun", func(r *ActionsHeadRun) { r.Status, r.Conclusion = "queued", "" }, nil, "unproven"},
+		{"failed rerun", func(r *ActionsHeadRun) { r.Conclusion = "failure" }, nil, "unproven"},
+		{"second precision tie", func(r *ActionsHeadRun) {
+			r.Conclusion = "failure"
+			r.UpdatedAt = requiredCIFixture().Actions.Runs[0].CreatedAt
+		}, nil, "unproven"},
+		{"older first attempt", func(r *ActionsHeadRun) { r.RunAttempt, r.Conclusion = 1, "failure" }, nil, "satisfied"},
+		{"different workflow", func(r *ActionsHeadRun) { r.WorkflowID++; r.Conclusion = "failure" }, nil, "satisfied"},
+		{"non-PR event", func(r *ActionsHeadRun) { r.Event, r.Conclusion = "push", "failure" }, nil, "satisfied"},
+		{"settled before later run", func(r *ActionsHeadRun) {
+			r.Conclusion = "failure"
+			r.UpdatedAt = requiredCIFixture().Actions.Runs[0].CreatedAt.Add(-time.Second)
+		}, nil, "satisfied"},
+		{"older successful rerun", func(*ActionsHeadRun) {}, nil, "satisfied"},
+		{"newest gate already failed", func(r *ActionsHeadRun) { r.Conclusion = "failure" }, func(f *ciAssessmentFixture) {
+			setCIJobState(f, "completed", "failure")
+		}, "failed"},
+		{"newest gate already pending", func(r *ActionsHeadRun) { r.Conclusion = "failure" }, func(f *ciAssessmentFixture) {
+			setCIJobState(f, "queued", "")
+		}, "pending"},
+		{"legacy successful status cannot override", func(r *ActionsHeadRun) { r.Conclusion = "failure" }, func(f *ciAssessmentFixture) {
+			addCIStatus(f, 60, "success")
+		}, "unproven"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := requiredCIFixture()
+			older := f.Actions.Runs[0]
+			older.ID, older.CheckSuiteID, older.RunNumber, older.RunAttempt = 70, 89, 11, 2
+			older.CreatedAt = older.CreatedAt.Add(-time.Hour)
+			tc.editOlder(&older)
+			f.Actions.Runs = append(f.Actions.Runs, older)
+			if tc.editNewest != nil {
+				tc.editNewest(&f)
+			}
+			got, err := f.assess()
+			if err != nil || got.State != tc.want || len(got.Checks) != 1 || got.Checks[0].RunID != 80 || got.Checks[0].RunAttempt != 2 {
+				t.Fatalf("assess = %+v, %v, want %s and unchanged latest run identity", got, err, tc.want)
+			}
+			if tc.want == "unproven" && got.Checks[0].Reason != "ci_later_rerun_unproven" {
+				t.Fatalf("check reason = %q", got.Checks[0].Reason)
+			}
+		})
+	}
+}
