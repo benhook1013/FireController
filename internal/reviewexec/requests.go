@@ -260,7 +260,7 @@ func (e *Engine) Enqueue(ctx context.Context, scope core.Scope, key string, r Re
 		return nil, invalid()
 	}
 	result, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.request", Target: "requests", Key: key, Request: r}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		receipt, err := e.enqueueRequestTx(ctx, tx, scope, r)
+		receipt, err := e.enqueueRequestTx(ctx, tx, scope, r, "")
 		if err == nil {
 			err = e.followExplicitWork(ctx, tx, scope, r.PullNumber)
 		}
@@ -282,7 +282,8 @@ const (
 
 // enqueueRequestTx shares native acceptance after the caller has established
 // current authority. scope supplies checked attribution; it is not authentication.
-func (e *Engine) enqueueRequestTx(ctx context.Context, tx *sql.Tx, scope core.Scope, r Request) (Receipt, error) {
+// A selection or equivalent-source successor carries its original private binding.
+func (e *Engine) enqueueRequestTx(ctx context.Context, tx *sql.Tx, scope core.Scope, r Request, binding string) (Receipt, error) {
 	if err := requirePullScheduling(ctx, tx, scope.ProjectID, r.PullNumber); err != nil {
 		return Receipt{}, err
 	}
@@ -301,6 +302,12 @@ func (e *Engine) enqueueRequestTx(ctx context.Context, tx *sql.Tx, scope core.Sc
 	}
 	if !slices.Contains(c.Queue, r.PullNumber) || !slices.Contains(c.Channels, r.Channel) {
 		return Receipt{}, core.Fail("review_not_configured", "The selected PR or channel is not configured.", 409)
+	}
+	capability := e.capabilities[c.CapabilityID]
+	if binding == "" {
+		binding = capability.operationFingerprint(r.Channel)
+	} else if !capability.matchesOperation(r.Channel, binding) {
+		return Receipt{}, conflict()
 	}
 	var pending string
 	err = tx.QueryRowContext(ctx, `SELECT id FROM review_operations WHERE project_id=? AND pull_number=? AND channel=? AND state IN ('queued','preparing','posting','active','uncertain') ORDER BY created_at,id LIMIT 1`, scope.ProjectID, r.PullNumber, r.Channel).Scan(&pending)
@@ -350,7 +357,7 @@ func (e *Engine) enqueueRequestTx(ctx context.Context, tx *sql.Tx, scope core.Sc
 		return Receipt{}, core.Fail("overloaded", "Review request capacity is occupied; recover or finish existing operations.", 503)
 	}
 	id, at := core.NewID("review_operation"), stamp()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO review_operations(id,project_id,actor_id,worker_id,configuration_revision,policy_revision,capability_fingerprint,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,allow_out_of_order,override_file_limit) VALUES(?,?,?,?,?,?,?,?,?,?,'queued',1,'','',?,?,?,?)`, id, scope.ProjectID, scope.PrincipalID, scope.WorkerID, revision, policy.Revision, e.capabilities[c.CapabilityID].Fingerprint, r.PullNumber, r.Channel, r.HeadSHA, at, at, r.AllowOutOfOrder, r.OverrideFileLimit); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO review_operations(id,project_id,actor_id,worker_id,configuration_revision,policy_revision,capability_fingerprint,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,allow_out_of_order,override_file_limit) VALUES(?,?,?,?,?,?,?,?,?,?,'queued',1,'','',?,?,?,?)`, id, scope.ProjectID, scope.PrincipalID, scope.WorkerID, revision, policy.Revision, binding, r.PullNumber, r.Channel, r.HeadSHA, at, at, r.AllowOutOfOrder, r.OverrideFileLimit); err != nil {
 		return Receipt{}, err
 	}
 	if err = bindRoundControl(ctx, tx, Operation{ID: id, ProjectID: scope.ProjectID, PullNumber: r.PullNumber, Channel: r.Channel, State: "queued"}); err != nil {
@@ -489,8 +496,10 @@ func (e *Engine) readOperationProjection(ctx context.Context, scope core.Scope, 
 		if err == nil && len(sourceDetails) > 2 && sourceDetails[2] {
 			o.HostedQuery, err = readHostedQueryDiagnostic(ctx, tx, o)
 		}
+		if err == nil {
+			o.Wait, err = e.operationWaitView(ctx, tx, o)
+		}
 		return err
 	})
-	o.Wait = currentOperationWait(o)
 	return o, err
 }

@@ -82,7 +82,7 @@ func (e *Engine) executionContext(ctx context.Context, tx *sql.Tx, operation Ope
 		return ExecutionContext{}, conflict()
 	}
 	capability := e.capabilities[configuration.CapabilityID]
-	if operation.CapabilityFingerprint != capability.Fingerprint {
+	if !capability.matchesOperation(operation.Channel, operation.CapabilityFingerprint) {
 		return ExecutionContext{}, conflict()
 	}
 	allowed, err := actorAllowed(ctx, tx, operation.ProjectID, operation.ActorID, operation.WorkerID)
@@ -200,7 +200,7 @@ func (e *Engine) verifyAction(ctx context.Context, tx *sql.Tx, project, attemptI
 		return err
 	}
 	capability := e.capabilities[current.Configuration.CapabilityID]
-	if attempt.Provider != capability.Provider || attempt.Account != capability.Account || attempt.Anchor == nil || !validEvidenceAnchor(*attempt.Anchor) || attempt.Anchor.RepositoryID != current.RepositoryID || attempt.Anchor.PullNumber != operation.PullNumber || attempt.Anchor.CandidateSHA != operation.HeadSHA {
+	if !capability.matchesAttempt(operation, attempt) || attempt.Anchor == nil || !validEvidenceAnchor(*attempt.Anchor) || attempt.Anchor.RepositoryID != current.RepositoryID || attempt.Anchor.PullNumber != operation.PullNumber || attempt.Anchor.CandidateSHA != operation.HeadSHA {
 		return conflict()
 	}
 	var reserved int

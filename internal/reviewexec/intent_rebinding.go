@@ -345,7 +345,7 @@ func (e *Engine) rebindQueuedIntentTx(ctx context.Context, tx *sql.Tx, expected 
 		if n != 1 {
 			return conflict()
 		}
-		receipt, err := e.enqueueRequestTx(ctx, tx, core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, Request{ExpectedConfigurationRevision: revision, PullNumber: o.PullNumber, Channel: o.Channel, HeadSHA: source.HeadSHA, AllowOutOfOrder: o.AllowOutOfOrder, OverrideFileLimit: o.OverrideFileLimit})
+		receipt, err := e.enqueueRequestTx(ctx, tx, core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, Request{ExpectedConfigurationRevision: revision, PullNumber: o.PullNumber, Channel: o.Channel, HeadSHA: source.HeadSHA, AllowOutOfOrder: o.AllowOutOfOrder, OverrideFileLimit: o.OverrideFileLimit}, o.CapabilityFingerprint)
 		if err != nil {
 			return err
 		}

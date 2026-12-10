@@ -276,6 +276,7 @@ func (d *CLIDriver) Dispatch(ctx context.Context, operation reviewexec.Operation
 	}
 	started := time.Now().UTC()
 	onStart := func(at time.Time) {
+		slog.InfoContext(ctx, "CLI review process started", "operation_id", operation.ID, "attempt_id", attempt.ID, "provider_account", attempt.Account)
 		// Never retry or cancel an already spawned process if diagnostic
 		// retention fails. The browser will correctly show unknown evidence.
 		_ = d.engine.RecordActivityEvidence(ctx, operation.ProjectID, attempt.ID, reviewexec.ActivityEvidence{AttemptID: attempt.ID, HeadSHA: operation.HeadSHA, Kind: "cli_process_spawned", ObservedAt: at.Format(time.RFC3339Nano), ProcessStartedAt: at.Format(time.RFC3339Nano)})

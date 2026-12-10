@@ -223,16 +223,13 @@ func (e *Engine) ReadFronts(ctx context.Context, scope core.Scope) (FrontSnapsho
 			// every CLI lane, so report it for the channel, and a ready or
 			// first-in-line front would otherwise read as up next.
 			if capability, ok := e.capabilities[c.CapabilityID]; ok && channel == "cli" {
-				now := e.sampleExecutionTime()
-				due, err := cliAccountRetryDeadline(ctx, tx, capability, now)
+				account, retryAt, err := e.availableCLIAccount(ctx, tx, capability, capability.cliPoolFingerprint != "", e.sampleExecutionTime())
 				if err != nil {
 					return err
 				}
-				if now.Before(due) {
-					value.AccountWait, value.AccountRetryAt = "quota", due.UTC().Format(time.RFC3339Nano)
-				} else if free, err := e.cliAccountFree(ctx, tx, capability.Provider, capability.Account); err != nil {
-					return err
-				} else if free <= 0 {
+				if !retryAt.IsZero() {
+					value.AccountWait, value.AccountRetryAt = "quota", retryAt.UTC().Format(time.RFC3339Nano)
+				} else if account == "" {
 					value.AccountWait = "busy"
 					if err := tx.QueryRowContext(ctx, `SELECT pull_number FROM review_operations WHERE project_id=? AND channel='cli' AND state IN ('preparing','posting','active') ORDER BY updated_at,id LIMIT 1`, scope.ProjectID).Scan(&value.BusyPullNumber); err != nil && !errors.Is(err, sql.ErrNoRows) {
 						return err

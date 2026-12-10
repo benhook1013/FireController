@@ -35,6 +35,11 @@ func TestNamedCLIAuthenticationProfilesComposeWithoutLogin(t *testing.T) {
 		second[k] = v
 	}
 	second["id"] = "second-project-capability"
+	second["cli_additional_profiles"] = []string{"other-developer"}
+	secondHome := filepath.Join(t.TempDir(), "other-login")
+	input["cli_authentication_profiles"] = append(input["cli_authentication_profiles"].([]any), map[string]any{
+		"id": "other-developer", "account": "other-developer", "organization": capability["organization"], "authentication_environment": map[string]any{"HOME": secondHome},
+	})
 	input["capabilities"] = []any{capability, second}
 	data, err = json.Marshal(input)
 	if err != nil {
@@ -60,12 +65,24 @@ func TestNamedCLIAuthenticationProfilesComposeWithoutLogin(t *testing.T) {
 	if err != nil || engine == nil || len(drivers) != 2 {
 		t.Fatal("named login profile did not compose independently referenced capabilities", err)
 	}
-	for _, id := range []string{"local-cli", "second-project-capability"} {
-		if _, ok := drivers[id].(*reviewruntime.CLIDriver); !ok {
-			t.Fatal("expected CLI driver missing")
-		}
+	if _, ok := drivers["local-cli"].(*reviewruntime.CLIDriver); !ok {
+		t.Fatal("expected unchanged single-account CLI driver")
 	}
-	if _, err := os.Stat(home); !os.IsNotExist(err) {
-		t.Fatal("runtime composition created an authentication home", err)
+	pooled := drivers["second-project-capability"]
+	wrapper, ok := pooled.(cliOnlyReviewDriver)
+	if !ok {
+		t.Fatal("expected a CLI-only driver for the pool")
+	}
+	router, ok := wrapper.cliReviewDriver.(*reviewChannelDriver)
+	if !ok || router.alternates["other-developer"] == nil || router.selectChannel("cli", "other-developer") != router.alternates["other-developer"] {
+		t.Fatal("expected a dedicated CLI driver for the second login")
+	}
+	if _, ok := pooled.(reviewRecoveryStarter); ok {
+		t.Fatal("a CLI-only pool must not start Hosted recovery")
+	}
+	for _, path := range []string{home, secondHome} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("runtime composition created an authentication home", err)
+		}
 	}
 }

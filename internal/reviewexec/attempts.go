@@ -130,7 +130,7 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 		if !ready {
 			return nil
 		}
-		if o.Wait != nil && (o.Wait.Paused || o.Wait.RetryNotBefore != "" && now.Before(mustWaitTime(o.Wait.RetryNotBefore))) {
+		if o.Wait != nil && (o.Wait.Paused) {
 			return nil
 		}
 		if o.Wait != nil && o.Wait.SourceRetry != nil && e.sampleExecutionTime().Before(mustWaitTime(o.Wait.SourceRetry.RetryNotBefore)) {
@@ -158,8 +158,12 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 		if !ok || e.validateConfiguration(c) != nil {
 			return e.holdOperation(ctx, tx, o, "capability_unavailable", at)
 		}
-		if o.CapabilityFingerprint != capability.Fingerprint {
+		if !capability.matchesOperation(o.Channel, o.CapabilityFingerprint) {
 			return e.holdOperation(ctx, tx, o, "capability_changed", at)
+		}
+		pooled := capability.usesCLIPool(o.Channel, o.CapabilityFingerprint)
+		if !pooled && o.Wait != nil && now.Before(mustWaitTime(o.Wait.RetryNotBefore)) {
+			return nil
 		}
 		if ready, err := e.sourceCandidateDue(ctx, tx, o, c); err != nil {
 			return err
@@ -172,13 +176,17 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 			return nil
 		}
 		if o.Channel == "cli" {
-			due, err := cliAccountRetryDeadline(ctx, tx, capability, now)
+			account, retryAt, err := e.availableCLIAccount(ctx, tx, capability, pooled, now)
 			if err != nil {
 				return err
 			}
-			if now.Before(due) {
-				return nil
+			if account == "" {
+				if !retryAt.IsZero() {
+					return nil
+				}
+				return core.Fail("review_busy", "A review reservation is already occupied; no external action was started.", 409)
 			}
+			capability.Account = account
 		}
 		allowed, err := actorAllowed(ctx, tx, project, o.ActorID, o.WorkerID)
 		if err != nil {
@@ -221,15 +229,6 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 		var busy int
 		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_reservations WHERE provider=? AND action_class=? AND ((account=? AND execution_ended_at='' AND action_class='hosted' AND repository_id=?) OR (repository_id=? AND pull_number=?))`, capability.Provider, o.Channel, capability.Account, repositoryID, repositoryID, o.PullNumber).Scan(&busy); err != nil {
 			return err
-		}
-		if busy == 0 && o.Channel == "cli" {
-			free, err := e.cliAccountFree(ctx, tx, capability.Provider, capability.Account)
-			if err != nil {
-				return err
-			}
-			if free <= 0 {
-				busy = 1
-			}
 		}
 		if busy != 0 {
 			return core.Fail("review_busy", "A review reservation is already occupied; no external action was started.", 409)
@@ -341,7 +340,7 @@ func (e *Engine) Admit(ctx context.Context, project, id string, expectedRevision
 			return conflict()
 		}
 		capability, ok := e.capabilities[c.CapabilityID]
-		if !ok || e.validateConfiguration(c) != nil || capability.Provider != a.Provider || capability.Account != a.Account || capability.Fingerprint != o.CapabilityFingerprint {
+		if !ok || e.validateConfiguration(c) != nil || !capability.matchesAttempt(o, a) {
 			return conflict()
 		}
 		policy, reason, err := boundPolicy(ctx, tx, o)

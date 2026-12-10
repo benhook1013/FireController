@@ -55,8 +55,8 @@ FROM review_operations o
 JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.operation_id=o.id AND a.project_id=o.project_id AND a.state=o.state
 JOIN review_execution_config c ON c.project_id=o.project_id AND c.revision=o.configuration_revision
 JOIN review_execution_evidence v ON v.attempt_id=a.id
-WHERE o.channel='cli' AND o.state='uncertain' AND json_valid(v.body_json) AND json_extract(v.body_json,'$.capture.review.Complete')=1 AND json_extract(v.body_json,'$.capture.review.Outcome')='completed' AND a.provider=? AND a.account=? AND o.capability_fingerprint=?
-AND json_valid(c.body_json) AND json_extract(c.body_json,'$.capability_id')=? ORDER BY a.id>? DESC,a.id LIMIT 1`, capability.Provider, capability.Account, capability.Fingerprint, capabilityID, after)
+WHERE o.channel='cli' AND o.state='uncertain' AND json_valid(v.body_json) AND json_extract(v.body_json,'$.capture.review.Complete')=1 AND json_extract(v.body_json,'$.capture.review.Outcome')='completed' AND `+cliRecoveryAccounts+`
+AND json_valid(c.body_json) AND json_extract(c.body_json,'$.capability_id')=? ORDER BY a.id>? DESC,a.id LIMIT 1`, append(capability.cliRecoveryArguments(), capabilityID, after)...)
 		if err != nil {
 			return err
 		}
@@ -114,13 +114,13 @@ AND json_valid(c.body_json) AND json_extract(c.body_json,'$.capability_id')=? OR
 			return err
 		}
 		var ended string
-		if err := tx.QueryRowContext(ctx, `SELECT execution_ended_at FROM review_execution_reservations WHERE attempt_id=? AND provider=? AND account=? AND action_class='cli' AND repository_id=? AND pull_number=?`, a.ID, capability.Provider, capability.Account, repositoryID, o.PullNumber).Scan(&ended); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT execution_ended_at FROM review_execution_reservations WHERE attempt_id=? AND provider=? AND account=? AND action_class='cli' AND repository_id=? AND pull_number=?`, a.ID, a.Provider, a.Account, repositoryID, o.PullNumber).Scan(&ended); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return adjudicationStorageError()
 			}
 			return err
 		}
-		if repositoryID != a.Anchor.RepositoryID || o.HeadSHA != a.Anchor.CandidateSHA || o.PullNumber != a.Anchor.PullNumber || evidence.ProjectID != c.project || evidence.AttemptID != a.ID || evidence.OperationID != o.ID || evidence.CapabilityFingerprint != capability.Fingerprint || evidence.Anchor != *a.Anchor || evidence.Capture.ExpectedAnchor != *a.Anchor || evidence.Capture.Hosted != nil || validateReviewEvidence(evidence.Capture) != nil {
+		if repositoryID != a.Anchor.RepositoryID || o.HeadSHA != a.Anchor.CandidateSHA || o.PullNumber != a.Anchor.PullNumber || evidence.ProjectID != c.project || evidence.AttemptID != a.ID || evidence.OperationID != o.ID || evidence.CapabilityFingerprint != o.CapabilityFingerprint || !capability.matchesAttempt(o, a) || evidence.Anchor != *a.Anchor || evidence.Capture.ExpectedAnchor != *a.Anchor || evidence.Capture.Hosted != nil || validateReviewEvidence(evidence.Capture) != nil {
 			return adjudicationStorageError()
 		}
 		// A complete capture does not prove that the provider process group

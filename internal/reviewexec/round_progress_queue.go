@@ -174,10 +174,17 @@ func (e *Engine) readQueuedReviewPosition(ctx context.Context, tx *sql.Tx, proje
 }
 
 func (e *Engine) readQueueSlotHolders(ctx context.Context, tx *sql.Tx, operation Operation, capability Capability) []int64 {
+	accounts := []string{capability.Account}
 	if operation.Channel == "cli" {
-		free, err := e.cliAccountFree(ctx, tx, capability.Provider, capability.Account)
-		if err != nil || free > 0 {
+		pooled := capability.usesCLIPool(operation.Channel, operation.CapabilityFingerprint)
+		account, _, err := e.availableCLIAccount(ctx, tx, capability, pooled, e.sampleExecutionTime())
+		if err != nil || account != "" {
 			return nil
+		}
+		if pooled {
+			for _, login := range capability.CLIAlternates {
+				accounts = append(accounts, login.Account)
+			}
 		}
 	}
 	// Attribute only reservations that belong to this project. The CLI
@@ -186,9 +193,9 @@ func (e *Engine) readQueueSlotHolders(ctx context.Context, tx *sql.Tx, operation
 		FROM review_execution_reservations r
 		JOIN review_execution_attempts a ON a.id=r.attempt_id AND a.project_id=?
 		JOIN projects p ON p.id=a.project_id AND p.github_repository_id=r.repository_id
-		WHERE r.action_class=? AND r.provider=? AND r.account=? AND r.execution_ended_at=''
+		WHERE r.action_class=? AND r.provider=? AND r.account IN (SELECT value FROM json_each(?)) AND r.execution_ended_at=''
 		  AND r.pull_number<>?
-		ORDER BY r.pull_number LIMIT 16`, operation.ProjectID, operation.Channel, capability.Provider, capability.Account, operation.PullNumber)
+		ORDER BY r.pull_number LIMIT 16`, operation.ProjectID, operation.Channel, capability.Provider, encoded(accounts), operation.PullNumber)
 	if err != nil {
 		return nil
 	}
