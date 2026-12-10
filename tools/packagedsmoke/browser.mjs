@@ -986,11 +986,12 @@ try {
   await expect(cliSourceLane.getByRole('button',{name:'cli execution: GitHub limit',exact:true})).toBeVisible();
   await expect(cliSourceLane.locator('.review-activity-details')).toContainText('GitHub rate limit. The review did not start.');
   const queuedLane = page.locator('#review-pr-32').getByRole('region',{name:'Hosted CodeRabbit',exact:true});
-  const queuedBadge = queuedLane.getByRole('button',{name:'hosted execution: Queued · 3rd',exact:true});
+  const queuedBadge = queuedLane.getByRole('button',{name:'hosted execution: 3rd in Hosted queue',exact:true});
   const queuedDetails = queuedLane.getByRole('tooltip');
   await queuedBadge.hover();
   await expect(queuedDetails).toHaveText('Holding a slot: #29. Ahead in queue: #30, #31.');
-  await expect(queuedLane).toContainText('1 review request pending');
+  // The queue position already describes the pending request; do not repeat it in the lane summary.
+  await expect(queuedLane).not.toContainText(/1 (?:review request pending|review pending|awaiting review result)/u);
   if (config.diagnostic_directory) await page.screenshot({path:config.diagnostic_directory+'/queued-review-slots.png',timeout:2000});
   await queuedBadge.press('Escape');
   await expect(queuedDetails).toBeHidden();
