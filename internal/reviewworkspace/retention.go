@@ -149,6 +149,9 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			if ctx.Err() != nil {
 				return removed, withCleanupErr(ctx.Err())
 			}
+			if attempted == 16 {
+				return removed, cleanupOnly()
+			}
 			retrying := scan.pending != nil
 			entry, err := scan.next(root)
 			if errors.Is(err, io.EOF) {
@@ -192,6 +195,9 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			if err != nil || !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
 				return removed, withCleanupErr(errors.Join(errVerification, err))
 			}
+			// A positively authorized collision consumes an attempt, just
+			// like a tree whose removal can proceed.
+			attempted++
 			retired := ".retired-" + id
 			if name != retired {
 				if _, err := root.Lstat(retired); err == nil {
@@ -218,7 +224,6 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			if err != nil || !os.SameFile(before, after) {
 				return removed, withCleanupErr(errors.Join(errVerification, err))
 			}
-			attempted++
 			if err := remove(ctx, root, retired, after); err != nil {
 				if stopErr := ctx.Err(); stopErr != nil {
 					// Retry the exact retired name once with fresh journal
@@ -247,9 +252,6 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 				}
 			} else {
 				removed++
-			}
-			if attempted == 16 {
-				return removed, cleanupOnly()
 			}
 		}
 	}

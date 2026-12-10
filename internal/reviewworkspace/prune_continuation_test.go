@@ -315,3 +315,35 @@ func TestPruneContinuationRetainsRetiredExhaustionUntilSweepEnds(t *testing.T) {
 		t.Fatal("completed sweep did not rearm the retired traversal")
 	}
 }
+
+func TestPruneContinuationBudgetsIndependentDestinationCollisions(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for i := range 17 {
+		id := fmt.Sprintf("review_attempt_%032x", i)
+		if err := root.Mkdir(id, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := root.WriteFile(".retired-"+id, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var c pruneCursor
+	defer c.close()
+	seen := make(map[string]int)
+	allow := func(_ context.Context, id string) (bool, error) { seen[id]++; return true, nil }
+	if n, err := pruneCheckouts(t.Context(), root, &c, allow); n != 0 || !errors.Is(err, errConflict) || len(seen) != 16 {
+		t.Fatalf("first collision batch: %d %v, consulted %d", n, err, len(seen))
+	}
+	if n, err := pruneCheckouts(t.Context(), root, &c, allow); n != 0 || !errors.Is(err, errConflict) || len(seen) != 17 {
+		t.Fatalf("collision continuation: %d %v, consulted %d", n, err, len(seen))
+	}
+	for id, checks := range seen {
+		if checks != 1 {
+			t.Fatalf("candidate %s checked %d times in one sweep", id, checks)
+		}
+	}
+}
