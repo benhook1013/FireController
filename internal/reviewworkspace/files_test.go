@@ -191,6 +191,7 @@ func TestReviewFileCountValidatesBothSidesBeforeCollapsingExactRename(t *testing
 
 func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(t *testing.T) {
 	f := newFixture(t)
+	const privatePath = "not-in-raw-list"
 	for _, tc := range []struct {
 		name, output string
 		mutate       bool
@@ -199,7 +200,7 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 		{"missing_all", "", false},
 		{"empty_path", "\x00", false},
 		{"nonportable", "bad\\name\x00", false},
-		{"foreign", "M\x00not-in-raw-list\x00", false},
+		{"foreign", "M\x00" + privatePath + "\x00", false},
 		{"too_many_logical", "source.txt\x00base-only.txt\x00.gitignore\x00", false},
 		{"count_bound", "M\x00source.txt\x00" + strings.Repeat("M\x00base-only.txt\x00", 10000), false},
 		{"output_bound", strings.Repeat("a", (8<<20)+6), false},
@@ -209,17 +210,23 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 			w := prepare(t, f, "count_"+tc.name)
 			output := filepath.Join(t.TempDir(), "paths")
 			write(t, output, tc.output, 0600)
-			script := ""
+			script := "exec /bin/cat " + reviewCountShellQuote(output)
 			if tc.mutate {
-				script = "printf changed > source.txt\n"
+				control := reviewCountGit(t, f, script)
+				if count, err := control.ReviewFileCount(t.Context(), w); err != nil || count != 2 {
+					t.Fatalf("unchanged control did not accept the count: %d, %v", count, err)
+				}
+				if covered, err := control.CoversChangedFiles(t.Context(), w, []string{"source.txt"}); err != nil || covered {
+					t.Fatalf("unchanged control did not report partial coverage: %v, %v", covered, err)
+				}
+				script = "printf changed > source.txt || exit 73\n" + script
 			}
-			script += "exec /bin/cat " + reviewCountShellQuote(output)
 			if tc.name == "output_bound" {
 				script = "/bin/cat " + reviewCountShellQuote(output) + "\nexit 73"
 			}
 			m := reviewCountGit(t, f, script)
 			count, err := m.ReviewFileCount(t.Context(), w)
-			if err == nil || count != 0 || strings.Contains(err.Error(), f.root) || tc.output != "" && strings.Contains(err.Error(), tc.output) {
+			if err == nil || count != 0 || strings.Contains(err.Error(), f.root) || strings.Contains(err.Error(), privatePath) || tc.output != "" && strings.Contains(err.Error(), tc.output) {
 				t.Fatal("invalid comparison count accepted or disclosed private details")
 			}
 			if tc.name == "output_bound" && err.Error() != "review workspace verification failed" {
@@ -229,8 +236,8 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 			if tc.mutate {
 				coverageWorkspace = prepare(t, f, "coverage_"+tc.name)
 			}
-			if covered, err := m.CoversChangedFiles(t.Context(), coverageWorkspace, []string{"source.txt"}); err == nil || covered {
-				t.Fatal("invalid rename scope granted coverage", covered, err)
+			if covered, err := m.CoversChangedFiles(t.Context(), coverageWorkspace, []string{"source.txt"}); err == nil || covered || strings.Contains(err.Error(), privatePath) {
+				t.Fatal("invalid rename scope granted coverage or disclosed private details")
 			}
 		})
 	}

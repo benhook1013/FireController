@@ -166,7 +166,7 @@ test -f "$HOME/.coderabbit/machine-id" || exit 9
 test ! -e "$HOME/.coderabbit/stats.json" || exit 9
 case "$XDG_CACHE_HOME" in "$HOME"/*) ;; *) exit 9;; esac
 printf '%%s' "$HOME" > %s/$$
-printf '{"run":true}' > "$HOME/.coderabbit/stats.json"
+printf '{"run":true}' > "$HOME/.coderabbit/stats.json" || exit 9
 printf '{"token":"new"}' > "$HOME/.coderabbit/auth.json"
 printf '%%s' %s`, shLiteral(expectedLogin), shLiteral(seen), shLiteral(usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000)))
 	homeRoot := filepath.Join(f.dir, "homes")

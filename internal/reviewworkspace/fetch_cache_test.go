@@ -446,7 +446,7 @@ func TestFetchCanceledDuringCachedClosureDoesNotAllocateScratch(t *testing.T) {
 	wrapper := filepath.Join(t.TempDir(), "git")
 	marker := filepath.Join(filepath.Dir(wrapper), "entered")
 	script := "#!/bin/sh\nfor arg do\n if [ \"$arg\" = rev-list ]; then\n  : > " + workspaceFixtureShellQuote(marker) +
-		"\n  exec /bin/sleep 10\n fi\ndone\nexec " + workspaceFixtureShellQuote(f.manager.git) + " \"$@\"\n"
+		"\n  exec " + workspaceFixtureShellQuote(f.python) + " -c 'import time; time.sleep(10)'\n fi\ndone\nexec " + workspaceFixtureShellQuote(f.manager.git) + " \"$@\"\n"
 	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
