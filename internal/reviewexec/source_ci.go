@@ -168,8 +168,7 @@ func decodeSourceCI(body string, r *sourceRefresh) error {
 		return refreshStorageError()
 	}
 	var observation reviewprovider.CIObservation
-	var currentProjection reviewprovider.RequiredCIAssessment
-	if (strictjson.Validate([]byte(body)) != nil || json.Unmarshal([]byte(body), &observation) != nil) || !validCIWithRetainedProjection(observation, *r.Observation, r.Observation.BaseRef, true, &currentProjection) {
+	if (strictjson.Validate([]byte(body)) != nil || json.Unmarshal([]byte(body), &observation) != nil) || !validSourceCIWithRetainedAssessment(observation, *r.Observation, true) {
 		return refreshStorageError()
 	}
 	// Canonical server-owned JSON also rejects removed required keys and nulls
@@ -178,11 +177,8 @@ func decodeSourceCI(body string, r *sourceRefresh) error {
 	if err != nil || string(encoded) != body {
 		return refreshStorageError()
 	}
-	if currentProjection.State != "" {
-		// Keep the canonical stored bytes. Present a validated legacy positive
-		// using the current evidence reduction when there is a competing rerun.
-		observation.State, observation.Reason, observation.Assessment = currentProjection.State, currentProjection.Reason, currentProjection
-	}
+	// The stored observation is the one record of this fact; reads present it
+	// as stored and never re-derive it. The next source refresh replaces it.
 	r.ciObservation = &observation
 	summary := summarizeSourceCI(observation)
 	r.CI = &summary
@@ -198,10 +194,6 @@ func validSourceCIWithRetainedAssessment(o reviewprovider.CIObservation, source 
 }
 
 func validCIWithAuthorityBranch(o reviewprovider.CIObservation, source SourceObservation, gateRef string, allowLegacyOriginHold bool) bool {
-	return validCIWithRetainedProjection(o, source, gateRef, allowLegacyOriginHold, nil)
-}
-
-func validCIWithRetainedProjection(o reviewprovider.CIObservation, source SourceObservation, gateRef string, allowLegacyOriginHold bool, projection *reviewprovider.RequiredCIAssessment) bool {
 	if !refreshTime(source.ObservedAt) || o.Target != sourceCITarget(source) || o.StartedAt.IsZero() || o.ObservedAt.IsZero() || o.Reason != "" && !identifier.MatchString(o.Reason) {
 		return false
 	}
@@ -292,9 +284,6 @@ func validCIWithRetainedProjection(o reviewprovider.CIObservation, source Source
 		matches := reflect.DeepEqual(assessment, o.Assessment)
 		if !matches && allowLegacyOriginHold {
 			matches = reviewprovider.ValidRetainedRequiredCIAssessment(o.Authority, inventory, actions, o.Attempts, o.Assessment)
-			if matches && projection != nil && o.State == "satisfied" && assessment.State == "unproven" {
-				*projection = assessment
-			}
 		}
 		if !matches {
 			return false

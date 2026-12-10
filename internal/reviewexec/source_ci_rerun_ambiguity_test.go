@@ -9,7 +9,7 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
-func TestRetainedSourceCIProjectsLegacyGreenAsAmbiguousAfterOverlappingRerun(t *testing.T) {
+func TestRetainedSourceCIKeepsLegacyGreenAsStoredAfterOverlappingRerun(t *testing.T) {
 	target := reviewprovider.CITarget{
 		RepositoryID: 801,
 		Repository:   "owner/repo",
@@ -41,12 +41,9 @@ func TestRetainedSourceCIProjectsLegacyGreenAsAmbiguousAfterOverlappingRerun(t *
 	if err := decodeSourceCI(string(raw), &r); err != nil {
 		t.Fatal(err)
 	}
-	if r.CI == nil || r.CI.State != "unproven" || r.CI.Reason != "ci_later_rerun_unproven" ||
-		r.CI.Required != 1 || r.CI.Satisfied != 0 || r.CI.Unproven != 1 || sourceCIQueueState(r.CI.State) != "unknown" {
-		t.Fatalf("retained result remained green: %+v", r.CI)
-	}
-	if legacy.State != "satisfied" || !validSourceCI(*r.ciObservation, source) {
-		t.Fatal("read changed historical input or created an invalid current projection")
+	// Reads present the one stored record; only a new refresh changes it.
+	if r.CI == nil || r.CI.State != "satisfied" || r.ciObservation.State != "satisfied" {
+		t.Fatalf("read re-derived the stored result: %+v", r.CI)
 	}
 
 	legacy.Assessment.Checks[0].RunID++
