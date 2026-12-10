@@ -290,7 +290,8 @@ func BackupOwnedMigrationSQL(version int) []string {
 }
 
 // ValidateAssignmentProvenanceLayoutForBackup checks the writer's exact
-// layout and allocator/cutover consistency without opening a Store.
+// layout and allocator/cutover consistency without opening a Store. It returns
+// typed errors for proven mismatches and preserves incomplete read errors.
 func ValidateAssignmentProvenanceLayoutForBackup(ctx context.Context, q assignmentSchemaReader) error {
 	return validateAssignmentProvenanceLayout(ctx, q)
 }
@@ -387,7 +388,7 @@ func requireAssignmentDefinition(ctx context.Context, q assignmentSchemaReader, 
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (!actual.Valid || actual.String != ddl) {
 		return assignmentSchemaInvalid()
 	}
-	return core.NormalizeStorageError(err)
+	return err
 }
 
 func assignmentEventHighWater(ctx context.Context, q assignmentSchemaReader) (int64, error) {
@@ -403,7 +404,7 @@ func assignmentEventHighWater(ctx context.Context, q assignmentSchemaReader) (in
 	err := q.QueryRowContext(ctx, `SELECT count(*),MIN(CASE WHEN typeof(seq)='integer' AND seq>0 THEN seq END),
  (SELECT COALESCE(MAX(sequence),0) FROM events) FROM sqlite_sequence WHERE name='events'`).Scan(&rows, &sequence, &retained)
 	if err != nil {
-		return 0, core.NormalizeStorageError(err)
+		return 0, err
 	}
 	if rows == 0 && retained == 0 {
 		return 0, nil
@@ -432,10 +433,11 @@ func validateAssignmentProvenanceLayout(ctx context.Context, q assignmentSchemaR
 	if err != nil {
 		return err
 	}
-	var cutover int64
-	err = q.QueryRowContext(ctx, `SELECT legacy_through_sequence FROM job_assignment_cutover WHERE singleton=1`).Scan(&cutover)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && (cutover < 0 || cutover > highWater) {
+	var cutover sql.NullInt64
+	err = q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(legacy_through_sequence)='integer' THEN legacy_through_sequence END
+ FROM job_assignment_cutover WHERE singleton=1`).Scan(&cutover)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (!cutover.Valid || cutover.Int64 < 0 || cutover.Int64 > highWater) {
 		return assignmentSchemaInvalid()
 	}
-	return core.NormalizeStorageError(err)
+	return err
 }
