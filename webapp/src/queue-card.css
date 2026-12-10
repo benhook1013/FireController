@@ -653,6 +653,16 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
+@media (min-width: 901px) {
+  .review-rounds-split {
+    grid-template-columns: repeat(3, minmax(0, auto));
+  }
+  .review-pull-schedule .review-rounds-split > .review-scheduling-menu > summary {
+    height: 1.6rem;
+    white-space: nowrap;
+    overflow-wrap: normal;
+  }
+}
 .review-pull-schedule
   .review-split
   :is(.review-priority-toggle:hover:not(:disabled), .review-scheduling-menu > summary:hover) {

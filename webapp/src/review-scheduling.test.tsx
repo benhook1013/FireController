@@ -163,16 +163,16 @@ describe('per-card Scheduling block', () => {
     expect(html).toContain('class="review-split review-rounds-split"');
     // Separate buttons stay grouped under their subheadings.
     expect(html).toMatch(
-      />Queue<\/p><div class="review-split">[\s\S]*>Rounds<\/p><div class="review-split review-rounds-split">/u,
+      />Queue<\/p><div class="review-split">[\s\S]*>Review rounds<\/p><div class="review-split review-rounds-split">/u,
     );
     expect(html).toContain('>Priority</button>');
     expect(html).toContain('<summary>Resume reviews</summary>');
-    expect(html.indexOf('<summary>Close reviews</summary>')).toBeGreaterThan(-1);
-    expect(html.indexOf('<summary>Close reviews</summary>')).toBeLessThan(
-      html.indexOf('<summary>Hosted rounds</summary>'),
+    expect(html.indexOf('<summary aria-label="Close reviews">Close</summary>')).toBeGreaterThan(-1);
+    expect(html.indexOf('<summary aria-label="Close reviews">Close</summary>')).toBeLessThan(
+      html.indexOf('<summary aria-label="Hosted rounds">Hosted</summary>'),
     );
-    expect(html.indexOf('<summary>Hosted rounds</summary>')).toBeLessThan(
-      html.indexOf('<summary>CLI rounds</summary>'),
+    expect(html.indexOf('<summary aria-label="Hosted rounds">Hosted</summary>')).toBeLessThan(
+      html.indexOf('<summary aria-label="CLI rounds">CLI</summary>'),
     );
     // Each menu offers more rounds, the clean-streak target and closing the lane.
     for (const text of ['Set remaining rounds', 'Clean-streak target', 'Close Hosted lane', 'Close CLI lane'])
@@ -223,12 +223,12 @@ describe('per-card Scheduling block', () => {
   });
   it('hides a lane button the PR does not have and all controls for read-only viewers', () => {
     const hostedOnly = block(true, ['hosted']);
-    expect(hostedOnly).toContain('<summary>Hosted rounds</summary>');
+    expect(hostedOnly).toContain('<summary aria-label="Hosted rounds">Hosted</summary>');
     expect(hostedOnly).not.toContain('CLI rounds');
-    expect(hostedOnly).not.toContain('<summary>Close reviews</summary>');
+    expect(hostedOnly).not.toContain('<summary aria-label="Close reviews">Close</summary>');
     const readonly = block(false, ['hosted', 'cli']);
-    expect(readonly).not.toMatch(/rounds<\/summary>|>Priority</u);
-    expect(readonly).not.toContain('<summary>Close reviews</summary>');
+    expect(readonly).not.toMatch(/aria-label="(?:Hosted|CLI) rounds"|>Priority</u);
+    expect(readonly).not.toContain('<summary aria-label="Close reviews">Close</summary>');
     expect(readonly).toContain('Reviews paused');
   });
 });

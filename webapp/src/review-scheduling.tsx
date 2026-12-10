@@ -88,11 +88,13 @@ function ReviewPullPriorityEditor({ number }: { number: number }) {
 
 function SchedulingDetails({
   label,
+  accessibleLabel,
   children,
   onOpen,
   viewport = false,
 }: {
   label: string;
+  accessibleLabel?: string;
   children: ReactNode;
   onOpen?(): void;
   viewport?: boolean;
@@ -174,7 +176,7 @@ function SchedulingDetails({
         }
       }}
     >
-      <summary>{label}</summary>
+      <summary aria-label={accessibleLabel}>{label}</summary>
       <div className="review-scheduling-editor" ref={editorRef} popover={viewport ? 'manual' : undefined}>
         {children}
       </div>
@@ -686,7 +688,8 @@ export function ReviewRoundsControl({
   const blocked = action.busy || revision === undefined;
   return (
     <SchedulingDetails
-      label={`${name} rounds`}
+      label={name}
+      accessibleLabel={`${name} rounds`}
       viewport
       onOpen={() => {
         setEditEpoch((epoch) => epoch + 1);
@@ -819,7 +822,12 @@ function CloseReviewRounds({ number, progress }: { number: number; progress?: Re
   const closed = states.every((state, i) => state?.closed || actions[i].done);
   const unavailable = states.some((state) => state?.revision === undefined);
   return (
-    <SchedulingDetails label="Close reviews" viewport onOpen={() => actions.forEach((action) => action.clearNotice())}>
+    <SchedulingDetails
+      label="Close"
+      accessibleLabel="Close reviews"
+      viewport
+      onOpen={() => actions.forEach((action) => action.clearNotice())}
+    >
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -848,7 +856,7 @@ function CloseReviewRounds({ number, progress }: { number: number; progress?: Re
 
 /**
  * The per-card Scheduling block: Priority and Pause reviews under "Queue",
- * Close reviews, Hosted rounds and CLI rounds under "Rounds". Read-only viewers see the
+ * Close, Hosted and CLI under "Review rounds". Read-only viewers see the
  * pause state only.
  */
 export function ReviewPullScheduleBlock({
@@ -885,7 +893,7 @@ export function ReviewPullScheduleBlock({
           <ReviewPullPriorityControl number={number} />
           <ReviewPullSchedulingControl number={number} />
         </div>
-        {channels.length > 0 && <p className="review-pull-schedule-group">Rounds</p>}
+        {channels.length > 0 && <p className="review-pull-schedule-group">Review rounds</p>}
         {channels.length > 0 && (
           <div className={channels.length === 2 ? 'review-split review-rounds-split' : 'review-split'}>
             {channels.length === 2 && <CloseReviewRounds number={number} progress={progress} />}
