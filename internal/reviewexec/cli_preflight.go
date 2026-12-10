@@ -135,7 +135,7 @@ func (e *Engine) recordCLIAllowance(ctx context.Context, project, attemptID stri
 			return err
 		}
 		capability := e.capabilities[current.Configuration.CapabilityID]
-		if attempt.Provider != capability.Provider || attempt.Account != capability.Account || input.Anchor.RepositoryID != current.RepositoryID {
+		if !capability.matchesAttempt(operation, attempt) || input.Anchor.RepositoryID != current.RepositoryID {
 			return conflict()
 		}
 		now := time.Now()

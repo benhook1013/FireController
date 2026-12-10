@@ -726,23 +726,17 @@ func (e *Engine) planAutomaticProject(ctx context.Context, tx *sql.Tx, project, 
 		return nil, nil
 	}
 	capability := e.capabilities[c.CapabilityID]
+	var providerBusy bool
 	if channel == "cli" {
-		due, err := cliAccountRetryDeadline(ctx, tx, capability, e.sampleExecutionTime())
+		account, retryAt, err := e.availableCLIAccount(ctx, tx, capability, capability.cliPoolFingerprint != "", e.sampleExecutionTime())
 		if err != nil {
 			return nil, err
 		}
-		if e.sampleExecutionTime().Before(due) {
+		if account == "" && !retryAt.IsZero() {
 			traceReason(ctx, "provider_account_wait")
 			return nil, nil
 		}
-	}
-	var providerBusy bool
-	if channel == "cli" {
-		free, err := e.cliAccountFree(ctx, tx, capability.Provider, capability.Account)
-		if err != nil {
-			return nil, err
-		}
-		providerBusy = free <= 0
+		providerBusy = account == ""
 	} else if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations r JOIN projects p ON p.id=? WHERE r.provider=? AND r.account=? AND r.action_class=? AND r.execution_ended_at='' AND r.repository_id=p.github_repository_id)`, project, capability.Provider, capability.Account, channel).Scan(&providerBusy); err != nil {
 		return nil, err
 	}

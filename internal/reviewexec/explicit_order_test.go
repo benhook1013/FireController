@@ -151,7 +151,7 @@ func TestExplicitOrderLegacyFingerprintMigrationAndRestart(t *testing.T) {
 		t.Fatal("ordinary request fingerprint bytes changed")
 	}
 	original, err := f.store.Mutate(t.Context(), scope, core.Mutation{Operation: "reviews.request", Target: "requests", Key: "legacy-order-key", Request: legacy}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		return f.e.enqueueRequestTx(ctx, tx, scope, request)
+		return f.e.enqueueRequestTx(ctx, tx, scope, request, "")
 	})
 	if err != nil {
 		t.Fatal(err)

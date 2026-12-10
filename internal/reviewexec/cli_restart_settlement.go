@@ -32,9 +32,9 @@ JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.operation_id=o.id AN
 JOIN review_execution_reservations r ON r.attempt_id=a.id AND r.action_class='cli'
 LEFT JOIN review_execution_evidence v ON v.attempt_id=a.id
 WHERE o.channel='cli' AND o.state='uncertain' AND o.reason='supervisor_interrupted' AND r.execution_ended_at<>''
-AND a.provider=? AND a.account=? AND o.capability_fingerprint=?
+AND `+cliRecoveryAccounts+`
 AND (v.id IS NULL OR NOT (json_valid(v.body_json) AND json_extract(v.body_json,'$.capture.review.Complete')=1 AND json_extract(v.body_json,'$.capture.review.Outcome')='completed'))
-AND a.id>? ORDER BY a.id LIMIT 32`, capability.Provider, capability.Account, capability.Fingerprint, after)
+AND a.id>? ORDER BY a.id LIMIT 32`, append(capability.cliRecoveryArguments(), after)...)
 		if err != nil {
 			return err
 		}

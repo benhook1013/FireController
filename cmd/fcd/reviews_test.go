@@ -101,7 +101,7 @@ func TestReviewExecutionCompositionIsExplicit(t *testing.T) {
 			}
 			if mode == "dual" {
 				router, ok := drivers["local-cli"].(*reviewChannelDriver)
-				if !ok || router.selectChannel("cli") != router.cli || router.selectChannel("hosted") != router.hosted || router.selectChannel("unknown") != nil {
+				if !ok || router.selectChannel("cli", "") != router.cli || router.selectChannel("hosted", "") != router.hosted || router.selectChannel("unknown", "") != nil {
 					t.Fatal("dual capability did not retain explicit channel routing")
 				}
 			}

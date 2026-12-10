@@ -150,17 +150,17 @@ func cliAccountRetryDeadline(ctx context.Context, q EvidenceQuery, capability Ca
 	// hide exhaustion. At most five candidates load proof; valid expired timers
 	// never load corrupt allowance bodies. Trim Z for exact nanosecond ordering.
 	for previous := int64(-1); previous <= 3; previous++ {
-		var project, id string
+		var project, id, attemptID string
 		var err error
 		if previous < 0 {
-			err = q.QueryRowContext(ctx, `SELECT o.project_id,o.id FROM review_operation_waits w INDEXED BY review_waits_live_retry
+			err = q.QueryRowContext(ctx, `SELECT o.project_id,o.id,a.id FROM review_operation_waits w INDEXED BY review_waits_live_retry
 			CROSS JOIN review_operations o ON o.id=w.operation_id
 			CROSS JOIN review_execution_attempts a ON a.id=w.baseline_attempt_id
 			WHERE o.channel='cli' AND a.provider=? AND a.account=? AND w.retry_not_before<>''
 			AND rtrim(w.retry_not_before,'Z')>rtrim(?,'Z')
-			ORDER BY rtrim(w.retry_not_before,'Z') DESC LIMIT 1`, capability.Provider, capability.Account, now.UTC().Format(time.RFC3339Nano)).Scan(&project, &id)
+			ORDER BY rtrim(w.retry_not_before,'Z') DESC LIMIT 1`, capability.Provider, capability.Account, now.UTC().Format(time.RFC3339Nano)).Scan(&project, &id, &attemptID)
 		} else {
-			err = q.QueryRowContext(ctx, `SELECT o.project_id,o.id FROM review_execution_transitions t INDEXED BY review_transitions_exhaustion_time
+			err = q.QueryRowContext(ctx, `SELECT o.project_id,o.id,a.id FROM review_execution_transitions t INDEXED BY review_transitions_exhaustion_time
         CROSS JOIN review_execution_attempts a ON a.id=t.attempt_id AND a.revision=t.revision
         CROSS JOIN review_operations o ON o.id=a.operation_id
         CROSS JOIN review_operation_waits w ON w.operation_id=o.id
@@ -171,7 +171,7 @@ func cliAccountRetryDeadline(ctx context.Context, q EvidenceQuery, capability Ca
             CROSS JOIN review_execution_transitions earlier INDEXED BY review_transitions_exhaustion_attempt ON earlier.attempt_id=prior.id
 			WHERE prior.operation_id=o.id AND earlier.state='held' AND earlier.reason='allowance_exhausted'
 			AND rtrim(earlier.created_at,'Z')<rtrim(t.created_at,'Z') LIMIT 3))=?
-		ORDER BY rtrim(t.created_at,'Z') DESC,a.id DESC LIMIT 1`, capability.Provider, capability.Account, now.Add(-cliRetryDelay(previous)).UTC().Format(time.RFC3339Nano), previous).Scan(&project, &id)
+		ORDER BY rtrim(t.created_at,'Z') DESC,a.id DESC LIMIT 1`, capability.Provider, capability.Account, now.Add(-cliRetryDelay(previous)).UTC().Format(time.RFC3339Nano), previous).Scan(&project, &id, &attemptID)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
@@ -186,7 +186,17 @@ func cliAccountRetryDeadline(ctx context.Context, q EvidenceQuery, capability Ca
 		if o.Wait == nil || o.Wait.RetryNotBefore == "" {
 			return time.Time{}, waitUnavailable()
 		}
-		if due := mustWaitTime(o.Wait.RetryNotBefore); due.After(deadline) {
+		// Another login may have exhausted since this attempt. The
+		// operation's projected timer is history, not this account's floor.
+		a, err := readAttempt(ctx, q, project, attemptID)
+		if err != nil {
+			return time.Time{}, err
+		}
+		due, err := retainedCooldownDeadline(ctx, q, o, a)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if due.After(deadline) {
 			deadline = due
 		}
 	}

@@ -242,40 +242,52 @@ func (e *Engine) pendingSchedulingCandidatesWithQuotaBudget(ctx context.Context,
 	// transaction so a quota timeout leaves the same snapshot usable.
 	quotaCtx, cancelQuota := context.WithTimeout(ctx, quotaBudget)
 	defer cancelQuota()
-	for _, capability := range ordered {
+	quotaHeldFor := func(capability Capability) (bool, error) {
 		key := accountKey{capability.Provider, capability.Account}
 		held, checked := quotaHeld[key]
-		if !checked && cliQueued {
-			held, err = pendingCLIQuotaCheck(ctx, quotaCtx, func(account context.Context) (bool, error) {
-				due, err := cliAccountRetryDeadline(account, tx, capability, now)
-				if isWaitUnavailable(err) {
-					return true, nil
-				}
-				if err != nil || now.Before(due) {
-					return err == nil, err
-				}
-				if !slices.Contains(capability.Channels, "cli") {
-					return false, nil
-				}
-				free, err := e.cliAccountFree(account, tx, capability.Provider, capability.Account)
-				if isWaitUnavailable(err) {
-					return true, nil
-				}
-				return free <= 0, err
-			})
-			if err != nil {
-				return nil, err
+		if checked || !cliQueued || !slices.Contains(capability.Channels, "cli") {
+			return held, nil
+		}
+		held, err := pendingCLIQuotaCheck(ctx, quotaCtx, func(account context.Context) (bool, error) {
+			selected, _, err := e.availableCLIAccount(account, tx, capability, false, now)
+			if isWaitUnavailable(err) {
+				return true, nil
 			}
+			return selected == "", err
+		})
+		if err == nil {
 			quotaHeld[key] = held
 		}
-		args = append(args, capability.ID, capability.Provider, capability.Account, capability.Fingerprint, e.sourceReadGroups[capability.ID], held)
+		return held, err
+	}
+	bindings := 0
+	for _, capability := range ordered {
+		held, err := quotaHeldFor(capability)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, capability.ID, capability.Provider, capability.Account, capability.Fingerprint, e.sourceReadGroups[capability.ID], held, false)
+		bindings++
+		if capability.cliPoolFingerprint != "" {
+			for _, login := range capability.cliAccounts(true)[1:] {
+				if !held {
+					break
+				}
+				held, err = quotaHeldFor(login)
+				if err != nil {
+					return nil, err
+				}
+			}
+			args = append(args, capability.ID, capability.Provider, capability.Account, capability.cliPoolFingerprint, e.sourceReadGroups[capability.ID], held, true)
+			bindings++
+		}
 	}
 	cancelQuota()
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	args = append(args, stamp, stamp, stamp, stamp)
 	// Only matching retained bindings can be skipped as busy. Missing/changed
 	// capabilities remain candidates for StartAttempt's normal hold handling.
-	query := `WITH installed(id,provider,account,fingerprint,source_group,cli_quota_held) AS (VALUES (NULL,NULL,NULL,NULL,NULL,0)` + strings.Repeat(`,(?,?,?,?,?,?)`, len(e.capabilities)) + `),
+	query := `WITH installed(id,provider,account,fingerprint,source_group,cli_quota_held,cli_pool) AS (VALUES (NULL,NULL,NULL,NULL,NULL,0,0)` + strings.Repeat(`,(?,?,?,?,?,?,?)`, bindings) + `),
  source_limited AS MATERIALIZED (SELECT DISTINCT source_group FROM review_source_retries INDEXED BY review_source_retries_due WHERE julianday(retry_not_before)>julianday(?))
 	SELECT o.project_id,o.id,o.channel,o.reason FROM review_operations o
 	JOIN review_execution_config c ON c.project_id=o.project_id AND c.revision=o.configuration_revision
@@ -285,7 +297,7 @@ func (e *Engine) pendingSchedulingCandidatesWithQuotaBudget(ctx context.Context,
 	WHERE o.state='queued'
 AND NOT (o.channel='cli' AND COALESCE(i.cli_quota_held,0)=1)
 AND NOT EXISTS (SELECT 1 FROM review_pull_scheduling s WHERE s.project_id=o.project_id AND s.pull_number=o.pull_number AND s.paused=1)
-AND NOT EXISTS (SELECT 1 FROM review_operation_waits w WHERE w.operation_id=o.id AND (w.paused=1 OR (w.retry_not_before<>'' AND julianday(w.retry_not_before)>julianday(?))))
+AND NOT EXISTS (SELECT 1 FROM review_operation_waits w WHERE w.operation_id=o.id AND (w.paused=1 OR (COALESCE(i.cli_pool,0)=0 AND w.retry_not_before<>'' AND julianday(w.retry_not_before)>julianday(?))))
 AND NOT EXISTS (SELECT 1 FROM source_limited WHERE source_group=i.source_group)
 AND NOT EXISTS (SELECT 1 FROM review_source_retries sr WHERE sr.operation_id=o.id AND julianday(sr.retry_not_before)>julianday(?))
 AND (li.not_before IS NULL OR li.not_before='' OR julianday(li.not_before) IS NULL OR julianday(li.not_before)<=julianday(?))
@@ -370,14 +382,18 @@ func (e *Engine) pendingCandidate(ctx context.Context, id pendingCandidateID) (O
 			return Operation{}, false, nil
 		}
 		if o.Channel == "cli" {
-			if capability, ok := e.capabilities[c.CapabilityID]; ok && capability.Fingerprint == o.CapabilityFingerprint {
+			if capability, ok := e.capabilities[c.CapabilityID]; ok && capability.matchesOperation(o.Channel, o.CapabilityFingerprint) {
 				now := e.sampleExecutionTime()
-				due, err := cliAccountRetryDeadline(ctx, tx, capability, now)
-				if err != nil {
-					return o, false, err
-				}
-				if now.Before(due) {
-					return Operation{}, false, nil
+				if capability.usesCLIPool(o.Channel, o.CapabilityFingerprint) {
+					selected, _, err := e.availableCLIAccount(ctx, tx, capability, true, now)
+					if err != nil || selected == "" {
+						return o, false, err
+					}
+				} else {
+					due, err := cliAccountRetryDeadline(ctx, tx, capability, now)
+					if err != nil || now.Before(due) {
+						return o, false, err
+					}
 				}
 			}
 		}

@@ -189,3 +189,50 @@ func TestNamedCLIProfileCannotAliasInlineAccountContext(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIAdditionalProfilesRequireDistinctAuthorizedLogins(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ids  []string
+		edit func(map[string]any)
+		ok   bool
+	}{
+		{name: "second login", ids: []string{"developer-b"}, ok: true},
+		{name: "same account", ids: []string{"developer-a"}},
+		{name: "duplicate", ids: []string{"developer-b", "developer-b"}},
+		{name: "unknown", ids: []string{"missing"}},
+		{name: "empty list", ids: []string{}},
+		{name: "null list"},
+		{name: "different organization", ids: []string{"developer-b"}, edit: func(input map[string]any) {
+			input["cli_authentication_profiles"].([]any)[1].(map[string]any)["organization"] = "other-team"
+			input["capabilities"].([]any)[2].(map[string]any)["organization"] = "other-team"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := profileCatalogFixture(t)
+			original, err := loadProfileCatalog(t, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input["capabilities"].([]any)[0].(map[string]any)["cli_additional_profiles"] = tc.ids
+			if tc.edit != nil {
+				tc.edit(input)
+			}
+			catalog, err := loadProfileCatalog(t, input)
+			if tc.ok != (err == nil) {
+				t.Fatal("unexpected additional login validation", err)
+			}
+			if !tc.ok {
+				return
+			}
+			primary := catalog.Capabilities[0]
+			if primary.Fingerprint != original.Capabilities[0].Fingerprint || len(primary.CLIAlternates) != 1 {
+				t.Fatal("extra login changed the primary binding")
+			}
+			second := primary.CLIAlternates[0]
+			if second.ID != primary.ID || second.Account != "account-b" || second.AuthenticationEnvironment["HOME"] != catalog.Capabilities[2].AuthenticationEnvironment["HOME"] || second.Fingerprint == primary.Fingerprint {
+				t.Fatal("alternate account was not independently bound")
+			}
+		})
+	}
+}

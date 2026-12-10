@@ -358,7 +358,7 @@ func (e *Engine) fileHostedReplyReplacement(ctx context.Context, tx *sql.Tx, che
 		}
 		return "", "", err
 	}
-	receipt, err := e.enqueueRequestTx(ctx, tx, scope, Request{ExpectedConfigurationRevision: revision, PullNumber: o.PullNumber, Channel: "hosted", HeadSHA: o.HeadSHA, AllowOutOfOrder: o.AllowOutOfOrder, OverrideFileLimit: o.OverrideFileLimit})
+	receipt, err := e.enqueueRequestTx(ctx, tx, scope, Request{ExpectedConfigurationRevision: revision, PullNumber: o.PullNumber, Channel: "hosted", HeadSHA: o.HeadSHA, AllowOutOfOrder: o.AllowOutOfOrder, OverrideFileLimit: o.OverrideFileLimit}, "")
 	if err != nil {
 		var refusal *core.Error
 		if errors.As(err, &refusal) && refusal.Status >= 400 && refusal.Status < 500 {

@@ -156,7 +156,7 @@ func readOperationWait(ctx context.Context, q EvidenceQuery, o Operation) (*Oper
 		if err != nil {
 			return nil, err
 		}
-		if latest.Provider != a.Provider || latest.Account != a.Account {
+		if latest.Provider != a.Provider || o.Channel == "hosted" && latest.Account != a.Account {
 			return nil, waitUnavailable()
 		}
 		due, err := retainedCooldownDeadline(ctx, q, o, latest)

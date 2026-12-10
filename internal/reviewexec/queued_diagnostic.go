@@ -135,20 +135,21 @@ func (e *Engine) queuedDiagnosticDetails(ctx context.Context, scope core.Scope, 
 			cause = cliDraftWait
 			return nil
 		}
-		if op.Channel == "cli" {
-			if capability, ok := e.capabilities[original.CapabilityID]; ok && capability.Fingerprint == op.CapabilityFingerprint {
-				now := e.sampleExecutionTime()
-				due, err := cliAccountRetryDeadline(ctx, tx, capability, now)
-				if err != nil {
-					return err
-				}
-				if now.Before(due) {
-					cause = "cli_quota_wait"
-					return nil
-				}
+		capability, ok := e.capabilities[original.CapabilityID]
+		pooled := capability.usesCLIPool(op.Channel, op.CapabilityFingerprint)
+		var available string
+		if op.Channel == "cli" && ok && capability.matchesOperation(op.Channel, op.CapabilityFingerprint) {
+			var retryAt time.Time
+			available, retryAt, err = e.availableCLIAccount(ctx, tx, capability, pooled, e.sampleExecutionTime())
+			if err != nil {
+				return err
+			}
+			if !retryAt.IsZero() {
+				cause = "cli_quota_wait"
+				return nil
 			}
 		}
-		if op.Wait != nil {
+		if op.Wait != nil && !pooled {
 			deadline := op.Wait.RetryNotBefore
 			if op.Channel == "hosted" {
 				deadline = op.Wait.hostedRetryNotBefore()
@@ -173,10 +174,13 @@ func (e *Engine) queuedDiagnosticDetails(ctx context.Context, scope core.Scope, 
 			return nil
 		}
 		cause = "awaiting_scheduler"
-		capability, ok := e.capabilities[original.CapabilityID]
-		if !ok || capability.Fingerprint != op.CapabilityFingerprint {
+		if !ok || !capability.matchesOperation(op.Channel, op.CapabilityFingerprint) {
 			cause = ""
 			return nil
+		}
+		if pooled && available != "" {
+			// A reservation on another account does not block this CLI operation.
+			capability.Account = ""
 		}
 		reservation, err = queuedReservationHolder(ctx, tx, op, capability, repositoryID)
 		if reservation != nil {

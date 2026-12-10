@@ -1099,7 +1099,7 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			if _, err = tx.ExecContext(ctx, `SAVEPOINT review_selection_child`); err != nil {
 				return err
 			}
-			receipt, err := e.enqueueRequestTx(ctx, tx, attribution, Request{ExpectedConfigurationRevision: current.ConfigurationRevision, PullNumber: choice.number, HeadSHA: choice.head, Channel: current.Channel})
+			receipt, err := e.enqueueRequestTx(ctx, tx, attribution, Request{ExpectedConfigurationRevision: current.ConfigurationRevision, PullNumber: choice.number, HeadSHA: choice.head, Channel: current.Channel}, current.CapabilityFingerprint)
 			if err != nil {
 				var failure *core.Error
 				if !errors.As(err, &failure) || (failure.Status != 409 && failure.Code != "overloaded") {

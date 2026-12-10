@@ -290,7 +290,10 @@ func (e *Engine) readChannelWait(ctx context.Context, tx *sql.Tx, project string
 	if err != nil {
 		return nil, err
 	}
-	wait := currentOperationWait(o)
+	wait, err := e.operationWaitView(ctx, tx, o)
+	if err != nil {
+		return nil, err
+	}
 	if !queuePriority || channel != "hosted" || wait == nil || wait.Paused {
 		return wait, nil
 	}

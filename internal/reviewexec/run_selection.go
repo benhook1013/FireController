@@ -181,7 +181,7 @@ func (e *Engine) enqueueRunTx(ctx context.Context, tx *sql.Tx, scope core.Scope,
 		expected = *input.ExpectedPullNumber
 	}
 	id, at := core.NewID("review_selection"), stamp()
-	_, err = tx.ExecContext(ctx, `INSERT INTO review_selections(id,project_id,actor_id,worker_id,channel,configuration_revision,policy_revision,capability_fingerprint,expected_pull_number,state,reason,revision,operation_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'queued','',1,NULL,?,?)`, id, scope.ProjectID, scope.PrincipalID, scope.WorkerID, input.Channel, revision, policy.Revision, e.capabilities[c.CapabilityID].Fingerprint, expected, at, at)
+	_, err = tx.ExecContext(ctx, `INSERT INTO review_selections(id,project_id,actor_id,worker_id,channel,configuration_revision,policy_revision,capability_fingerprint,expected_pull_number,state,reason,revision,operation_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'queued','',1,NULL,?,?)`, id, scope.ProjectID, scope.PrincipalID, scope.WorkerID, input.Channel, revision, policy.Revision, e.capabilities[c.CapabilityID].operationFingerprint(input.Channel), expected, at, at)
 	if err != nil {
 		return Receipt{}, err
 	}
@@ -231,7 +231,7 @@ func (e *Engine) runBinding(ctx context.Context, tx *sql.Tx, r Run) (Configurati
 	if err != nil {
 		return c, 0, "", err
 	}
-	if revision != r.ConfigurationRevision || c.Paused || !slices.Contains(c.Channels, r.Channel) || e.validateConfiguration(c) != nil || e.capabilities[c.CapabilityID].Fingerprint != r.CapabilityFingerprint {
+	if revision != r.ConfigurationRevision || c.Paused || !slices.Contains(c.Channels, r.Channel) || e.validateConfiguration(c) != nil || !e.capabilities[c.CapabilityID].matchesOperation(r.Channel, r.CapabilityFingerprint) {
 		return c, 0, "configuration_changed", nil
 	}
 	allowed, err := actorAllowed(ctx, tx, r.ProjectID, r.ActorID, r.WorkerID)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -74,7 +75,8 @@ type OperatorCapability struct {
 	// ManagerSelectable lets a project manager bind this capability to a
 	// project themselves. It is operator policy, not provider identity, so it
 	// is outside the fingerprint and changing it never holds queued work.
-	ManagerSelectable bool `json:"-"`
+	ManagerSelectable bool                 `json:"-"`
+	CLIAlternates     []OperatorCapability `json:"-"`
 	githubCredential  string
 }
 
@@ -109,6 +111,7 @@ type capabilityFile struct {
 	CLIAllowanceTimeoutSeconds *int              `json:"cli_allowance_timeout_seconds,omitempty"`
 	AuthenticationEnvironment  map[string]string `json:"authentication_environment"`
 	CLIAuthenticationProfile   string            `json:"cli_authentication_profile,omitempty"`
+	CLIAdditionalProfiles      []string          `json:"cli_additional_profiles,omitempty"`
 	Hosted                     *HostedSettings   `json:"hosted,omitempty"`
 	ManagerSelectable          bool              `json:"manager_selectable,omitempty"`
 }
@@ -169,6 +172,28 @@ func LoadCatalog(path string) (Catalog, error) {
 				return Catalog{}, configurationError()
 			}
 		}
+		if len(input.CLIAdditionalProfiles) > 3 || len(input.CLIAdditionalProfiles) > 0 && !slices.Contains(capability.Channels, "cli") {
+			return Catalog{}, configurationError()
+		}
+		seenAccounts := map[string]bool{capability.Account: true}
+		for _, id := range input.CLIAdditionalProfiles {
+			profile, ok := profiles[id]
+			if !ok || profile.Organization != capability.Organization || seenAccounts[profile.Account] {
+				return Catalog{}, configurationError()
+			}
+			seenAccounts[profile.Account] = true
+			alternate := capability
+			alternate.Account = profile.Account
+			alternate.AuthenticationEnvironment = maps.Clone(profile.AuthenticationEnvironment)
+			alternate.Channels = []string{"cli"}
+			alternate.Hosted = nil
+			alternate.CLIAlternates = nil
+			alternate.Fingerprint, err = capabilityFingerprint(alternate)
+			if err != nil {
+				return Catalog{}, configurationError()
+			}
+			capability.CLIAlternates = append(capability.CLIAlternates, alternate)
+		}
 		ids[capability.ID] = true
 		result.Capabilities = append(result.Capabilities, capability)
 	}
@@ -194,7 +219,7 @@ func validateCapabilityShapes(data []byte, capabilities []capabilityFile) error 
 				return errors.New("shape")
 			}
 		}
-		for _, name := range []string{"github_credential_file", "cli_executable", "authentication_environment", "cli_authentication_profile", "hosted", "cli_allowance_timeout_seconds", "manager_selectable"} {
+		for _, name := range []string{"github_credential_file", "cli_executable", "authentication_environment", "cli_authentication_profile", "cli_additional_profiles", "hosted", "cli_allowance_timeout_seconds", "manager_selectable"} {
 			if value, ok := fields[name]; ok && isNull(value) {
 				return errors.New("shape")
 			}
@@ -204,6 +229,17 @@ func validateCapabilityShapes(data []byte, capabilities []capabilityFile) error 
 			_, inline := fields["authentication_environment"]
 			if json.Unmarshal(rawProfile, &id) != nil || !validIdentifier(id) || inline {
 				return errors.New("shape")
+			}
+		}
+		if rawAlternates, ok := fields["cli_additional_profiles"]; ok {
+			var ids []string
+			if json.Unmarshal(rawAlternates, &ids) != nil || len(ids) == 0 {
+				return errors.New("shape")
+			}
+			for _, id := range ids {
+				if !validIdentifier(id) {
+					return errors.New("shape")
+				}
 			}
 		}
 		if rawHosted, ok := fields["hosted"]; ok {
