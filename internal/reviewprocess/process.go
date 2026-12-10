@@ -98,6 +98,7 @@ type Runner struct {
 
 type usageQuery struct {
 	generation     uint64
+	launched       uint64
 	organization   string
 	positiveFenced bool
 }
@@ -214,25 +215,12 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	if commandCtx.Err() != nil {
 		return Usage{}, processError("usage_unavailable", false)
 	}
-	// A retry is a new read, not a continuation of the first observation.
-	// The workspace token is refreshed for each read so it also bounds when
-	// that read can have observed allowance, without reusing an evicted token.
+	// One token supersedes this exact workspace query. Each actual probe
+	// receives separate launch ordering after HOME preparation.
 	var observedZero uint64
 	read := func() (Usage, error) {
-		r.mu.Lock()
-		query := r.usageGeneration[key]
-		if query.generation != generation {
-			r.mu.Unlock()
-			return Usage{}, processError("usage_unavailable", false)
-		}
-		r.nextGeneration++
-		generation = r.nextGeneration
-		query.generation = generation
-		query.positiveFenced = false // A bounded retry is a fresh observation.
-		r.usageGeneration[key] = query
-		r.mu.Unlock()
 		observedZero = 0
-		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, func() {
+		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, generation, func() {
 			r.mu.Lock()
 			r.nextGeneration++
 			observedZero = r.nextGeneration
@@ -298,7 +286,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 // eventual completion order cannot make that earlier read provably fresh.
 func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, observedZero uint64) {
 	for other, query := range r.usageGeneration {
-		if other != key && query.generation < observedZero && other.repositoryCanonical == key.repositoryCanonical && query.organization == organization {
+		if other != key && query.launched != 0 && query.launched < observedZero && other.repositoryCanonical == key.repositoryCanonical && query.organization == organization {
 			if r.permits[other] != nil {
 				delete(r.permits, other)
 				delete(r.usageGeneration, other)
@@ -312,21 +300,38 @@ func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, o
 	}
 }
 
-func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, markCapture func()) (Usage, error) {
+func (r *Runner) startUsageProbe(ctx context.Context, key workspaceKey, token uint64, verify func(context.Context) error, launch func() error) error {
+	return r.lockVerifiedLaunch(ctx, verify, func() error {
+		query := r.usageGeneration[key]
+		if query.generation != token {
+			return processError("usage_unavailable", false)
+		}
+		if err := launch(); err != nil {
+			return err
+		}
+		r.nextGeneration++
+		query.launched = r.nextGeneration
+		query.positiveFenced = false
+		r.usageGeneration[key] = query
+		return nil
+	})
+}
+
+func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, token uint64, markCapture func()) (Usage, error) {
 	start := func(ctx context.Context, launch func() error) error {
-		// HOME preparation may wait on the shared login lease. Verify after
-		// that wait on every usage probe, at the actual launch boundary.
-		err := r.manager.Verify(ctx, workspace)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil {
-			if reviewworkspace.IsOperationalError(err) {
-				return processError("usage_unavailable", false)
+		return r.startUsageProbe(ctx, keyFor(workspace), token, func(ctx context.Context) error {
+			err := r.manager.Verify(ctx, workspace)
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			return processError("source_changed", false)
-		}
-		return launch()
+			if err != nil {
+				if reviewworkspace.IsOperationalError(err) {
+					return processError("usage_unavailable", false)
+				}
+				return processError("source_changed", false)
+			}
+			return nil
+		}, launch)
 	}
 	result := r.runWithCompletion(ctx, workspace.Directory, []string{"usage", "--agent"}, maxUsageOutput, maxErrorOutput, start, nil, func(result runResult) {
 		// Order the captured response before HOME writeback. The caller
@@ -442,35 +447,60 @@ func freshReviewPermit(permit *usagePermit, key workspaceKey, now time.Time) boo
 	return permit != nil && permit.workspace == key && !now.Before(permit.issued) && now.Sub(permit.issued) <= permitLifetime
 }
 
+// Verify without blocking unrelated permit bookkeeping. An unsuccessful
+// TryLock invalidates that verification: wait briefly, then verify again
+// rather than allowing a workspace check to age during admission contention.
+func (r *Runner) lockVerifiedLaunch(ctx context.Context, verify func(context.Context) error, launch func() error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := verify(ctx); err != nil {
+			return err
+		}
+		if r.mu.TryLock() {
+			defer r.mu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return launch()
+		}
+		timer := time.NewTimer(time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+}
+
 func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, expected *usagePermit, verify func(context.Context) error, launch func() error) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	// Until this point the pending admission remains visible to an exact
-	// recheck or a newer verified same-quota zero. Never consume a replacement.
-	if actual := r.permits[key]; actual != expected || actual == nil {
-		return processError("permit_required", false)
-	}
-	delete(r.permits, key)
-	delete(r.usageGeneration, key)
-	if ctx.Err() != nil {
+	err := r.lockVerifiedLaunch(ctx, func(ctx context.Context) error {
+		if err := verify(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return processError("source_changed", false)
+		}
+		return nil
+	}, func() error {
+		// A replacement or same-quota exhaustion during verification must
+		// never consume or use the replacement permit.
+		if actual := r.permits[key]; actual != expected || actual == nil {
+			return processError("permit_required", false)
+		}
+		delete(r.permits, key)
+		delete(r.usageGeneration, key)
+		if !freshReviewPermit(expected, key, r.now()) {
+			return processError("permit_required", false)
+		}
+		return launch()
+	})
+	if err != nil && ctx.Err() != nil {
 		return processError("process_failed", false)
 	}
-	if !freshReviewPermit(expected, key, r.now()) {
-		return processError("permit_required", false)
-	}
-	// Verify after HOME preparation and any launch-lock wait. Neither a stale
-	// workspace nor a permit which expires during verification can start.
-	verifyErr := verify(ctx)
-	if ctx.Err() != nil {
-		return processError("process_failed", false)
-	}
-	if verifyErr != nil {
-		return processError("source_changed", false)
-	}
-	if !freshReviewPermit(expected, key, r.now()) {
-		return processError("permit_required", false)
-	}
-	return launch()
+	return err
 }
 
 type runResult struct {

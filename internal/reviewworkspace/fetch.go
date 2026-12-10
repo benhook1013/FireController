@@ -594,6 +594,13 @@ func qualifyFetchLinksWithCreate(sourceDir, destinationDir string, createTemp fu
 			return errConfiguration
 		}
 	}
+	// This exact private destination name is reserved for the probe under
+	// the owning fetch lease. Recover it after an interrupted invocation;
+	// never sweep directory prefixes or remove unknown contents.
+	destination := filepath.Join(destinationDir, ".firecontroller-link-probe")
+	if err := recoverFetchLinkProbe(destination); err != nil {
+		return err
+	}
 	probe, err := createTemp(sourceDir, ".link-probe-")
 	if err != nil {
 		return fetchLinkProbeError(err)
@@ -603,14 +610,6 @@ func qualifyFetchLinksWithCreate(sourceDir, destinationDir string, createTemp fu
 	if closeErr != nil {
 		_ = os.Remove(name)
 		return fetchLinkProbeError(closeErr)
-	}
-	// This exact private destination name is reserved for the probe under
-	// the owning fetch lease. Recover it after an interrupted invocation;
-	// never sweep directory prefixes or remove unknown contents.
-	destination := filepath.Join(destinationDir, ".firecontroller-link-probe")
-	if err := recoverFetchLinkProbe(destination); err != nil {
-		_ = os.Remove(name)
-		return err
 	}
 	if err := os.Mkdir(destination, 0o700); err != nil {
 		_ = os.Remove(name)

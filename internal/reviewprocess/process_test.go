@@ -1206,9 +1206,9 @@ func TestVerifiedExhaustionFencesOnlyOlderMatchingAdmissions(t *testing.T) {
 	otherRepo, otherOrg := key("other-repo", "owner/other"), key("other-org", "owner/repo")
 	r := &Runner{permits: map[workspaceKey]*usagePermit{issued: {workspace: issued}, newer: {workspace: newer}, otherRepo: {workspace: otherRepo}, otherOrg: {workspace: otherOrg}},
 		usageGeneration: map[workspaceKey]usageQuery{
-			issued: {generation: 1, organization: "owner"}, pending: {generation: 2, organization: "owner"},
-			newer: {generation: 6, organization: "owner"}, reading: {generation: 5, organization: "owner"},
-			otherRepo: {generation: 3, organization: "owner"}, otherOrg: {generation: 4, organization: "another"},
+			issued: {generation: 1, launched: 1, organization: "owner"}, pending: {generation: 2, launched: 2, organization: "owner"},
+			newer: {generation: 6, launched: 6, organization: "owner"}, reading: {generation: 5, launched: 5, organization: "owner"},
+			otherRepo: {generation: 3, launched: 3, organization: "owner"}, otherOrg: {generation: 4, launched: 4, organization: "another"},
 		}}
 	r.fenceOlderQuotaPermits(reading, "owner", 5)
 	if r.usageGeneration[issued] != (usageQuery{}) || r.permits[issued] != nil {
@@ -1221,6 +1221,40 @@ func TestVerifiedExhaustionFencesOnlyOlderMatchingAdmissions(t *testing.T) {
 		if r.usageGeneration[live] == (usageQuery{}) || r.permits[live] == nil {
 			t.Fatal("exhaustion disturbed an unrelated or newer admission")
 		}
+	}
+}
+
+func TestUsageProbeBecomesFenceableOnlyAtLaunch(t *testing.T) {
+	key := workspaceKey{directory: "prepared", repositoryCanonical: "owner/repo"}
+	zero := workspaceKey{directory: "zero", repositoryCanonical: key.repositoryCanonical}
+	r := &Runner{nextGeneration: 4, usageGeneration: map[workspaceKey]usageQuery{
+		key: {generation: 1, organization: "owner"},
+	}}
+	r.fenceOlderQuotaPermits(zero, "owner", 4)
+	if r.usageGeneration[key].positiveFenced {
+		t.Fatal("unlaunched first probe was fenced")
+	}
+	verify := func(context.Context) error { return nil }
+	launch := func() error { return nil }
+	if err := r.startUsageProbe(t.Context(), key, 1, verify, launch); err != nil {
+		t.Fatal(err)
+	}
+	r.nextGeneration++
+	r.fenceOlderQuotaPermits(zero, "owner", r.nextGeneration)
+	if !r.usageGeneration[key].positiveFenced {
+		t.Fatal("probe launched before the zero was not fenced")
+	}
+	if err := r.startUsageProbe(t.Context(), key, 1, verify, launch); err != nil {
+		t.Fatal(err)
+	}
+	if q := r.usageGeneration[key]; q.positiveFenced || q.launched != 7 || q.generation != 1 {
+		t.Fatalf("retry did not get fresh launch order under the original token: %+v", q)
+	}
+	if err := r.startUsageProbe(t.Context(), key, 2, verify, func() error {
+		t.Fatal("invalid token launched")
+		return nil
+	}); err == nil {
+		t.Fatal("invalid token passed")
 	}
 }
 

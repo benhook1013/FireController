@@ -103,7 +103,7 @@ func TestRunReapsChildBeforePropagatingStartCallbackPanic(t *testing.T) {
 	}
 }
 
-func TestLaunchPermitVerifiesUnderLockAndStillMustBeFresh(t *testing.T) {
+func TestLaunchPermitVerifiesWithoutGlobalLockAndStillMustBeFresh(t *testing.T) {
 	for _, expires := range []bool{false, true} {
 		now := time.Now()
 		key := workspaceKey{directory: "fixture"}
@@ -111,10 +111,10 @@ func TestLaunchPermitVerifiesUnderLockAndStillMustBeFresh(t *testing.T) {
 		r := &Runner{now: func() time.Time { return now }, permits: map[workspaceKey]*usagePermit{key: permit}}
 		verified, launches := false, 0
 		verify := func(context.Context) error {
-			if r.mu.TryLock() {
-				r.mu.Unlock()
-				t.Fatal("workspace verification ran outside launch admission")
+			if !r.mu.TryLock() {
+				t.Fatal("workspace verification blocked unrelated admission")
 			}
+			r.mu.Unlock()
 			verified = true
 			if expires {
 				now = now.Add(permitLifetime + time.Second)
@@ -135,5 +135,25 @@ func TestLaunchPermitVerifiesUnderLockAndStillMustBeFresh(t *testing.T) {
 		if err := r.startWithReviewPermit(t.Context(), key, permit, verify, launch); err == nil {
 			t.Fatal("consumed permit was reusable")
 		}
+	}
+}
+
+func TestReviewLaunchRefusesReplacedPermitDuringVerification(t *testing.T) {
+	now := time.Now()
+	key := workspaceKey{directory: "fixture"}
+	permit := &usagePermit{workspace: key, issued: now}
+	replacement := &usagePermit{workspace: key, issued: now}
+	r := &Runner{now: func() time.Time { return now }, permits: map[workspaceKey]*usagePermit{key: permit}}
+	err := r.startWithReviewPermit(t.Context(), key, permit, func(context.Context) error {
+		r.mu.Lock()
+		r.permits[key] = replacement
+		r.mu.Unlock()
+		return nil
+	}, func() error {
+		t.Fatal("old permit launched after replacement")
+		return nil
+	})
+	if !errorCode(err, "permit_required") || r.permits[key] != replacement {
+		t.Fatal("replacement permit was not preserved", err)
 	}
 }

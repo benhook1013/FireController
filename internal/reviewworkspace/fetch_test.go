@@ -189,7 +189,7 @@ fi
 (
   argc=$#
   for arg do
-    case "$arg" in *%q*|*%q*|*"Authorization"*) set -- "$@" '[redacted]' ;; *) set -- "$@" "$arg" ;; esac
+    case "$arg" in *%q*|*%q*|"Authorization:"*|http.extraHeader=Authorization:*) set -- "$@" '[redacted]' ;; *) set -- "$@" "$arg" ;; esac
   done
   shift "$argc"
   printf '%%s\000' CALL "$auth" "$(pwd -P)" "$argc" "$@"
@@ -228,7 +228,7 @@ exec %s "$@"
 	if err := os.WriteFile(gitPath, []byte("#!/bin/sh\nset -eu\n"+script+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	root := filepath.Join(dir, "private-data|fixture")
+	root := filepath.Join(dir, "private-data|Authorization-fixture")
 	manager, err := New(root, gitPath)
 	if err != nil {
 		t.Fatal(err)

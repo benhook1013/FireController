@@ -547,7 +547,12 @@ func TestFetchLinkProbeRecoversReservedDestination(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(reserved, "probe"), []byte(""), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := qualifyFetchLinks(source, destination); err != nil {
+	if err := qualifyFetchLinksWithCreate(source, destination, func(dir, pattern string) (*os.File, error) {
+		if _, err := os.Lstat(reserved); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("known residue still occupied the reserved probe name before new allocation", err)
+		}
+		return os.CreateTemp(dir, pattern)
+	}); err != nil {
 		t.Fatal("interrupted probe did not recover", err)
 	}
 	if _, err := os.Lstat(reserved); !errors.Is(err, os.ErrNotExist) {

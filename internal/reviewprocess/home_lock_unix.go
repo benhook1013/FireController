@@ -29,20 +29,11 @@ func acquireSharedLoginLease(parent context.Context, home string) (func(), error
 		return nil, err
 	}
 	path := filepath.Join(home, sharedLoginLeaseName)
-	const openFlags = unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
-	fd, err := unix.Open(path, openFlags|unix.O_CREAT|unix.O_EXCL, 0600)
-	created := err == nil
-	if errors.Is(err, unix.EEXIST) {
-		fd, err = unix.Open(path, openFlags, 0)
-	}
+	f, err := openSharedLoginLease(path)
 	if err != nil {
 		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), path)
-	if f == nil {
-		_ = unix.Close(fd)
-		return nil, os.ErrInvalid
-	}
+	fd := int(f.Fd())
 	valid := func() bool {
 		opened, err := f.Stat()
 		if err != nil || !opened.Mode().IsRegular() || opened.Mode().Perm()&0077 != 0 {
@@ -58,14 +49,6 @@ func acquireSharedLoginLease(parent context.Context, home string) (func(), error
 	if !valid() {
 		_ = f.Close()
 		return nil, os.ErrInvalid
-	}
-	// Correct only our newly created inode: umask can otherwise leave a
-	// persistent lease that its unprivileged owner cannot reopen for writing.
-	if created {
-		if err := f.Chmod(0600); err != nil {
-			_ = f.Close()
-			return nil, err
-		}
 	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -94,6 +77,47 @@ func acquireSharedLoginLease(parent context.Context, home string) (func(), error
 	}
 	_ = f.Close()
 	return nil, err
+}
+
+// Publish only a fully initialized inode. A failed or interrupted publisher
+// can leave a private temporary file, but cannot leave an unusable lock name.
+func openSharedLoginLease(path string) (*os.File, error) {
+	const openFlags = unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	openExisting := func() (*os.File, error) {
+		fd, err := unix.Open(path, openFlags, 0)
+		if err != nil {
+			return nil, err
+		}
+		f := os.NewFile(uintptr(fd), path)
+		if f == nil {
+			_ = unix.Close(fd)
+			return nil, os.ErrInvalid
+		}
+		return f, nil
+	}
+	if f, err := openExisting(); !errors.Is(err, unix.ENOENT) {
+		return f, err
+	}
+	pending, err := os.CreateTemp(filepath.Dir(path), sharedLoginLeaseName+".pending-")
+	if err != nil {
+		return nil, err
+	}
+	if err = publishSharedLoginLease(pending, path); err == nil {
+		return pending, nil
+	}
+	_ = pending.Close()
+	_ = os.Remove(pending.Name())
+	if errors.Is(err, unix.EEXIST) {
+		return openExisting()
+	}
+	return nil, err
+}
+
+func publishSharedLoginLease(pending *os.File, path string) error {
+	if err := pending.Chmod(0600); err != nil {
+		return err
+	}
+	return publishHomeLeaseNoReplace(pending.Name(), path)
 }
 
 const supportsIsolatedHomes = true

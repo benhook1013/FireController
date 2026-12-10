@@ -360,12 +360,25 @@ func TestSharedLoginLeaseReusableUnderRestrictiveUmask(t *testing.T) {
 				home := t.TempDir()
 				old := unix.Umask(mask)
 				defer unix.Umask(old)
+				path := filepath.Join(home, sharedLoginLeaseName)
+				unfinished, err := os.CreateTemp(home, sharedLoginLeaseName+".pending-")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unfinished.Close()
+				defer os.Remove(unfinished.Name())
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("unfinished inode unexpectedly visible as the live lease", err)
+				}
+
 				first, err := acquireSharedLoginLease(t.Context(), home)
 				if err != nil {
 					t.Fatal(err)
 				}
 				first()
-				path := filepath.Join(home, sharedLoginLeaseName)
+				if err := publishSharedLoginLease(unfinished, path); !errors.Is(err, os.ErrExist) {
+					t.Fatal("racing initialization replaced a published lease", err)
+				}
 				before, err := os.Stat(path)
 				if err != nil || before.Mode().Perm() != 0600 {
 					t.Fatalf("new lease mode: %v, %v", before, err)
