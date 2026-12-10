@@ -218,7 +218,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	// The workspace token is refreshed for each read so it also bounds when
 	// that read can have observed allowance, without reusing an evicted token.
 	var observedZero uint64
-	read := func(retry bool) (Usage, error) {
+	read := func() (Usage, error) {
 		r.mu.Lock()
 		query := r.usageGeneration[key]
 		if query.generation != generation {
@@ -232,14 +232,14 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 		r.usageGeneration[key] = query
 		r.mu.Unlock()
 		observedZero = 0
-		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, retry, func() {
+		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, func() {
 			r.mu.Lock()
 			r.nextGeneration++
 			observedZero = r.nextGeneration
 			r.mu.Unlock()
 		})
 	}
-	usage, err := read(false)
+	usage, err := read()
 	var failure *Error
 	if errors.As(err, &failure) && failure.FailureStage == FailureStageLookupFailed {
 		// Both reads share the operator's original allowance-check deadline.
@@ -250,7 +250,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 		case <-timer.C:
 			if commandCtx.Err() == nil {
 				retried = true
-				usage, err = read(true)
+				usage, err = read()
 			}
 		case <-commandCtx.Done():
 		}
@@ -312,24 +312,21 @@ func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, o
 	}
 }
 
-func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, retry bool, markCapture func()) (Usage, error) {
-	var start func(context.Context, func() error) error
-	if retry {
-		start = func(ctx context.Context, launch func() error) error {
-			// HOME preparation can wait on the shared login lease. Verify after
-			// it returns, at the boundary that actually starts the retry.
-			err := r.manager.Verify(ctx, workspace)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err != nil {
-				if reviewworkspace.IsOperationalError(err) {
-					return processError("usage_unavailable", false)
-				}
-				return processError("source_changed", false)
-			}
-			return launch()
+func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, markCapture func()) (Usage, error) {
+	start := func(ctx context.Context, launch func() error) error {
+		// HOME preparation may wait on the shared login lease. Verify after
+		// that wait on every usage probe, at the actual launch boundary.
+		err := r.manager.Verify(ctx, workspace)
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		if err != nil {
+			if reviewworkspace.IsOperationalError(err) {
+				return processError("usage_unavailable", false)
+			}
+			return processError("source_changed", false)
+		}
+		return launch()
 	}
 	result := r.runWithCompletion(ctx, workspace.Directory, []string{"usage", "--agent"}, maxUsageOutput, maxErrorOutput, start, nil, func(result runResult) {
 		// Order the captured response before HOME writeback. The caller
@@ -418,15 +415,9 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 		return Capture{}, processError("process_failed", false)
 	}
 	start := func(ctx context.Context, launch func() error) error {
-		// HOME setup can wait for a cooperating login writer. The original
-		// source and allowance must both still hold after that wait.
-		if err := r.manager.Verify(ctx, workspace); err != nil {
-			if ctx.Err() != nil {
-				return processError("process_failed", false)
-			}
-			return processError("source_changed", false)
-		}
-		return r.startWithReviewPermit(ctx, key, permit, launch)
+		return r.startWithReviewPermit(ctx, key, permit, func(ctx context.Context) error {
+			return r.manager.Verify(ctx, workspace)
+		}, launch)
 	}
 	result := r.runWithCompletion(commandCtx, workspace.Directory, []string{"review", "--agent", "--committed", "--base", workspace.ComparisonRef}, maxReviewOutput, maxErrorOutput, start, onStart, nil)
 	var refusal *Error
@@ -451,7 +442,7 @@ func freshReviewPermit(permit *usagePermit, key workspaceKey, now time.Time) boo
 	return permit != nil && permit.workspace == key && !now.Before(permit.issued) && now.Sub(permit.issued) <= permitLifetime
 }
 
-func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, expected *usagePermit, launch func() error) error {
+func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, expected *usagePermit, verify func(context.Context) error, launch func() error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// Until this point the pending admission remains visible to an exact
@@ -467,8 +458,18 @@ func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, ex
 	if !freshReviewPermit(expected, key, r.now()) {
 		return processError("permit_required", false)
 	}
-	// The mutex covers the final check and OS creation only. It is never
-	// held while preparing HOME, notifying the caller, or running a child.
+	// Verify after HOME preparation and any launch-lock wait. Neither a stale
+	// workspace nor a permit which expires during verification can start.
+	verifyErr := verify(ctx)
+	if ctx.Err() != nil {
+		return processError("process_failed", false)
+	}
+	if verifyErr != nil {
+		return processError("source_changed", false)
+	}
+	if !freshReviewPermit(expected, key, r.now()) {
+		return processError("permit_required", false)
+	}
 	return launch()
 }
 

@@ -56,12 +56,7 @@ func realFetch(t *testing.T, rejectNetwork bool, provisionLocal bool) realFetchF
 	if err != nil {
 		t.Skip("Python unavailable")
 	}
-	// The manager rejects a symlinked root; a platform temp alias is not
-	// part of the private fixture's intended ownership boundary.
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := canonicalFetchTempDir(t)
 	source := filepath.Join(dir, "source")
 	fetchFixtureGit(t, dir, "init", "--quiet", "--template=", source)
 	path := filepath.Join(source, "source.txt")
@@ -247,8 +242,19 @@ func TestBusyFetchScratchLeasePreservesDeadlineClassification(t *testing.T) {
 	}
 }
 
+func canonicalFetchTempDir(t *testing.T) string {
+	t.Helper()
+	// The manager rejects a symlinked root; a platform temp alias is not
+	// part of the private fixture's intended ownership boundary.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestPruneRetainedFetchScratchPreservesBusyDeadline(t *testing.T) {
-	manager := &Manager{root: t.TempDir()}
+	manager := &Manager{root: canonicalFetchTempDir(t)}
 	quarantine := filepath.Join(manager.root, "fetch-scratch")
 	if err := os.Mkdir(quarantine, 0o700); err != nil {
 		t.Fatal(err)
@@ -533,7 +539,7 @@ func TestFetchScratchMakesOneSlotBeforeProvisioning(t *testing.T) {
 }
 
 func TestFetchLinkProbeRecoversReservedDestination(t *testing.T) {
-	source, destination := t.TempDir(), t.TempDir()
+	source, destination := canonicalFetchTempDir(t), canonicalFetchTempDir(t)
 	reserved := filepath.Join(destination, ".firecontroller-link-probe")
 	if err := os.Mkdir(reserved, 0o700); err != nil {
 		t.Fatal(err)
@@ -550,7 +556,7 @@ func TestFetchLinkProbeRecoversReservedDestination(t *testing.T) {
 }
 
 func TestFetchLinkProbeReportsDiskFullWithoutPrivatePath(t *testing.T) {
-	source, destination := t.TempDir(), t.TempDir()
+	source, destination := canonicalFetchTempDir(t), canonicalFetchTempDir(t)
 	err := qualifyFetchLinksWithCreate(source, destination, func(dir, pattern string) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: filepath.Join(dir, pattern), Err: syscall.ENOSPC}
 	})

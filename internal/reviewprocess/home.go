@@ -41,6 +41,13 @@ func WithIsolatedHomes(root string) Option {
 		if !supportsIsolatedHomes || !filepath.IsAbs(root) || r.home == "" {
 			return processError("configuration_invalid", false)
 		}
+		// Reject parent traversal before lexical cleaning: a symlinked
+		// component could give the configured path different OS semantics.
+		for _, part := range strings.Split(root, string(filepath.Separator)) {
+			if part == ".." {
+				return processError("configuration_invalid", false)
+			}
+		}
 		// Lstat must inspect the directory entry, including when the
 		// configured spelling has a trailing separator.
 		cleanRoot := filepath.Clean(root)
@@ -50,7 +57,7 @@ func WithIsolatedHomes(root string) Option {
 				info, err = os.Lstat(cleanRoot)
 			}
 		}
-		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 || !ownedRunHomeRoot(info) {
 			return processError("configuration_invalid", false)
 		}
 

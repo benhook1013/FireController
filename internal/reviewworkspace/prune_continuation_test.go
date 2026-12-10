@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -176,37 +178,54 @@ func TestPruneInterruptionPreservesRemovalFailureAndFreshAuthorization(t *testin
 	}
 }
 
-func TestPruneContinuesAfterIndependentRegularFileCollision(t *testing.T) {
-	root, err := os.OpenRoot(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	for _, name := range []string{"a", "b", "c"} {
-		if err := root.Mkdir("review_attempt_"+strings.Repeat(name, 32), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var c pruneCursor
-	defer c.close()
-	var conflicted string
-	removed, err := pruneCheckouts(t.Context(), root, &c, func(_ context.Context, id string) (bool, error) {
-		if conflicted == "" {
-			conflicted = id
-			if err := root.WriteFile(".retired-"+id, []byte("retained fixture"), 0600); err != nil {
+func TestPruneContinuesAfterIndependentDestinationCollision(t *testing.T) {
+	for _, mode := range []string{"regular", "symlink"} {
+		t.Run(mode, func(t *testing.T) {
+			root, err := os.OpenRoot(t.TempDir())
+			if err != nil {
 				t.Fatal(err)
 			}
-		}
-		return true, nil
-	})
-	if removed != 2 || !errors.Is(err, errConflict) {
-		t.Fatalf("conflict prevented independent cleanup: %d %v", removed, err)
-	}
-	if _, err := root.Stat(conflicted); err != nil {
-		t.Fatal("conflicting checkout was modified", err)
-	}
-	if data, err := root.ReadFile(".retired-" + conflicted); err != nil || string(data) != "retained fixture" {
-		t.Fatal("conflicting destination was modified", err)
+			defer root.Close()
+			for _, name := range []string{"a", "b", "c"} {
+				if err := root.Mkdir("review_attempt_"+strings.Repeat(name, 32), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var c pruneCursor
+			defer c.close()
+			var conflicted string
+			removed, err := pruneCheckouts(t.Context(), root, &c, func(_ context.Context, id string) (bool, error) {
+				if conflicted == "" {
+					conflicted = id
+					var err error
+					if mode == "symlink" {
+						err = root.Symlink("retained-target", ".retired-"+id)
+						if runtime.GOOS == "windows" && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.Errno(1314))) {
+							t.Skip("current Windows process cannot create symbolic links")
+						}
+					} else {
+						err = root.WriteFile(".retired-"+id, []byte("retained fixture"), 0600)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				return true, nil
+			})
+			if removed != 2 || !errors.Is(err, errConflict) {
+				t.Fatalf("conflict prevented independent cleanup: %d %v", removed, err)
+			}
+			if _, err := root.Stat(conflicted); err != nil {
+				t.Fatal("conflicting checkout was modified", err)
+			}
+			if mode == "symlink" {
+				if target, err := root.Readlink(".retired-" + conflicted); err != nil || target != "retained-target" {
+					t.Fatal("conflicting destination symlink was modified", err)
+				}
+			} else if data, err := root.ReadFile(".retired-" + conflicted); err != nil || string(data) != "retained fixture" {
+				t.Fatal("conflicting destination was modified", err)
+			}
+		})
 	}
 }
 
@@ -255,5 +274,16 @@ func TestPruneYieldsAfterRetryOfOrdinaryCheckoutRetirementTimesOut(t *testing.T)
 	}
 	if _, err := root.Stat(".retired-" + interrupted); err != nil {
 		t.Fatal("interrupted tree was not retained for the next sweep", err)
+	}
+	var consulted []string
+	removed, err = pruneCheckouts(t.Context(), root, &c, func(_ context.Context, id string) (bool, error) {
+		consulted = append(consulted, id)
+		return true, nil
+	})
+	if removed != 1 || err != nil || !reflect.DeepEqual(consulted, []string{interrupted}) {
+		t.Fatalf("next sweep did not reauthorize and remove the interrupted checkout: %v %d %v", consulted, removed, err)
+	}
+	if _, err := root.Stat(".retired-" + interrupted); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("interrupted tree survived the next successful sweep", err)
 	}
 }

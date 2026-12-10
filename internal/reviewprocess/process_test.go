@@ -1089,6 +1089,44 @@ printf '%%s' %q`, shellPath(started), shellPath(release), usageJSON("owner/repo"
 	}
 }
 
+func TestFirstUsageVerifiesAfterHomePreparation(t *testing.T) {
+	f := newIsolatedHomeFixture(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	homes := filepath.Join(f.dir, "homes")
+	marker := filepath.Join(f.dir, "verified-in-home-preparation")
+	wrapper := filepath.Join(f.dir, "git-availability-wrapper")
+	if err := os.WriteFile(wrapper, []byte(fmt.Sprintf(`#!/bin/sh
+for home in %s/run-*; do
+  if [ -d "$home" ]; then : > %s; exit 73; fi
+done
+exec %s "$@"
+`, shellPath(homes), shellPath(marker), shellPath(git))), 0700); err != nil {
+		t.Fatal(err)
+	}
+	launched := filepath.Join(f.dir, "unexpected-usage-launch")
+	r, err := New(f.manager, f.executable(t, fmt.Sprintf(": > %s", shellPath(launched))),
+		map[string]string{"HOME": filepath.Join(f.dir, "shared")}, WithIsolatedHomes(homes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.manager, err = reviewworkspace.New(filepath.Join(f.dir, "private-data"), wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); !errorCode(err, "usage_unavailable") {
+		t.Fatal("local verification outage was not reported", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("first probe did not verify after home preparation", err)
+	}
+	if _, err := os.Stat(launched); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("usage launched after a local verification outage", err)
+	}
+}
+
 func TestUsageRetryReportsLocalVerificationUnavailable(t *testing.T) {
 	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
 	f := newIsolatedHomeFixture(t)

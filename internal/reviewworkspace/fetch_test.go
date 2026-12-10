@@ -175,6 +175,11 @@ func newFetchFixture(t *testing.T, behavior string) fetchFixture {
 	candidate := fetchFixtureGit(t, source, "rev-parse", "HEAD")
 	encodedFixture := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + syntheticFetchToken))
 	wantAuth := "Authorization: Basic " + encodedFixture
+	fetchedCandidate, fetchPrefix, fetchSuffix := candidate, "exec ", ""
+	if behavior == "base-only" {
+		fetchedCandidate, behavior, fetchPrefix = base, "", ""
+		fetchSuffix = "\n  : > " + shellQuoteFetchFixture(filepath.Join(dir, "base-only-transferred"))
+	}
 	script := fmt.Sprintf(`auth=unexpected
 if [ "${GIT_CONFIG_COUNT-unset}|${GIT_CONFIG_KEY_0-unset}|${GIT_CONFIG_VALUE_0-unset}" = "unset|unset|unset" ]; then
   auth=absent
@@ -211,14 +216,15 @@ if "$found_fetch"; then
   ) || exit 92
   %s
   shift "$argc"
-  exec %s -c protocol.file.allow=always -c fetch.unpackLimit=1 -c pack.writeReverseIndex=false "$@" fetch --no-tags --no-recurse-submodules --no-write-fetch-head -- %s %q %q
+  %s%s -c protocol.file.allow=always -c fetch.unpackLimit=1 -c pack.writeReverseIndex=false "$@" fetch --no-tags --no-recurse-submodules --no-write-fetch-head -- %s %q %q%s
+  exit 0
 fi
 shift "$argc"
 for arg do
   case "$arg" in *://*) exit 93 ;; esac
 done
 exec %s "$@"
-`, wantAuth, syntheticFetchToken, encodedFixture, shellQuoteFetchFixture(log), candidate, base, behavior, shellQuoteFetchFixture(stock), shellQuoteFetchFixture(source), candidate, base, shellQuoteFetchFixture(stock))
+`, wantAuth, syntheticFetchToken, encodedFixture, shellQuoteFetchFixture(log), candidate, base, behavior, fetchPrefix, shellQuoteFetchFixture(stock), shellQuoteFetchFixture(source), fetchedCandidate, base, fetchSuffix, shellQuoteFetchFixture(stock))
 	if err := os.WriteFile(gitPath, []byte("#!/bin/sh\nset -eu\n"+script+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -512,6 +518,27 @@ func TestFetchFixtureForwardsBothGitDirectoryForms(t *testing.T) {
 		if got := fetchFixtureGit(t, filepath.Dir(bare), "--git-dir="+bare, "rev-parse", f.candidate+"^{commit}"); got != f.candidate {
 			t.Fatal("fixture fetch used the wrong destination")
 		}
+	}
+}
+
+func TestFetchRejectsSuccessfulTransferOfOnlyTheBase(t *testing.T) {
+	f := newFetchFixture(t, "base-only")
+	if f.candidate == f.base {
+		t.Fatal("fixture must select distinct commits")
+	}
+	if err := f.fetch(t.Context(), 77, "owner/repo", f.candidate, f.base, ""); !errors.Is(err, errMaterialize) {
+		t.Fatalf("Fetch accepted a transfer missing its candidate: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(f.root), "base-only-transferred")); err != nil {
+		t.Fatal("controlled base-only transfer did not succeed", err)
+	}
+	cache, err := f.manager.CachePath(77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := os.ReadDir(filepath.Join(cache, "objects", "pack"))
+	if err != nil || len(published) != 0 {
+		t.Fatalf("unqualified pack reached the shared cache: %v %v", published, err)
 	}
 }
 

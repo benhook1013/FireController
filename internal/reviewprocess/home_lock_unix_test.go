@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -348,5 +349,62 @@ func TestLinkedOnlyHomeSnapshotsWithoutALeaseFile(t *testing.T) {
 				t.Fatal("read-only input snapshot created a lease file", err)
 			}
 		})
+	}
+}
+
+func TestSharedLoginLeaseReusableUnderRestrictiveUmask(t *testing.T) {
+	const homeEnv = "TEST_SHARED_LOGIN_RESTRICTIVE_UMASK_HOME"
+	if home := os.Getenv(homeEnv); home != "" {
+		for _, mask := range []int{0200, 0400} {
+			t.Run(fmt.Sprintf("%04o", mask), func(t *testing.T) {
+				home := t.TempDir()
+				old := unix.Umask(mask)
+				defer unix.Umask(old)
+				first, err := acquireSharedLoginLease(t.Context(), home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				first()
+				path := filepath.Join(home, sharedLoginLeaseName)
+				before, err := os.Stat(path)
+				if err != nil || before.Mode().Perm() != 0600 {
+					t.Fatalf("new lease mode: %v, %v", before, err)
+				}
+				next, err := acquireSharedLoginLease(t.Context(), home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer next()
+				after, err := os.Stat(path)
+				if err != nil || !os.SameFile(before, after) {
+					t.Fatal("lease did not reuse its original inode", err)
+				}
+			})
+		}
+		return
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSharedLoginLeaseReusableUnderRestrictiveUmask$")
+	cmd.Env = append(os.Environ(), homeEnv+"="+t.TempDir())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("isolated umask check: %v\n%s", err, out)
+	}
+}
+
+type runHomeOwnershipFixture struct {
+	os.FileInfo
+	uid uint32
+}
+
+func (f runHomeOwnershipFixture) Sys() any { return &syscall.Stat_t{Uid: f.uid} }
+
+func TestRunHomeRootRequiresEffectiveOwner(t *testing.T) {
+	info, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ownedRunHomeRoot(info) || ownedRunHomeRoot(runHomeOwnershipFixture{
+		FileInfo: info, uid: uint32(os.Geteuid()) + 1,
+	}) {
+		t.Fatal("run-home ownership was not scoped to the effective user")
 	}
 }

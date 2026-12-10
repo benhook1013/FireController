@@ -2,6 +2,7 @@ package reviewprocess
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -156,6 +157,22 @@ func TestIsolatedHomesReusePrivateRootWithoutReplacingIt(t *testing.T) {
 	defer release(true, true)
 	if home := loginContractHome(t, env); filepath.Dir(home) != root {
 		t.Fatal("run was not prepared under the private root")
+	}
+}
+
+func TestIsolatedHomesRejectParentTraversalBeforeNormalization(t *testing.T) {
+	f := newIsolatedHomeFixture(t)
+	inside := filepath.Join(f.dir, "inside")
+	if err := os.Mkdir(inside, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root := inside + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "unintended"
+	r := &Runner{home: f.dir}
+	if err := WithIsolatedHomes(root)(r); !errorCode(err, "configuration_invalid") {
+		t.Fatal("noncanonical run-home parent accepted", err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.dir, "unintended")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("option created the lexical path", err)
 	}
 }
 

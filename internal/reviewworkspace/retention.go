@@ -105,6 +105,13 @@ func pruneCheckouts(ctx context.Context, root *os.Root, c *pruneCursor, disposab
 	return pruneCheckoutsWithRemoval(ctx, root, c, disposable, removeRetiredTree)
 }
 
+// checkoutCleanupError is returned alone only when the completed checkout
+// work established custody and found an independent cleanup failure.
+type checkoutCleanupError struct{ cause error }
+
+func (e checkoutCleanupError) Error() string { return e.cause.Error() }
+func (e checkoutCleanupError) Unwrap() error { return e.cause }
+
 func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCursor, disposable func(context.Context, string) (bool, error), remove func(context.Context, *os.Root, string, os.FileInfo) error) (int, error) {
 	identity, err := root.Stat(".")
 	if err != nil {
@@ -124,6 +131,12 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			return err
 		}
 		return errors.Join(cleanupErr, err)
+	}
+	cleanupOnly := func() error {
+		if cleanupErr == nil {
+			return nil
+		}
+		return checkoutCleanupError{cause: cleanupErr}
 	}
 	// Resume a partially removed tree before admitting more cleanup work.
 	for i := range c.scans {
@@ -178,12 +191,9 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			}
 			retired := ".retired-" + id
 			if name != retired {
-				if occupied, err := root.Lstat(retired); err == nil {
-					if !occupied.Mode().IsRegular() {
-						return removed, withCleanupErr(errConflict)
-					}
-					// A regular file collision names one checkout, not
-					// a failed root or journal. Leave both paths untouched.
+				if _, err := root.Lstat(retired); err == nil {
+					// A destination collision names one checkout, not a failed
+					// root or journal. Leave both paths untouched.
 					if cleanupErr == nil {
 						cleanupErr = errConflict
 					}
@@ -226,7 +236,7 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 					}
 					return removed, withCleanupErr(err)
 				}
-				if errors.Is(err, errVerification) {
+				if errors.Is(err, errVerification) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return removed, withCleanupErr(err)
 				}
 				if cleanupErr == nil {
@@ -236,11 +246,11 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 				removed++
 			}
 			if attempted == 16 {
-				return removed, cleanupErr
+				return removed, cleanupOnly()
 			}
 		}
 	}
-	return removed, cleanupErr
+	return removed, cleanupOnly()
 }
 
 func removeRetiredTree(ctx context.Context, parent *os.Root, path string, retained os.FileInfo) error {
@@ -326,7 +336,7 @@ func (m *Manager) StartPruning(ctx context.Context, disposable func(context.Cont
 }
 
 // StartPruningWithMaintenance optionally runs a cooperating local maintenance
-// callback after a successful prune. It shares the same pass deadline, worker
+// callback after a prune without custody errors. It shares the same pass deadline, worker
 // exclusion, cadence and shutdown context; it creates no second scheduler.
 // The callback owns its separate eligibility/custody rules and must obey ctx.
 // A nil callback preserves the ordinary checkout-only behavior.
@@ -342,12 +352,19 @@ func (m *Manager) StartPruningWithMaintenance(ctx context.Context, disposable fu
 		defer cursor.close()
 		for ctx.Err() == nil {
 			pass, cancel := context.WithTimeout(ctx, 20*time.Second)
-			_, err := m.pruneWithCursor(pass, &cursor, disposable)
-			if err == nil && pass.Err() == nil && maintenance != nil {
-				err = maintenance(pass)
-			}
-			if err == nil && pass.Err() == nil {
-				err = m.pruneRetainedFetchScratch(pass)
+			_, checkoutErr := m.pruneWithCursor(pass, &cursor, disposable)
+			_, cleanupOnly := checkoutErr.(checkoutCleanupError)
+			err := checkoutErr
+			if (checkoutErr == nil || cleanupOnly) && pass.Err() == nil {
+				var maintenanceErr error
+				if maintenance != nil {
+					maintenanceErr = maintenance(pass)
+				}
+				var scratchErr error
+				if pass.Err() == nil {
+					scratchErr = m.pruneRetainedFetchScratch(pass)
+				}
+				err = errors.Join(checkoutErr, maintenanceErr, scratchErr)
 			}
 			cancel()
 			if err != nil && ctx.Err() == nil && report != nil {

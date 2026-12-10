@@ -29,7 +29,12 @@ func acquireSharedLoginLease(parent context.Context, home string) (func(), error
 		return nil, err
 	}
 	path := filepath.Join(home, sharedLoginLeaseName)
-	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
+	const openFlags = unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	fd, err := unix.Open(path, openFlags|unix.O_CREAT|unix.O_EXCL, 0600)
+	created := err == nil
+	if errors.Is(err, unix.EEXIST) {
+		fd, err = unix.Open(path, openFlags, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -53,6 +58,14 @@ func acquireSharedLoginLease(parent context.Context, home string) (func(), error
 	if !valid() {
 		_ = f.Close()
 		return nil, os.ErrInvalid
+	}
+	// Correct only our newly created inode: umask can otherwise leave a
+	// persistent lease that its unprivileged owner cannot reopen for writing.
+	if created {
+		if err := f.Chmod(0600); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -84,6 +97,11 @@ func acquireSharedLoginLease(parent context.Context, home string) (func(), error
 }
 
 const supportsIsolatedHomes = true
+
+func ownedRunHomeRoot(info os.FileInfo) bool {
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	return ok && owner.Uid == uint32(os.Geteuid())
+}
 
 func openHomeFile(path string, followLinks bool) (*os.File, error) {
 	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK
