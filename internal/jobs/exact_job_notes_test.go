@@ -1,7 +1,10 @@
 package jobs_test
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strings"
@@ -114,5 +117,52 @@ func TestExactJobNotesKeepStatusFilterCursorAndAuthorizationBoundaries(t *testin
 	noteOK(t, noteCall(a, "GET", query+"&limit=101", token, worker, "", nil), 400)
 	if noteCounts(t, a) != before || a.lookups != lookups {
 		t.Fatal("scoped reads changed durable records or made provider calls")
+	}
+}
+
+func TestExactJobNotesContinuesPreviouslySignedWorkerFilter(t *testing.T) {
+	a, project, token, worker, jobPath := progressFixture(t)
+	peer := a.createWorker(project, "other note recipient")
+	job := strings.TrimPrefix(jobPath, "/api/v1/projects/"+project+"/jobs/")
+	base := "/api/v1/projects/" + project + "/notes"
+	for i, owner := range []string{worker, peer, worker, peer, worker} {
+		noteCreate(t, a, base, token, worker, fmt.Sprintf("old-filter-%d", i), owner, job, "", "Reminder")
+	}
+	workerPage := noteList(t, a, base+"?worker_id="+worker, token)
+	if len(workerPage.Items) != 3 {
+		t.Fatal("fixture did not create three worker-scoped notes")
+	}
+	req := httptest.NewRequest(http.MethodGet, base, nil)
+	req.SetPathValue("project_id", project)
+	req.Header.Set("Authorization", "Bearer "+token)
+	scope, err := a.store.Scope(req, "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Construct the exact key and first-page position emitted by the
+	// predecessor, before exact-job requests ignored worker filters.
+	filter, err := json.Marshal(struct {
+		Route, WorkerID, JobID, Phase, Kind, Status string
+		IncludeAssignedJobs                         bool
+	}{Route: "notes-current", WorkerID: worker, JobID: job, Status: "pending"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	position, err := json.Marshal(struct {
+		CreatedAt string `json:"created_at"`
+		ID        string `json:"id"`
+	}{workerPage.Items[0].CreatedAt, workerPage.Items[0].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor := a.store.Cursor(scope, string(filter), string(position))
+	query := base + "?job_id=" + job + "&worker_id=" + worker + "&limit=1"
+	for i := 1; i < len(workerPage.Items); i++ {
+		page := noteList(t, a, query+"&cursor="+url.QueryEscape(cursor), token)
+		more := i+1 < len(workerPage.Items)
+		if len(page.Items) != 1 || page.Items[0].ID != workerPage.Items[i].ID || page.HasMore != more || (page.Cursor != "") != more {
+			t.Fatalf("legacy selector did not preserve continuation at page %d: %+v", i, page)
+		}
+		cursor = page.Cursor
 	}
 }

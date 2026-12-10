@@ -290,6 +290,30 @@ func TestPreparedJobInsertValidationAndCallerRollback(t *testing.T) {
 	if !reflect.DeepEqual(before, progressState(t, a)) {
 		t.Fatal("cancellation/collision changed retained state")
 	}
+	// A caller may abort after prepare successfully seeded both progress tables.
+	// Check those writes inside the caller's transaction, then roll it back.
+	beforeProgress := contextState(t, a)
+	tx, err = a.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	const abortJob = "aborted-after-prepare"
+	if err := jobs.InsertPreparedJob(t.Context(), tx, project, abortJob, item, []string{"abort-one", "abort-two"}); err != nil {
+		t.Fatal(err)
+	}
+	for table, want := range map[string]int{"job_progress": 1, "job_progress_history": 2} {
+		var count int
+		if err := tx.QueryRow("SELECT count(*) FROM "+table+" WHERE project_id=? AND job_id=?", project, abortJob).Scan(&count); err != nil || count != want {
+			t.Fatalf("caller transaction missing prepared writes in %s: %d, %v", table, count, err)
+		}
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(beforeProgress, contextState(t, a)) {
+		t.Fatal("caller rollback retained prepared progress rows")
+	}
 	if err := jobs.InsertPreparedJob(t.Context(), nil, project, "job", item, []string{"one", "two"}); err == nil {
 		t.Fatal("nil transaction admitted")
 	}
