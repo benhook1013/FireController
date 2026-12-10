@@ -79,6 +79,17 @@ describe('explicit coordination API reads', () => {
     f.api.close();
   });
 
+  it('accepts exact-job notes independently of a simultaneous worker scope', async () => {
+    const f = fixture(); await f.api.connect();
+    const answer = { ...summary, job_id: 'job_one', worker_id: 'another_worker' };
+    f.set(page([answer]));
+    await expect(f.api.notes({ job_id: 'job_one', worker_id: worker })).resolves.toMatchObject({ items: [answer] });
+    expect(f.calls.at(-1)?.url.searchParams.get('worker_id')).toBe(worker);
+    await expect(f.api.notes({ worker_id: worker })).rejects.toMatchObject({ code: 'invalid_response' });
+    await expect(f.api.notes({ job_id: 'job_other', worker_id: worker })).rejects.toMatchObject({ code: 'invalid_response' });
+    f.api.close();
+  });
+
   it('validates preview, scope, filters, dropped cursors and nanosecond list ordering', async () => {
     const f = fixture(); await f.api.connect();
     const malformed = [page([{ ...summary, project_id: 'foreign' }]), page([{ ...summary, status: 'consumed' }]), page([{ ...summary, body: 'full body leaked' }]), page([{ ...summary, body_preview: 'x', body_truncated: true }]), page([{ ...summary, body_preview: '雪'.repeat(81) }]), page([{ ...summary, worker_id: '', phase: '' }]), page([summary, summary]), page([summary], { has_more: true }), page([], { cursor: 'stranded' }), page([summary], { cursor: null })];

@@ -710,3 +710,72 @@ func TestNotesRealProducerMetadataEnvelope(t *testing.T) {
 		}
 	}
 }
+
+func TestNotesAndJobPreviewRetainOpaqueProjectIdentity(t *testing.T) {
+	for _, encoding := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(encoding, func(t *testing.T) {
+			checkOpaqueProjectNotePreview(t, encoding)
+		})
+	}
+}
+
+func checkOpaqueProjectNotePreview(t *testing.T, encoding string) {
+	t.Helper()
+	a := setupAPIWithEncoding(t, encoding)
+	project := "legacy:notes-" + strings.Repeat("q", 120)
+	ctx := t.Context()
+	tx, err := a.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	const name = "Retained note project"
+	if _, err := tx.ExecContext(ctx, "INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?, ?, 31, 'synthetic/retained-notes')", project, name); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := core.AssignProjectHandle(ctx, tx, project, name, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/projects/" + handle
+	jobResponse := a.call("POST", base+"/jobs", a.admin, "opaque-job", map[string]any{"title": "Retained project job", "brief": "Ordinary read"})
+	noteOK(t, jobResponse, 201)
+	var job jobValue
+	decodeResponse(t, jobResponse, &job)
+	path := base + "/jobs/" + job.ID
+	if current := readWorking(t, a, path, a.admin); current.ProjectID != project {
+		t.Fatal("job did not retain its identity")
+	}
+	body := strings.Repeat("n", 16<<10)
+	created := make(map[string]bool)
+	for i := range 6 {
+		response := a.call("POST", base+"/notes", a.admin, fmt.Sprintf("opaque-note-%d", i), map[string]any{"worker_id": "", "job_id": job.ID, "phase": "", "kind": "reminder", "body": body})
+		noteOK(t, response, 201)
+		var note noteValue
+		decodeResponse(t, response, &note)
+		created[note.ID] = true
+	}
+	current := readWorking(t, a, path, a.admin)
+	if current.ProjectID != project || len(current.Notes.Items) != 5 || !current.Notes.HasMore || current.Notes.Cursor == "" {
+		t.Fatal("job note preview lost identity or paging")
+	}
+	for _, n := range current.Notes.Items {
+		if !created[n.ID] || n.ProjectID != project || n.JobID != job.ID || !n.BodyTruncated || n.BodyPreview == "" || !strings.HasPrefix(body, n.BodyPreview) {
+			t.Fatal("job note preview lost exact project/job scope or text")
+		}
+		delete(created, n.ID)
+	}
+	r := a.call("GET", base+"/notes?job_id="+job.ID+"&cursor="+url.QueryEscape(current.Notes.Cursor), a.admin, "", nil)
+	noteOK(t, r, 200)
+	var last notesPageValue
+	decodeResponse(t, r, &last)
+	if len(last.Items) != 1 || !created[last.Items[0].ID] || last.HasMore {
+		t.Fatal("note continuation did not return the remaining note")
+	}
+	notePath := base + "/notes/" + last.Items[0].ID
+	noteOK(t, a.call("PATCH", notePath, a.admin, "dismiss-opaque-note", map[string]any{"expected_revision": 1, "status": "dismissed", "status_reason": "Handled"}), 200)
+	noteOK(t, a.call("GET", notePath+"/history/2", a.admin, "", nil), 200)
+}

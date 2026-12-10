@@ -19,6 +19,7 @@ import (
 )
 
 const noteTimeFormat = "2006-01-02T15:04:05.000000000Z"
+const maxNoteBodyBytes = 16 << 10
 const maxNoteResponse = 128 << 10
 const maxNotePageResponse = 512 << 10
 const noteColumns = "id,project_id,COALESCE(worker_id,''),COALESCE(job_id,''),phase,kind,body,status,status_reason,revision,created_at,updated_at"
@@ -115,10 +116,10 @@ func noteText(value string, limit int, nonblank, multiline bool) bool {
 func validNoteState(n note) bool {
 	created, cErr := time.Parse(time.RFC3339Nano, n.CreatedAt)
 	updated, uErr := time.Parse(time.RFC3339Nano, n.UpdatedAt)
-	return validPrimaryID(n.ID) && validPrimaryID(n.ProjectID) && validNoteContent(n) && n.Revision >= 1 && cErr == nil && uErr == nil && !created.IsZero() && !updated.IsZero() && len(n.CreatedAt) <= 64 && len(n.UpdatedAt) <= 64
+	return validPrimaryID(n.ID) && validStoredJobProjectID(n.ProjectID) && validNoteContent(n) && n.Revision >= 1 && cErr == nil && uErr == nil && !created.IsZero() && !updated.IsZero() && len(n.CreatedAt) <= 64 && len(n.UpdatedAt) <= 64
 }
 func validNoteContent(n note) bool {
-	return (n.WorkerID != "" || n.JobID != "" || n.Phase != "") && (n.WorkerID == "" || validPrimaryID(n.WorkerID)) && (n.JobID == "" || validPrimaryID(n.JobID)) && noteText(n.Phase, 200, n.Phase != "", false) && (n.Kind == "reminder" || n.Kind == "source") && noteText(n.Body, 16<<10, true, true) && noteText(n.StatusReason, 1024, n.Status == "dismissed", true) && ((n.Status == "pending" || n.Status == "consumed") && n.StatusReason == "" || n.Status == "dismissed")
+	return (n.WorkerID != "" || n.JobID != "" || n.Phase != "") && (n.WorkerID == "" || validPrimaryID(n.WorkerID)) && (n.JobID == "" || validPrimaryID(n.JobID)) && noteText(n.Phase, 200, n.Phase != "", false) && (n.Kind == "reminder" || n.Kind == "source") && noteText(n.Body, maxNoteBodyBytes, true, true) && noteText(n.StatusReason, 1024, n.Status == "dismissed", true) && ((n.Status == "pending" || n.Status == "consumed") && n.StatusReason == "" || n.Status == "dismissed")
 }
 func validNoteRevision(n noteRevision) bool {
 	return validNoteState(n.note) && validPrimaryID(n.ActorID) && (n.ActorWorkerID == "" || validPrimaryID(n.ActorWorkerID)) && n.RecordedAt == n.UpdatedAt
@@ -276,7 +277,7 @@ func patchNote(store *core.Store) http.HandlerFunc {
 			return
 		}
 		// Validate supplied text before fingerprinting (JSON cannot preserve bad UTF-8).
-		if req.WorkerID != nil && *req.WorkerID != "" && !validPrimaryID(*req.WorkerID) || req.JobID != nil && *req.JobID != "" && !validPrimaryID(*req.JobID) || req.Phase != nil && !noteText(*req.Phase, 200, *req.Phase != "", false) || req.Kind != nil && *req.Kind != "reminder" && *req.Kind != "source" || req.Body != nil && !noteText(*req.Body, 16<<10, true, true) || req.Status != nil && *req.Status != "pending" && *req.Status != "consumed" && *req.Status != "dismissed" || req.StatusReason != nil && !noteText(*req.StatusReason, 1024, false, true) || req.Status != nil && *req.Status == "dismissed" && (req.StatusReason == nil || strings.TrimSpace(*req.StatusReason) == "") {
+		if req.WorkerID != nil && *req.WorkerID != "" && !validPrimaryID(*req.WorkerID) || req.JobID != nil && *req.JobID != "" && !validPrimaryID(*req.JobID) || req.Phase != nil && !noteText(*req.Phase, 200, *req.Phase != "", false) || req.Kind != nil && *req.Kind != "reminder" && *req.Kind != "source" || req.Body != nil && !noteText(*req.Body, maxNoteBodyBytes, true, true) || req.Status != nil && *req.Status != "pending" && *req.Status != "consumed" && *req.Status != "dismissed" || req.StatusReason != nil && !noteText(*req.StatusReason, 1024, false, true) || req.Status != nil && *req.Status == "dismissed" && (req.StatusReason == nil || strings.TrimSpace(*req.StatusReason) == "") {
 			core.WriteError(w, noteValidation())
 			return
 		}
@@ -527,8 +528,13 @@ func readNotePage(ctx context.Context, tx *sql.Tx, store *core.Store, scope core
 	filterBytes, _ := json.Marshal(filter)
 	filterKey := string(filterBytes)
 	result := notePage{Items: make([]noteSummary, 0, limit)}
-	query := `SELECT ` + noteColumns + ` FROM notes WHERE project_id=?`
-	args := []any{scope.ProjectID}
+	// Only materialize bodies within the decoded budget's storage envelope.
+	// An invalid projection is blank, which the existing scanner refuses;
+	// valid payloads still face exact UTF-8 validation after scanning.
+	query := `SELECT id,project_id,COALESCE(worker_id,''),COALESCE(job_id,''),phase,kind,
+		CASE WHEN typeof(body)='text' AND octet_length(body)<=?*octet_length('a') THEN body ELSE '' END,
+		status,status_reason,revision,created_at,updated_at FROM notes WHERE project_id=?`
+	args := []any{maxNoteBodyBytes, scope.ProjectID}
 	if filter.WorkerID != "" {
 		if filter.IncludeAssignedJobs {
 			query += ` AND (worker_id=? OR EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=notes.project_id AND j.id=notes.job_id AND j.worker_id=?))`
@@ -556,14 +562,16 @@ func readNotePage(ctx context.Context, tx *sql.Tx, store *core.Store, scope core
 	}
 	values := make([]note, 0, limit)
 	for rows.Next() {
+		// The extra row only reports continuation; its state is not part of
+		// this page and is validated only when requested.
+		if len(values) == limit {
+			result.HasMore = true
+			break
+		}
 		n, err := scanNote(rows)
 		if err != nil {
 			rows.Close()
 			return result, err
-		}
-		if len(values) == limit {
-			result.HasMore = true
-			break
 		}
 		values = append(values, n)
 	}
