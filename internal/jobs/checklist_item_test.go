@@ -70,6 +70,14 @@ func TestChecklistItemPreservesPlanAndIgnoresUnrelatedJobRevision(t *testing.T) 
 		t.Fatal("checklist edit changed unrelated job progress", job)
 	}
 	progressOK(t, a.call("PATCH", path, token, "reopen", itemPatch(2, false)), 200)
+	var reopened progressChecklist
+	response := a.call("GET", base+"/checklist", token, "", nil)
+	progressOK(t, response, 200)
+	decodeResponse(t, response, &reopened)
+	items[1].Done = false
+	if reopened.Revision != 3 || reopened.JobRevision != current.JobRevision || !reflect.DeepEqual(items, reopened.Items) {
+		t.Fatal("reopening did not change only the requested item", reopened)
+	}
 	if err := progressSnapshot(t, a); err != nil {
 		t.Fatal(err)
 	}
@@ -135,21 +143,37 @@ func TestChecklistItemConcurrentCompletionHasOneWinner(t *testing.T) {
 	a, _, token, _, base := progressFixture(t)
 	progressOK(t, a.call("PUT", base+"/checklist", token, "plan", progressReplace(1, 0, []progressItem{{ID: "one", Text: "Task"}, {ID: "two", Text: "Other"}})), 200)
 	var wg sync.WaitGroup
-	results := make(chan int, 2)
+	type result struct {
+		id     string
+		status int
+	}
+	results := make(chan result, 2)
 	for _, id := range []string{"one", "two"} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results <- a.call("PATCH", base+"/checklist/items/"+id, token, "complete-"+id, itemPatch(1, true)).Code
+			results <- result{id, a.call("PATCH", base+"/checklist/items/"+id, token, "complete-"+id, itemPatch(1, true)).Code}
 		}()
 	}
 	wg.Wait()
 	close(results)
 	counts := map[int]int{}
-	for status := range results {
-		counts[status]++
+	winner := ""
+	for result := range results {
+		counts[result.status]++
+		if result.status == 200 {
+			winner = result.id
+		}
 	}
 	if counts[200] != 1 || counts[409] != 1 {
 		t.Fatal("concurrent updates lost guard", counts)
+	}
+	var current progressChecklist
+	response := a.call("GET", base+"/checklist", token, "", nil)
+	progressOK(t, response, 200)
+	decodeResponse(t, response, &current)
+	want := []progressItem{{ID: "one", Text: "Task", Done: winner == "one"}, {ID: "two", Text: "Other", Done: winner == "two"}}
+	if current.Revision != 2 || !reflect.DeepEqual(current.Items, want) {
+		t.Fatal("concurrent completion changed more than the winning item", winner, current)
 	}
 }

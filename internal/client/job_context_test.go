@@ -122,12 +122,18 @@ func TestJobReadsPreserveRetainedWorkerOwnersWithoutBroadeningSelectors(t *testi
 	job := emptyJobContextResponse().Job
 	job.ID = jobID
 	var owner atomic.Pointer[string]
+	var expectOpen atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/instance":
 			write(w, 200, map[string]any{"instance_id": "instance-one"})
 		case "/api/v1/projects/project-one/jobs":
-			if r.URL.Query().Get("status") == "open" && r.URL.Query().Get("worker_id") != *owner.Load() {
+			wantStatus, wantWorker := "", ""
+			if expectOpen.Load() {
+				wantStatus, wantWorker = "open", *owner.Load()
+			}
+			query := r.URL.Query()
+			if query.Get("status") != wantStatus || query.Get("worker_id") != wantWorker {
 				t.Error("open owner filter was not transmitted exactly")
 			}
 			write(w, 200, client.Page[client.JobSummary]{Items: []client.JobSummary{{ID: job.ID, Title: job.Title, Status: job.Status, Revision: job.Revision, WorkerID: *owner.Load()}}})
@@ -148,6 +154,7 @@ func TestJobReadsPreserveRetainedWorkerOwnersWithoutBroadeningSelectors(t *testi
 	c := newClient(t, server)
 	for _, retained := range []string{" owner ", "ops %/ west", strings.Repeat("b", 129), strings.Repeat("c", 3400)} {
 		owner.Store(&retained)
+		expectOpen.Store(false)
 		items, err := c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{})
 		if err != nil || len(items.Items) != 1 || items.Items[0].WorkerID != retained {
 			t.Fatal(items, err)
@@ -160,6 +167,7 @@ func TestJobReadsPreserveRetainedWorkerOwnersWithoutBroadeningSelectors(t *testi
 		if err != nil || len(history.Items) != 1 || history.Items[0].State.WorkerID != retained {
 			t.Fatal(history, err)
 		}
+		expectOpen.Store(true)
 		matching, err := c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{WorkerID: retained, Status: "open"})
 		if err != nil || len(matching.Items) != 1 || matching.Items[0].WorkerID != retained {
 			t.Fatal("exact open owner filter", matching, err)
