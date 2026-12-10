@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"os"
@@ -24,6 +25,7 @@ func TestRestoreActivationManagedScheduleKeepsAllProviderWorkHeld(t *testing.T) 
 	if err != nil || status.State != "scheduled" || status.LastSuccess != nil || status.NextAttemptAt == "" {
 		t.Fatal("held schedule unavailable or inherited work dispatched", status, err)
 	}
+	previousAttempt := status.LastAttempt
 	stop()
 	// A stopped-daemon fixture makes this legitimate schedule due without
 	// reducing the supported one-minute interval or simulating backup success.
@@ -54,19 +56,38 @@ func TestRestoreActivationManagedScheduleKeepsAllProviderWorkHeld(t *testing.T) 
 	if code != 201 {
 		t.Fatal("coordination unavailable during restored backup", code, result)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	// Actual bundle creation and retention can take longer on a loaded race runner.
+	wait, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	poll := time.NewTicker(50 * time.Millisecond)
+	defer poll.Stop()
 	for {
-		status, err = backup.ReadStatus(t.Context(), f.dir)
+		current, err := backup.ReadStatus(wait, f.dir)
 		if err != nil {
+			if wait.Err() != nil {
+				t.Fatal("real restored-generation backup did not complete", status)
+			}
 			t.Fatal(err)
 		}
-		if status.State == "scheduled" && status.LastSuccess != nil && status.Retention != nil {
-			break
+		status = current
+		attempt := status.LastAttempt
+		if attempt != nil && attempt.SourceInstanceID == f.instance &&
+			(previousAttempt == nil || attempt.StartedAt != previousAttempt.StartedAt) {
+			if attempt.State == "failed" || attempt.State == "interrupted" {
+				t.Fatalf("real restored-generation backup %s: %s", attempt.State, attempt.Reason)
+			}
+			if status.State == "scheduled" && status.LastSuccess != nil && status.Retention != nil {
+				if status.Retention.State == "failed" {
+					t.Fatalf("real restored-generation backup retention failed: %s", status.Retention.Reason)
+				}
+				break
+			}
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-wait.Done():
 			t.Fatal("real restored-generation backup did not complete", status)
+		case <-poll.C:
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	if status.LastAttempt.State != "complete" || status.LastSuccess.SourceInstanceID != f.instance || status.Retention.State != "complete" {
 		t.Fatal("restored backup did not retain true current-generation success", status)
