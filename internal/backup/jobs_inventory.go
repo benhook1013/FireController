@@ -253,14 +253,21 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 		}
 	}
 	if assignment > 0 {
-		if err := validateDomainPhysicalSchema(ctx, db, jobs.AssignmentProvenanceSchemaSQL(), "job_assignment_cutover", "job_assignment_provenance"); err != nil {
+		if err := validateJobAssignmentPhysicalSchema(ctx, db); err != nil {
 			return err
-		}
-		if err := jobs.ValidateAssignmentProvenanceLayoutForBackup(ctx, db); err != nil {
-			return schemaInventoryError(ctx)
 		}
 	}
 	return validateJobsWorkerStatusIndex(ctx, db, version)
+}
+
+func validateJobAssignmentPhysicalSchema(ctx context.Context, db sqlReader) error {
+	if err := validateDomainPhysicalSchemaMode(ctx, db, true, jobs.AssignmentProvenanceSchemaSQL(), false, jobsInventoryReadError, "job_assignment_cutover", "job_assignment_provenance"); err != nil {
+		return err
+	}
+	if err := jobs.ValidateAssignmentProvenanceLayoutForBackup(ctx, db); err != nil {
+		return jobsInventoryReadError(ctx, err)
+	}
+	return nil
 }
 
 // The jobs validators report proven data mismatches with typed errors; raw

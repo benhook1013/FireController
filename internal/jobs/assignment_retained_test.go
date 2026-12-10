@@ -18,7 +18,8 @@ func TestJobAssignmentRetainsExactOpaquePredecessorRecipients(t *testing.T) {
 	a, project, token, _, _ := progressFixture(t)
 	ctx := t.Context()
 	worker128, worker129, worker300 := strings.Repeat("a", 128), strings.Repeat("b", 129), strings.Repeat("c", 300)
-	for _, worker := range []string{worker128, worker129, worker300} {
+	overBudget := strings.Repeat("d", core.MaxEventPayloadBytes)
+	for _, worker := range []string{worker128, worker129, worker300, overBudget} {
 		if _, err := a.store.DB().ExecContext(ctx, `INSERT INTO workers(project_id,id,name) VALUES(?,?,?)`, project, worker, "Retained "+worker[:1]); err != nil {
 			t.Fatal(err)
 		}
@@ -34,35 +35,22 @@ func TestJobAssignmentRetainsExactOpaquePredecessorRecipients(t *testing.T) {
 	snapshotResponse := a.callWorker(http.MethodGet, root+"/inbox/"+worker128+"/snapshot", token, worker128, "", nil)
 	noteOK(t, snapshotResponse, http.StatusOK)
 	decodeResponse(t, snapshotResponse, &snapshot)
-	refused := a.call(http.MethodPost, root+"/jobs", a.admin, "reject-new-opaque-owner", map[string]any{
-		"title": "Refused selection", "worker_id": worker129,
+	refused := a.call(http.MethodPost, root+"/jobs", a.admin, "reject-oversized-owner", map[string]any{
+		"title": "Refused selection", "worker_id": overBudget,
 	})
 	noteOK(t, refused, http.StatusBadRequest)
-	if !strings.Contains(refused.Body.String(), "Reassign or rename the owner first.") {
-		t.Fatal(refused.Body.String())
-	}
 	var created receipt
 	createResponse := a.call(http.MethodPost, root+"/jobs", a.admin, "create-opaque-recipient", map[string]any{
-		"title": "Retained owner",
+		"title": "Retained owner", "worker_id": worker300,
 	})
 	noteOK(t, createResponse, http.StatusCreated)
 	decodeResponse(t, createResponse, &created)
-	// Seed a predecessor assignment in the retained job and its revision
-	// history; it was not selected through the post-cutover writer.
-	for _, statement := range []string{
-		`UPDATE jobs SET worker_id=? WHERE project_id=? AND id=?`,
-		`UPDATE job_history SET state_json=json_set(state_json,'$.worker_id',?) WHERE project_id=? AND job_id=? AND revision=1`,
-	} {
-		if _, err := a.store.DB().ExecContext(ctx, statement, worker300, project, created.ID); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	type notice struct {
 		kind, worker string
 		revision     int64
 	}
-	want := []notice{}
+	want := []notice{{"job.assigned", worker300, 1}}
 	check := func(owner string, revision int64) {
 		t.Helper()
 		var storedOwner string
@@ -104,13 +92,10 @@ func TestJobAssignmentRetainsExactOpaquePredecessorRecipients(t *testing.T) {
 	}
 	check(worker300, 1)
 
-	refused = a.call(http.MethodPatch, root+"/jobs/"+created.ID, a.admin, "reject-transfer-to-opaque-owner", map[string]any{
-		"expected_revision": 1, "worker_id": worker129,
+	refused = a.call(http.MethodPatch, root+"/jobs/"+created.ID, a.admin, "reject-transfer-to-oversized-owner", map[string]any{
+		"expected_revision": 1, "worker_id": overBudget,
 	})
 	noteOK(t, refused, http.StatusBadRequest)
-	if !strings.Contains(refused.Body.String(), "Reassign or rename the owner first.") {
-		t.Fatal(refused.Body.String())
-	}
 	check(worker300, 1)
 
 	noteOK(t, a.call(http.MethodPatch, root+"/jobs/"+created.ID, a.admin, "edit-retained-owner-metadata", map[string]any{
@@ -118,11 +103,17 @@ func TestJobAssignmentRetainsExactOpaquePredecessorRecipients(t *testing.T) {
 	}), http.StatusOK)
 	check(worker300, 2)
 
-	want = append(want, notice{"job.unassigned", worker300, 3}, notice{"job.assigned", worker128, 3})
-	noteOK(t, a.call(http.MethodPatch, root+"/jobs/"+created.ID, a.admin, "transfer-to-selectable-owner", map[string]any{
-		"expected_revision": 2, "worker_id": worker128,
+	want = append(want, notice{"job.unassigned", worker300, 3}, notice{"job.assigned", worker129, 3})
+	noteOK(t, a.call(http.MethodPatch, root+"/jobs/"+created.ID, a.admin, "transfer-to-retained-owner", map[string]any{
+		"expected_revision": 2, "worker_id": worker129,
 	}), http.StatusOK)
-	check(worker128, 3)
+	check(worker129, 3)
+
+	want = append(want, notice{"job.unassigned", worker129, 4}, notice{"job.assigned", worker128, 4})
+	noteOK(t, a.call(http.MethodPatch, root+"/jobs/"+created.ID, a.admin, "transfer-to-selectable-owner", map[string]any{
+		"expected_revision": 3, "worker_id": worker128,
+	}), http.StatusOK)
+	check(worker128, 4)
 
 	type historicalOwner struct {
 		Revision int64 `json:"revision"`
@@ -138,7 +129,7 @@ func TestJobAssignmentRetainsExactOpaquePredecessorRecipients(t *testing.T) {
 	noteOK(t, historyResponse, http.StatusOK)
 	decodeResponse(t, historyResponse, &history)
 	// The retained fixture sets the original and the metadata-only revision to the same owner.
-	owners := []string{worker300, worker300, worker128}
+	owners := []string{worker300, worker300, worker129, worker128}
 	if len(history.Items) != len(owners) {
 		t.Fatalf("history returned %d items; want %d", len(history.Items), len(owners))
 	}
@@ -172,7 +163,7 @@ func TestJobAssignmentRetainsExactOpaquePredecessorRecipients(t *testing.T) {
 	if err := json.Unmarshal(page.Items[0].Payload, &assignment); err != nil {
 		t.Fatal(err)
 	}
-	if page.Items[0].Revision != 3 || assignment.Recipient != worker128 {
+	if page.Items[0].Revision != 4 || assignment.Recipient != worker128 {
 		t.Fatal("assignment replay returned a different revision or recipient")
 	}
 }

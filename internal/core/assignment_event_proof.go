@@ -89,7 +89,8 @@ func (b AssignmentEventBoundary) PostCutover(sequence int64) bool {
 	return b.Installed && sequence > b.LegacyThrough
 }
 
-const assignmentEventColumns = `e.sequence,e.project_id,e.event_type,e.resource_id,e.revision,e.actor_id,e.payload_json,e.created_at`
+const assignmentEventIdentityColumns = `e.sequence,e.project_id,e.event_type,e.resource_id,e.revision,e.actor_id,`
+const assignmentEventColumns = assignmentEventIdentityColumns + `e.payload_json,e.created_at`
 
 func (b AssignmentEventBoundary) proofJoin() string {
 	return ` LEFT JOIN job_assignment_provenance aw ON e.event_type IN (` + assignmentEventKinds + `)
@@ -265,26 +266,33 @@ func (b AssignmentEventBoundary) ValidatePostCutoverAssignmentEvents(ctx context
 		return assignmentEventUnavailable()
 	}
 
-	rows, err := q.QueryContext(ctx, `SELECT `+assignmentEventColumns+assignmentProofColumns+
-		` FROM events e`+b.proofJoin()+` WHERE e.sequence>? AND e.event_type IN (`+assignmentEventKinds+`)`, b.LegacyThrough)
+	// SQLite reports bytes in the database encoding. Allow two bytes per
+	// ASCII character in UTF-16, then enforce the exact UTF-8 limit in project.
+	rows, err := q.QueryContext(ctx, `SELECT `+assignmentEventIdentityColumns+
+		`CASE WHEN typeof(e.payload_json)='text' AND octet_length(e.payload_json)<=?*octet_length('a') THEN e.payload_json END,e.created_at`+
+		assignmentProofColumns+` FROM events e`+b.proofJoin()+
+		` WHERE e.sequence>? AND e.event_type IN (`+assignmentEventKinds+`)`, MaxEventPayloadBytes, b.LegacyThrough)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var event Event
-		var raw string
+		var raw sql.NullString
 		var proof assignmentProof
 		if err := rows.Scan(append(assignmentEventTargets(&event, &raw), proof.targets()...)...); err != nil {
 			return err
 		}
-		if _, err := proof.project(event, raw); err != nil {
+		if !raw.Valid {
+			return assignmentEventUnavailable()
+		}
+		if _, err := proof.project(event, raw.String); err != nil {
 			return err
 		}
 	}
 	return rows.Err()
 }
 
-func assignmentEventTargets(event *Event, payload *string) []any {
+func assignmentEventTargets(event *Event, payload any) []any {
 	return []any{&event.Sequence, &event.ProjectID, &event.Type, &event.ResourceID, &event.Revision, &event.ActorID, payload, &event.CreatedAt}
 }
