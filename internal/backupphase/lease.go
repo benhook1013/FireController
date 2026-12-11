@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -88,7 +89,10 @@ func acquire(ctx context.Context, path string, block bool) (func(), error) {
 				}
 				return nil, ErrInvalid
 			}
-			return func() { f.Close() }, nil
+			return sync.OnceFunc(func() {
+				_ = unlock(f)
+				_ = f.Close()
+			}), nil
 		} else if !busy(err) {
 			f.Close()
 			return nil, ErrInvalid

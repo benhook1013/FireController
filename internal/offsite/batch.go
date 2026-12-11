@@ -413,8 +413,13 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 	if err := validateBatchLeaseIdentity(b.PhaseLease, f, configs); err != nil {
 		return result, err
 	}
+	// Preserve immediate refusal for an active batch without holding the lock
+	// while waiting on an unrelated storage producer. Reacquire after the wait.
 	if lock(f) != nil {
 		return result, failure("offsite_busy")
+	}
+	if err := unlock(f); err != nil {
+		return result, failure("offsite_storage_unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 24*time.Hour)
 	defer cancel()
@@ -426,6 +431,12 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 		return result, failure("offsite_storage_unavailable")
 	}
 	defer release()
+	if err := validateBatchLeaseIdentity(b.PhaseLease, f, configs); err != nil {
+		return result, err
+	}
+	if lock(f) != nil {
+		return result, failure("offsite_busy")
+	}
 	marker := canonicalBatchWorkspaceOwner(b, configs)
 	legacy := legacyBatchWorkspaceOwner(b.Configs, configs[0])
 	if ctx.Err() != nil {
