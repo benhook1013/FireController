@@ -17,7 +17,6 @@ import (
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
-	"github.com/benhook1013/FireController/internal/jobs"
 )
 
 func controllerNotice(t *testing.T, f *fixture, key, recipient, body string) string {
@@ -70,71 +69,6 @@ func TestOptedInPendingContextReadsMixedOrigins(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestOptedInJobContextCarriesControllerInboxIntoReplay(t *testing.T) {
-	f := setup(t)
-	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	jobs.Register(f.mux, f.store)
-	var job struct{ ID string }
-	decode(t, f.request(http.MethodPost, f.path(f.a, "jobs"), f.clientA, f.sender, "job-context-fixture", map[string]any{
-		"title": "Context fixture", "brief": "Check projected inbox replay", "worker_id": f.recipient,
-	}), http.StatusCreated, &job)
-
-	workerMessage := f.send(f.a, f.clientA, f.sender, f.recipient, "Worker message before the first notice", "", "")
-	first := controllerNotice(t, f, "job-context-first", f.recipient, "First notice")
-	type inboxPage struct {
-		Items []struct {
-			ID     string `json:"id"`
-			Origin string `json:"origin_kind"`
-		} `json:"items"`
-		Cursor  string `json:"cursor"`
-		HasMore bool   `json:"has_more"`
-	}
-	type jobContext struct {
-		Inbox       inboxPage `json:"inbox"`
-		EventCursor string    `json:"event_cursor"`
-	}
-	readContext := func(optedIn bool) jobContext {
-		t.Helper()
-		var got jobContext
-		decode(t, controllerRead(t, f, f.path(f.a, "jobs/"+job.ID+"/context")+"?limit=1", optedIn), http.StatusOK, &got)
-		if got.EventCursor == "" {
-			t.Fatal("job context lost the replay cursor")
-		}
-		return got
-	}
-	if plain := readContext(false); len(plain.Inbox.Items) != 1 || plain.Inbox.Items[0].ID != workerMessage.ID ||
-		plain.Inbox.HasMore || plain.Inbox.Cursor != "" {
-		t.Fatalf("default job context exposed Controller notices: %+v", plain.Inbox)
-	}
-	optedIn := readContext(true)
-	if len(optedIn.Inbox.Items) != 1 || optedIn.Inbox.Items[0].ID != workerMessage.ID ||
-		!optedIn.Inbox.HasMore || optedIn.Inbox.Cursor == "" {
-		t.Fatalf("opted-in job context lost its pending continuation: %+v", optedIn.Inbox)
-	}
-	next := f.path(f.a, "inbox/"+f.recipient) + "?unacknowledged=true&limit=1&cursor=" + url.QueryEscape(optedIn.Inbox.Cursor)
-	if response := controllerRead(t, f, next, false); response.Code != http.StatusBadRequest {
-		t.Fatalf("opted-in pending cursor crossed origin projections: %d", response.Code)
-	}
-	var continuation inboxPage
-	decode(t, controllerRead(t, f, next, true), http.StatusOK, &continuation)
-	if len(continuation.Items) != 1 || continuation.Items[0].ID != first || continuation.Items[0].Origin != "controller" || continuation.HasMore {
-		t.Fatalf("opted-in pending continuation lost the Controller notice: %+v", continuation)
-	}
-
-	second := controllerNotice(t, f, "job-context-second", f.recipient, "Second notice")
-	var replay struct {
-		Items []struct {
-			ResourceID string `json:"resource_id"`
-		} `json:"items"`
-	}
-	decode(t, controllerRead(t, f, f.path(f.a, "message-events")+"?cursor="+url.QueryEscape(optedIn.EventCursor), true), http.StatusOK, &replay)
-	if len(replay.Items) != 1 || replay.Items[0].ResourceID != second {
-		t.Fatalf("replay from opted-in context did not recover exactly the next notice: %+v", replay.Items)
 	}
 }
 

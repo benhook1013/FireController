@@ -19,6 +19,7 @@ import (
 )
 
 const noteTimeFormat = "2006-01-02T15:04:05.000000000Z"
+const maxNoteBodyBytes = 16 << 10
 const maxNoteResponse = 128 << 10
 const maxNotePageResponse = 512 << 10
 const noteColumns = "id,project_id,COALESCE(worker_id,''),COALESCE(job_id,''),phase,kind,body,status,status_reason,revision,created_at,updated_at"
@@ -103,6 +104,9 @@ func (request *notePatchRequest) UnmarshalJSON(data []byte) error {
 func noteValidation() error {
 	return core.Fail("validation_failed", "Supply a valid scoped note with bounded text, explicit fields and revision.", 400)
 }
+func noteTargetValidation() error {
+	return core.Fail("validation_failed", "A note must target an existing project worker or job; phase is only a label.", 400)
+}
 func noteUnavailable() error {
 	return core.Fail("storage_unavailable", "Stored note history is unavailable.", 500)
 }
@@ -112,10 +116,10 @@ func noteText(value string, limit int, nonblank, multiline bool) bool {
 func validNoteState(n note) bool {
 	created, cErr := time.Parse(time.RFC3339Nano, n.CreatedAt)
 	updated, uErr := time.Parse(time.RFC3339Nano, n.UpdatedAt)
-	return validPrimaryID(n.ID) && validPrimaryID(n.ProjectID) && validNoteContent(n) && n.Revision >= 1 && cErr == nil && uErr == nil && !created.IsZero() && !updated.IsZero() && len(n.CreatedAt) <= 64 && len(n.UpdatedAt) <= 64
+	return validPrimaryID(n.ID) && validStoredJobProjectID(n.ProjectID) && validNoteContent(n) && n.Revision >= 1 && cErr == nil && uErr == nil && !created.IsZero() && !updated.IsZero() && len(n.CreatedAt) <= 64 && len(n.UpdatedAt) <= 64
 }
 func validNoteContent(n note) bool {
-	return (n.WorkerID != "" || n.JobID != "" || n.Phase != "") && (n.WorkerID == "" || validPrimaryID(n.WorkerID)) && (n.JobID == "" || validPrimaryID(n.JobID)) && noteText(n.Phase, 200, n.Phase != "", false) && (n.Kind == "reminder" || n.Kind == "source") && noteText(n.Body, 16<<10, true, true) && noteText(n.StatusReason, 1024, n.Status == "dismissed", true) && ((n.Status == "pending" || n.Status == "consumed") && n.StatusReason == "" || n.Status == "dismissed")
+	return (n.WorkerID != "" || n.JobID != "" || n.Phase != "") && (n.WorkerID == "" || validPrimaryID(n.WorkerID)) && (n.JobID == "" || validPrimaryID(n.JobID)) && noteText(n.Phase, 200, n.Phase != "", false) && (n.Kind == "reminder" || n.Kind == "source") && noteText(n.Body, maxNoteBodyBytes, true, true) && noteText(n.StatusReason, 1024, n.Status == "dismissed", true) && ((n.Status == "pending" || n.Status == "consumed") && n.StatusReason == "" || n.Status == "dismissed")
 }
 func validNoteRevision(n noteRevision) bool {
 	return validNoteState(n.note) && validPrimaryID(n.ActorID) && (n.ActorWorkerID == "" || validPrimaryID(n.ActorWorkerID)) && n.RecordedAt == n.UpdatedAt
@@ -217,6 +221,9 @@ func createNote(store *core.Store) http.HandlerFunc {
 			return
 		}
 		result, err := store.Mutate(r.Context(), scope, core.Mutation{Operation: "notes.create", Target: "notes", Key: key, Request: req}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			if n.WorkerID == "" && n.JobID == "" {
+				return nil, noteTargetValidation()
+			}
 			if err := checkNoteTargets(ctx, tx, n); err != nil {
 				return nil, err
 			}
@@ -270,7 +277,7 @@ func patchNote(store *core.Store) http.HandlerFunc {
 			return
 		}
 		// Validate supplied text before fingerprinting (JSON cannot preserve bad UTF-8).
-		if req.WorkerID != nil && *req.WorkerID != "" && !validPrimaryID(*req.WorkerID) || req.JobID != nil && *req.JobID != "" && !validPrimaryID(*req.JobID) || req.Phase != nil && !noteText(*req.Phase, 200, *req.Phase != "", false) || req.Kind != nil && *req.Kind != "reminder" && *req.Kind != "source" || req.Body != nil && !noteText(*req.Body, 16<<10, true, true) || req.Status != nil && *req.Status != "pending" && *req.Status != "consumed" && *req.Status != "dismissed" || req.StatusReason != nil && !noteText(*req.StatusReason, 1024, false, true) || req.Status != nil && *req.Status == "dismissed" && (req.StatusReason == nil || strings.TrimSpace(*req.StatusReason) == "") {
+		if req.WorkerID != nil && *req.WorkerID != "" && !validPrimaryID(*req.WorkerID) || req.JobID != nil && *req.JobID != "" && !validPrimaryID(*req.JobID) || req.Phase != nil && !noteText(*req.Phase, 200, *req.Phase != "", false) || req.Kind != nil && *req.Kind != "reminder" && *req.Kind != "source" || req.Body != nil && !noteText(*req.Body, maxNoteBodyBytes, true, true) || req.Status != nil && *req.Status != "pending" && *req.Status != "consumed" && *req.Status != "dismissed" || req.StatusReason != nil && !noteText(*req.StatusReason, 1024, false, true) || req.Status != nil && *req.Status == "dismissed" && (req.StatusReason == nil || strings.TrimSpace(*req.StatusReason) == "") {
 			core.WriteError(w, noteValidation())
 			return
 		}
@@ -301,6 +308,9 @@ func patchNote(store *core.Store) http.HandlerFunc {
 			}
 			if !validNoteContent(next) {
 				return nil, noteValidation()
+			}
+			if (req.WorkerID != nil || req.JobID != nil || req.Phase != nil) && next.WorkerID == "" && next.JobID == "" {
+				return nil, noteTargetValidation()
 			}
 			if err = checkNoteTargets(ctx, tx, next); err != nil {
 				return nil, err
@@ -420,6 +430,18 @@ type noteListFilter struct {
 	Route, WorkerID, JobID, Phase, Kind, Status string
 	IncludeAssignedJobs                         bool
 }
+
+// Exact-job reads share the resume page's selection regardless of client worker
+// defaults or later assignment changes. Canonicalize before signing or parsing
+// cursors so equivalent exact-job requests retain one pagination identity.
+func (filter noteListFilter) canonical() noteListFilter {
+	if filter.JobID != "" {
+		filter.WorkerID = ""
+		filter.IncludeAssignedJobs = false
+	}
+	return filter
+}
+
 type notePosition struct {
 	CreatedAt string `json:"created_at"`
 	ID        string `json:"id"`
@@ -457,14 +479,22 @@ func listNotes(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, core.Fail("invalid_query", "Use valid exact note filters; assignment expansion requires a worker.", 400))
 			return
 		}
+		requestedFilter := filter
+		filter = filter.canonical()
 		limit, err := core.PageLimit(r)
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
-		filterBytes, _ := json.Marshal(filter)
-		filterKey := string(filterBytes)
-		after, err := store.ParseCursor(scope, filterKey, q.Get("cursor"))
+		cursor := q.Get("cursor")
+		after, err := parseNoteCursor(store, scope, filter, cursor)
+		if err != nil && requestedFilter != filter {
+			// Older cursors signed the requested worker filter. Follow
+			// that same narrower query for the entire continuation.
+			if legacyAfter, legacyErr := parseNoteCursor(store, scope, requestedFilter, cursor); legacyErr == nil {
+				after, err, filter = legacyAfter, nil, requestedFilter
+			}
+		}
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -487,7 +517,7 @@ func listNotes(store *core.Store) http.HandlerFunc {
 			if after != "" {
 				selected = &position
 			}
-			result, err = readNotePage(ctx, tx, store, scope, filter, limit, selected)
+			result, err = readNotePage(ctx, tx, store, scope, filter, limit, selected, maxNotePageResponse)
 			return err
 		})
 		if err != nil {
@@ -498,14 +528,38 @@ func listNotes(store *core.Store) http.HandlerFunc {
 	}
 }
 
-// readNotePage uses the caller's authorized snapshot and ordinary list cursor
-// identity. Resume context and explicit notes reads share this bounded selection.
-func readNotePage(ctx context.Context, tx *sql.Tx, store *core.Store, scope core.Scope, filter noteListFilter, limit int, position *notePosition) (notePage, error) {
+func noteCursorBinding(scope core.Scope, filter string) (core.Scope, string) {
+	bounded := boundedJobsCursorScope(scope)
+	if bounded.ProjectID != scope.ProjectID {
+		return bounded, "notes-current-compact:" + filter
+	}
+	return scope, filter
+}
+
+func parseNoteCursor(store *core.Store, scope core.Scope, filter noteListFilter, token string) (string, error) {
 	filterBytes, _ := json.Marshal(filter)
 	filterKey := string(filterBytes)
+	cursorScope, cursorKey := noteCursorBinding(scope, filterKey)
+	after, err := store.ParseCursor(cursorScope, cursorKey, token)
+	if err != nil && cursorKey != filterKey {
+		return store.ParseCursor(scope, filterKey, token)
+	}
+	return after, err
+}
+
+// readNotePage uses the caller's authorized snapshot and the exact filter that
+// was bound to this traversal. Resume context and explicit list reads share it.
+func readNotePage(ctx context.Context, tx *sql.Tx, store *core.Store, scope core.Scope, filter noteListFilter, limit int, position *notePosition, budget int) (notePage, error) {
+	filterBytes, _ := json.Marshal(filter)
+	cursorScope, cursorKey := noteCursorBinding(scope, string(filterBytes))
 	result := notePage{Items: make([]noteSummary, 0, limit)}
-	query := `SELECT ` + noteColumns + ` FROM notes WHERE project_id=?`
-	args := []any{scope.ProjectID}
+	// Only materialize bodies within the decoded budget's storage envelope.
+	// An invalid projection is blank, which the existing scanner refuses;
+	// valid payloads still face exact UTF-8 validation after scanning.
+	query := `SELECT id,project_id,COALESCE(worker_id,''),COALESCE(job_id,''),phase,kind,
+		CASE WHEN typeof(body)='text' AND octet_length(body)<=?*octet_length('a') THEN body ELSE '' END,
+		status,status_reason,revision,created_at,updated_at FROM notes WHERE project_id=?`
+	args := []any{maxNoteBodyBytes, scope.ProjectID}
 	if filter.WorkerID != "" {
 		if filter.IncludeAssignedJobs {
 			query += ` AND (worker_id=? OR EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=notes.project_id AND j.id=notes.job_id AND j.worker_id=?))`
@@ -531,31 +585,47 @@ func readNotePage(ctx context.Context, tx *sql.Tx, store *core.Store, scope core
 	if err != nil {
 		return result, err
 	}
-	values := make([]note, 0, limit)
+	var last notePosition
+	// Reserve the maximum accepted cursor and the enclosing page fields.
+	used := 4096 + 64
 	for rows.Next() {
+		// The extra row only reports continuation; its state is not part of
+		// this page and is validated only when requested.
+		if len(result.Items) == limit {
+			result.HasMore = true
+			break
+		}
 		n, err := scanNote(rows)
 		if err != nil {
 			rows.Close()
 			return result, err
 		}
-		if len(values) == limit {
+		item := compactNote(n)
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			rows.Close()
+			return result, err
+		}
+		if used+len(encoded)+1 > budget {
+			if len(result.Items) == 0 {
+				rows.Close()
+				return result, core.Fail("response_too_large", "One note exceeds the encoded response budget.", http.StatusRequestEntityTooLarge)
+			}
 			result.HasMore = true
 			break
 		}
-		values = append(values, n)
+		used += len(encoded) + 1
+		result.Items = append(result.Items, item)
+		last = notePosition{CreatedAt: n.CreatedAt, ID: n.ID}
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return result, err
 	}
-	for _, n := range values {
-		result.Items = append(result.Items, compactNote(n))
-	}
 	if result.HasMore {
-		last := values[len(values)-1]
-		data, _ := json.Marshal(notePosition{CreatedAt: last.CreatedAt, ID: last.ID})
-		result.Cursor = store.Cursor(scope, filterKey, string(data))
+		data, _ := json.Marshal(last)
+		result.Cursor = store.Cursor(cursorScope, cursorKey, string(data))
 	}
 	return result, nil
 }
@@ -654,7 +724,6 @@ func ValidateNotesSnapshot(ctx context.Context, tx *sql.Tx) error {
 		if err != nil {
 			return noteUnavailable()
 		}
-		var count int64
 		var previous noteRevision
 		for revisions.Next() {
 			entry, err := scanNoteRevision(revisions)
@@ -662,8 +731,7 @@ func ValidateNotesSnapshot(ctx context.Context, tx *sql.Tx) error {
 				revisions.Close()
 				return noteUnavailable()
 			}
-			count++
-			if entry.Revision != count || entry.CreatedAt != current.CreatedAt || count == 1 && (entry.Status != "pending" || entry.StatusReason != "" || entry.UpdatedAt != entry.CreatedAt) {
+			if entry.Revision <= previous.Revision || previous.Revision == 0 && entry.Revision != 1 || entry.CreatedAt != current.CreatedAt || entry.Revision == 1 && (entry.Status != "pending" || entry.StatusReason != "" || entry.UpdatedAt != entry.CreatedAt) {
 				revisions.Close()
 				return noteUnavailable()
 			}
@@ -671,7 +739,7 @@ func ValidateNotesSnapshot(ctx context.Context, tx *sql.Tx) error {
 		}
 		err = revisions.Err()
 		revisions.Close()
-		if err != nil || count != current.Revision || previous.note != current {
+		if err != nil || previous.note != current {
 			return noteUnavailable()
 		}
 	}

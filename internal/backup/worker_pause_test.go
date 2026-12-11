@@ -72,18 +72,7 @@ func TestWorkerPauseOlderJobsBundlesRemainSupported(t *testing.T) {
 				job := restoreRows(t, f.store.DB(), `SELECT id FROM jobs LIMIT 1`)[0][0].(string)
 				f.request(t, "PUT", "/api/v1/projects/"+f.project+"/workers/"+f.worker+"/primary-job", map[string]any{"expected_revision": 0, "job_id": job})
 			}
-			sql := `DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history;DROP TABLE worker_pause_state;`
-			if version < 4 {
-				sql += `DROP TABLE worker_primary_job_history;DROP TABLE worker_primary_jobs;`
-			}
-			if version < 3 {
-				sql += `DROP TABLE job_updates;DROP TABLE job_checklists;DROP TABLE job_checklist_history;`
-			}
-			if version < 2 {
-				sql += `DROP TABLE job_checkpoints;`
-			}
-			sql += fmt.Sprintf(`UPDATE metadata SET value='%d' WHERE key='schema:jobs'`, version)
-			if _, err := f.store.DB().Exec(sql); err != nil {
+			if err := restoreFixtureJobsVersion(t.Context(), f.store, version); err != nil {
 				t.Fatal(err)
 			}
 			original := restoreRows(t, f.store.DB(), `SELECT * FROM metadata ORDER BY key`)

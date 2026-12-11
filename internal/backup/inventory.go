@@ -235,16 +235,20 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviews.ExternalHostedIdentityDomain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 6, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviews.ExternalHostedIdentityDomain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 10, jobs.ProgressRetentionDomain: 1, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_external_hosted_identities": {reviews.ExternalHostedIdentityDomain, 1, "project_id run_id origin_snapshot_id origin_revision origin_event_sequence repository_id pull_number source_run_id head_sha provider_attempt_id review_ids_json"},
-
-	"review_active_queue_versions":  {reviews.ActiveQueueProjectionDomain, 1, "project_id id member_count gc_pending"},
-	"review_active_queue_positions": {reviews.ActiveQueueProjectionDomain, 1, "project_id version_id position number"},
-	"review_active_queue_snapshots": {reviews.ActiveQueueProjectionDomain, 1, "project_id snapshot_id version_id"},
-	"review_active_queue_nodes":     {reviews.ActiveQueueProjectionDomain, 3, "project_id id left_id right_id contents"},
-	"review_active_queue_roots":     {reviews.ActiveQueueProjectionDomain, 3, "project_id version_id root_id"},
-	"review_active_queue_node_gc":   {reviews.ActiveQueueProjectionDomain, 3, "project_id node_id"},
+	"job_summaries":                     {"jobs", 7, "project_id job_id revision job_revision title body actor_id worker_id created_at"},
+	"job_summary_history":               {"jobs", 7, "project_id job_id revision job_revision title body actor_id worker_id created_at"},
+	"job_progress":                      {"jobs", 8, "project_id job_id job_revision summary next blocker evidence_json"},
+	"job_progress_history":              {"jobs", 8, "sequence id project_id job_id job_revision actor_id worker_id summary next blocker evidence_json created_at"},
+	"job_blockers":                      {"jobs", 9, "project_id job_id blocker_job_id"},
+	"review_active_queue_versions":      {reviews.ActiveQueueProjectionDomain, 1, "project_id id member_count gc_pending"},
+	"review_active_queue_positions":     {reviews.ActiveQueueProjectionDomain, 1, "project_id version_id position number"},
+	"review_active_queue_snapshots":     {reviews.ActiveQueueProjectionDomain, 1, "project_id snapshot_id version_id"},
+	"review_active_queue_nodes":         {reviews.ActiveQueueProjectionDomain, 3, "project_id id left_id right_id contents"},
+	"review_active_queue_roots":         {reviews.ActiveQueueProjectionDomain, 3, "project_id version_id root_id"},
+	"review_active_queue_node_gc":       {reviews.ActiveQueueProjectionDomain, 3, "project_id node_id"},
 
 	"review_finding_texts":             {"reviews", 14, "project_id run_id source_finding_id text_revision title detail severity"},
 	"review_size_completions":          {"reviews", reviews.ReviewSizeCompletionSchemaVersion, "project_id pull_number start_revision end_revision completed_count"},
@@ -617,17 +621,23 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	}
 	// The separately checked grants, v2+ receipts, and pre-v6 workers
 	// accept SQLite-equivalent spelling; all other names remain exact.
+	// The registry includes all supported versions. Connector credentials are
+	// separately validated and not in the registry. Fetch one extra to detect overflow.
+	tableLimit := len(tables)
+	if version >= 4 {
+		tableLimit++
+	}
 	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN name='grants' COLLATE NOCASE THEN 'grants'
   WHEN ? >= 2 AND name='receipts' COLLATE NOCASE THEN 'receipts'
   WHEN ? < 6 AND name='workers' COLLATE NOCASE THEN 'workers' ELSE name END
- FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 129`, version, version)
+ FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT ?`, version, version, tableLimit+1)
 	if err != nil {
 		return nil, schemaInventoryError(ctx)
 	}
 	actual := map[string]bool{}
 	for rows.Next() {
 		var name string
-		if rows.Scan(&name) != nil || len(actual) >= 128 {
+		if rows.Scan(&name) != nil || len(actual) >= tableLimit || actual[name] {
 			rows.Close()
 			return nil, invalid()
 		}
@@ -1017,6 +1027,9 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			}
 			return nil, err
 		}
+	}
+	if err = validateJobsOwnedSchema(ctx, db, versions); err != nil {
+		return nil, err
 	}
 	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], versions["inbox"], versions["project_presentation"], versions[reviews.QueueWindowCacheDomain], connectorDefinitions); err != nil {
 		if contextErr := checkContext(ctx); contextErr != nil {
@@ -1696,6 +1709,9 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		}
 	}
 
+	if err = validateJobsOwnedRows(ctx, tx, versions); err != nil {
+		return err
+	}
 	if versions["jobs"] >= 6 {
 		if err = jobs.ValidateNotesSnapshot(ctx, tx); err != nil {
 			if checkContext(ctx) != nil {
@@ -2030,13 +2046,17 @@ func canonicalFK(table, from, to, onDelete string) foreignKey {
 
 var canonicalForeignKeys = map[string][]foreignKey{
 	"review_external_hosted_identities": {canonicalFK("projects", "project_id", "id", "CASCADE")},
-
-	"review_active_queue_versions":  {canonicalFK("projects", "project_id", "id", "NO ACTION")},
-	"review_active_queue_positions": {canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "CASCADE")},
-	"review_active_queue_snapshots": {canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "CASCADE"), canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "NO ACTION")},
-	"review_active_queue_nodes":     {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_active_queue_nodes", "project_id,left_id", "project_id,id", "NO ACTION"), canonicalFK("review_active_queue_nodes", "project_id,right_id", "project_id,id", "NO ACTION")},
-	"review_active_queue_roots":     {canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "CASCADE"), canonicalFK("review_active_queue_nodes", "project_id,root_id", "project_id,id", "NO ACTION")},
-	"review_active_queue_node_gc":   {canonicalFK("review_active_queue_nodes", "project_id,node_id", "project_id,id", "NO ACTION")},
+	"job_summaries":                     {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+	"job_summary_history":               {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+	"job_progress":                      {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+	"job_progress_history":              {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+	"job_blockers":                      {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("jobs", "project_id,blocker_job_id", "project_id,id", "CASCADE")},
+	"review_active_queue_versions":      {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+	"review_active_queue_positions":     {canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "CASCADE")},
+	"review_active_queue_snapshots":     {canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "CASCADE"), canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "NO ACTION")},
+	"review_active_queue_nodes":         {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_active_queue_nodes", "project_id,left_id", "project_id,id", "NO ACTION"), canonicalFK("review_active_queue_nodes", "project_id,right_id", "project_id,id", "NO ACTION")},
+	"review_active_queue_roots":         {canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "CASCADE"), canonicalFK("review_active_queue_nodes", "project_id,root_id", "project_id,id", "NO ACTION")},
+	"review_active_queue_node_gc":       {canonicalFK("review_active_queue_nodes", "project_id,node_id", "project_id,id", "NO ACTION")},
 
 	"review_run_order_bases":           {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"review_run_order_transitions":     {canonicalFK("projects", "project_id", "id", "CASCADE")},
@@ -2378,10 +2398,13 @@ func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version in
 // Query only explicitly owned tables, bounding the read to detect one extra
 // physical object without trusting the incoming database schema.
 func validatePhysicalSchemaObjects(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string) error {
-	return validateNamedPhysicalSchemaObjects(ctx, db, expected, names, false)
+	return validateNamedPhysicalSchemaObjects(ctx, db, expected, names, false, nil)
 }
 
-func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string, allowLookupIndexes bool) error {
+func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string, allowLookupIndexes bool, readFailure func(context.Context, error) error) error {
+	if readFailure == nil {
+		readFailure = func(ctx context.Context, _ error) error { return schemaInventoryError(ctx) }
+	}
 	if len(expected) == 0 || len(names) == 0 {
 		return invalid()
 	}
@@ -2405,29 +2428,32 @@ func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expec
 	}
 	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE `+ownedObjects+` LIMIT `+strconv.Itoa(len(expected)+1), args...)
 	if err != nil {
-		if contextErr := checkContext(ctx); contextErr != nil {
-			return contextErr
-		}
-		return invalid()
+		return readFailure(ctx, err)
 	}
 	defer rows.Close()
 	seen := map[string]bool{}
 	for rows.Next() {
-		var kind, name string
-		var definition sql.NullString
-		if rows.Scan(&kind, &name, &definition) != nil || !definition.Valid || seen[name] {
+		var kind string
+		var name, definition sql.NullString
+		if err := rows.Scan(&kind, &name, &definition); err != nil {
+			return readFailure(ctx, err)
+		}
+		if !name.Valid || !definition.Valid || seen[name.String] {
 			return invalid()
 		}
-		want, known := expected[name]
-		if !known || kind != want.kind || !physicalSchemaDefinitionMatches(name, definition.String, want.definition) {
+		want, known := expected[name.String]
+		if !known || kind != want.kind || !physicalSchemaDefinitionMatches(name.String, definition.String, want.definition) {
 			return invalid()
 		}
-		seen[name] = true
+		seen[name.String] = true
 	}
 	if contextErr := checkContext(ctx); contextErr != nil {
 		return contextErr
 	}
-	if rows.Err() != nil || len(seen) != len(expected) {
+	if err := rows.Err(); err != nil {
+		return readFailure(ctx, err)
+	}
+	if len(seen) != len(expected) {
 		return invalid()
 	}
 	return nil
@@ -2465,14 +2491,14 @@ func validateDomainPhysicalSchema(ctx context.Context, db sqlReader, statements 
 }
 
 func validateProjectMapImportPhysicalSchema(ctx context.Context, db sqlReader, version int, statements []string, name string) error {
-	return validateDomainPhysicalSchemaMode(ctx, db, true, statements, version >= 12, name)
+	return validateDomainPhysicalSchemaMode(ctx, db, true, statements, version >= 12, nil, name)
 }
 
 func validateDomainPhysicalSchemaPresence(ctx context.Context, db sqlReader, installed bool, statements []string, names ...string) error {
-	return validateDomainPhysicalSchemaMode(ctx, db, installed, statements, false, names...)
+	return validateDomainPhysicalSchemaMode(ctx, db, installed, statements, false, nil, names...)
 }
 
-func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, installed bool, statements []string, allowLookupIndexes bool, names ...string) error {
+func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, installed bool, statements []string, allowLookupIndexes bool, readFailure func(context.Context, error) error, names ...string) error {
 	expected := map[string]physicalSchemaObject{}
 	var reserved []any
 	tables := map[string]bool{}
@@ -2526,12 +2552,15 @@ func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, install
 		var occupied bool
 		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
  WHERE type IN ('table','index','view') AND name COLLATE NOCASE IN (`+placeholders+`))`, reserved...).Scan(&occupied)
+		if err != nil && readFailure != nil {
+			return readFailure(ctx, err)
+		}
 		if err != nil || occupied {
 			return schemaInventoryError(ctx)
 		}
 		return nil
 	}
-	return validateNamedPhysicalSchemaObjects(ctx, db, expected, names, allowLookupIndexes)
+	return validateNamedPhysicalSchemaObjects(ctx, db, expected, names, allowLookupIndexes, readFailure)
 }
 
 // Only schema four owns these exact JSON identity indexes. Older evidence

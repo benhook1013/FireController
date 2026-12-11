@@ -69,6 +69,10 @@ func TestNotesClientPublicPartialCorrectionsHistoryAndReplay(t *testing.T) {
 	if err != nil || len(direct.Items) != 0 {
 		t.Fatal("assignment expanded direct scope", direct, err)
 	}
+	exact, err := c.Notes(t.Context(), client.PageOptions{}, client.NoteFilter{JobID: job.ID, WorkerID: f.sender})
+	if err != nil || len(exact.Items) != 1 || exact.Items[0].ID != original.ID || exact.Items[0].WorkerID != f.recipient {
+		t.Fatal("exact job selection incorrectly narrowed by worker", exact, err)
+	}
 	dismissed, err := c.UpdateNote(t.Context(), "note-dismiss", original.ID, client.UpdateNoteRequest{ExpectedRevision: 1, Status: notePtr("dismissed"), StatusReason: notePtr("  Not needed\nnow  ")})
 	if err != nil || dismissed.Revision != 2 {
 		t.Fatal(dismissed, err)
@@ -205,35 +209,6 @@ func TestNotesClientCancellationNoRetryOrFanout(t *testing.T) {
 	_, err = c.CreateNote(canceled, "not-sent", client.CreateNoteRequest{WorkerID: "worker-one", Kind: "reminder", Body: "bounded"})
 	if !errors.As(err, &unknown) || unknown.OutcomeUnknown || reads.Load() != 2 {
 		t.Fatal("pre-canceled mutation sent", err, reads.Load())
-	}
-}
-
-func TestNotesClientCombinesWorkerAndJobScope(t *testing.T) {
-	filter := client.NoteFilter{WorkerID: "worker-one", JobID: "job-one"}
-	for _, tc := range []struct {
-		name, worker                  string
-		includeAssignedJobs, rejected bool
-	}{
-		{"matching worker", filter.WorkerID, false, false},
-		{"different worker", "worker-two", false, true},
-		{"assigned job expansion", "worker-two", true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			item := client.NoteSummary{ID: "note-one", ProjectID: "project-one", WorkerID: tc.worker, JobID: filter.JobID, Kind: "reminder", Status: "pending", Revision: 1, CreatedAt: "2026-10-16T00:00:00Z", UpdatedAt: "2026-10-16T00:00:00Z", BodyPreview: "preview"}
-			raw, err := json.Marshal(client.Page[client.NoteSummary]{Items: []client.NoteSummary{item}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			c, _ := progressResponseClient(t, string(raw))
-			options := filter
-			options.IncludeAssignedJobs = tc.includeAssignedJobs
-			page, err := c.Notes(t.Context(), client.PageOptions{}, options)
-			if tc.rejected {
-				checkError(t, err, "invalid_response")
-			} else if err != nil || len(page.Items) != 1 || page.Items[0] != item {
-				t.Fatalf("matching note rejected: %+v (%v)", page, err)
-			}
-		})
 	}
 }
 

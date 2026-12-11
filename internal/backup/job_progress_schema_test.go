@@ -14,7 +14,7 @@ func TestJobProgressBackupRejectsNoncanonicalSchema(t *testing.T) {
 	f := newRestoreFixture(t)
 	job := restoreRows(t, f.store.DB(), `SELECT id FROM jobs LIMIT 1`)[0][0].(string)
 	base := "/api/v1/projects/" + f.project + "/jobs/" + job
-	f.request(t, "POST", base+"/updates", map[string]any{"expected_job_revision": 1, "body": "Retained update"})
+	seedRetainedJobUpdate(t, f, job, "Retained update")
 	f.request(t, "PUT", base+"/checklist", map[string]any{"expected_job_revision": 1, "expected_revision": 0, "items": []map[string]any{{"id": "retained", "text": "Retained item", "done": false}}})
 	// Each corruption gets an independent copy of the same validated source.
 	bundle := restoreBundle(t, f)

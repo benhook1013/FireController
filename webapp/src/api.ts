@@ -176,6 +176,10 @@ const compactPreviewKeys = ['progress_summary', 'blocker', 'progress_truncated',
 function validSummary(value: unknown): value is JobSummary {
   return record(value) && keys(value, ['id', 'title', 'worker_id', 'status', 'revision'], compactPreviewKeys) && (!compactPreviewKeys.some(key => Object.hasOwn(value, key)) || checkpointText(value.progress_summary, 240, false) && checkpointText(value.blocker, 240, false) && typeof value.progress_truncated === 'boolean' && typeof value.blocker_truncated === 'boolean') && id(value.id) && contentText(value.title, 240) && jobOwner(value.worker_id) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0;
 }
+// Blocker IDs describe retained rows, not browser navigation selectors.
+function retainedBlockerID(value: unknown): value is string {
+  return contentText(value, 128) && value !== '.' && value !== '..' && !/[\/\\%?#\p{White_Space}\p{Cc}]/u.test(value);
+}
 const jobContextKeys = ['progress', 'checklist', 'notes', 'blocked_by'];
 function validJobContext(value: Record<string, unknown>, projectId: string): boolean {
   if (!jobContextKeys.some(key => Object.hasOwn(value, key))) return true;
@@ -191,7 +195,7 @@ function validJobContext(value: Record<string, unknown>, projectId: string): boo
     validChecklistItems(checklist.remaining) && checklist.remaining.every(item => !item.done) &&
     Number(checklist.completed) + checklist.remaining.length === Number(checklist.total) &&
     typeof value.id === 'string' && validNotePage(notes, 5, projectId, {job_id: value.id}) &&
-    Array.isArray(blockers) && blockers.length <= 20 && blockers.every(id) && new Set(blockers).size === blockers.length;
+    Array.isArray(blockers) && blockers.length <= 20 && blockers.every(retainedBlockerID) && new Set(blockers).size === blockers.length;
 }
 function validJob(value: unknown, projectId: string): value is Job {
   return record(value) && keys(value, ['id', 'project_id', 'title', 'brief', 'worker_id', 'status', 'revision', 'created_at', 'updated_at'], jobContextKeys) && validJobContext(value, projectId) && value.project_id === projectId && id(value.id) && contentText(value.title, 240) && contentText(value.brief, 32768, true) && jobOwner(value.worker_id) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0 && timestamp(value.created_at) && timestamp(value.updated_at);
@@ -265,7 +269,7 @@ function validNotePage(value: unknown, limit: number, project: string, options: 
         options.phase !== undefined && item.phase !== options.phase ||
         options.kind !== undefined && item.kind !== options.kind ||
         options.status !== 'all' && item.status !== (options.status ?? 'pending') ||
-        options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) return false;
+        options.job_id === undefined && options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) return false;
     if (previous && !followsNote(previous, item)) return false;
     seen.add(item.id);
     previous = item;
@@ -726,7 +730,7 @@ export class Api {
     if (!coordinationPage(value, defaultLimit(options))) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
     const seen = new Set<string>(); let previous: NoteSummary | undefined;
     for (const item of value.items) {
-      if (!validNoteSummary(item, this.projectId) || seen.has(item.id) || options.job_id !== undefined && item.job_id !== options.job_id || options.phase !== undefined && item.phase !== options.phase || options.kind !== undefined && item.kind !== options.kind || options.status !== 'all' && item.status !== (options.status ?? 'pending') || options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
+      if (!validNoteSummary(item, this.projectId) || seen.has(item.id) || options.job_id !== undefined && item.job_id !== options.job_id || options.phase !== undefined && item.phase !== options.phase || options.kind !== undefined && item.kind !== options.kind || options.status !== 'all' && item.status !== (options.status ?? 'pending') || options.job_id === undefined && options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
       if (previous && !followsNote(previous, item)) throw new ApiError('invalid_response', 'The service returned an unordered note page.');
       seen.add(item.id); previous = item;
     }

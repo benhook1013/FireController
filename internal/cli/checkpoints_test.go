@@ -11,6 +11,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/cli"
 	"github.com/benhook1013/FireController/internal/client"
+	"github.com/benhook1013/FireController/internal/jobtest"
 )
 
 func TestCheckpointCommandsPreserveReceiptsTextAndExplicitHistory(t *testing.T) {
@@ -27,7 +28,7 @@ func TestCheckpointCommandsPreserveReceiptsTextAndExplicitHistory(t *testing.T) 
 				recorder := httptest.NewRecorder()
 				f.handler.ServeHTTP(recorder, r)
 				if recorder.Code != 201 {
-					t.Error("checkpoint did not commit before response damage")
+					t.Error("retained checkpoint replay failed before response damage")
 				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(201)
@@ -52,6 +53,7 @@ func TestCheckpointCommandsPreserveReceiptsTextAndExplicitHistory(t *testing.T) 
 		t.Fatal("existing job without checkpoint not distinguished")
 	}
 	args := []string{"jobs", "checkpoint", job, "--key", "checkpoint-once", "--expect-revision", "1", "--done", "  PRIVATE_DONE\n", "--next", "next\tstep", "--blocker", "", "--evidence", "proof-two", "--evidence=proof-one"}
+	jobtest.SeedArchive(t, f.store, f.admin, project, worker, job, jobtest.LegacyArchive{Key: "checkpoint-once", Done: "  PRIVATE_DONE\n", Next: "next\tstep", Evidence: []string{"proof-two", "proof-one"}, Revision: 1})
 	var receipt, replay client.CheckpointReceipt
 	out := invoke(args...)
 	if json.Unmarshal([]byte(out), &receipt) != nil || receipt.Sequence < 1 || receipt.JobRevision != 1 || receipt.Outcome != "created" || strings.Contains(out, "PRIVATE_DONE") || strings.Contains(out, "evidence") {
@@ -65,6 +67,7 @@ func TestCheckpointCommandsPreserveReceiptsTextAndExplicitHistory(t *testing.T) 
 	}
 	corrupt.Store(true)
 	uncertain := []string{"jobs", "checkpoint", job, "--key", "checkpoint-uncertain", "--expect-revision", "1", "--done", "second", "--next", "third"}
+	jobtest.SeedArchive(t, f.store, f.admin, project, worker, job, jobtest.LegacyArchive{Key: "checkpoint-uncertain", Done: "second", Next: "third", Revision: 1})
 	code, stdout, stderr := mutationInvoke(t, path, "builder", uncertain...)
 	if code != cli.ExitService || stdout != "" || !strings.Contains(stderr, `"outcome_unknown":true`) {
 		t.Fatalf("uncertain checkpoint outcome lost: %d %s %s", code, stdout, stderr)
@@ -85,8 +88,8 @@ func TestCheckpointCommandsPreserveReceiptsTextAndExplicitHistory(t *testing.T) 
 		t.Fatal("older checkpoint was not returned faithfully")
 	}
 	code, stdout, stderr = mutationInvoke(t, path, "builder", "jobs", "checkpoint", job, "--key", "stale", "--expect-revision", "1", "--done", "done", "--next", "next")
-	if code != cli.ExitConflict || stdout != "" || !strings.Contains(stderr, "revision_conflict") {
-		t.Fatal("stale revision did not surface conflict")
+	if code != cli.ExitService || stdout != "" || !strings.Contains(stderr, "job_append_retired") {
+		t.Fatal("fresh legacy checkpoint did not report retirement")
 	}
 	if f.resolverHit.Load() != 1 {
 		t.Fatal("checkpoints performed provider work")

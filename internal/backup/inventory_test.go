@@ -94,7 +94,7 @@ func TestInventorySnapshotSchemaCompatibilityWithoutMigration(t *testing.T) {
 	if err = jobs.EnsureSchema(t.Context(), store); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = store.DB().Exec(`DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE worker_primary_job_history; DROP TABLE worker_primary_jobs; DROP TABLE job_updates; DROP TABLE job_checklists; DROP TABLE job_checklist_history; DROP TABLE job_checkpoints; UPDATE metadata SET value='1' WHERE key='schema:jobs'`); err != nil {
+	if err = restoreFixtureJobsVersion(t.Context(), store, 1); err != nil {
 		t.Fatal(err)
 	}
 	created, err = Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
@@ -358,13 +358,17 @@ func TestInventoryCopyPrivateNeverReplacesAndCanceledInspectIsReadOnly(t *testin
 
 func TestInventoryRejectsRehashedForeignKeyCascadeBeforeRestore(t *testing.T) {
 	f := newRestoreFixture(t)
+	if err := restoreFixtureJobsVersion(t.Context(), f.store, 6); err != nil {
+		t.Fatal(err)
+	}
 	bundle := restoreBundle(t, f)
 	// Keep every visible jobs column and ordinary FK, but add a composite update
-	// cascade to a metadata value rotated by Restore. Integrity/FK data checks
+	// cascade to inert fixture metadata. Integrity/FK data checks
 	// alone pass because this fixture starts in a referentially valid state.
 	mutateBundleSQL(t, bundle.Path, `
  PRAGMA foreign_keys=OFF;
- CREATE UNIQUE INDEX malicious_metadata_pair ON metadata(key,value);
+ INSERT INTO metadata(key,value) VALUES ('fixture:annotation','ordinary fixture text');
+ CREATE UNIQUE INDEX fixture_metadata_pair ON metadata(key,value);
  CREATE TABLE altered_jobs (
  project_id TEXT NOT NULL,id TEXT NOT NULL,title TEXT NOT NULL,brief TEXT NOT NULL,worker_id TEXT,
  status TEXT NOT NULL CHECK(status IN ('active','parked','blocked','completed')),
@@ -373,7 +377,7 @@ func TestInventoryRejectsRehashedForeignKeyCascadeBeforeRestore(t *testing.T) {
  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
  FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id),
  FOREIGN KEY(title,brief) REFERENCES metadata(key,value) ON UPDATE CASCADE);
- INSERT INTO altered_jobs SELECT project_id,id,'signing_key',(SELECT value FROM metadata WHERE key='signing_key'),worker_id,status,revision,created_at,updated_at FROM jobs;
+ INSERT INTO altered_jobs SELECT project_id,id,'fixture:annotation','ordinary fixture text',worker_id,status,revision,created_at,updated_at FROM jobs;
  DROP TABLE jobs;
  ALTER TABLE altered_jobs RENAME TO jobs;`)
 	before := restoreTree(t, bundle.Path)
@@ -384,23 +388,7 @@ func TestInventoryRejectsRehashedForeignKeyCascadeBeforeRestore(t *testing.T) {
 		backupCode(t, inspectErr, "backup_invalid")
 	}
 	destination := filepath.Join(t.TempDir(), "restore-must-not-start")
-	restored, err := Restore(t.Context(), bundle.Path, destination)
-	if err == nil {
-		db, openErr := openSnapshot(t.Context(), filepath.Join(restored.Destination, "firecontroller.sqlite"))
-		if openErr != nil {
-			t.Fatal(openErr)
-		}
-		var brief, key string
-		readErr := db.QueryRow(`SELECT brief,(SELECT value FROM metadata WHERE key='signing_key') FROM jobs LIMIT 1`).Scan(&brief, &key)
-		db.Close()
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		if brief == key {
-			t.Error("unsupported FK reached restore identity rotation and cascaded into retained job brief")
-		}
-		t.Fatal("Restore accepted a noncanonical FK definition")
-	}
+	_, err := Restore(t.Context(), bundle.Path, destination)
 	backupCode(t, err, "backup_invalid")
 	if _, err = os.Lstat(destination); !os.IsNotExist(err) {
 		t.Fatal("invalid schema reached destination writes")
@@ -414,6 +402,9 @@ func TestInventoryRejectsChangedMissingDuplicateForeignKeysAndGeneratedColumns(t
 	for _, change := range []string{"update_action", "delete_action", "missing", "duplicate", "generated"} {
 		t.Run(change, func(t *testing.T) {
 			f := newRestoreFixture(t)
+			if err := restoreFixtureJobsVersion(t.Context(), f.store, 6); err != nil {
+				t.Fatal(err)
+			}
 			bundle := restoreBundle(t, f)
 			create := `CREATE TABLE altered_jobs (
  project_id TEXT NOT NULL,id TEXT NOT NULL,title TEXT NOT NULL,brief TEXT NOT NULL,worker_id TEXT,
@@ -474,18 +465,8 @@ func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testi
 			var statements []string
 			switch test.domain {
 			case "jobs":
-				statements = []string{`DROP TABLE note_revisions`, `DROP TABLE notes`}
-				if test.version < 5 {
-					statements = append(statements, `DROP TABLE worker_pause_history`, `DROP TABLE worker_pause_state`)
-				}
-				if test.version < 4 {
-					statements = append(statements, `DROP TABLE worker_primary_job_history`, `DROP TABLE worker_primary_jobs`)
-				}
-				if test.version < 3 {
-					statements = append(statements, `DROP TABLE job_updates`, `DROP TABLE job_checklists`, `DROP TABLE job_checklist_history`)
-				}
-				if test.version < 2 {
-					statements = append(statements, `DROP TABLE job_checkpoints`)
+				if err := restoreFixtureJobsVersion(t.Context(), store, test.version); err != nil {
+					t.Fatal(err)
 				}
 			case "reviews":
 				// The independent original physical schema is already installed.

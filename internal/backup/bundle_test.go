@@ -204,6 +204,56 @@ func TestBundleCreateInspectFullStateReferencesAndForensicFiles(t *testing.T) {
 		t.Fatal("bundle depends on source", err)
 	}
 }
+func TestBundlePreservesJobsWithAnOpaqueStoredProjectID(t *testing.T) {
+	f := newRestoreFixture(t)
+	ctx := t.Context()
+	project := "namespace:jobs-" + strings.Repeat("x", 115)
+	if len(project) <= 128 {
+		t.Fatal("fixture must exceed the browser project identity bound")
+	}
+	tx, err := f.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	const name = "Opaque Jobs project"
+	if _, err = tx.ExecContext(ctx, `INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?)`, project, name, 992, "synthetic/opaque-jobs"); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := core.AssignProjectHandle(ctx, tx, project, name, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	wide := *f
+	wide.worker = ""
+	base := "/api/v1/projects/" + handle + "/jobs"
+	created := wide.request(t, "POST", base, map[string]any{"title": "Ordinary retained job"})
+	job := base + "/" + created["id"].(string)
+	wide.request(t, "PATCH", job, map[string]any{
+		"expected_revision": 1, "progress": map[string]any{"summary": "Ordinary progress"},
+	})
+	wide.request(t, "PUT", job+"/summary", map[string]any{
+		"expected_job_revision": 2, "expected_revision": 0, "title": "Ordinary summary", "body": "Retained body",
+	})
+	if got := wide.request(t, "GET", job, nil)["project_id"]; got != project {
+		t.Fatalf("job lost opaque project identity: %v", got)
+	}
+	history := wide.request(t, "GET", job+"/progress/history", nil)["items"].([]any)
+	if len(history) != 1 || history[0].(map[string]any)["project_id"] != project {
+		t.Fatal("progress history lost opaque project identity")
+	}
+	bundle, err := Create(ctx, f.store, f.dir, filepath.Join(t.TempDir(), "opaque-bundles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inspected, err := Inspect(ctx, bundle.Path); err != nil || inspected.State != "verified" {
+		t.Fatalf("valid opaque project backup not verified: %+v, %v", inspected, err)
+	}
+}
+
 func TestBundlePreservesRecognizedMalformedForensicsWithoutCredit(t *testing.T) {
 	f := newRestoreFixture(t)
 	id := core.NewID("review_attempt")

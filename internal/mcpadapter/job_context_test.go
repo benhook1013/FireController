@@ -15,7 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func TestJobContextToolsSDKOneSnapshotAndExplicitDisclosure(t *testing.T) {
+func TestJobReadToolsSDKOneSnapshotAndExplicitDisclosure(t *testing.T) {
 	f := mutationFixture(t)
 	var requests atomic.Int64
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); f.handler.ServeHTTP(w, r) }))
@@ -29,7 +29,7 @@ func TestJobContextToolsSDKOneSnapshotAndExplicitDisclosure(t *testing.T) {
 	found := false
 	reads, writes := 0, 0
 	for _, tool := range tools.Tools {
-		if tool.Name != "job_context" {
+		if tool.Name != "job_read" {
 			continue
 		}
 		found = true
@@ -45,7 +45,7 @@ func TestJobContextToolsSDKOneSnapshotAndExplicitDisclosure(t *testing.T) {
 			Additional bool `json:"additionalProperties"`
 		}
 		raw, _ := json.Marshal(tool.InputSchema)
-		if json.Unmarshal(raw, &schema) != nil || len(schema.Properties) != 2 || len(schema.Required) != 1 || schema.Required[0] != "job_id" || schema.Additional || !tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint || tool.Annotations.OpenWorldHint == nil || *tool.Annotations.OpenWorldHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
+		if json.Unmarshal(raw, &schema) != nil || len(schema.Properties) != 1 || len(schema.Required) != 1 || schema.Required[0] != "job_id" || schema.Additional || !tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint || tool.Annotations.OpenWorldHint == nil || *tool.Annotations.OpenWorldHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
 			t.Fatal("schema/annotations")
 		}
 	}
@@ -55,20 +55,21 @@ func TestJobContextToolsSDKOneSnapshotAndExplicitDisclosure(t *testing.T) {
 	var job client.JobReceipt
 	decodeResult(t, call(t, session, "jobs_create", map[string]any{"idempotency_key": "context-job", "title": "Other worker job", "brief": "Full authoritative brief", "worker_id": f.recipient}), &job)
 	start := requests.Load()
-	var got client.JobContextResult
-	decodeResult(t, call(t, session, "job_context", map[string]any{"job_id": job.ID}), &got)
-	if !got.Complete || got.Checkpoint != nil || got.Omitted == nil || len(got.Omitted) != 0 || got.WorkerID != f.sender || got.Job.WorkerID != f.recipient || requests.Load() != start+2 {
+	var got client.Job
+	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": job.ID}), &got)
+	if got.Progress == nil || got.Checklist == nil || got.Notes == nil || len(got.Notes.Items) != 0 || got.WorkerID != f.recipient || requests.Load() != start+2 {
 		t.Fatal("single endpoint/defaults", got, requests.Load()-start)
 	}
 	var note client.NoteReceipt
-	decodeResult(t, call(t, session, "note_create", map[string]any{"idempotency_key": "context-note", "body": "Short pending preview"}), &note)
+	decodeResult(t, call(t, session, "note_create", map[string]any{"idempotency_key": "context-note", "job_id": job.ID, "body": "Short pending preview"}), &note)
 	var effects int
 	if err = f.store.DB().QueryRow("SELECT count(*) FROM events").Scan(&effects); err != nil {
 		t.Fatal(err)
 	}
+	diagnosticResult(t, call(t, session, "job_context", map[string]any{"job_id": job.ID}), "not_found", false)
 	start = requests.Load()
-	decodeResult(t, call(t, session, "job_context", map[string]any{"job_id": job.ID, "limit": 1}), &got)
-	if got.Complete || len(got.Omitted) != 1 || got.Omitted[0] != "note_bodies" || got.Notes.Items[0].BodyTruncated || got.Notes.Items[0].ID != note.ID || requests.Load() != start+2 {
+	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": job.ID}), &got)
+	if got.Notes == nil || len(got.Notes.Items) != 1 || got.Notes.Items[0].JobID != job.ID || got.Notes.Items[0].BodyTruncated || got.Notes.Items[0].ID != note.ID || requests.Load() != start+2 {
 		t.Fatal("preview/completeness/fanout", got, requests.Load()-start)
 	}
 	var after int
