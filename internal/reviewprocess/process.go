@@ -206,7 +206,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 		return Usage{}, processError("usage_unavailable", false)
 	}
 	if err := r.manager.Verify(ctx, workspace); err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || reviewworkspace.IsOperationalError(err) {
 			return Usage{}, processError("usage_unavailable", false)
 		}
 		return Usage{}, processError("source_changed", false)

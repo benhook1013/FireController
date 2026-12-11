@@ -1147,6 +1147,43 @@ printf '%%s' %q`, shellPath(started), shellPath(release), usageJSON("owner/repo"
 	}
 }
 
+func TestUsageClassifiesInitialVerificationBeforeLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+	}{
+		{"local Git unavailable", "usage_unavailable"},
+		{"workspace contents changed", "source_changed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProcessFixture(t)
+			launched := filepath.Join(f.dir, "unexpected-usage-launch")
+			r := f.runner(t, fmt.Sprintf(": > %s", shellPath(launched)))
+			if tc.code == "usage_unavailable" {
+				wrapper := filepath.Join(f.dir, "temporary-git")
+				if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				r.manager, err = reviewworkspace.New(filepath.Join(f.dir, "private-data"), wrapper)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(wrapper); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(filepath.Join(f.workspace.Directory, "source.txt"), []byte("local edit\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); !errorCode(err, tc.code) {
+				t.Fatalf("initial verification: want %s, got %v", tc.code, err)
+			}
+			if _, err := os.Stat(launched); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("usage launched without initial verification", err)
+			}
+		})
+	}
+}
+
 func TestFirstUsageVerifiesAfterHomePreparation(t *testing.T) {
 	f := newIsolatedHomeFixture(t)
 	git, err := exec.LookPath("git")

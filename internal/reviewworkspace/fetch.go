@@ -125,8 +125,18 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		if err := operationCtx.Err(); err != nil {
 			return err
 		}
+		// A filesystem pressure failure can recur below the slot cap. Reclaim
+		// older residue under the same lease and deadline, without retrying
+		// the provider or adding cleanup to a successful fetch.
+		reclaimAfterDiskPressure := func() {
+			_ = cleanFetchScratchDirs(operationCtx, quarantine, dirs, removeScratch)
+		}
 		root, err := os.MkdirTemp(quarantine, "fetch-")
 		if err != nil {
+			if fetchDiskFull(err) {
+				reclaimAfterDiskPressure()
+				return errors.Join(errMaterialize, errFetchScratchDiskFull)
+			}
 			return errMaterialize
 		}
 		// Failed removal leaves this exact unique path in quarantine; another
@@ -153,12 +163,6 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 			scratchRoot: root, frozenObjects: filepath.Join(cache, "objects"),
 			packDir: filepath.Join(cache, "objects", "pack"), repository: canonicalRepository,
 			candidateSHA: candidateSHA, baseSHA: baseSHA, maxPackBytes: math.MaxInt64,
-		}
-		// A filesystem pressure failure can recur below the slot cap. Reclaim
-		// older residue under the same lease and deadline, without retrying
-		// the provider or adding cleanup to a successful fetch.
-		reclaimAfterDiskPressure := func() {
-			_ = cleanFetchScratchDirs(operationCtx, quarantine, dirs, removeScratch)
 		}
 		// Qualify the actual publication destination before downloading.
 		// Scratch and pack destination must share a hard-link-capable filesystem.
@@ -590,6 +594,7 @@ func validFetchAlternatePath(path string) bool {
 	return filepath.IsAbs(path) && !strings.ContainsAny(path, "\r\n\x00")
 }
 
+var errFetchScratchDiskFull = errors.New("review fetch volume lacks space for the scratch directory")
 var errFetchProbeDiskFull = errors.New("review fetch volume lacks space for the hard-link probe")
 
 func fetchLinkProbeError(err error) error {
