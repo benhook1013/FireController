@@ -36,6 +36,6 @@ codex plugin marketplace add benhook1013/FireController --ref plugin
 codex plugin add firecontroller@firecontroller
 ```
 
-Codex does not refresh Git marketplaces by itself. `codex plugin marketplace upgrade firecontroller` updates the marketplace and the installed plugin together; a deploy runs it on the deploying machine. On another machine, run it after a deploy or from a timer. New sessions load the update; open Codex app chats need `codex app-server daemon restart`.
+Codex does not refresh Git marketplaces by itself. `codex plugin marketplace upgrade firecontroller` updates the marketplace and the installed plugin together; a deploy runs it on the deploying machine. On another machine, run it after a deploy or from a timer. A Codex home the deploying machine cannot run `codex` for, such as a Windows Codex reached from WSL, keeps deploy-managed skill copies instead (a `codex-legacy` scope in the deploy settings' `clients.skills`): they update with every deploy and need no timer. New sessions load the update; open Codex app chats need `codex app-server daemon restart`.
 
 Use your own repository and branch for a self-hosted instance. Remove hand-installed copies of the same skills after installing (for example `~/.claude/skills/firecontroller-*`, `~/.agents/skills/firecontroller-*` or `~/.codex/skills/firecontroller-*`), since hosts list both and do not merge them.
