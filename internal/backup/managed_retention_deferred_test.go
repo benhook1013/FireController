@@ -330,6 +330,13 @@ func TestManagedResumesNilMaintenanceAfterSchedulerSettlesStartFailure(t *testin
 	if reports := runManaged(t, m, 1); len(reports) != 0 {
 		t.Fatal(reports)
 	}
+	if !observedResume {
+		t.Fatal("scheduler skipped pending maintenance")
+	}
+	postRetry, err := ReadStatus(t.Context(), f.dir)
+	if err != nil || postRetry.LastSuccess == nil || postRetry.LastSuccess.ID == status.LastSuccess.ID {
+		t.Fatal("scheduler did not persist a new snapshot after maintenance", postRetry, err)
+	}
 }
 
 func TestResumedRetentionBudgetCannotExceedDailyBound(t *testing.T) {

@@ -906,9 +906,9 @@ func (s *session) pruneOwnedArchive(ctx context.Context, r Receipt, index int, a
 			return cancelOrFailure(ctx, "offsite_remote_conflict")
 		}
 	}
-	if admitted && !receiptMissing && len(s.state.Owned) <= s.c.Keep {
-		// A Keep increase may withdraw an unstarted prune, but only
-		// while both exact objects are still proven present.
+	if admitted && !receiptMissing && index < s.c.Keep {
+		// The current retention order may protect an admitted backup.
+		// Withdraw only while both exact objects are still proven present.
 		if ctx.Err() != nil {
 			return failure("offsite_cancelled")
 		}
