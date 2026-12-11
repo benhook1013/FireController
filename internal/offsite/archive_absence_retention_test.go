@@ -235,3 +235,59 @@ func TestOffsiteRcloneArchiveAbsenceRequiresSuccessfulExactListing(t *testing.T)
 		})
 	}
 }
+
+func TestOrdinaryOffsiteReceiptRetirementRestartsAfterSettlementFailure(t *testing.T) {
+	f := newFixture(t)
+	t0 := memory()
+	old := f.bundle(t)
+	if _, err := push(t.Context(), f.c, t0); err != nil {
+		t.Fatal(err)
+	}
+	f.bundle(t)
+	t0.failDelete = true
+	if _, err := push(t.Context(), f.c, t0); err == nil {
+		t.Fatal("expected retained older copy")
+	}
+	t0.failDelete = false
+	s, err := openSession(f.c, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	var candidate Receipt
+	for _, r := range s.state.Owned {
+		if r.ID == old.ID {
+			candidate = r
+		}
+	}
+	if candidate.ID == "" {
+		t.Fatal("missing saved ownership")
+	}
+	archive, receipt := s.object(candidate, "archive.tar.gz"), s.object(candidate, "receipt.json")
+	tr := &retentionAbsenceFixture{memoryTransport: t0, absent: true}
+	tr.onRemove = func() {
+		if slices.Equal(tr.removes, []string{archive, receipt}) {
+			s.c.StateDir = filepath.Join(f.c.StateDir, "unavailable-settlement")
+		}
+	}
+	s.transport = tr
+	wantCode(t, s.prune(t.Context(), false), "offsite_storage_unavailable")
+	if saved := state(t, f.c); saved.ReceiptRetirement == nil || *saved.ReceiptRetirement != candidate {
+		t.Fatal("ordinary removal did not persist exact intent", saved)
+	}
+	s.close()
+	tr.onRemove = nil
+	retry, err := openSession(f.c, tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retry.close()
+	// Refuse new archive staging: settlement uses only exact metadata proof.
+	retry.batch = &batchPreparation{space: func(string) (uint64, error) { return 0, nil }}
+	if err := retry.prune(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if saved := state(t, f.c); saved.ReceiptRetirement != nil || len(saved.Owned) != 1 || !slices.Equal(tr.probes, []string{archive}) || !slices.Equal(tr.removes, []string{archive, receipt}) {
+		t.Fatal("restart did not settle the exact absent copy", saved, tr.probes, tr.removes)
+	}
+}

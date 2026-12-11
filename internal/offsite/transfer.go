@@ -863,14 +863,7 @@ func (s *session) prune(ctx context.Context, newestVerified bool) (err error) {
 		if err = s.transport.remove(ctx, s.object(r, "archive.tar.gz")); err != nil {
 			return retentionDeleteFailure(ctx, err)
 		}
-		if ctx.Err() != nil {
-			return failure("offsite_cancelled")
-		}
-		if err = s.transport.remove(ctx, s.object(r, "receipt.json")); err != nil {
-			return retentionDeleteFailure(ctx, err)
-		}
-		s.state.Owned = s.state.Owned[:index]
-		if err = s.save(); err != nil {
+		if err = s.finishReceiptRetirement(ctx, r, index, false); err != nil {
 			return err
 		}
 	}
@@ -902,33 +895,44 @@ func (s *session) pruneAbsentArchive(ctx context.Context, r Receipt, index int) 
 	if (err != nil && !(admitted && missing)) || (err == nil && actual != r) {
 		return false, cancelOrFailure(ctx, "offsite_remote_conflict")
 	}
-	if ctx.Err() != nil {
-		return false, failure("offsite_cancelled")
+	if err := s.finishReceiptRetirement(ctx, r, index, missing); err != nil {
+		return false, err
 	}
-	if !admitted {
+	return true, nil
+}
+
+// The caller proved exact archive removal or absence. Persist receipt custody
+// before removal, and settle the retained entry only after that step succeeds.
+func (s *session) finishReceiptRetirement(ctx context.Context, r Receipt, index int, missing bool) error {
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
+	if s.state.ReceiptRetirement == nil {
 		next := s.state
 		next.ReceiptRetirement = &r
 		if err := s.saveState(next); err != nil {
-			return false, err
+			return err
 		}
 		s.state = next
+	} else if *s.state.ReceiptRetirement != r {
+		return failure("offsite_retention_conflict")
 	}
 	if ctx.Err() != nil {
-		return false, failure("offsite_cancelled")
+		return failure("offsite_cancelled")
 	}
 	if !missing {
 		if err := s.transport.remove(ctx, s.object(r, "receipt.json")); err != nil {
-			return false, retentionDeleteFailure(ctx, err)
+			return retentionDeleteFailure(ctx, err)
 		}
 	}
 	next := s.state
 	next.ReceiptRetirement = nil
 	next.Owned = slices.Delete(slices.Clone(next.Owned), index, index+1)
 	if err := s.saveState(next); err != nil {
-		return false, err
+		return err
 	}
 	s.state = next
-	return true, nil
+	return nil
 }
 
 // Only delete-origin failures may defer retention; verification and local

@@ -2,6 +2,7 @@ package offsite
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -44,12 +45,17 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	sample := func() error {
-		cmd := exec.Command("du", "-sk", root)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "du", "-sk", root)
 		cmd.Env = append(os.Environ(), "LC_ALL=C")
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		out, err := cmd.Output()
 		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("du sample: %w", ctx.Err())
+			}
 			if transientDUSample(err, stderr.String()) {
 				return nil
 			}

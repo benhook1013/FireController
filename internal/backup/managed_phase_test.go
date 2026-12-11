@@ -44,6 +44,13 @@ func TestManagedPhaseLeaseBlocksGrowthAndReleases(t *testing.T) {
 	original := m.create
 	m.create = func(ctx context.Context, s *core.Store, a, b string) (createdBundle, error) {
 		called = true
+		probe, err := backupphase.TryAcquire(ctx, p)
+		if probe != nil {
+			probe()
+		}
+		if !errors.Is(err, backupphase.ErrBusy) {
+			t.Fatalf("expected lease held during creation: %v", err)
+		}
 		return original(ctx, s, a, b)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)

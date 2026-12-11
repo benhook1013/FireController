@@ -680,6 +680,8 @@ func TestTrackingWideRecordsInUTF16(t *testing.T) {
 			for i := range links {
 				links[i] = tracking.Link{Type: "url", Ref: fmt.Sprintf("https://example.test/%d/%s", i, strings.Repeat("x", 1750)), Role: "related"}
 			}
+			links[0].Ref = "https://example.test/a" + strings.Repeat("x", 1750)
+			links[1].Ref = "https://example.test/\u0100" + strings.Repeat("x", 1750)
 			f.receipt(f.call("PUT", f.base()+"/items/WIDE", f.writer, map[string]any{"item": map[string]any{"title": "Wide item", "links": links}}), 1, "created")
 			var length int
 			if err := f.store.DB().QueryRow("SELECT length(CAST(record_json AS BLOB)) FROM tracking_items WHERE key='WIDE'").Scan(&length); err != nil || length <= 32768 {

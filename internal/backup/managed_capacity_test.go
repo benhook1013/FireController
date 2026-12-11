@@ -103,6 +103,30 @@ func TestManagedByteBudgetKeepsLatestWhenOneCopyExceedsBudget(t *testing.T) {
 
 }
 
+func TestManagedMissingOlderCopyAllowsRepeatedSnapshotsWithoutPruning(t *testing.T) {
+	f, m := newManagedFixture(t, 24)
+	if failures := runManaged(t, m, 2); len(failures) != 0 {
+		t.Fatal(failures)
+	}
+	bundles := retainedIntegrityBundles(t, m)
+	older := bundles[1]
+	if err := os.Rename(filepath.Join(older.destination, older.id), filepath.Join(t.TempDir(), "old-volume-copy")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := m.attempt(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := retentionBundleState(t, m, older); got != "retained" {
+		t.Fatal(got)
+	}
+	var count int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_bundles WHERE state='retained'`).Scan(&count); err != nil || count != 4 {
+		t.Fatal(count, err)
+	}
+}
+
 func TestManagedByteBudgetDoesNotPruneWithDamagedNewestKeeper(t *testing.T) {
 	f, m := newManagedFixture(t, 24)
 	if reports := runManaged(t, m, 2); len(reports) != 0 {

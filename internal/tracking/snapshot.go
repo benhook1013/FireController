@@ -152,25 +152,24 @@ func validateLinkIndex(ctx context.Context, tx *sql.Tx, k recordKey, links []Lin
 		return err
 	}
 	defer rows.Close()
-	i := 0
+	expected := make(map[[3]string]bool, len(links))
+	for _, l := range links {
+		expected[[3]string{l.Type, l.Ref, l.Role}] = true
+	}
 	for rows.Next() {
-		if i == len(links) {
-			return unavailable()
-		}
-		var l Link
-		if err := rows.Scan(&l.Type, &l.Ref, &l.Role); err != nil {
+		var key [3]string
+		if err := rows.Scan(&key[0], &key[1], &key[2]); err != nil {
 			return err
 		}
-		want := links[i]
-		if l.Type != want.Type || l.Ref != want.Ref || l.Role != want.Role {
+		if !expected[key] {
 			return unavailable()
 		}
-		i++
+		delete(expected, key)
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if i != len(links) {
+	if len(expected) != 0 {
 		return unavailable()
 	}
 	return rows.Close()

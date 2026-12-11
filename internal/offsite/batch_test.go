@@ -32,9 +32,14 @@ func TestBatchSharedArchiveKeepsIndependentVerification(t *testing.T) {
 	if err == nil || len(got.Destinations) != 3 || got.Destinations[0].Reason != "" || got.Destinations[1].Reason == "" || got.Destinations[2].Reason != "" {
 		t.Fatalf("%+v %v", got, err)
 	}
-	a, _ := readState(cs[0])
-	z, _ := readState(cs[2])
-	pending, _ := readState(cs[1])
+	load := func(c Config) Status {
+		st, err := readState(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	a, z, pending := load(cs[0]), load(cs[2]), load(cs[1])
 	if a.LastSuccess == nil || z.LastSuccess == nil || *a.LastSuccess != *z.LastSuccess || pending.Pending == nil || pending.LastSuccess != nil {
 		t.Fatal("destination independence lost")
 	}

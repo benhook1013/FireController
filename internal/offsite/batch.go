@@ -415,6 +415,9 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 			}
 			_ = reclaimInterruptedDestination(ctx, c)
 		}
+		if ctx.Err() != nil {
+			return result, failure("offsite_cancelled")
+		}
 		if err := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0); err != nil {
 			return result, err
 		}
