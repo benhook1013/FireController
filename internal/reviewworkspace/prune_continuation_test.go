@@ -395,3 +395,50 @@ func TestCheckoutRootAdmissionMatchesOpenedDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPruneContinuesAfterOnlyProvenUnchangedRenameFailure(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unchanged", true: "uncertain destination"}[changed], func(t *testing.T) {
+			root, err := os.OpenRoot(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			for _, letter := range []string{"a", "b"} {
+				if err := root.Mkdir("review_attempt_"+strings.Repeat(letter, 32), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var cursor pruneCursor
+			defer cursor.close()
+			failure := errors.New("synthetic rename failure")
+			var kept string
+			removed, err := pruneCheckoutsWithOperations(t.Context(), root, &cursor, func(context.Context, string) (bool, error) { return true, nil },
+				func(name, retired string) error {
+					if kept == "" {
+						kept = name
+						if changed {
+							if e := root.Mkdir(retired, 0o700); e != nil {
+								t.Fatal(e)
+							}
+						}
+						return failure
+					}
+					return root.Rename(name, retired)
+				}, removeRetiredTree)
+			if _, e := root.Stat(kept); e != nil {
+				t.Fatal("failed rename candidate was changed", e)
+			}
+			if changed {
+				if removed != 0 || !errors.Is(err, errVerification) || !errors.Is(err, failure) {
+					t.Fatal("uncertain rename did not stop", removed, err)
+				}
+			} else {
+				var cleanup checkoutCleanupError
+				if removed != 1 || !errors.As(err, &cleanup) || !errors.Is(err, failure) {
+					t.Fatal("independent checkout did not get a turn", removed, err)
+				}
+			}
+		})
+	}
+}

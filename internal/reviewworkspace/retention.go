@@ -133,7 +133,13 @@ type checkoutCleanupError struct{ cause error }
 func (e checkoutCleanupError) Error() string { return e.cause.Error() }
 func (e checkoutCleanupError) Unwrap() error { return e.cause }
 
+const checkoutPruneScanLimit = 64
+
 func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCursor, disposable func(context.Context, string) (bool, error), remove func(context.Context, *os.Root, string, os.FileInfo) error) (int, error) {
+	return pruneCheckoutsWithOperations(ctx, root, c, disposable, root.Rename, remove)
+}
+
+func pruneCheckoutsWithOperations(ctx context.Context, root *os.Root, c *pruneCursor, disposable func(context.Context, string) (bool, error), rename func(string, string) error, remove func(context.Context, *os.Root, string, os.FileInfo) error) (int, error) {
 	identity, err := root.Stat(".")
 	if err != nil {
 		c.close()
@@ -143,7 +149,7 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 		c.close()
 		c.identity = identity
 	}
-	removed, attempted := 0, 0
+	removed, attempted, scanned := 0, 0, 0
 	// Keep only the first independent cleanup failure: report the pass as
 	// failed without retaining a diagnostic per candidate.
 	var cleanupErr error
@@ -167,7 +173,9 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			if ctx.Err() != nil {
 				return removed, withCleanupErr(ctx.Err())
 			}
-			if attempted == 16 {
+			// Cap names examined even when none are journal-disposable.
+			// Retain the existing cursor and never carry a decision forward.
+			if attempted == 16 || scanned == checkoutPruneScanLimit {
 				return removed, cleanupOnly()
 			}
 			retrying := scan.pending != nil
@@ -178,6 +186,7 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			if err != nil {
 				return removed, withCleanupErr(err)
 			}
+			scanned++
 			name := entry.Name()
 			if strings.HasPrefix(name, ".retired-") != resuming {
 				continue
@@ -238,11 +247,33 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 					}
 					return removed, withCleanupErr(err)
 				}
-				if err := root.Rename(name, retired); err != nil {
-					return removed, withCleanupErr(err)
+				if err := rename(name, retired); err != nil {
+					if stop := ctx.Err(); stop != nil {
+						if !retrying {
+							scan.pending = entry
+						}
+						return removed, withCleanupErr(errors.Join(stop, err))
+					}
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						return removed, withCleanupErr(err)
+					}
+					current, sourceErr := root.Lstat(name)
+					_, retiredErr := root.Lstat(retired)
+					if sourceErr != nil || !current.IsDir() || !os.SameFile(before, current) || !errors.Is(retiredErr, os.ErrNotExist) {
+						return removed, withCleanupErr(errors.Join(errVerification, err))
+					}
+					// The failed rename left both names unchanged. Keep the
+					// failure visible, but don't starve independent checkouts.
+					if cleanupErr == nil {
+						cleanupErr = err
+					}
+					continue
 				}
 			}
 			after, err := root.Lstat(retired)
+			if errors.Is(err, os.ErrNotExist) {
+				continue // another authorized sweep finished removal
+			}
 			if err != nil || !os.SameFile(before, after) {
 				return removed, withCleanupErr(errors.Join(errVerification, err))
 			}
@@ -393,19 +424,7 @@ func (m *Manager) StartPruningWithMaintenance(ctx context.Context, disposable fu
 		for ctx.Err() == nil {
 			pass, cancel := context.WithTimeout(ctx, 20*time.Second)
 			_, checkoutErr := m.pruneWithCursor(pass, &cursor, disposable)
-			_, cleanupOnly := checkoutErr.(checkoutCleanupError)
-			err := checkoutErr
-			if (checkoutErr == nil || cleanupOnly) && pass.Err() == nil {
-				var maintenanceErr error
-				if maintenance != nil {
-					maintenanceErr = maintenance(pass)
-				}
-				var scratchErr error
-				if pass.Err() == nil {
-					scratchErr = m.pruneRetainedFetchScratch(pass)
-				}
-				err = errors.Join(checkoutErr, maintenanceErr, scratchErr)
-			}
+			err := completePruneMaintenance(pass, checkoutErr, maintenance, m.pruneRetainedFetchScratch)
 			cancel()
 			if err != nil && ctx.Err() == nil && report != nil {
 				report(err)
@@ -420,4 +439,23 @@ func (m *Manager) StartPruningWithMaintenance(ctx context.Context, disposable fu
 		completed = true
 	}()
 	return done, nil
+}
+
+func completePruneMaintenance(ctx context.Context, checkoutErr error, maintenance, scratch func(context.Context) error) error {
+	_, cleanupOnly := checkoutErr.(checkoutCleanupError)
+	if checkoutErr != nil && !cleanupOnly {
+		return checkoutErr
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(checkoutErr, err)
+	}
+	var maintenanceErr error
+	if maintenance != nil {
+		maintenanceErr = maintenance(ctx)
+	}
+	scratchErr := ctx.Err()
+	if scratchErr == nil {
+		scratchErr = scratch(ctx)
+	}
+	return errors.Join(checkoutErr, maintenanceErr, scratchErr)
 }

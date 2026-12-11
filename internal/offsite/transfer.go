@@ -860,10 +860,16 @@ func (s *session) pruneOwnedArchive(ctx context.Context, r Receipt, index int, a
 	if s.batch != nil {
 		if admissionErr := s.batch.admit(s.work, r.ArchiveBytes); admissionErr != nil {
 			var cause *core.Error
-			if err != nil || !errors.As(admissionErr, &cause) || cause.Code != "offsite_storage_headroom" {
+			if !errors.As(admissionErr, &cause) || cause.Code != "offsite_storage_headroom" {
 				return admissionErr
 			}
-			done, probeErr := s.pruneAbsentArchive(ctx, r, index)
+			var done bool
+			var probeErr error
+			if receiptMissing && !admitted {
+				done, probeErr = s.reconcileAbsentRetirement(ctx, r, index)
+			} else {
+				done, probeErr = s.pruneAbsentArchive(ctx, r, index)
+			}
 			if probeErr != nil {
 				return probeErr
 			}
@@ -878,10 +884,21 @@ func (s *session) pruneOwnedArchive(ctx context.Context, r Receipt, index int, a
 		if !errors.Is(err, notFound) {
 			return err
 		}
-		if admitted {
-			// A failed download is not successful absence proof.
+		// A failed download is not successful absence proof. Never admit
+		// deletion on this result alone, even when there was room to stage.
+		var done bool
+		if receiptMissing && !admitted {
+			done, err = s.reconcileAbsentRetirement(ctx, r, index)
+		} else {
+			done, err = s.pruneAbsentArchive(ctx, r, index)
+		}
+		if err != nil {
+			return err
+		}
+		if !done {
 			return failure("offsite_retention_conflict")
 		}
+		return nil
 	} else {
 		h, n, err := fileHash(ctx, archive, s.c.MaxBundleBytes)
 		os.Remove(archive)
@@ -889,9 +906,9 @@ func (s *session) pruneOwnedArchive(ctx context.Context, r Receipt, index int, a
 			return cancelOrFailure(ctx, "offsite_remote_conflict")
 		}
 	}
-	if admitted && !receiptMissing && len(s.state.Owned) <= s.c.Keep {
-		// A Keep increase may withdraw an unstarted prune, but only
-		// while both exact objects are still proven present.
+	if admitted && !receiptMissing && index < s.c.Keep {
+		// The current retention order may protect an admitted backup.
+		// Withdraw only while both exact objects are still proven present.
 		if ctx.Err() != nil {
 			return failure("offsite_cancelled")
 		}
@@ -910,6 +927,40 @@ func (s *session) pruneOwnedArchive(ctx context.Context, r Receipt, index int, a
 		return retentionDeleteFailure(ctx, err)
 	}
 	return s.finishReceiptRetirement(ctx, r, index, false)
+}
+
+// reconcileAbsentRetirement recovers a prior version's interrupted cleanup.
+// It only settles the local ledger after exact successful absence probes, and
+// cannot mutate remote objects or create a deletion admission.
+func (s *session) reconcileAbsentRetirement(ctx context.Context, r Receipt, index int) (bool, error) {
+	archives, archiveOK := s.transport.(archiveAbsenceProbe)
+	receipts, receiptOK := s.transport.(receiptAbsenceProbe)
+	if !archiveOK || !receiptOK {
+		return false, nil
+	}
+	// Check the receipt first so a transport without genuine receipt proof
+	// leaves the prior fail-closed behavior unchanged.
+	missing, err := receipts.receiptAbsent(ctx, s.object(r, "receipt.json"))
+	if ctx.Err() != nil {
+		return false, failure("offsite_cancelled")
+	}
+	if errors.Is(err, notFound) {
+		return false, nil
+	}
+	if err != nil || !missing {
+		return false, err
+	}
+	missing, err = archives.archiveAbsent(ctx, s.object(r, "archive.tar.gz"))
+	if ctx.Err() != nil {
+		return false, failure("offsite_cancelled")
+	}
+	if errors.Is(err, notFound) {
+		return false, nil
+	}
+	if err != nil || !missing {
+		return false, err
+	}
+	return true, s.settleRetiredReceipt(r, index)
 }
 
 // The caller verified the keeper. This path never downloads or deletes an
@@ -978,7 +1029,15 @@ func (s *session) finishReceiptRetirement(ctx context.Context, r Receipt, index 
 			return retentionDeleteFailure(ctx, err)
 		}
 	}
+	return s.settleRetiredReceipt(r, index)
+}
+
+func (s *session) settleRetiredReceipt(r Receipt, index int) error {
 	next := s.state
+	if index < 0 || index >= len(next.Owned) || next.Owned[index] != r ||
+		(next.ReceiptRetirement != nil && *next.ReceiptRetirement != r) {
+		return failure("offsite_retention_conflict")
+	}
 	next.ReceiptRetirement = nil
 	next.Owned = slices.Delete(slices.Clone(next.Owned), index, index+1)
 	if err := s.saveState(next); err != nil {

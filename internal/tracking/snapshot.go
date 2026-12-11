@@ -19,21 +19,55 @@ func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
 
 type recordKey struct{ project, key string }
 
-func keys(ctx context.Context, tx *sql.Tx, table string) ([]recordKey, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT project_id,key FROM `+table+` ORDER BY project_id,key`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []recordKey
-	for rows.Next() {
-		var k recordKey
-		if err = rows.Scan(&k.project, &k.key); err != nil {
-			return nil, err
+func visitSnapshotKeys(ctx context.Context, tx *sql.Tx, table string, visit func(recordKey) error) error {
+	const pageSize = 128
+	page := make([]recordKey, 0, pageSize)
+	var last recordKey
+	for {
+		// Allow both SQLite UTF-8 and UTF-16 encodings; validate the exact
+		// UTF-8 limits in Go after bounding what the driver materializes.
+		query := `SELECT
+ CASE WHEN typeof(project_id)='text' AND length(CAST(project_id AS BLOB))<=256 THEN project_id END,
+ CASE WHEN typeof(key)='text' AND length(CAST(key AS BLOB))<=128 THEN key END
+ FROM ` + table
+		var args []any
+		if len(page) != 0 {
+			query += ` WHERE (project_id,key) > (?,?)`
+			args = append(args, last.project, last.key)
 		}
-		out = append(out, k)
+		rows, err := tx.QueryContext(ctx, query+` ORDER BY project_id,key LIMIT ?`, append(args, pageSize)...)
+		if err != nil {
+			return err
+		}
+		page = page[:0]
+		for rows.Next() {
+			var project, key sql.NullString
+			if err := rows.Scan(&project, &key); err != nil {
+				rows.Close()
+				return err
+			}
+			if !project.Valid || !key.Valid || !validProjectID(project.String) || !validKey(key.String) {
+				rows.Close()
+				return unavailable()
+			}
+			page = append(page, recordKey{project.String, key.String})
+		}
+		// Keep paging and validation in the same snapshot, but release the
+		// result set before validation issues nested queries on this tx.
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, k := range page {
+			if err := visit(k); err != nil {
+				return err
+			}
+		}
+		if len(page) < pageSize {
+			return nil
+		}
+		last = page[len(page)-1]
 	}
-	return out, rows.Err()
 }
 
 func validHistoryActor(actor sql.NullString) bool {
@@ -43,24 +77,24 @@ func validHistoryActor(actor sql.NullString) bool {
 const historyActorColumn = `CASE WHEN typeof(actor_id)='text' THEN actor_id END`
 
 func validateHistory(ctx context.Context, tx *sql.Tx, table, column, project, key string, revision int64, current func(int64, string) (string, error)) error {
-	rows, err := tx.QueryContext(ctx, `SELECT revision,`+historyActorColumn+`,created_at,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? ORDER BY revision`, project, key)
+	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN typeof(revision)='integer' THEN revision END,`+historyActorColumn+`,created_at,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? ORDER BY revision`, project, key)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	var want int64 = 1
 	for rows.Next() {
-		var rev int64
+		var rev sql.NullInt64
 		var actor sql.NullString
 		var created string
 		var raw sql.NullString
 		if err = rows.Scan(&rev, &actor, &created, &raw); err != nil {
 			return err
 		}
-		if rev != want || !validHistoryActor(actor) || !raw.Valid {
+		if !rev.Valid || rev.Int64 != want || !validHistoryActor(actor) || !raw.Valid {
 			return unavailable()
 		}
-		stamp, err := current(rev, raw.String)
+		stamp, err := current(rev.Int64, raw.String)
 		if err != nil || stamp != created {
 			return unavailable()
 		}
@@ -76,11 +110,7 @@ func validateHistory(ctx context.Context, tx *sql.Tx, table, column, project, ke
 }
 
 func validateMilestones(ctx context.Context, tx *sql.Tx) error {
-	all, err := keys(ctx, tx, "tracking_milestones")
-	if err != nil {
-		return err
-	}
-	for _, k := range all {
+	return visitSnapshotKeys(ctx, tx, "tracking_milestones", func(k recordKey) error {
 		m, ok, err := readMilestone(ctx, tx, k.project, k.key)
 		if err != nil {
 			return err
@@ -103,16 +133,12 @@ func validateMilestones(ctx context.Context, tx *sql.Tx) error {
 		if h, _ := decodeMilestone(last); h != m {
 			return unavailable()
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func validateItems(ctx context.Context, tx *sql.Tx) error {
-	all, err := keys(ctx, tx, "tracking_items")
-	if err != nil {
-		return err
-	}
-	for _, k := range all {
+	err := visitSnapshotKeys(ctx, tx, "tracking_items", func(k recordKey) error {
 		item, ok, err := readItem(ctx, tx, k.project, k.key)
 		if err != nil {
 			return err
@@ -149,6 +175,10 @@ func validateItems(ctx context.Context, tx *sql.Tx) error {
 		if err := validateLinkIndex(ctx, tx, k, item.Links); err != nil {
 			return err
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	// The existing-item walk above applies the write depth limit without
 	// treating each item as the ancestor of a synthetic extra child.

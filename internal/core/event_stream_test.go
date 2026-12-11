@@ -1072,3 +1072,47 @@ func TestAssignmentBoundaryReadErrorPreservesOperationalFaults(t *testing.T) {
 		})
 	}
 }
+
+func TestImportSummaryDoesNotExpireUnrelatedInboxReplay(t *testing.T) {
+	for _, mode := range []struct {
+		name             string
+		split, addressed bool
+	}{
+		{"plain-other", false, false}, {"split-other", true, false},
+		{"plain-addressed", false, true}, {"split-addressed", true, true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			s, scope, _ := streamFixture(t)
+			position := messageReplayPosition{}
+			if mode.split {
+				commitStreamEvent(t, s, scope, "baseline")
+				if err := s.DB().QueryRow("SELECT max(sequence) FROM events WHERE project_id=?", scope.ProjectID).Scan(&position.inbox); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recipient := "other-worker"
+			if mode.addressed {
+				recipient = scope.WorkerID
+			}
+			_, err := s.Mutate(t.Context(), scope, Mutation{Operation: "test.import", Target: "import", Key: "import", Request: "import"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+				if err := AppendEvent(ctx, tx, scope, CoordinationImportedEvent, scope.ProjectID, 1, map[string]int{"messages": 1}); err != nil {
+					return nil, err
+				}
+				return struct{}{}, AppendInboxResync(ctx, tx, scope, recipient, 1)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cutoff := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+			page, err := s.readMessageEventsAtCutoff(t.Context(), scope, position, 10, mode.split, func() string { return cutoff })
+			if mode.addressed {
+				var failure *Error
+				if !errors.As(err, &failure) || failure.Code != "resync_required" {
+					t.Fatalf("addressed barrier did not expire: %+v %v", page, err)
+				}
+			} else if err != nil || len(page.Items) != 0 {
+				t.Fatalf("unrelated import affected inbox replay: %+v %v", page, err)
+			}
+		})
+	}
+}

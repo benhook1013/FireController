@@ -114,12 +114,21 @@ func (m *Manager) QualifyChangedFileCoverage(ctx context.Context, w Workspace, c
 	}
 	ctx, cancel := context.WithTimeout(ctx, materializationBudget)
 	defer cancel()
-	raw, err := m.ChangedFiles(ctx, w)
+	if err := m.verify(ctx, w); err != nil {
+		return ChangedFileCoverageUnavailable, err
+	}
+	afterRawRead := func(result ChangedFileCoverage) (ChangedFileCoverage, error) {
+		if err := m.verify(ctx, w); err != nil {
+			return ChangedFileCoverageUnavailable, err
+		}
+		return changedFileCoverageResult(ctx, result)
+	}
+	raw, err := m.collectChangedPaths(ctx, w)
 	if err != nil {
 		return ChangedFileCoverageUnavailable, err
 	}
 	if len(raw) == 0 || len(claims) == 0 || len(claims) > len(raw) {
-		return changedFileCoverageResult(ctx, ChangedFileCoverageInvalid)
+		return afterRawRead(ChangedFileCoverageInvalid)
 	}
 	allowed := make(map[string]struct{}, len(raw))
 	for _, path := range raw {
@@ -128,17 +137,17 @@ func (m *Manager) QualifyChangedFileCoverage(ctx context.Context, w Workspace, c
 	seen := make(map[string]struct{}, len(claims))
 	for _, path := range claims {
 		if _, ok := allowed[path]; !ok {
-			return changedFileCoverageResult(ctx, ChangedFileCoverageInvalid)
+			return afterRawRead(ChangedFileCoverageInvalid)
 		}
 		if _, ok := seen[path]; ok {
-			return changedFileCoverageResult(ctx, ChangedFileCoverageInvalid)
+			return afterRawRead(ChangedFileCoverageInvalid)
 		}
 		seen[path] = struct{}{}
 	}
-	// ChangedFiles has already verified the complete original path set and final
-	// workspace. An exact set needs no additional Git collection.
+	// Exact coverage needs no rename read. For a subset, reviewPaths verifies
+	// after its read, so there is no intermediate full workspace check.
 	if len(seen) == len(raw) {
-		return changedFileCoverageResult(ctx, ChangedFileCoverageComplete)
+		return afterRawRead(ChangedFileCoverageComplete)
 	}
 	logical, err := m.reviewPaths(ctx, w, raw)
 	if err != nil {
