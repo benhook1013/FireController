@@ -16,6 +16,10 @@ func TestManagedPhaseLeaseBlocksGrowthAndReleases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The lease needs a private directory; TempDir's mode follows the umask.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	p := filepath.Join(dir, "phase.lock")
 	if e := os.WriteFile(p, nil, 0600); e != nil {
 		t.Fatal(e)

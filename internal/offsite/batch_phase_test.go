@@ -15,6 +15,10 @@ func batchTestLeasePath(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The lease needs a private directory; TempDir's mode follows the umask.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	return filepath.Join(dir, "phase.lock")
 }
 
