@@ -2578,6 +2578,13 @@ func validateNamedPhysicalSchemaObjectsWithLimit(ctx context.Context, db sqlRead
 	if readFailure == nil {
 		readFailure = func(ctx context.Context, _ error) error { return schemaInventoryError(ctx) }
 	}
+	// Schema mismatch is authoritative only while the inventory read remains live.
+	mismatch := func() error {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		return invalid()
+	}
 	if len(expected) == 0 || len(names) == 0 {
 		return invalid()
 	}
@@ -2612,11 +2619,11 @@ func validateNamedPhysicalSchemaObjectsWithLimit(ctx context.Context, db sqlRead
 			return readFailure(ctx, err)
 		}
 		if !name.Valid || !definition.Valid || seen[name.String] {
-			return invalid()
+			return mismatch()
 		}
 		want, known := expected[name.String]
 		if !known || kind != want.kind || !physicalSchemaDefinitionMatches(name.String, definition.String, want.definition) {
-			return invalid()
+			return mismatch()
 		}
 		seen[name.String] = true
 	}
@@ -2627,7 +2634,7 @@ func validateNamedPhysicalSchemaObjectsWithLimit(ctx context.Context, db sqlRead
 		return readFailure(ctx, err)
 	}
 	if len(seen) != len(expected) {
-		return invalid()
+		return mismatch()
 	}
 	return nil
 }
