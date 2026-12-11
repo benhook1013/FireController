@@ -284,6 +284,10 @@ func (e *Engine) pendingSchedulingCandidatesWithQuotaBudget(ctx context.Context,
 			}
 			args = append(args, capability.ID, capability.Provider, capability.Account, capability.cliPoolFingerprint, e.sourceReadGroups[capability.ID], held, true)
 			bindings++
+			if capability.cliPoolLegacyFingerprint != "" {
+				args = append(args, capability.ID, capability.Provider, capability.Account, capability.cliPoolLegacyFingerprint, e.sourceReadGroups[capability.ID], held, true)
+				bindings++
+			}
 		}
 	}
 	cancelQuota()

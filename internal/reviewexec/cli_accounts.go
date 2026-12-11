@@ -19,7 +19,8 @@ func (c Capability) matchesOperation(channel, fingerprint string) bool {
 }
 
 func (c Capability) usesCLIPool(channel, fingerprint string) bool {
-	return channel == "cli" && c.cliPoolFingerprint != "" && fingerprint == c.cliPoolFingerprint
+	return channel == "cli" && c.cliPoolFingerprint != "" && (fingerprint == c.cliPoolFingerprint ||
+		c.cliPoolLegacyFingerprint != "" && fingerprint == c.cliPoolLegacyFingerprint)
 }
 
 func (c Capability) legacyCLIAvailable() bool {
@@ -113,14 +114,18 @@ func (c Capability) matchesCLIRecovery(o Operation, a Attempt) bool {
 		o.CapabilityFingerprint == c.Fingerprint && a.Provider == c.Provider && a.Account == c.Account)
 }
 
-const cliRecoveryAccounts = `a.provider=? AND ((a.account=? AND o.capability_fingerprint=?) OR (o.capability_fingerprint=? AND a.account IN (SELECT value FROM json_each(?))))`
+const cliRecoveryAccounts = `a.provider=? AND ((a.account=? AND o.capability_fingerprint=?) OR (o.capability_fingerprint IN (?,?) AND a.account IN (SELECT value FROM json_each(?))))`
 
 func (c Capability) cliRecoveryArguments() []any {
 	accounts := make([]string, 0, len(c.CLIAccounts))
 	for _, login := range c.CLIAccounts {
 		accounts = append(accounts, login.Account)
 	}
-	return []any{c.Provider, c.Account, c.Fingerprint, c.cliPoolFingerprint, encoded(accounts)}
+	legacy := c.cliPoolLegacyFingerprint
+	if legacy == "" {
+		legacy = c.cliPoolFingerprint
+	}
+	return []any{c.Provider, c.Account, c.Fingerprint, c.cliPoolFingerprint, legacy, encoded(accounts)}
 }
 
 // A queued operation keeps its original negative evidence, but the client

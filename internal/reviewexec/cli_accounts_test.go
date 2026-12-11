@@ -201,3 +201,51 @@ func TestPublicCLIAccountDispatchIsScopedToExactRepository(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicCLIAccountChangesKeepQueuedPoolWork(t *testing.T) {
+	f := roundFixture(t)
+	roundGrant(t, f, 2, "cli", 0, 2, 8, "cli-public-added-rounds")
+	caps := slices.Clone(attemptCapabilities)
+	primary, alternate := caps[0].Account, caps[1].Account
+	caps[0].CLIAccounts = []CLIAccount{
+		{Account: primary, Fingerprint: strings.Repeat("a", 64)},
+		{Account: alternate, Fingerprint: strings.Repeat("f", 64), PublicRepositoryID: 801},
+	}
+	var err error
+	f.e, err = New(f.store, caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued := f.enqueue(t, attemptProject, "public-cli-added", "cli", 2, 1)
+
+	// The operator appends another public-only login and restarts.
+	added := slices.Clone(caps)
+	added[0].CLIAccounts = append(slices.Clone(caps[0].CLIAccounts), CLIAccount{Account: "third-login", Fingerprint: strings.Repeat("c", 64), PublicRepositoryID: 801})
+	f.e, err = New(f.store, added)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability := f.e.capabilities[added[0].ID]
+	legacy := cliPoolBinding(capability.Fingerprint, capability.CLIAccounts)
+	if !capability.usesCLIPool("cli", legacy) || !capability.matchesOperation("cli", legacy) {
+		t.Fatal("work bound to the earlier all-login pool binding no longer matches")
+	}
+	driver := &cliPoolTestDriver{engine: f.e}
+	if err := f.e.processNext(t.Context(), map[string]Driver{added[0].ID: driver}); err != nil {
+		t.Fatal(err)
+	}
+	if op := cliWaitRead(t, f, queued.ID); op.Reason == "capability_changed" || !slices.Equal(driver.dispatched, []string{primary}) {
+		t.Fatal("adding a public-only login held queued pool work", op.State, op.Reason, driver.dispatched)
+	}
+
+	// An unrestricted login still changes the binding, as documented.
+	changed := slices.Clone(caps)
+	changed[0].CLIAccounts = append(slices.Clone(caps[0].CLIAccounts), CLIAccount{Account: "team-login", Fingerprint: strings.Repeat("d", 64)})
+	e, err := New(f.store, changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.capabilities[changed[0].ID].cliPoolFingerprint == capability.cliPoolFingerprint {
+		t.Fatal("an unrestricted login must remain part of the pool binding")
+	}
+}
