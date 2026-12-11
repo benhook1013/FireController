@@ -44,5 +44,9 @@ func FaultStopSQL(o string) string {
 	retrying := unusedRetrySQL(o, o+".reason") + ` AND (SELECT count(*) FROM review_execution_attempts old
  JOIN review_execution_transitions t ON t.attempt_id=old.id AND t.revision=2 WHERE old.operation_id=` + o + `.id AND old.id<>` + o + `.attempt_id
  AND ` + unusedRetrySQL(o, "t.reason") + `)<` + strconv.Itoa(len(unusedPreparationRetrySchedule))
-	return `(` + o + `.state IN ('held','failed') AND NOT (` + retrying + `) AND ` + o + `.reason NOT IN (` + strings.Join(quoted, ",") + `))`
+	// A lane its owner has closed expects no more reviews, so its last stop
+	// waits on nobody; the same deliberate close normalStopReasons lists, seen
+	// after the stop (11 Dec 2026, #140 closed while preparing).
+	closedLane := `EXISTS(SELECT 1 FROM review_round_controls rc WHERE rc.project_id=` + o + `.project_id AND rc.pull_number=` + o + `.pull_number AND rc.channel=` + o + `.channel AND rc.closed=1)`
+	return `(` + o + `.state IN ('held','failed') AND NOT (` + retrying + `) AND NOT ` + closedLane + ` AND ` + o + `.reason NOT IN (` + strings.Join(quoted, ",") + `))`
 }

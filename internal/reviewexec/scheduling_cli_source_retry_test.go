@@ -194,6 +194,14 @@ func TestAutomaticTransientSourceRetryBothLanesUntilScheduleEnds(t *testing.T) {
 			if !faulty() {
 				t.Fatal("exhausted transient hold did not alert")
 			}
+			// Closing the lane by hand ends the wait: the stop alerts no more.
+			lane := roundRead(t, f, 2, channel)
+			if _, err := f.e.ConfigureRoundControl(t.Context(), f.scope(t, attemptProject, f.admin, true), "close-stuck-"+channel, 2, channel, RoundControlRequest{ExpectedRevision: &lane.Revision, Action: "close"}); err != nil {
+				t.Fatal(err)
+			}
+			if faulty() {
+				t.Fatal("stop on a lane closed by hand still alerted")
+			}
 			if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 				return ValidateOperationWaitsSnapshot(ctx, tx)
 			}); err != nil {
