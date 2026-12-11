@@ -38,8 +38,7 @@ func TestInspectBatchInstallationCredentialNotParsedOrExecuted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	c.RcloneBinary = filepath.Join(t.TempDir(), "rclone")
-	savePreflightJSON(t, b.Configs[0], c)
+	// The fixture already places the transport on a resolved temporary root.
 	// A real Unix executable leaves a private marker if inspection runs it.
 	// On Windows the fixture still proves malformed credentials are not parsed.
 	marker := filepath.Join(filepath.Dir(c.RcloneBinary), "inspection-executed-transport")
