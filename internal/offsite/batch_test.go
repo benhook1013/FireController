@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -118,15 +117,51 @@ func TestBatchRejectsOverlapsAndDuplicateDestinations(t *testing.T) {
 	}
 }
 
+type batchHeadroomTransportSpy struct {
+	calls []string
+}
+
+func (s *batchHeadroomTransportSpy) read(context.Context, string) ([]byte, error) {
+	s.calls = append(s.calls, "read")
+	return nil, notFound
+}
+
+func (s *batchHeadroomTransportSpy) put(context.Context, string, string) error {
+	s.calls = append(s.calls, "put")
+	return nil
+}
+
+func (s *batchHeadroomTransportSpy) get(context.Context, string, string, ...int64) error {
+	s.calls = append(s.calls, "get")
+	return notFound
+}
+
+func (s *batchHeadroomTransportSpy) remove(context.Context, string) error {
+	s.calls = append(s.calls, "remove")
+	return nil
+}
+
+func (s *batchHeadroomTransportSpy) archiveAbsent(context.Context, string) (bool, error) {
+	s.calls = append(s.calls, "archiveAbsent")
+	return true, nil
+}
+
+func (s *batchHeadroomTransportSpy) receiptAbsent(context.Context, string) (bool, error) {
+	s.calls = append(s.calls, "receiptAbsent")
+	return true, nil
+}
+
 func TestBatchHeadroomRefusesBeforeRemoteEffects(t *testing.T) {
 	_, b, cs, ts := batchFixture(t)
+	spy := &batchHeadroomTransportSpy{}
+	for i := range ts {
+		ts[i] = spy
+	}
 	b.MinFreeBytes = 100
 	_, err := pushBatchWithSpace(t.Context(), b, cs, ts, func(string) (uint64, error) { return 99, nil })
 	wantCode(t, err, "offsite_storage_headroom")
-	for _, tr := range ts {
-		if len(tr.(*memoryTransport).puts) != 0 {
-			t.Fatal("headroom refusal uploaded")
-		}
+	if len(spy.calls) != 0 {
+		t.Fatalf("headroom refusal consulted a provider: %v", spy.calls)
 	}
 }
 func TestBatchBusyDoesNotReclaimActiveWorkspace(t *testing.T) {
@@ -142,7 +177,7 @@ func TestBatchBusyDoesNotReclaimActiveWorkspace(t *testing.T) {
 	if err := lock(f); err != nil {
 		t.Fatal(err)
 	}
-	work, err := prepareWork(batchWorkspaceOwner(b, cs[0]))
+	work, err := prepareWork(canonicalBatchWorkspaceOwner(b, cs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,14 +345,6 @@ func TestBatchArchivePreparationIgnoresAbandonedName(t *testing.T) {
 	}
 }
 
-func batchWorkspaceOwner(b BatchConfig, c Config) Config {
-	c.StateDir = b.StateDir
-	data, _ := json.Marshal(b.Configs)
-	sum := sha256.Sum256(data)
-	c.Remote = "batch:" + hex.EncodeToString(sum[:])
-	return c
-}
-
 func TestBatchReclaimsInterruptedWorkspaceBeforeHeadroom(t *testing.T) {
 	for _, share := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shared_volume=%v", share), func(t *testing.T) {
@@ -329,7 +356,7 @@ func TestBatchReclaimsInterruptedWorkspaceBeforeHeadroom(t *testing.T) {
 func testBatchReclaimsInterruptedWorkspace(t *testing.T, share bool) {
 	_, b, cs, ts := batchFixture(t)
 	b.MinFreeBytes = 100
-	for _, c := range []Config{batchWorkspaceOwner(b, cs[0]), cs[1]} {
+	for _, c := range []Config{canonicalBatchWorkspaceOwner(b, cs), cs[1]} {
 		if err := privateDir(c.StateDir, true); err != nil {
 			t.Fatal(err)
 		}
@@ -397,7 +424,7 @@ func TestBatchHeadroomPreservesPreparationCustody(t *testing.T) {
 			f, b, cs, ts := batchFixture(t)
 			c := cs[0]
 			b.MinFreeBytes = 100
-			owner := batchWorkspaceOwner(b, c)
+			owner := canonicalBatchWorkspaceOwner(b, cs)
 			for _, dir := range []string{b.StateDir, c.StateDir} {
 				if err := privateDir(dir, true); err != nil {
 					t.Fatal(err)
@@ -580,10 +607,9 @@ func TestBatchPressureReclaimsOnlyVerifiedCompletedSpool(t *testing.T) {
 	}
 }
 
-// Recovery checks the original complete marker after a reorder, even when
-// the first two destinations use different credential paths.
+// Only the complete canonical marker proves ownership after provider reorder.
 func TestBatchWorkspaceOwnerSurvivesProviderReorder(t *testing.T) {
-	for _, old := range []string{"stable", "legacy", "foreign"} {
+	for _, old := range []string{"stable", "legacy", "legacy_changed_destination", "foreign"} {
 		t.Run(old, func(t *testing.T) {
 			_, b, cs, ts := batchFixture(t)
 			cs[1].RcloneConfig = filepath.Join(filepath.Dir(b.StateDir), "other.conf")
@@ -591,8 +617,21 @@ func TestBatchWorkspaceOwnerSurvivesProviderReorder(t *testing.T) {
 				t.Fatal(err)
 			}
 			marker := binding(canonicalBatchWorkspaceOwner(b, cs))
-			if old == "legacy" {
-				marker = legacyBatchWorkspaceOwner(b.Configs, cs[0])
+			if old == "legacy" || old == "legacy_changed_destination" {
+				// Historical v1 wire encoding, independent of the current writer.
+				paths, err := json.Marshal(b.Configs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pathHash := sha256.Sum256(paths)
+				wire, err := json.Marshal([]string{
+					cs[0].InstanceID, cs[0].SourceRoot,
+					fmt.Sprintf("batch:%x", pathHash), cs[0].RcloneConfig,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				marker = fmt.Sprintf("%x", sha256.Sum256(wire))
 			}
 			if old == "foreign" {
 				marker = binding(cs[0])
@@ -604,13 +643,17 @@ func TestBatchWorkspaceOwnerSurvivesProviderReorder(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(work, ".owner"), []byte(marker), 0600); err != nil {
 				t.Fatal(err)
 			}
+			if old == "legacy_changed_destination" {
+				cs[1].Remote = "cloud:replacement"
+			}
 			b.Configs[0], b.Configs[1] = b.Configs[1], b.Configs[0]
 			cs[0], cs[1] = cs[1], cs[0]
 			ts[0], ts[1] = ts[1], ts[0]
 			out, err := pushBatch(t.Context(), b, cs, ts)
-			if old == "foreign" {
-				if err == nil || len(out.Destinations) != 0 {
-					t.Fatalf("foreign workspace accepted: %+v %v", out, err)
+			if old != "stable" {
+				wantCode(t, err, "offsite_state_invalid")
+				if len(out.Destinations) != 0 {
+					t.Fatalf("unproven workspace accepted: %+v", out)
 				}
 				if body, err := os.ReadFile(filepath.Join(work, ".owner")); err != nil || string(body) != marker {
 					t.Fatal("foreign marker not preserved", err)
