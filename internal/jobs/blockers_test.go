@@ -80,6 +80,13 @@ func TestJobBlockersBlockAndReleaseOnCompletion(t *testing.T) {
 	if got, ids := read(dependent); got.Status != "blocked" || got.Revision != released.Revision+1 || !slices.Equal(edges, ids) {
 		t.Fatalf("reopened prerequisite did not reblock dependent: %+v %v", got, ids)
 	}
+	// The dependent detail view refreshes from this event, not the prerequisite's event.
+	var reblockEvents int
+	if err := a.store.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM events
+		WHERE project_id=? AND event_type='job.updated' AND resource_id=? AND revision=?`,
+		project, dependent, released.Revision+1).Scan(&reblockEvents); err != nil || reblockEvents != 1 {
+		t.Fatalf("reblock events = %d, want 1: %v", reblockEvents, err)
+	}
 	beforeReplay := contextState(t, a, "job_blockers")
 	progressOK(t, a.call(http.MethodPatch, base+"/"+blocker, a.admin, "reopen", reopen), http.StatusOK)
 	if !reflect.DeepEqual(beforeReplay, contextState(t, a, "job_blockers")) {
