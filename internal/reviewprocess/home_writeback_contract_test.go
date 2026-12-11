@@ -255,7 +255,7 @@ func TestRunnerWritesBackAfterOutputCollectionCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	result := r.runWithCompletion(ctx, f.dir, nil, 1024, 1024, nil, nil, cancel)
+	result := r.runWithCompletion(ctx, f.dir, nil, 1024, 1024, nil, nil, func([]byte, bool) { cancel() })
 	if result.err != nil || !result.capture.Exited || result.capture.ExitCode != 0 || result.commandContextErr != nil {
 		t.Fatalf("clean completion lost after output collection: %+v", result)
 	}

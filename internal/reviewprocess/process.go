@@ -84,17 +84,18 @@ type Capture struct {
 }
 
 type Runner struct {
-	manager         *reviewworkspace.Manager
-	executable      string
-	env             []string
-	mu              sync.Mutex
-	permits         map[workspaceKey]*usagePermit
-	usageGeneration map[workspaceKey]usageQuery
-	nextGeneration  atomic.Uint64
-	usageTimeout    time.Duration
-	now             func() time.Time
-	home            string // configured HOME, the source of login files
-	homeRoot        string // private parent of per-run homes, when isolated
+	manager           *reviewworkspace.Manager
+	executable        string
+	env               []string
+	mu                sync.Mutex
+	permits           map[workspaceKey]*usagePermit
+	usageGeneration   map[workspaceKey]usageQuery
+	pendingQuotaZeros map[uint64]pendingQuotaZero
+	nextGeneration    atomic.Uint64
+	usageTimeout      time.Duration
+	now               func() time.Time
+	home              string // configured HOME, the source of login files
+	homeRoot          string // private parent of per-run homes, when isolated
 }
 
 type usageQuery struct {
@@ -102,6 +103,13 @@ type usageQuery struct {
 	launched       uint64
 	organization   string
 	positiveFenced bool
+}
+
+// A parsed zero blocks older matching starts until its process and source
+// evidence are verified. done is closed on both success and failure.
+type pendingQuotaZero struct {
+	repository, organization string
+	done                     chan struct{}
 }
 
 type usagePermit struct {
@@ -220,10 +228,29 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	// One token supersedes this exact workspace query. Each actual probe
 	// receives separate launch ordering after HOME preparation.
 	var observedZero uint64
-	read := func() (Usage, error) {
+	var capturedAt time.Time
+	releaseZero := func() {
+		if observedZero == 0 {
+			return
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		close(r.pendingQuotaZeros[observedZero].done)
+		delete(r.pendingQuotaZeros, observedZero)
 		observedZero = 0
-		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, generation, func() {
-			observedZero = r.nextGeneration.Add(1)
+	}
+	defer releaseZero()
+	read := func() (Usage, error) {
+		releaseZero()
+		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, generation, func(stdout []byte, usable bool) {
+			capturedAt = r.now()
+			if !usable {
+				return
+			}
+			result, err := parseUsage(stdout, expectedRepository, expectedOrganization)
+			if err == nil && result.Remaining == 0 {
+				observedZero = r.beginPendingQuotaZero(key, expectedOrganization)
+			}
 		})
 	}
 	usage, err := readUsageWithLookupRetry(ctx, commandCtx, read)
@@ -259,7 +286,11 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	if query.positiveFenced {
 		return Usage{}, processError("usage_unavailable", false)
 	}
-	r.permits[key] = &usagePermit{workspace: key, issued: r.now()}
+	permit := &usagePermit{workspace: key, issued: capturedAt}
+	if !freshReviewPermit(permit, key, r.now()) {
+		return Usage{}, processError("usage_unavailable", false)
+	}
+	r.permits[key] = permit
 	return usage, nil
 }
 
@@ -309,6 +340,30 @@ func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, z
 	}
 }
 
+func (r *Runner) beginPendingQuotaZero(key workspaceKey, organization string) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pendingQuotaZeros == nil {
+		r.pendingQuotaZeros = make(map[uint64]pendingQuotaZero)
+	}
+	order := r.nextGeneration.Add(1)
+	r.pendingQuotaZeros[order] = pendingQuotaZero{key.repositoryCanonical, organization, make(chan struct{})}
+	return order
+}
+
+// pendingQuotaWait is called under r.mu, in the same admission check that
+// consumes a permit. Newer and unrelated quota admissions need not wait.
+func (r *Runner) pendingQuotaWait(key workspaceKey) <-chan struct{} {
+	query := r.usageGeneration[key]
+	for order, pending := range r.pendingQuotaZeros {
+		if query.launched != 0 && query.launched < order &&
+			key.repositoryCanonical == pending.repository && query.organization == pending.organization {
+			return pending.done
+		}
+	}
+	return nil
+}
+
 func (r *Runner) startUsageProbe(ctx context.Context, key workspaceKey, token uint64, verify func(context.Context) error, launch func() error) error {
 	return r.lockVerifiedLaunch(ctx, verify, func() error {
 		query := r.usageGeneration[key]
@@ -327,7 +382,7 @@ func (r *Runner) startUsageProbe(ctx context.Context, key workspaceKey, token ui
 	})
 }
 
-func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, token uint64, markCapture func()) (Usage, error) {
+func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, token uint64, markCapture func([]byte, bool)) (Usage, error) {
 	start := func(ctx context.Context, launch func() error) error {
 		return r.startUsageProbe(ctx, keyFor(workspace), token, func(ctx context.Context) error {
 			err := r.manager.Verify(ctx, workspace)
@@ -494,35 +549,62 @@ func (r *Runner) lockVerifiedLaunch(ctx context.Context, verify func(context.Con
 	}
 }
 
+var errQuotaObservationPending = errors.New("same-quota observation pending verification")
+
 func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, expected *usagePermit, verify func(context.Context) error, launch func() error) error {
-	err := r.lockVerifiedLaunch(ctx, func(ctx context.Context) error {
-		if err := verify(ctx); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+	for {
+		var wait <-chan struct{}
+		err := r.lockVerifiedLaunch(ctx, func(ctx context.Context) error {
+			if err := verify(ctx); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if reviewworkspace.IsOperationalError(err) {
+					return processError("process_failed", false)
+				}
+				return processError("source_changed", false)
 			}
-			if reviewworkspace.IsOperationalError(err) {
+			return nil
+		}, func() error {
+			// A replacement or same-quota exhaustion during verification must
+			// never consume or use the replacement permit.
+			if actual := r.permits[key]; actual != expected || actual == nil {
+				return processError("permit_required", false)
+			}
+			if !freshReviewPermit(expected, key, r.now()) {
+				return processError("permit_required", false)
+			}
+			if wait = r.pendingQuotaWait(key); wait != nil {
+				return errQuotaObservationPending
+			}
+			delete(r.permits, key)
+			delete(r.usageGeneration, key)
+			return launch()
+		})
+		if err == errQuotaObservationPending {
+			// Never keep the runner mutex or reuse an earlier source
+			// verification while waiting for the other probe to settle.
+			remaining := permitLifetime - r.now().Sub(expected.issued)
+			if remaining <= 0 {
+				return processError("permit_required", false)
+			}
+			timer := time.NewTimer(remaining)
+			select {
+			case <-wait:
+				timer.Stop()
+				continue
+			case <-timer.C:
+				return processError("permit_required", false)
+			case <-ctx.Done():
+				timer.Stop()
 				return processError("process_failed", false)
 			}
-			return processError("source_changed", false)
 		}
-		return nil
-	}, func() error {
-		// A replacement or same-quota exhaustion during verification must
-		// never consume or use the replacement permit.
-		if actual := r.permits[key]; actual != expected || actual == nil {
-			return processError("permit_required", false)
+		if err != nil && ctx.Err() != nil {
+			return processError("process_failed", false)
 		}
-		delete(r.permits, key)
-		delete(r.usageGeneration, key)
-		if !freshReviewPermit(expected, key, r.now()) {
-			return processError("permit_required", false)
-		}
-		return launch()
-	})
-	if err != nil && ctx.Err() != nil {
-		return processError("process_failed", false)
+		return err
 	}
-	return err
 }
 
 type runResult struct {
@@ -539,7 +621,7 @@ func (r *Runner) run(ctx context.Context, directory string, args []string, stdou
 	return r.runWithCompletion(ctx, directory, args, stdoutLimit, stderrLimit, nil, started, nil)
 }
 
-func (r *Runner) runWithCompletion(ctx context.Context, directory string, args []string, stdoutLimit, stderrLimit int, startGuard func(context.Context, func() error) error, onStart func(time.Time), onCollected func()) (result runResult) {
+func (r *Runner) runWithCompletion(ctx context.Context, directory string, args []string, stdoutLimit, stderrLimit int, startGuard func(context.Context, func() error) error, onStart func(time.Time), onCollected func([]byte, bool)) (result runResult) {
 	commandCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	command := exec.CommandContext(commandCtx, r.executable, args...)
@@ -597,10 +679,10 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	err = command.Wait()
 	collectedErr = commandCtx.Err()
 	collected = true
-	// Wait has collected the bounded output. Record order before process
-	// cleanup or HOME writeback; only a later verified zero uses the marker.
+	// Observe normally collected output before process cleanup or HOME
+	// writeback; only a later verified result can issue or revoke permits.
 	if onCollected != nil {
-		onCollected()
+		onCollected(out.Bytes(), err == nil && collectedErr == nil && !out.overflow && !stderr.overflow)
 	}
 	waited = true
 	groupAbsent, cleanupErr := cleanup()

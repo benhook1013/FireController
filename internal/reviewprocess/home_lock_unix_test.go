@@ -490,7 +490,7 @@ func TestPrivateRunHomeRemovesReadOnlyLoginDirectory(t *testing.T) {
 	if err := os.Chmod(dir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	if err := removePrivateRunHome(run, identity, true); err != nil {
+	if err := removePrivateRunHome(run, identity); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {

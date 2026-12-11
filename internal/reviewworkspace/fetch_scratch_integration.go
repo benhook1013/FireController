@@ -228,7 +228,10 @@ func copyScratchFetchPack(ctx context.Context, root *os.Root, path, target strin
 	writer := sealedPackDestination{Writer: out}
 	n, copyErr := io.CopyBuffer(&writer, io.LimitReader(reader, stat.Size()), buf)
 	var extra [1]byte
-	_, tailErr := reader.Read(extra[:])
+	var tailErr error
+	if copyErr == nil && n == stat.Size() {
+		_, tailErr = reader.Read(extra[:])
+	}
 	closeErr := out.Close()
 	if err := ctx.Err(); err != nil {
 		return 0, err
