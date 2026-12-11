@@ -8,7 +8,8 @@ import (
 // normalStopReasons are held or failed review stops that are ordinary waits
 // or outcomes of the PR's own state: provider limits and cooldowns, waiting
 // on a parent or predecessor, a newer push or configuration, findings to fix,
-// CI that is red, or a stop already alerted another way. Instance health
+// CI that is red, a lane closed or out of rounds on purpose, or a stop
+// already alerted another way. Instance health
 // treats every other stop that stays the newest for its PR lane as a
 // controller fault, so a new reason alerts until it is listed here.
 var normalStopReasons = []string{
@@ -24,6 +25,11 @@ var normalStopReasons = []string{
 	"execution_binding_changed", "configuration_changed", "policy_changed", "capability_changed", "requester_revoked",
 	"pull_draft", "private_unqualified", "cancelled", "ci_required_checks_failed", "ci_required_check_missing", "ci_merge_pending",
 	"restore_reconciled", "synthetic_stop", "synthetic_isolation_hold", "fixture_stop",
+	// Deliberate stops: a lane closed on purpose (owners close lanes on
+	// non-front slices), rounds used up or full, and the other outcomes the
+	// stopped-request notices also treat as quiet (stopped_notifications.go).
+	"review_round_closed", "review_round_complete", "review_round_capacity", "review_round_changed",
+	cliDraftWait, "cli_partial_settled", "target_merged", "target_closed", "target_superseded",
 }
 
 // FaultStopSQL matches a held or failed operation, aliased o, whose stop is

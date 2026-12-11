@@ -390,6 +390,7 @@ func TestFaultStopAlertsOnlyForRealFaults(t *testing.T) {
 	insert("op-fault", 1, "held", "hosted_allowance_unproven", at(20*time.Minute))
 	insert("op-normal", 2, "held", "hosted_allowance_cooldown", at(20*time.Minute))
 	insert("op-fixes", 7, "held", "review_evidence_pending", at(20*time.Minute)) // accepted findings await the owner's fixes.
+	insert("op-closed", 8, "held", "review_round_closed", at(20*time.Minute))    // lane closed on purpose (non-front slice).
 	insert("op-fresh", 3, "held", "workspace_unavailable", at(5*time.Minute))
 	insert("op-old", 4, "held", "workspace_unavailable", at(30*time.Minute))
 	insert("op-newer", 4, "queued", "", at(25*time.Minute))
@@ -423,7 +424,7 @@ func TestFaultStopAlertsOnlyForRealFaults(t *testing.T) {
 
 // A review lane held on parent_moved is an owned condition: the PR's owner
 // is told at once, reminded after an hour and then every four hours with the
-// time blocked, and the operators hear of it only after a day. A new head
+// time blocked, and the operators never hear of it. A new head
 // clears the old condition and opens a fresh one; an idle lane clears it.
 func TestBlockedReviewRemindsOnlyTheOwner(t *testing.T) {
 	f := setup(t)
