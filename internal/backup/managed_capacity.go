@@ -214,11 +214,15 @@ func (m *Manager) deletionCustodyHeld(ctx context.Context) (bool, error) {
 	if rows.Err() != nil {
 		return false, unavailable()
 	}
-	var current os.FileInfo
+	// An exact stored spelling holds whatever its disk state, so check every
+	// spelling before a missing selected destination can end the scan.
 	for _, destination := range stored {
 		if destination == m.config.Destination {
 			return true, nil
 		}
+	}
+	var current os.FileInfo
+	for _, destination := range stored {
 		if current == nil {
 			current, err = os.Stat(m.config.Destination)
 			if errors.Is(err, os.ErrNotExist) {
