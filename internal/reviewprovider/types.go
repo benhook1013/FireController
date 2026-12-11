@@ -2,7 +2,10 @@
 // It has no storage, job, inbox or project-selection dependencies.
 package reviewprovider
 
-import "time"
+import (
+	"net/http"
+	"time"
+)
 
 // Error carries only safe diagnostics. OutcomeUnknown distinguishes a possible
 // external side effect from a rejected request; callers retain its attempt.
@@ -11,8 +14,12 @@ type Error struct {
 	Message           string
 	Status            int
 	RetryAfterSeconds int64
-	OutcomeUnknown    bool
-	cause             error
+	// RetryTiming preserves the exact provider floor independently of the legacy hint.
+	RetryTiming    RetryTimingEvidence
+	OutcomeUnknown bool
+	cause          error
+	transport      bool
+	retryDirected  bool
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -45,6 +52,7 @@ type Pull struct {
 	Merged           bool
 	HeadSHA          string
 	HeadRef          string `json:",omitempty"`
+	HeadRepositoryID int64  `json:",omitempty"`
 	BaseSHA          string
 	BaseRef          string
 	ChangedFiles     int64
@@ -99,4 +107,13 @@ type ReviewComment struct {
 type Page[T any] struct {
 	Items    []T
 	NextPage int64
+}
+
+func (e *Error) RetryableSourceRead() bool {
+	return e != nil && e.Code == "provider_unavailable" && !e.OutcomeUnknown &&
+		e.cause == nil && !e.retryDirected && e.RetryAfterSeconds == 0 &&
+		e.RetryTiming.State != "proven" && e.RetryTiming.State != "unsupported" &&
+		(e.transport || e.Status == http.StatusRequestTimeout ||
+			e.Status == http.StatusInternalServerError || e.Status == http.StatusBadGateway ||
+			e.Status == http.StatusServiceUnavailable || e.Status == http.StatusGatewayTimeout)
 }
