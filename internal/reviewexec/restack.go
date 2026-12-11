@@ -178,14 +178,20 @@ func (e *Engine) RunRestacks(ctx context.Context, diagnostics io.Writer) {
 	restacks.mu.Lock()
 	restackRunning.Store(len(e.restackers) > 0)
 	restacks.mu.Unlock()
-	e.restackPreflight(ctx, diagnostics)
 	ticker := time.NewTicker(restackInterval)
 	defer ticker.Stop()
+	checked := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if !checked {
+				// First tick, not startup: keeps provider reads out of the
+				// start-up path.
+				checked = true
+				e.restackPreflight(ctx, diagnostics)
+			}
 			e.restackPass(ctx, diagnostics)
 		}
 	}
@@ -354,7 +360,9 @@ func (e *Engine) restackPreflight(ctx context.Context, diagnostics io.Writer) {
 		return nil
 	})
 	if err != nil {
-		unreadDiagnostic(diagnostics, "Auto-restack could not list repositories for the push check: %v", err)
+		if ctx.Err() == nil {
+			unreadDiagnostic(diagnostics, "Auto-restack could not list repositories for the push check: %v", err)
+		}
 		return
 	}
 	for _, t := range targets {
