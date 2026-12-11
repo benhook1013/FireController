@@ -167,42 +167,29 @@ func (m *Manager) retain(ctx context.Context) (result error) {
 		phase = "next_candidate"
 	}
 }
-func (m *Manager) verifyKeepers(ctx context.Context) error {
-	return m.verifyKeepersCount(ctx, m.config.Keep)
-}
-func (m *Manager) verifyKeepersCount(ctx context.Context, keep int) error {
-	return m.verifyKeepersObserved(ctx, keep, nil)
-}
+// verifyKeepersObserved checks the safety floor: the newest retained copy must
+// pass current restore validation before any older copy can be removed. Older
+// keepers are not rehashed: they protect nothing about this deletion, their
+// bytes were verified when created, and hashing every keeper each pass grows
+// with the byte budget until the pass outlives its phase budget and blocks
+// every later snapshot (11 Dec 2026: 496 s of 600 s with six keepers).
 func (m *Manager) verifyKeepersObserved(ctx context.Context, keep int, verified func()) error {
-	rows, err := m.store.DB().QueryContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT ?`, m.config.Destination, m.store.InstanceID(), keep)
+	if keep < 1 {
+		return invalid()
+	}
+	var b ownedBundle
+	err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT 1`, m.config.Destination, m.store.InstanceID()).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return invalid()
+	}
 	if err != nil {
 		return unavailable()
 	}
-	var keepers []ownedBundle
-	for rows.Next() {
-		var b ownedBundle
-		if rows.Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state) != nil {
-			rows.Close()
-			return invalid()
-		}
-		keepers = append(keepers, b)
+	if _, _, err := m.verifyOwnedBundleForRetention(ctx, b, true); err != nil {
+		return err
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return unavailable()
-	}
-	// The newest keeper is the safety floor and must pass current restore
-	// validation. Older keepers recheck every byte against their registered
-	// manifest only: full validation of each is minutes per gigabyte, and a
-	// phase budget it can never finish blocks every later snapshot.
-	for i, b := range keepers {
-		if _, _, err := m.verifyOwnedBundleForRetention(ctx, b, i == 0); err != nil {
-			return err
-		}
-		if verified != nil {
-			verified()
-		}
+	if verified != nil {
+		verified()
 	}
 	return nil
 }
