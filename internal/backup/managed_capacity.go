@@ -212,7 +212,7 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 	diagnostics := beginCreateDiagnostics(ctx, "growth_admission")
 	defer func() { diagnostics.finish(result) }()
-	held, err := m.deletionCustodyHeld(ctx)
+	held, err := m.compareDeletionCustody(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -229,6 +229,10 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 // stored destination that is gone or is a different directory stays
 // independent; one that cannot be checked counts as held.
 func (m *Manager) deletionCustodyHeld(ctx context.Context) (bool, error) {
+	return m.compareDeletionCustody(ctx, false)
+}
+
+func (m *Manager) compareDeletionCustody(ctx context.Context, prepareMissing bool) (bool, error) {
 	rows, err := m.store.DB().QueryContext(ctx, `SELECT DISTINCT destination FROM managed_backup_bundles WHERE source_instance_id=? AND state IN ('deleting','cleanup_failed')`, m.store.InstanceID())
 	if err != nil {
 		return false, unavailable()
@@ -245,16 +249,34 @@ func (m *Manager) deletionCustodyHeld(ctx context.Context) (bool, error) {
 	if rows.Err() != nil {
 		return false, unavailable()
 	}
-	var current os.FileInfo
+	if len(stored) == 0 {
+		return false, nil
+	}
 	for _, destination := range stored {
 		if destination == m.config.Destination {
 			return true, nil
 		}
-		if current == nil {
-			if current, err = os.Stat(m.config.Destination); err != nil {
-				return true, nil
-			}
+	}
+	current, err := os.Stat(m.config.Destination)
+	if errors.Is(err, os.ErrNotExist) && prepareMissing {
+		// Normal creation supports an absent destination. Before comparing
+		// it with older held directories, establish only the private leaf;
+		// no snapshot or custody changes have been admitted yet.
+		if ctx.Err() != nil {
+			return false, ctx.Err()
 		}
+		if err = validateBundleDestination(m.config.Destination); err != nil {
+			return false, err
+		}
+		if err = privateDirectory(m.config.Destination, true); err != nil {
+			return false, err
+		}
+		current, err = os.Stat(m.config.Destination)
+	}
+	if err != nil {
+		return true, nil
+	}
+	for _, destination := range stored {
 		other, err := os.Stat(destination)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
