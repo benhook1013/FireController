@@ -84,7 +84,7 @@ func subagentDefinitions() []definition {
 	finding := object(map[string]any{"title": text(500), "detail": map[string]any{"type": "string", "maxLength": 16384}, "severity": map[string]any{"type": "string", "enum": []string{"info", "low", "medium", "high", "critical", "unknown"}}, "disposition": map[string]any{"type": "string", "enum": []string{"unadjudicated", "accepted", "rejected", "deferred"}}, "reason": text(2048)}, "title", "detail", "severity")
 	index := map[string]any{"type": "integer", "minimum": 0, "maximum": 99}
 	decisions := object(map[string]any{"finding": index, "disposition": decision, "reason": text(2048)}, "finding", "disposition", "reason")
-	fixes := object(map[string]any{"finding": index, "expected_sha": map[string]any{"type": "string", "pattern": "^(|[a-f0-9]{40})$", "maxLength": 40}, "fix_sha": sha, "proof_note": text(2048)}, "finding", "expected_sha", "fix_sha", "proof_note")
+	fixes := object(map[string]any{"finding": index, "expected_sha": map[string]any{"type": "string", "pattern": "^(|[a-f0-9]{40})$", "maxLength": 40, "description": "The finding's current recorded fix_sha: empty for its first fix, the earlier fix_sha when replacing one. Never the new fix_sha."}, "fix_sha": sha, "proof_note": text(2048)}, "finding", "expected_sha", "fix_sha", "proof_note")
 	array := func(item map[string]any) map[string]any {
 		return map[string]any{"type": "array", "minItems": 1, "maxItems": 100, "items": item}
 	}

@@ -412,8 +412,11 @@ func updateSubagentReportHTTP(store *core.Store) http.HandlerFunc {
 					return nil, validationError("The finding index is outside this review.")
 				}
 				f := &findings[fix.Finding]
-				if f.Disposition != "accepted" || f.FixSHA != *fix.ExpectedSHA {
-					return nil, nativeAdjudicationConflict()
+				if f.Disposition != "accepted" {
+					return nil, core.Fail("subagent_fix_unaccepted", "Finding "+strconv.FormatInt(fix.Finding, 10)+" is not accepted, so it cannot record a fix.", http.StatusConflict)
+				}
+				if f.FixSHA != *fix.ExpectedSHA {
+					return nil, core.Fail("subagent_fix_sha_mismatch", "expected_sha for finding "+strconv.FormatInt(fix.Finding, 10)+" does not match its recorded fix SHA.", http.StatusConflict)
 				}
 				f.FixSHA, f.ProofNote, f.ResolvedAt = fix.FixSHA, fix.ProofNote, at
 			}

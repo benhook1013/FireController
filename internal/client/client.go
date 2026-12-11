@@ -785,6 +785,12 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 			if blockers, ok := result.Details.(WorkerRetirementBlockers); ok && blockers.Messages.Count > 0 {
 				result.Action += " Select Controller notices using X-FC-Inbox-Origin: controller-v1 on HTTP reads and check origin_kind."
 			}
+		case "subagent_fix_sha_mismatch":
+			result.Message = "A fix's expected_sha does not match that finding's recorded fix SHA; nothing was changed."
+			result.Action = "Set expected_sha to the finding's current fix_sha from review_subagent_read (CLI: reviews subagent-read): empty for its first fix, the earlier fix_sha when replacing one. It is never the new fix_sha. Retry with the current run revision and a new idempotency key."
+		case "subagent_fix_unaccepted":
+			result.Message = "A fix names a finding that is not accepted; nothing was changed."
+			result.Action = "Accept the finding first (a decision with disposition accepted, in the same update or an earlier one), then record its fix with the current run revision and a new idempotency key."
 		case "project_archived":
 			result.Message = "This project is archived and read-only."
 			result.Action = "A project manager can restore it with projects restore (MCP project_restore); reads still work."

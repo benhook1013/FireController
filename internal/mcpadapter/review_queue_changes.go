@@ -62,7 +62,7 @@ func queueChangeDefinitions() []definition {
 	for _, action := range []string{"add", "move", "remove", "restore", "reorder"} {
 
 		properties := map[string]any{
-			"expected_configuration_revision": map[string]any{"type": "integer", "minimum": 1, "maximum": int64(math.MaxInt64 - 1)},
+			"expected_configuration_revision": map[string]any{"type": "integer", "minimum": 1, "maximum": int64(math.MaxInt64 - 1), "description": "The review execution configuration revision: the revision review_execution_read (CLI: reviews execution) returns. Not the revision review_queue returns, which numbers queue snapshots."},
 			"pull_number":                     map[string]any{"type": "integer", "minimum": 1, "maximum": 2147483647},
 			"idempotency_key":                 map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
 		}

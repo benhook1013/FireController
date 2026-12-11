@@ -206,7 +206,12 @@ func TestSubagentClientActualHandlerRecordFinalizeFixAndHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	empty := ""
+	empty, newSHA := "", strings.Repeat("f", 40)
+	_, err = c.UpdateSubagentReview(t.Context(), created.ID, client.SubagentUpdateRequest{ExpectedRevision: &changed.Revision, Fixes: []client.SubagentFixInput{{Finding: 0, ExpectedSHA: &newSHA, FixSHA: newSHA, ProofNote: "Verified focused proof"}}}, "subagent-actual-fix-wrong-sha")
+	var refusal *client.Error
+	if !errors.As(err, &refusal) || refusal.Code != "subagent_fix_sha_mismatch" || !strings.Contains(refusal.Action, "empty for its first fix") {
+		t.Fatal("wrong expected_sha must name the field, not access", err)
+	}
 	fixed, err := c.UpdateSubagentReview(t.Context(), created.ID, client.SubagentUpdateRequest{ExpectedRevision: &changed.Revision, Fixes: []client.SubagentFixInput{{Finding: 0, ExpectedSHA: &empty, FixSHA: strings.Repeat("f", 40), ProofNote: "Verified focused proof"}}}, "subagent-actual-fix")
 	if err != nil {
 		t.Fatal(err)
