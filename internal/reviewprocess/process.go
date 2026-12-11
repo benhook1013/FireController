@@ -94,8 +94,9 @@ type Runner struct {
 	nextGeneration    atomic.Uint64
 	usageTimeout      time.Duration
 	now               func() time.Time
-	home              string // configured HOME, the source of login files
-	homeRoot          string // private parent of per-run homes, when isolated
+	home              string      // configured HOME, the source of login files
+	homeRoot          string      // private parent of per-run homes, when isolated
+	homeRootIdentity  os.FileInfo // verified private directory admitted at configuration
 }
 
 type usageQuery struct {
@@ -247,9 +248,12 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 			if !usable {
 				return
 			}
+			// Register the provisional hold at collection, before parsing
+			// bounded output. A nonzero or unproven result releases it.
+			observedZero = r.beginPendingQuotaZero(key, expectedOrganization)
 			result, err := parseUsage(stdout, expectedRepository, expectedOrganization)
-			if err == nil && result.Remaining == 0 {
-				observedZero = r.beginPendingQuotaZero(key, expectedOrganization)
+			if err != nil || result.Remaining != 0 {
+				releaseZero()
 			}
 		})
 	}
@@ -686,6 +690,11 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	}
 	waited = true
 	groupAbsent, cleanupErr := cleanup()
+	// An internal deadline must cover group-exit proof, but never the
+	// deferred HOME release that follows a completed command.
+	if collectedErr == nil && errors.Is(commandCtx.Err(), context.DeadlineExceeded) {
+		collectedErr = context.DeadlineExceeded
+	}
 	code := 0
 	if err != nil {
 		var exit *exec.ExitError
