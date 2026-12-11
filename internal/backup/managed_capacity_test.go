@@ -132,6 +132,8 @@ func TestManagedByteBudgetDoesNotPruneWithDamagedNewestKeeper(t *testing.T) {
 	if reports := runManaged(t, m, 2); len(reports) != 0 {
 		t.Fatal(reports)
 	}
+	older := retainedIntegrityBundles(t, m)[1]
+	olderPath := filepath.Join(older.destination, older.id)
 	status, err := ReadStatus(t.Context(), f.dir)
 	if err != nil {
 		t.Fatal(err)
@@ -155,6 +157,9 @@ func TestManagedByteBudgetDoesNotPruneWithDamagedNewestKeeper(t *testing.T) {
 	var deleted int
 	if err = f.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_bundles WHERE state='deleted'`).Scan(&deleted); err != nil || deleted != 0 {
 		t.Fatal(deleted, err)
+	}
+	if _, err := Inspect(t.Context(), olderPath); err != nil {
+		t.Fatal("older bundle is no longer restorable", err)
 	}
 }
 
