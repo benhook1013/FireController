@@ -288,6 +288,10 @@ func TestUndiscoverablePackBudgetPreservesRetainedNames(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	before, err := os.ReadDir(f.dest)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := checkUndiscoverablePackBudget(t.Context(), f.dest); !errors.Is(err, errMaterialize) ||
 		!errors.Is(err, errRetainedUnindexedPackLimit) ||
 		!strings.Contains(err.Error(), "repository has 4 retained unindexed pack files") {
@@ -300,7 +304,7 @@ func TestUndiscoverablePackBudgetPreservesRetainedNames(t *testing.T) {
 	writeSealedPackFixture(t, pack, fixturePackBytes)
 	writeSealedPackFixture(t, index, fixtureIndexBytes)
 	verifyCalls, linkCalls := 0, 0
-	err := publishSealedPackWithLink(t.Context(), f.dest, pack, index, 1<<20, func(_ context.Context, gotPack, gotIndex string) error {
+	err = publishSealedPackWithLink(t.Context(), f.dest, pack, index, 1<<20, func(_ context.Context, gotPack, gotIndex string) error {
 		verifyCalls++
 		if gotPack != pack || gotIndex != index {
 			t.Fatal("publisher did not verify the incoming pair")
@@ -314,8 +318,13 @@ func TestUndiscoverablePackBudgetPreservesRetainedNames(t *testing.T) {
 		t.Fatalf("fresh publication crossed retained-pack ceiling: verify=%d link=%d err=%v", verifyCalls, linkCalls, err)
 	}
 	entries, err := os.ReadDir(f.dest)
-	if err != nil || len(entries) != undiscoverablePackLimit {
+	if err != nil || len(entries) != len(before) || len(entries) != undiscoverablePackLimit {
 		t.Fatalf("older retained names were changed: %v %v", entries, err)
+	}
+	for i, entry := range entries {
+		if entry.Name() != before[i].Name() {
+			t.Fatalf("older retained name changed from %q to %q", before[i].Name(), entry.Name())
+		}
 	}
 }
 
