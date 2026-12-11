@@ -60,7 +60,7 @@ func TestLifecycleMetadataPairActualProviderPublication(t *testing.T) {
 				}
 				repo := map[string]any{"fullDatabaseId": "801", "nameWithOwner": "owner/repo", "defaultBranchRef": map[string]any{"name": "main"}}
 				pull := func(n int64) map[string]any {
-					return map[string]any{"title": fmt.Sprintf("Paired %d", n), "number": n, "state": "OPEN", "merged": false, "headRefOid": strings.Repeat("a", 40), "headRefName": fmt.Sprintf("feature-%d", n), "headRepository": repo, "baseRefOid": strings.Repeat("b", 40), "baseRefName": "main", "baseRepository": repo, "changedFiles": 1, "additions": 2, "deletions": 1, "isDraft": false, "mergedAt": nil, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
+					return map[string]any{"title": fmt.Sprintf("Paired %d", n), "number": n, "state": "OPEN", "merged": false, "headRefOid": strings.Repeat("a", 40), "headRefName": fmt.Sprintf("feature-%d", n), "headRepository": repo, "baseRefOid": strings.Repeat("b", 40), "baseRefName": "main", "baseRepository": repo, "changedFiles": 1, "additions": 2, "deletions": 1, "isDraft": false, "mergedAt": nil, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "autoMergeRequest": nil}
 				}
 				if mode == "late_hint" || mode == "partial_late_hint" {
 					s.mu.Lock()

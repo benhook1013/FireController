@@ -46,7 +46,7 @@ func TestLifecycleMetadataQualificationActualProvider(t *testing.T) {
 					}
 					repo := map[string]any{"fullDatabaseId": "801", "nameWithOwner": "owner/repo", "defaultBranchRef": map[string]any{"name": "main"}}
 					pull := func(n int64) map[string]any {
-						return map[string]any{"title": "Probe only", "number": n, "state": "OPEN", "merged": false, "headRefOid": strings.Repeat("a", 40), "headRefName": "feature", "headRepository": repo, "baseRefOid": strings.Repeat("b", 40), "baseRefName": "main", "baseRepository": repo, "changedFiles": 3, "additions": 4, "deletions": 2, "isDraft": false, "mergedAt": nil, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
+						return map[string]any{"title": "Probe only", "number": n, "state": "OPEN", "merged": false, "headRefOid": strings.Repeat("a", 40), "headRefName": "feature", "headRepository": repo, "baseRefOid": strings.Repeat("b", 40), "baseRefName": "main", "baseRepository": repo, "changedFiles": 3, "additions": 4, "deletions": 2, "isDraft": false, "mergedAt": nil, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "autoMergeRequest": nil}
 					}
 					json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{"fullDatabaseId": "801", "nameWithOwner": "owner/repo", "p0": pull(b.Variables.N0), "p1": pull(b.Variables.N1)}, "rateLimit": map[string]any{"cost": 1}}})
 					return
