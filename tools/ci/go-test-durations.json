@@ -2270,7 +2270,7 @@
    }
   },
   "internal/reviewexec": {
-   "seconds": 3230.68,
+   "seconds": 3215.49,
    "tests": {
     "TestAcceptedSourceSeverityPartitionsAndExcludesOtherDecisions": 0.0,
     "TestActionsDiagnosticActualSDKCLIWorkerRead": 0.5,
@@ -2810,7 +2810,6 @@
     "TestFindingRouteHTTPStrictPublicIdentityAndGuardedWorkflow": 0.66,
     "TestFindingRouteInvalidInputReplayAndReceivingDecisionRace": 0.5,
     "TestFindingRoutePaginationBoundCursorAndQueryPlan": 0.58,
-    "TestFindingRoutePendingCountAt100And101KeepsPageBound": 6.26,
     "TestFindingRouteProjectionFailureRollsBackEveryEffect": 2.02,
     "TestFindingRouteProtectsSourceAndReceiverFixEvidence": 1.21,
     "TestFindingRouteRealProducerMetadataEnvelope": 0.48,
@@ -3005,7 +3004,6 @@
     "TestLaneDiagnosticRepositoryChangeAndRevokedRead": 0.36,
     "TestLaneDiagnosticRetainedPausedPlaceholderStrictClient": 1.22,
     "TestLaneDiagnosticSourceBoundariesAndHTTP": 0.31,
-    "TestLargeQueueUsesSchedulerAndPagedReviewReads": 5.66,
     "TestLateFinalizationSelectionRemainsChannelLocalAcrossHeadMove": 1.98,
     "TestLatestHostedCooldownQueryHistoryCost": 5.23,
     "TestLatestHostedCooldownQueryTieSemantics": 0.21,
@@ -3780,7 +3778,6 @@
     "TestSupervisorCooldownAdmissionContentionKeepsOriginalTimerAndSibling": 3.16,
     "TestSupervisorCooldownEnteredFailureIsFatalAndExactReplayReconciles": 0.45,
     "TestSupervisorCooldownPrefixLeavesOtherAccountEligible": 1.67,
-    "TestSupervisorCooldownRolledBackDeadlineKeepsOriginalTimerAndSibling": 3.27,
     "TestSupervisorCooperativeShutdownRetainsInterruptedDispatch": 1.5,
     "TestSupervisorDispatchErrorsAndInvalidResultsBecomeUncertain": 3.89,
     "TestSupervisorHostedCooldownDatabaseFailureRemainsFatal": 0.85,
