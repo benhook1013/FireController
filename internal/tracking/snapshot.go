@@ -24,7 +24,12 @@ func visitSnapshotKeys(ctx context.Context, tx *sql.Tx, table string, visit func
 	page := make([]recordKey, 0, pageSize)
 	var last recordKey
 	for {
-		query := `SELECT typeof(project_id),typeof(key),project_id,key FROM ` + table
+		// Allow both SQLite UTF-8 and UTF-16 encodings; validate the exact
+		// UTF-8 limits in Go after bounding what the driver materializes.
+		query := `SELECT
+ CASE WHEN typeof(project_id)='text' AND length(CAST(project_id AS BLOB))<=256 THEN project_id END,
+ CASE WHEN typeof(key)='text' AND length(CAST(key AS BLOB))<=128 THEN key END
+ FROM ` + table
 		var args []any
 		if len(page) != 0 {
 			query += ` WHERE (project_id,key) > (?,?)`
@@ -36,17 +41,16 @@ func visitSnapshotKeys(ctx context.Context, tx *sql.Tx, table string, visit func
 		}
 		page = page[:0]
 		for rows.Next() {
-			var k recordKey
-			var projectType, keyType string
-			if err := rows.Scan(&projectType, &keyType, &k.project, &k.key); err != nil {
+			var project, key sql.NullString
+			if err := rows.Scan(&project, &key); err != nil {
 				rows.Close()
 				return err
 			}
-			if projectType != "text" || keyType != "text" {
+			if !project.Valid || !key.Valid || !validProjectID(project.String) || !validKey(key.String) {
 				rows.Close()
 				return unavailable()
 			}
-			page = append(page, k)
+			page = append(page, recordKey{project.String, key.String})
 		}
 		// Keep paging and validation in the same snapshot, but release the
 		// result set before validation issues nested queries on this tx.
@@ -73,24 +77,24 @@ func validHistoryActor(actor sql.NullString) bool {
 const historyActorColumn = `CASE WHEN typeof(actor_id)='text' THEN actor_id END`
 
 func validateHistory(ctx context.Context, tx *sql.Tx, table, column, project, key string, revision int64, current func(int64, string) (string, error)) error {
-	rows, err := tx.QueryContext(ctx, `SELECT revision,`+historyActorColumn+`,created_at,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? ORDER BY revision`, project, key)
+	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN typeof(revision)='integer' THEN revision END,`+historyActorColumn+`,created_at,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? ORDER BY revision`, project, key)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	var want int64 = 1
 	for rows.Next() {
-		var rev int64
+		var rev sql.NullInt64
 		var actor sql.NullString
 		var created string
 		var raw sql.NullString
 		if err = rows.Scan(&rev, &actor, &created, &raw); err != nil {
 			return err
 		}
-		if rev != want || !validHistoryActor(actor) || !raw.Valid {
+		if !rev.Valid || rev.Int64 != want || !validHistoryActor(actor) || !raw.Valid {
 			return unavailable()
 		}
-		stamp, err := current(rev, raw.String)
+		stamp, err := current(rev.Int64, raw.String)
 		if err != nil || stamp != created {
 			return unavailable()
 		}
