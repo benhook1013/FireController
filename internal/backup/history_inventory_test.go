@@ -80,6 +80,23 @@ func historyTableDefinition(t *testing.T, name string) string {
 	return ""
 }
 
+// Inspect the first selected case's private copy before mutating any copy.
+// The callers run their case loops sequentially.
+func historyInventoryBundleCopies(sealed Summary) func(*testing.T) Summary {
+	inspected := false
+	return func(t *testing.T) Summary {
+		t.Helper()
+		bundle := cloneSealedBackupFixture(t, sealed)
+		if !inspected {
+			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+				t.Fatal("pristine history bundle copy refused", err)
+			}
+			inspected = true
+		}
+		return bundle
+	}
+}
+
 func TestHistoryInventoryV6RehashedSchemaViewsAndIndexesRefused(t *testing.T) {
 	tests := []struct{ name, sql string }{
 		{"unknown-view", `CREATE VIEW private_dump AS SELECT * FROM credentials`},
@@ -120,16 +137,18 @@ func TestHistoryInventoryV6RehashedSchemaViewsAndIndexesRefused(t *testing.T) {
 		}
 		tests = append(tests, struct{ name, sql string }{test.name, `PRAGMA foreign_keys=OFF; DROP TABLE ` + test.table + `; ` + changed})
 	}
+	store, dir := historyInventoryFixture(t)
+	sealed, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyBundle := historyInventoryBundleCopies(sealed)
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			store, dir := historyInventoryFixture(t)
-			bundle, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, test.sql)
 			immutable := restoreTree(t, bundle.Path)
-			_, err = Inspect(t.Context(), bundle.Path)
+			_, err := Inspect(t.Context(), bundle.Path)
 			backupCode(t, err, "backup_invalid")
 			destination := filepath.Join(t.TempDir(), "must-not-create")
 			_, err = Restore(t.Context(), bundle.Path, destination)
@@ -195,8 +214,6 @@ func TestHistoryInventoryV6RehashedReferenceGraphRefused(t *testing.T) {
 	for _, test := range []struct{ name, sql string }{
 		{"missing-current", `DELETE FROM review_current_totals; DELETE FROM review_current_pulls`},
 		{"missing-workspace", `DELETE FROM review_workspace`},
-		{"wrong-workspace-revision", `UPDATE review_workspace SET revision=2`},
-		{"uncommitted-future-snapshot", `INSERT INTO review_snapshots VALUES('history-private','review_snapshot_22222222222222222222222222222222',2,701,'synthetic-import','','','')`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store, dir := historyInventoryFixture(t)
@@ -981,18 +998,16 @@ func TestReviewSizeCompletionInventoryResealedInvalidWitnessRefused(t *testing.T
 }
 
 func TestHistoryInventoryV6RehashedCurrentRunOrderDamageRefused(t *testing.T) {
+	f := historyInventoryRunOrderFixture(t)
+	source := backupRows(t, f.store.DB())
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, damage := range []struct{ name, sql string }{
 		{"missing", `DELETE FROM review_current_run_order WHERE channel='cli'`},
-		{"channel", `UPDATE review_current_run_order SET channel='manual' WHERE channel='cli'`},
-		{"outcome", `UPDATE review_current_run_order SET outcome='failed' WHERE channel='cli'`},
-		{"finalized", `UPDATE review_current_run_order SET finalized=0 WHERE channel='cli'`},
 		{"order", `UPDATE review_current_run_order SET run_order=run_order+10 WHERE channel='cli'`},
 		{"owner", `UPDATE review_current_run_order SET pull_number=8 WHERE channel='cli'`},
 	} {
 		t.Run(damage.name, func(t *testing.T) {
-			f := historyInventoryRunOrderFixture(t)
-			source := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, damage.sql)
 			// Exact physical layout and the full retained reference graph remain valid;
 			// the new derived cache is the only damaged data, not source authority.

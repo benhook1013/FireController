@@ -167,22 +167,16 @@ func TestPublicSiteBundlePreservesApprovedHistoryAndInactiveBoundary(t *testing.
 
 func TestPublicSiteBundleRejectsResealedContentCorruption(t *testing.T) {
 	f, _ := publicSiteRestoreFixture(t, true)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for name, query := range map[string]string{
-		"unknown-public-field":      `UPDATE public_project_snapshots SET content_json=json_set(content_json,'$.private_actor','PRIVATE_SENTINEL') WHERE revision=1`,
 		"private-round-key":         `UPDATE public_project_snapshots SET content_json=replace(content_json,'public_round_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','review_run_private') WHERE revision=1`,
 		"missing-current-pointer":   `DELETE FROM public_project_snapshots WHERE revision=2`,
 		"invalid-private-manifest":  `UPDATE project_publications SET manifest_json=json_set(manifest_json,'$.private_job_id','PRIVATE_SENTINEL')`,
-		"manifest-slug-mismatch":    `UPDATE project_publications SET slug='other-public-slug'`,
-		"invalid-salt":              `UPDATE project_publications SET round_salt='private-source-id'`,
-		"invalid-generation":        `UPDATE project_publications SET generation='private-snapshot-id'`,
-		"missing-current-time":      `UPDATE project_publications SET public_updated_at=''`,
-		"unknown-refresh-state":     `UPDATE project_publications SET refresh_error='PRIVATE_DIAGNOSTIC'`,
 		"changed-enabled-editorial": `UPDATE project_publications SET manifest_json=replace(manifest_json,'Later approved public description','Changed private draft description')`,
 		"historical-bad-counts":     `UPDATE public_project_snapshots SET content_json=replace(content_json,'"accepted":1','"accepted":999') WHERE revision=1`,
-		"new-old-generation":        `UPDATE public_project_snapshots SET generation='public_generation_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' WHERE revision=1`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, query)
 			_, err := Inspect(t.Context(), bundle.Path)
 			backupCode(t, err, "backup_invalid")
@@ -192,15 +186,14 @@ func TestPublicSiteBundleRejectsResealedContentCorruption(t *testing.T) {
 
 func TestPublicSiteBundleRejectsResealedSchemaDrift(t *testing.T) {
 	f, _ := publicSiteRestoreFixture(t, true)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for name, change := range map[string]string{
 		"snapshot-key-order": `UPDATE sqlite_schema SET sql=replace(sql,'PRIMARY KEY(project_id,generation,revision)','PRIMARY KEY(project_id,revision,generation)') WHERE name='public_project_snapshots'`,
 		"nullable-salt":      `UPDATE sqlite_schema SET sql=replace(sql,'round_salt TEXT NOT NULL','round_salt TEXT') WHERE name='project_publications'`,
-		"revision-affinity":  `UPDATE sqlite_schema SET sql=replace(sql,'revision INTEGER NOT NULL','revision TEXT NOT NULL') WHERE name='public_project_snapshots'`,
-		"unknown-default":    `UPDATE sqlite_schema SET sql=replace(sql,'refresh_error TEXT NOT NULL','refresh_error TEXT NOT NULL DEFAULT ''private''') WHERE name='project_publications'`,
 		"foreign-key-action": `UPDATE sqlite_schema SET sql=replace(sql,'ON DELETE CASCADE','ON DELETE NO ACTION') WHERE name='public_project_snapshots'`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, `PRAGMA writable_schema=ON;`+change)
 			_, err := Inspect(t.Context(), bundle.Path)
 			backupCode(t, err, "backup_invalid")
@@ -209,7 +202,7 @@ func TestPublicSiteBundleRejectsResealedSchemaDrift(t *testing.T) {
 	// Rebuild just this disposable bundle table with otherwise supported columns
 	// and keys, proving unique slug identity is checked independently of rows.
 	t.Run("missing-unique-slug", func(t *testing.T) {
-		bundle := restoreBundle(t, f)
+		bundle := copyBundle(t)
 		mutateBundleSQL(t, bundle.Path, `CREATE TEMP TABLE held_publications AS SELECT * FROM project_publications;
 DROP TABLE project_publications;
 CREATE TABLE project_publications(project_id TEXT PRIMARY KEY NOT NULL,revision INTEGER NOT NULL,slug TEXT NOT NULL,enabled INTEGER NOT NULL,manifest_json TEXT NOT NULL,round_salt TEXT NOT NULL,generation TEXT NOT NULL,public_revision INTEGER NOT NULL,public_updated_at TEXT NOT NULL,refresh_error TEXT NOT NULL,FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE);

@@ -110,6 +110,7 @@ func TestSharedProjectBackupRefusesResealedSemanticAndPhysicalCorruption(t *test
 	f := newRestoreFixture(t)
 	seedBackupJobSummaries(t, f)
 	before := backupRows(t, f.store.DB())
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	cases := []struct{ name, sql string }{
 		{"missing-handle", `DELETE FROM project_handles`},
 		{"handle-blob", `PRAGMA ignore_check_constraints=ON;UPDATE project_handles SET handle=CAST(handle AS BLOB);PRAGMA ignore_check_constraints=OFF`},
@@ -128,7 +129,7 @@ func TestSharedProjectBackupRefusesResealedSemanticAndPhysicalCorruption(t *test
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertSharedProjectBundleRefused(t, bundle.Path)
 		})

@@ -121,10 +121,11 @@ func TestInventorySnapshotSchemaCompatibilityWithoutMigration(t *testing.T) {
 	}
 }
 func TestInventoryManifestHashPathPrivacyAndCompletenessFailures(t *testing.T) {
+	f := newRestoreFixture(t)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, kind := range []string{"checksum", "path", "hash", "null_artifacts", "extra_file", "missing_marker", "symlink", "public_mode", "missing_database"} {
 		t.Run(kind, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			s := restoreBundle(t, f)
+			s := copyBundle(t)
 			switch kind {
 			case "checksum":
 				os.WriteFile(filepath.Join(s.Path, "manifest.sha256"), []byte(strings.Repeat("0", 64)+"\n"), 0600)
@@ -155,12 +156,12 @@ func TestInventoryManifestHashPathPrivacyAndCompletenessFailures(t *testing.T) {
 	}
 }
 func TestInventoryReferencesCannotBeResealedAroundMissingOrChangedRawBytes(t *testing.T) {
+	f := newRestoreFixture(t)
+	cli, _ := bundleNativeReferences(t, f)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, kind := range []string{"missing_cli", "changed_cli", "changed_ref_bytes", "changed_ref_hash", "hosted_index_disagrees", "foreign_key", "custom_trigger", "obsolete_canonical_trigger"} {
 		t.Run(kind, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			cli, hosted := bundleNativeReferences(t, f)
-			_ = hosted
-			s := restoreBundle(t, f)
+			s := copyBundle(t)
 			switch kind {
 			case "missing_cli":
 				os.Remove(filepath.Join(s.Path, filepath.FromSlash(cli)))
@@ -399,13 +400,14 @@ func TestInventoryRejectsRehashedForeignKeyCascadeBeforeRestore(t *testing.T) {
 }
 
 func TestInventoryRejectsChangedMissingDuplicateForeignKeysAndGeneratedColumns(t *testing.T) {
+	f := newRestoreFixture(t)
+	if err := restoreFixtureJobsVersion(t.Context(), f.store, 6); err != nil {
+		t.Fatal(err)
+	}
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, change := range []string{"update_action", "delete_action", "missing", "duplicate", "generated"} {
 		t.Run(change, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			if err := restoreFixtureJobsVersion(t.Context(), f.store, 6); err != nil {
-				t.Fatal(err)
-			}
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			create := `CREATE TABLE altered_jobs (
  project_id TEXT NOT NULL,id TEXT NOT NULL,title TEXT NOT NULL,brief TEXT NOT NULL,worker_id TEXT,
  status TEXT NOT NULL CHECK(status IN ('active','parked','blocked','completed')),

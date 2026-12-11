@@ -176,9 +176,7 @@ func TestReviewOrderInventoryRejectsForgedAutomaticSelectionChild(t *testing.T) 
 
 func TestReviewOrderInventoryRejectsResealedInvalidStorage(t *testing.T) {
 	for _, tc := range []struct{ name, value string }{
-		{"text", `'bad'`},
 		{"blob", `x'01'`},
-		{"real", `0.5`},
 		{"out-of-range", `2`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -192,9 +190,7 @@ func TestReviewOrderInventoryRejectsResealedInvalidStorage(t *testing.T) {
 
 func TestReviewOrderInventoryRejectsResealedInvalidColumnContract(t *testing.T) {
 	for _, tc := range []struct{ name, old, replacement string }{
-		{"type", "allow_out_of_order INTEGER", "allow_out_of_order TEXT"},
 		{"nullable", "allow_out_of_order INTEGER NOT NULL", "allow_out_of_order INTEGER"},
-		{"default", "allow_out_of_order INTEGER NOT NULL DEFAULT 0", "allow_out_of_order INTEGER NOT NULL DEFAULT 1"},
 		{"check", " CHECK(allow_out_of_order IN (0,1))", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

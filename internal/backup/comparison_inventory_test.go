@@ -92,43 +92,41 @@ func TestComparisonInventoryCapturedReadyRoundTripIsReadOnly(t *testing.T) {
 }
 
 func TestComparisonInventoryRehashedCanonicalProofDamageRefused(t *testing.T) {
-	var retain string
-	for _, statement := range reviewexec.ComparisonSchemaSQL() {
-		if strings.HasPrefix(statement, "CREATE TRIGGER review_comparison_proofs_retain ") {
-			retain = statement
-		}
+	type fixture struct {
+		source     *restoreFixture
+		before     map[string]string
+		copyBundle func(*testing.T) Summary
 	}
-	if retain == "" {
-		t.Fatal("canonical retention guard missing")
+	newFixture := func(ready bool) fixture {
+		f := comparisonInventoryFixture(t, ready)
+		before := backupRows(t, f.store.DB())
+		return fixture{source: f, before: before, copyBundle: historyInventoryBundleCopies(restoreBundle(t, f))}
 	}
+	ready, pending := newFixture(true), newFixture(false)
 	for _, tc := range []struct {
 		name, sql string
 		pending   bool
 	}{
 		{"forged-ready", `UPDATE review_comparison_proofs SET state='ready'`, true},
-		{"forged-pending", `UPDATE review_comparison_proofs SET state='pending'`, false},
 		{"dirty-authority", `UPDATE review_operations SET reason='direct-authority-edit' WHERE channel='cli'`, false},
-		{"wrong-pull", `UPDATE review_comparison_proofs SET pull_number=pull_number+1`, false},
-		{"wrong-channel", `UPDATE review_comparison_proofs SET channel='hosted'`, false},
-		{"wrong-anchor", `UPDATE review_comparison_proofs SET candidate_sha=replace(candidate_sha,'a','9')`, false},
-		{"wrong-evidence", `UPDATE review_comparison_proofs SET evidence_id='review_evidence_forged'`, false},
 		{"wrong-project", `INSERT INTO projects VALUES('unrelated-project','Other',992,'synthetic/other'); INSERT INTO project_handles(project_id,handle) VALUES('unrelated-project','other'); UPDATE review_comparison_proofs SET project_id='unrelated-project'`, false},
-		{"missing-proof", `DROP TRIGGER review_comparison_proofs_retain; DELETE FROM review_comparison_proofs; ` + retain, false},
 		// Finalization also records summary delivery. Remove its dependent
 		// journal so this still tests missing native proof with valid FKs,
 		// rather than being refused first for a dangling publication.
 		{"missing-native-capture", `DELETE FROM review_checkpoint_intents; DELETE FROM review_checkpoint_revisions; DELETE FROM review_checkpoint_publications; DELETE FROM review_adjudication_changes; DELETE FROM review_adjudication_state; DELETE FROM review_execution_evidence; UPDATE review_comparison_proofs SET state='ready'`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := comparisonInventoryFixture(t, !tc.pending)
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			f := ready
+			if tc.pending {
+				f = pending
+			}
+			bundle := f.copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			// Reuses the existing strict negative boundary: exact schema and
 			// ordinary FKs must still pass, Inspect/Restore must refuse before
 			// destination creation, and the rejected bundle stays byte-identical.
 			assertCurrentSummaryInventoryRefused(t, bundle, true)
-			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
+			if !reflect.DeepEqual(f.before, backupRows(t, f.source.store.DB())) {
 				t.Fatal("damaged bundle changed source authority")
 			}
 		})

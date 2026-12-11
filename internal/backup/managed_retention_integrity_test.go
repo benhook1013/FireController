@@ -95,15 +95,54 @@ func TestManagedRetentionAllowsRegisteredHistoricalOlderKeeper(t *testing.T) {
 	}
 }
 
+// Place a private case copy at the absolute path used for registration. Move
+// it back under the subtest's temp directory after the store has closed.
+func copyManagedIntegrityFixtureAt(t *testing.T, pristine, destination string) {
+	t.Helper()
+	if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+		t.Fatal("managed fixture path is already in use", err)
+	}
+	casePath := copyBackupFixtureTree(t, pristine)
+	if err := os.Rename(casePath, destination); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Rename(destination, casePath); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 func TestManagedRetentionChangedBytesCannotReplaceRegisteredBundle(t *testing.T) {
+	f, initial := newManagedFixture(t, 3)
+	if reports := runManaged(t, initial, 3); len(reports) != 0 {
+		t.Fatal(reports)
+	}
+	bundles := retainedIntegrityBundles(t, initial)
+	if len(bundles) != 3 {
+		t.Fatalf("want three registered bundles, got %d", len(bundles))
+	}
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	source := f.dir
+	cfg := initial.config
+	pristineSource, pristineDestination := source+".pristine", cfg.Destination+".pristine"
+	if err := os.Rename(source, pristineSource); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(cfg.Destination, pristineDestination); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Keep = 2
+
 	for _, damage := range []string{"resealed semantic", "database bytes", "artifact bytes", "unexpected file"} {
 		for _, position := range []string{"protected keeper", "deletion candidate"} {
 			t.Run(damage+"/"+position, func(t *testing.T) {
-				_, m := newManagedFixture(t, 3)
-				if reports := runManaged(t, m, 3); len(reports) != 0 {
-					t.Fatal(reports)
-				}
-				bundles := retainedIntegrityBundles(t, m)
+				// Serial cases reuse the registered paths with fresh stores and archives.
+				copyManagedIntegrityFixtureAt(t, pristineSource, source)
+				copyManagedIntegrityFixtureAt(t, pristineDestination, cfg.Destination)
+				store := activationOpen(t, source)
 				selected := bundles[1]
 				if position == "deletion candidate" {
 					selected = bundles[2]
@@ -155,12 +194,13 @@ func TestManagedRetentionChangedBytesCannotReplaceRegisteredBundle(t *testing.T)
 				if _, err := os.Lstat(destination); !os.IsNotExist(err) {
 					t.Fatal("invalid source created a restore destination", err)
 				}
-				before := restoreTree(t, m.config.Destination)
-				cfg := m.config
-				cfg.Keep = 2
-				m, err = NewManager(m.store, m.dataDir, cfg)
+				before := restoreTree(t, cfg.Destination)
+				m, err := NewManager(store, source, cfg)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(retainedIntegrityBundles(t, m), bundles) {
+					t.Fatal("case fixture lost its original registered custody")
 				}
 				if err := m.retain(t.Context()); err == nil {
 					t.Fatal("changed bytes gained managed ownership")

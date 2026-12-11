@@ -2,7 +2,6 @@ package backup
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -219,19 +218,7 @@ func TestConnectorBackupRejectsResealedSchemaAndBindingCorruption(t *testing.T) 
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
-					selected := restoreModifiedBundle(t, bundle, tc.statement)
-					before := restoreTree(t, selected)
-					_, err := Inspect(t.Context(), selected)
-					backupCode(t, err, "backup_invalid")
-					destination := filepath.Join(t.TempDir(), "refused")
-					_, err = Restore(t.Context(), selected, destination)
-					backupCode(t, err, "backup_invalid")
-					if _, err = os.Lstat(destination); !os.IsNotExist(err) {
-						t.Fatal("invalid bundle left a restore destination", err)
-					}
-					if !reflect.DeepEqual(before, restoreTree(t, selected)) {
-						t.Fatal("rejection modified the resealed bundle")
-					}
+					assertResealedSchemaRefused(t, restoreModifiedBundle(t, bundle, tc.statement))
 				})
 			}
 		})

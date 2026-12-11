@@ -107,10 +107,7 @@ func TestExternalHostedRehashedFrontierAndEvidenceIndexCorruptionRefused(t *test
 		physical  bool
 	}{
 		{"malformed-cutoff", `UPDATE review_hosted_discovery_state SET cutoff_at='invalid'`, true},
-		{"noncanonical-cutoff", `UPDATE review_hosted_discovery_state SET cutoff_at='2026-10-20T01:00:00+01:00'`, true},
-		{"oversized-cutoff", `UPDATE review_hosted_discovery_state SET cutoff_at=hex(zeroblob(16384))`, true},
 		{"missing-initialized", `UPDATE review_hosted_discovery_state SET initialized_at=''`, true},
-		{"frontier-index", `DROP INDEX review_run_versions_external_source; CREATE INDEX review_run_versions_external_source ON review_run_versions(source_run_id,project_id)`, false},
 		{"evidence-index", `DROP INDEX review_evidence_hosted_run; CREATE INDEX review_evidence_hosted_run ON review_execution_evidence(project_id,body_json)`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

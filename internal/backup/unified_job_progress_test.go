@@ -59,6 +59,9 @@ func TestUnifiedJobProgressBackupPreservesCurrentAndHistory(t *testing.T) {
 }
 
 func TestUnifiedJobProgressBackupRefusesResealedCorruption(t *testing.T) {
+	f := newRestoreFixture(t)
+	seedUnifiedJobProgress(t, f)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, test := range []struct{ name, sql string }{
 		{"unexpected-progress-trigger", `CREATE TRIGGER fixture_unexpected_progress_trigger AFTER UPDATE ON job_progress BEGIN SELECT 1; END`},
 		{"missing-current", `DELETE FROM job_progress`},
@@ -72,12 +75,7 @@ func TestUnifiedJobProgressBackupRefusesResealedCorruption(t *testing.T) {
 		{"wrong-history-index", `DROP INDEX job_progress_history_project_job_sequence;CREATE INDEX job_progress_history_project_job_sequence ON job_progress_history(project_id,job_id,sequence ASC)`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			seedUnifiedJobProgress(t, f)
-			bundle := restoreBundle(t, f)
-			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-				t.Fatal("valid baseline", err)
-			}
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, test.sql)
 			immutable := restoreTree(t, bundle.Path)
 			_, err := Inspect(t.Context(), bundle.Path)

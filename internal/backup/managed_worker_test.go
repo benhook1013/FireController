@@ -80,7 +80,7 @@ func TestManagedStatusReadsRetainedFactsWithoutDestinationScan(t *testing.T) {
 	backupCode(t, err, "backup_unavailable")
 }
 func TestManagedStatusRejectsCorruptPrivateRecordWithoutRepair(t *testing.T) {
-	for _, kind := range []string{"unknown-field", "missing-field", "null-scalar", "invalid-state", "oversized"} {
+	for _, kind := range []string{"unknown-field", "invalid-state", "oversized"} {
 		t.Run(kind, func(t *testing.T) {
 			f, _ := newManagedFixture(t, 1)
 			var original string

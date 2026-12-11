@@ -203,12 +203,19 @@ func restoreBundle(t *testing.T, f *restoreFixture) Summary {
 // edits it. No two cases share writable files or reseal a common source.
 func cloneSealedBackupFixture(t *testing.T, template Summary) Summary {
 	t.Helper()
-	destination := filepath.Join(t.TempDir(), filepath.Base(template.Path))
-	err := filepath.WalkDir(template.Path, func(path string, entry os.DirEntry, walkErr error) error {
+	template.Path = copyBackupFixtureTree(t, template.Path)
+	return template
+}
+
+// Copy a stopped private fixture so each mutation gets independent files.
+func copyBackupFixtureTree(t *testing.T, source string) string {
+	t.Helper()
+	destination := filepath.Join(t.TempDir(), filepath.Base(source))
+	err := filepath.WalkDir(source, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		relative, err := filepath.Rel(template.Path, path)
+		relative, err := filepath.Rel(source, path)
 		if err != nil {
 			return err
 		}
@@ -228,8 +235,7 @@ func cloneSealedBackupFixture(t *testing.T, template Summary) Summary {
 	if err != nil {
 		t.Fatal(err)
 	}
-	template.Path = destination
-	return template
+	return destination
 }
 
 func restoreTree(t *testing.T, dir string) map[string]string {
@@ -316,11 +322,10 @@ func restoreCode(t *testing.T, err error, code string) {
 
 func TestRestoreInactiveRotatesIdentityRevokesAndPreservesRecords(t *testing.T) {
 	f := newRestoreFixture(t)
-	bundle := restoreBundle(t, f)
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal("created bundle inspect", err)
-	}
-	immutable := restoreTree(t, bundle.Path)
+	seedTrackingRestore(t, f)
+	seedOperatorVariableRestore(t, f)
+	seedPresentationRestore(t, f)
+	seedUnifiedJobProgress(t, f)
 	var key string
 	if err := f.store.DB().QueryRow("SELECT value FROM metadata WHERE key='signing_key'").Scan(&key); err != nil {
 		t.Fatal(err)
@@ -330,6 +335,25 @@ func TestRestoreInactiveRotatesIdentityRevokesAndPreservesRecords(t *testing.T) 
 	for _, row := range tables {
 		name := row[0].(string)
 		original[name] = restoreRows(t, f.store.DB(), "SELECT * FROM "+name+" ORDER BY rowid")
+	}
+	for table, count := range map[string]int{
+		"tracking_items": 2, "tracking_item_history": 4, "tracking_item_links": 2,
+		"tracking_milestones": 1, "tracking_milestone_history": 1,
+		"operator_variable_history": 4, "project_presentations": 1,
+		"project_presentation_history": 2, "job_progress": 1, "job_progress_history": 2,
+	} {
+		if got := len(original[table]); got != count {
+			t.Fatalf("restore fixture table %s has %d rows, want %d", table, got, count)
+		}
+	}
+	var originalFileLimit int
+	if err := f.store.DB().QueryRow(`SELECT json_extract(state_json,'$.suggested_max_pr_files') FROM project_presentation_history WHERE project_id=? AND revision=1`, f.project).Scan(&originalFileLimit); err != nil || originalFileLimit != 80 {
+		t.Fatal("missing original presentation file limit", originalFileLimit, err)
+	}
+	bundle := restoreBundle(t, f)
+	immutable := restoreTree(t, bundle.Path)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal("created bundle inspect", err)
 	}
 	destination := filepath.Join(t.TempDir(), "restored")
 	summary, err := Restore(t.Context(), bundle.Path, destination)
@@ -381,6 +405,11 @@ func TestRestoreInactiveRotatesIdentityRevokesAndPreservesRecords(t *testing.T) 
 	for name, want := range original {
 		if !reflect.DeepEqual(want, restoreRows(t, s.DB(), "SELECT * FROM "+name+" ORDER BY rowid")) {
 			t.Fatalf("retained table changed: %s", name)
+		}
+	}
+	for table, want := range original {
+		if !reflect.DeepEqual(want, restoreRows(t, f.store.DB(), "SELECT * FROM "+table+" ORDER BY rowid")) {
+			t.Fatalf("source table changed: %s", table)
 		}
 	}
 	for _, dir := range []string{"review-captures", "hosted-review-captures"} {

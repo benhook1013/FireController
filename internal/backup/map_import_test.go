@@ -170,7 +170,7 @@ func TestMapImportBundleV1RemainsReadableWithoutInstallingImportTables(t *testin
 }
 
 func TestMapImportBundleRejectsResealedMalformedProvenance(t *testing.T) {
-	f := mapImportRestoreFixture(t)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, mapImportRestoreFixture(t)))
 	for name, change := range map[string]string{
 		"current-source-key":                `UPDATE project_map_import_sources SET record_json=json_set(record_json,'$.source_key','different-source')`,
 		"current-revision":                  `UPDATE project_map_import_sources SET record_json=json_set(record_json,'$.revision',999)`,
@@ -191,7 +191,7 @@ func TestMapImportBundleRejectsResealedMalformedProvenance(t *testing.T) {
 		"oversized-source-record":           `UPDATE project_map_import_sources SET record_json=json_set(record_json,'$.document.entries[0].provenance.uncertainty',replace(hex(zeroblob(300000)),'0','x'))`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			// Preserve agreement with the latest immutable pointer so these
 			// cases exercise logical admission, not merely a row mismatch.
 			if strings.HasPrefix(name, "current-") || name == "oversized-source-record" {
@@ -205,7 +205,7 @@ func TestMapImportBundleRejectsResealedMalformedProvenance(t *testing.T) {
 }
 
 func TestMapImportBundleRejectsResealedSchemaDrift(t *testing.T) {
-	f := mapImportRestoreFixture(t)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, mapImportRestoreFixture(t)))
 	for name, change := range map[string]string{
 		"source-key-order":    `UPDATE sqlite_schema SET sql=replace(sql,'PRIMARY KEY(project_id,source_key)','PRIMARY KEY(source_key,project_id)') WHERE name='project_map_import_sources'`,
 		"history-key-order":   `UPDATE sqlite_schema SET sql=replace(sql,'PRIMARY KEY(project_id,source_key,revision)','PRIMARY KEY(project_id,revision,source_key)') WHERE name='project_map_import_history'`,
@@ -217,7 +217,7 @@ func TestMapImportBundleRejectsResealedSchemaDrift(t *testing.T) {
 		"mapping-grouped-key": `UPDATE sqlite_schema SET sql=replace(sql,'FOREIGN KEY(project_id,entry_id,entry_revision)','FOREIGN KEY(project_id,entry_revision,entry_id)') WHERE name='project_map_import_items'`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, `PRAGMA writable_schema=ON;`+change)
 			_, err := Inspect(t.Context(), bundle.Path)
 			backupCode(t, err, "backup_invalid")
