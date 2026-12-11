@@ -229,6 +229,8 @@
 .review-lane-state {
   --lane-tone: var(--fc-canvas_muted, #666874);
   display: grid;
+  /* A box stretched to its row partner's height keeps its lines at the top. */
+  align-content: start;
   gap: 1px;
   margin: 0.35rem 0 0.5rem;
   padding: 0.42rem 0.6rem;
@@ -271,6 +273,8 @@
 }
 .review-lane-state .badge,
 .review-lane-state .review-activity-label {
+  /* .review-channel-position's 7px heading margin would indent lane lines. */
+  margin: 0;
   padding: 0;
   border: 0;
   border-radius: 0;
