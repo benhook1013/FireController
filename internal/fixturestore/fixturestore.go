@@ -51,7 +51,15 @@ func build(ensures []Ensure) ([]byte, error) {
 			err = ensure(ctx, store)
 		}
 	}
-	// Close checkpoints the write-ahead log into the main database file.
+	// Copy only the main file, so first verify every committed WAL frame
+	// has been checkpointed. Close alone does not report checkpoint failure.
+	if err == nil {
+		var busy, frames, copied int
+		err = store.DB().QueryRowContext(ctx, "PRAGMA wal_checkpoint(FULL)").Scan(&busy, &frames, &copied)
+		if err == nil && (busy != 0 || frames < 0 || frames != copied) {
+			err = fmt.Errorf("fixture template checkpoint incomplete: busy=%d frames=%d copied=%d", busy, frames, copied)
+		}
+	}
 	if err = errors.Join(err, store.Close()); err != nil {
 		return nil, err
 	}
