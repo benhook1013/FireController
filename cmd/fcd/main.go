@@ -263,7 +263,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	}
 	var hook http.Handler
 	if len(webhookSecret) > 0 {
-		hook, err = githubhook.New(webhookSecret, execution.HintGitHub)
+		hook, err = githubhook.New(webhookSecret, execution.QueueGitHubHint)
 		if err != nil {
 			diagnostic(stderr, "configuration_invalid", "The GitHub webhook configuration is invalid.")
 			return 3

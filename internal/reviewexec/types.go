@@ -199,6 +199,7 @@ type Engine struct {
 	lifecycleRunning           atomic.Bool
 	lifecycleMu                sync.RWMutex
 	syncedPulls                syncedPulls
+	webhookHints               webhookHintQueue
 	lifecycleSchedule          *lifecycleSchedule
 	sourceMu                   sync.Mutex
 	sourceWaiters              map[string]map[*sourceRefreshWaiter]struct{}
