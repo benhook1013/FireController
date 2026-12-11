@@ -593,6 +593,7 @@ func TestCLIDriverCancelledAndPartialExecutionRetainsHonestEvidence(t *testing.T
 				capture := makeIncompleteCLICapture(t, w)
 				if mode == "cancelled" {
 					<-ctx.Done()
+					capture := makeCompleteCLICapture(t, w, mustChangedFiles(t, f.manager, w))
 					return capture, &reviewprocess.Error{Code: "process_failed", OutcomeUnknown: true}
 				}
 				if mode == "rate-limit" {
@@ -638,6 +639,10 @@ func TestCLIDriverCancelledAndPartialExecutionRetainsHonestEvidence(t *testing.T
 			record, _, err := f.captures.Read(context.Background(), a.ID)
 			if err != nil || record.StartedAt.IsZero() || record.FinishedAt.Before(record.StartedAt) {
 				t.Fatal("measured private capture window missing", err)
+			}
+			if mode == "cancelled" && (!record.Capture.Started || !record.Capture.Exited ||
+				!record.Capture.Interrupted || got.result.Reason != "execution_interrupted") {
+				t.Fatal("interrupted complete-looking output was not retained as interrupted")
 			}
 			var complete int
 			if err := f.store.DB().QueryRow(`SELECT complete FROM review_runs r JOIN review_workspace w ON w.project_id=r.project_id AND w.snapshot_id=r.snapshot_id WHERE r.source='native-executor' AND r.channel='cli'`).Scan(&complete); err != nil || complete != 0 {

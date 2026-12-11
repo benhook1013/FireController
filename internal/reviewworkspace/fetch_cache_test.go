@@ -349,7 +349,7 @@ func TestFetchScratchWaitRetriesInFlight(t *testing.T) {
 	}
 }
 
-func TestFetchCachedClosureRetriesAfterSharedLeaseRelease(t *testing.T) {
+func TestFetchCachedClosureDoesNotWaitForSharedWriterLease(t *testing.T) {
 	f := realFetch(t, true, true)
 	quarantine := filepath.Join(f.manager.root, "fetch-scratch")
 	if err := os.MkdirAll(quarantine, 0o700); err != nil {
@@ -360,24 +360,19 @@ func TestFetchCachedClosureRetriesAfterSharedLeaseRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = lease.Close() })
-	// The busy result must come from Fetch opening the occupied scratch lease,
-	// not just from a goroutine still waiting to be scheduled.
-	wait, stop := context.WithTimeout(t.Context(), time.Second)
-	err = f.manager.Fetch(wait, 77, "owner/repo", f.candidate, f.base, "private-fixture-token")
-	stop()
-	if !errors.Is(err, errFetchScratchLeaseBusy) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("warm fetch did not encounter the occupied lease before its deadline: %v", err)
-	}
-	if err := lease.Close(); err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if err := f.manager.Fetch(ctx, 77, "owner/repo", f.candidate, f.base, "private-fixture-token"); err != nil {
-		t.Fatal(err)
+		t.Fatalf("exact warm closure did not proceed while writer held its lease: %v", err)
 	}
 	if len(f.fetchCalls(t)) != 0 {
-		t.Fatal("waiting turned a complete local cache into a network fetch")
+		t.Fatal("warm cache read attempted a network fetch")
+	}
+	for _, ref := range []string{"candidate", "base"} {
+		path := filepath.Join(f.cache, "refs", "firecontroller", "cache", ref)
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("warm cache read wrote advisory pin %s while writer held its lease: %v", ref, err)
+		}
 	}
 }
 
