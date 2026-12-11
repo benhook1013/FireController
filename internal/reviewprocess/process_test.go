@@ -1559,3 +1559,29 @@ if [ "$PWD" = %s ]; then printf '%%s' %q; else printf '%%s' %q; fi`, shellPath(o
 		t.Fatal("verified inactive allowance did not recover", err)
 	}
 }
+
+func TestReviewProcessExitOneRequiresCompleteOutputCollection(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("missing process timing fixture")
+	}
+	for _, keepPipe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("descendant=%v", keepPipe), func(t *testing.T) {
+			f := newProcessFixture(t)
+			body := "printf 'benign fixture output'; "
+			if keepPipe {
+				body += shellPath(sleep) + " 4 & "
+			}
+			r := f.runner(t, body+"exit 1")
+			ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+			defer cancel()
+			got := r.run(ctx, f.workspace.Directory, []string{"usage"}, maxUsageOutput, maxErrorOutput)
+			if !got.capture.Started || got.capture.ExitCode != 1 || string(got.capture.Stdout) != "benign fixture output" {
+				t.Fatalf("provider fixture: started=%v status=%d", got.capture.Started, got.capture.ExitCode)
+			}
+			if (got.err != nil) != keepPipe {
+				t.Fatalf("incomplete output was classified like EOF: held=%v err=%v", keepPipe, got.err)
+			}
+		})
+	}
+}

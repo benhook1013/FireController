@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -710,8 +711,21 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	}
 	out := &limitedBuffer{limit: stdoutLimit, cancel: cancel}
 	stderr := &limitedBuffer{limit: stderrLimit, cancel: cancel}
-	command.Stdout = out
-	command.Stderr = stderr
+	// Use explicit pipes so an exit status cannot hide failure to collect
+	// both streams to EOF. os/exec otherwise preserves ExitError over WaitDelay.
+	outRead, outWrite, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		return runResult{capture: Capture{ExitCode: -1}, err: pipeErr}
+	}
+	defer outRead.Close()
+	defer outWrite.Close()
+	errRead, errWrite, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		return runResult{capture: Capture{ExitCode: -1}, err: pipeErr}
+	}
+	defer errRead.Close()
+	defer errWrite.Close()
+	command.Stdout, command.Stderr = outWrite, errWrite
 	launch := command.Start
 	if startGuard != nil {
 		launch = func() error { return startGuard(commandCtx, command.Start) }
@@ -719,6 +733,12 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	if err := launch(); err != nil {
 		return runResult{capture: Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: -1}, err: err}
 	}
+	// Acknowledged Start transferred the writing handles to the child.
+	_ = outWrite.Close()
+	_ = errWrite.Close()
+	drained := make(chan error, 2)
+	go func() { _, err := io.Copy(out, outRead); drained <- err }()
+	go func() { _, err := io.Copy(stderr, errRead); drained <- err }()
 	removable = false
 	waited := false
 	defer func() {
@@ -738,12 +758,13 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 		onStart(startedAt)
 	}
 	err = command.Wait()
+	outputComplete := boundedOutputCollection(commandCtx, command.WaitDelay, drained, outRead, errRead)
 	collectedErr = commandCtx.Err()
 	collected = true
 	// Observe normally collected output before process cleanup or HOME
 	// writeback; only a later verified result can issue or revoke permits.
 	if onCollected != nil {
-		onCollected(out.Bytes(), err == nil && collectedErr == nil && !out.overflow && !stderr.overflow)
+		onCollected(out.Bytes(), outputComplete && err == nil && collectedErr == nil && !out.overflow && !stderr.overflow)
 	}
 	waited = true
 	groupAbsent, cleanupErr := cleanup()
@@ -763,11 +784,36 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	}
 	capture := Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: code, Started: started, Exited: command.ProcessState != nil && groupAbsent}
 	removable = capture.Exited
-	if cleanupErr != nil && !errors.Is(cleanupErr, os.ErrProcessDone) || out.overflow || stderr.overflow || collectedErr != nil || errors.Is(err, exec.ErrWaitDelay) || err != nil && code < 0 {
+	if cleanupErr != nil && !errors.Is(cleanupErr, os.ErrProcessDone) || !outputComplete || out.overflow || stderr.overflow || collectedErr != nil || errors.Is(err, exec.ErrWaitDelay) || err != nil && code < 0 {
 		return runResult{capture: capture, err: errOutputOrProcess}
 	}
 	clean = capture.Exited && code == 0
 	return runResult{capture: capture}
+}
+
+// On interruption, close only our read handles and join both copy workers
+// before anyone can read their buffers. A closed reader is not EOF proof.
+func boundedOutputCollection(ctx context.Context, delay time.Duration, drained <-chan error, pipes ...*os.File) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	complete := true
+	for n := 0; n < len(pipes); n++ {
+		select {
+		case err := <-drained:
+			complete = complete && err == nil
+			continue
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		for _, pipe := range pipes {
+			_ = pipe.Close()
+		}
+		for i := n; i < len(pipes); i++ {
+			<-drained
+		}
+		return false
+	}
+	return complete
 }
 
 var errOutputOrProcess = errors.New("bounded child process failed")
