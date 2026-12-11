@@ -208,6 +208,38 @@ func TestObserveHostedAllowanceLostPostResponseNeverReposts(t *testing.T) {
 	}
 }
 
+// A post whose response was lost (no HTTP answer) is observed in the same
+// pass: a landed query is adopted, an absent one stays unproven, and neither
+// posts again (11 Dec 2026, #139/#140).
+func TestObserveHostedAllowanceUnknownPostOutcomeObservesSamePass(t *testing.T) {
+	for _, accepted := range []bool{true, false} {
+		t.Run(map[bool]string{true: "landed", false: "absent"}[accepted], func(t *testing.T) {
+			f := newRuntimeAllowanceFixture(t)
+			f.provider.postError = &reviewprovider.Error{Code: "provider_unavailable", Message: "The provider request timed out.", OutcomeUnknown: true}
+			f.provider.dropPost = !accepted
+			first, err := f.observe(t)
+			if f.provider.posts != 1 || f.provider.reads != 1 || first.QueryID == "" || first.Capture.ID == "" {
+				t.Fatal("lost response was not observed in the same pass", first, err, f.provider.posts, f.provider.reads)
+			}
+			if accepted {
+				if err != nil {
+					t.Fatal("landed query was not adopted", first, err)
+				}
+				f.assertAvailableSource(t, first)
+				return
+			}
+			if err == nil || first.Reason != "query_post_unproven" || first.Observation.QueryCommentID != 0 {
+				t.Fatal("absent query was not reported unproven", first, err)
+			}
+			again, err := f.observe(t)
+			if err != nil || f.provider.posts != 1 || again.QueryID != first.QueryID || again.Observation.QueryCommentID != 0 {
+				t.Fatal("reobservation posted again or changed the query", again, err, f.provider.posts)
+			}
+			f.assertNotAdmitted(t)
+		})
+	}
+}
+
 func TestObserveHostedAllowancePartialHistoryDoesNotFabricateCapture(t *testing.T) {
 	f := newRuntimeAllowanceFixture(t)
 	f.provider.historyErr = errors.New("synthetic later page failed")

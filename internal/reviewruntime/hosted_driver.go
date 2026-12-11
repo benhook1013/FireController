@@ -285,6 +285,9 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 	// source rather than weakening freshness or posting a second query.
 	pollDeadline := d.clock().Add(hostedAllowancePollWindow)
 	var observed ObservedHostedAllowance
+	// postLost marks a query post whose response was lost; until its comment
+	// shows up, the end of the window holds it as unproven, not unanswered.
+	postLost := false
 	for pass := 0; pass < 16; pass++ {
 		if pass > 0 {
 			plan, err = refreshAgedMaterializedSource(ctx, d.provider, current.RepositoryID, current.Configuration, current.Operation, plan, d.clock())
@@ -301,6 +304,15 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 			// An incomplete history scan cannot establish allowance. Reobserve
 			// the same query while the original polling budget remains.
 			if !last && observed.Reason == "query_history_incomplete" && observed.QueryID != "" && retryableHostedRetention(err) {
+				if err := d.wait(ctx, delay); err != nil {
+					return preparation, reviewexec.PreparationFailureAt("allowance_wait", err)
+				}
+				continue
+			}
+			// A post with a lost response may still land: reobserve the same
+			// journaled query, never post another, while the budget remains.
+			if !last && observed.Reason == "query_post_unproven" && observed.QueryID != "" && hostedPostOutcomeUnknown(err) {
+				postLost = true
 				if err := d.wait(ctx, delay); err != nil {
 					return preparation, reviewexec.PreparationFailureAt("allowance_wait", err)
 				}
@@ -334,6 +346,10 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 		}
 		if last && observed.Reason == "allowance_not_proven" && observed.Observation.QueryCommentID != 0 {
 			return preparation, reviewHold("hosted_allowance_reply_pending")
+		}
+		if last && postLost && observed.Reason == "allowance_not_proven" {
+			slog.Warn("hosted allowance query post unproven", "operation", operation.ID, "pull", operation.PullNumber, "passes", pass+1)
+			return preparation, reviewHold("hosted_allowance_query_post_unproven")
 		}
 		if observed.Reason != "allowance_not_proven" || last {
 			if observed.Reason == "allowance_reply_unsupported" {
@@ -479,6 +495,11 @@ func (d *HostedDriver) Dispatch(ctx context.Context, operation reviewexec.Operat
 		}
 	}
 	return reviewexec.Result{State: "uncertain", Reason: "hosted_observation_pending", ExternalID: externalID}, nil
+}
+
+func hostedPostOutcomeUnknown(err error) bool {
+	var failure *reviewprovider.Error
+	return errors.As(err, &failure) && failure.OutcomeUnknown
 }
 
 // Keep only maintained stage facts and typed failure classes. Provider text,

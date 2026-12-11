@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -23,6 +24,10 @@ const (
 	githubAPIURL       = "https://api.github.com"
 	githubAPIHost      = "api.github.com"
 	githubRequestLimit = 5 * time.Second
+	// A write cut short has an unknown outcome, so it gets longer than a read:
+	// GitHub comment creation on a long PR can pass 5 s (11 Dec 2026, #139 and
+	// #140 allowance queries were lost with no response).
+	githubWriteLimit   = 20 * time.Second
 	githubPageSize     = 100
 	githubMaxPages     = 100
 	githubMaxItems     = 10000
@@ -353,7 +358,12 @@ func (g *GitHub) requestJSON(ctx context.Context, method, path string, query url
 	if g.token != "" {
 		request.Header.Set("Authorization", "Bearer "+g.token)
 	}
-	requestCtx, finish, err := beginGitHubRead(ctx, path, time.Now(), g.httpClient.Timeout)
+	limit := g.httpClient.Timeout
+	if method != http.MethodGet && limit > 0 {
+		limit = max(limit, githubWriteLimit)
+	}
+	started := time.Now()
+	requestCtx, finish, err := beginGitHubRead(ctx, path, started, limit)
 	if err != nil {
 		return err
 	}
@@ -361,7 +371,13 @@ func (g *GitHub) requestJSON(ctx context.Context, method, path string, query url
 	response, err := doGitHubRead(g.httpClient, request, requestCtx)
 	g.quota.observe(ctx, time.Now(), path, response, false, false)
 	if err != nil {
-		return providerTransportError(requestCtx, err, method != http.MethodGet)
+		failure := providerTransportError(requestCtx, err, method != http.MethodGet)
+		if method != http.MethodGet {
+			// Fixed labels only: the class tells a lost write's cause apart.
+			slog.WarnContext(ctx, "GitHub write got no response", "method", method, "endpoint_detail", observedGitHubDetail(ctx, path),
+				"class", githubTransportClass(failure), "elapsed_ms", time.Since(started).Milliseconds(), "limit_ms", limit.Milliseconds())
+		}
+		return failure
 	}
 	defer response.Body.Close()
 	if response.StatusCode != expectedStatus {
@@ -533,6 +549,21 @@ func providerTransportError(ctx context.Context, err error, unknown bool) *Error
 		failure.Message = "The provider request timed out."
 	}
 	return failure
+}
+
+func githubTransportClass(failure *Error) string {
+	switch {
+	case failure.requestDeadline:
+		return "request_deadline"
+	case errors.Is(failure.cause, context.Canceled):
+		return "caller_canceled"
+	case errors.Is(failure.cause, context.DeadlineExceeded):
+		return "caller_deadline"
+	case failure.Status == http.StatusRequestTimeout:
+		return "transport_timeout"
+	default:
+		return "transport"
+	}
 }
 
 func providerTransportTimeout(err error) bool {

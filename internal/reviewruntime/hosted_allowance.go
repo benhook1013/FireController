@@ -48,7 +48,8 @@ func ObserveHostedAllowance(ctx context.Context, provider HostedAllowanceProvide
 		err != nil || observed.IsZero() || anchor.ObservedAt != observed.UTC().Format(time.RFC3339Nano) || time.Since(observed) > time.Minute || observed.After(time.Now().Add(5*time.Second)) {
 		return result, core.Fail("validation_failed", "Use the fresh source and its configured hosted allowance capability.", 400)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	// Room for a write that runs to its full limit and the history read after it.
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	query, err := engine.ReadHostedAllowanceQuery(ctx, attempt.ProjectID, attempt.ID)
 	created := false
@@ -67,16 +68,24 @@ func ObserveHostedAllowance(ctx context.Context, provider HostedAllowanceProvide
 		result.Reason = "query_binding_changed"
 		return result, nil
 	}
+	var postErr error
 	if created {
 		comment, err := provider.PostIssueComment(ctx, repository.FullName, query.Anchor.PullNumber, query.Intent)
 		if err != nil {
-			result.Reason = "query_post_unproven"
-			return result, err
-		}
-		query, err = engine.ConfirmHostedAllowanceQuery(ctx, attempt.ProjectID, attempt.ID, query.Revision, comment)
-		if err != nil {
-			result.Reason = "query_recording_pending"
-			return result, err
+			// A refused post is known not to exist. A lost response is not:
+			// observe the history below, which adopts the query if it landed.
+			var failure *reviewprovider.Error
+			if !errors.As(err, &failure) || !failure.OutcomeUnknown {
+				result.Reason = "query_post_unproven"
+				return result, err
+			}
+			postErr = err
+		} else {
+			query, err = engine.ConfirmHostedAllowanceQuery(ctx, attempt.ProjectID, attempt.ID, query.Revision, comment)
+			if err != nil {
+				result.Reason = "query_recording_pending"
+				return result, err
+			}
 		}
 	}
 	started := time.Now().UTC()
@@ -125,6 +134,12 @@ func ObserveHostedAllowance(ctx context.Context, provider HostedAllowanceProvide
 		}
 	}
 	if result.Observation.QueryCommentID == 0 {
+		if postErr != nil {
+			// The lost post is not visible yet. The caller may reobserve this
+			// journaled query, never post it again.
+			result.Reason = "query_post_unproven"
+			return result, postErr
+		}
 		return result, nil
 	}
 	if query.Comment != nil && query.Comment.ID != result.Observation.QueryCommentID {
