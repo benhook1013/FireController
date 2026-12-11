@@ -247,6 +247,23 @@ func TestSelectionInventoryParentUpgradePreservesPhysicalSchemaAndRows(t *testin
 	integratedSchema := restoreRows(t, db, tableSQL)
 	integratedMetadata := restoreRows(t, db, allMetadata)
 
+	// These later empty domains depend on Selection (directly or through
+	// Scheduling), so they cannot exist in the pre-Selection fixture.
+	for _, table := range []string{"review_hosted_continuations", "review_automatic_selections", "review_pull_scheduling", "review_scheduling"} {
+		var populated bool
+		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM ` + table + `)`).Scan(&populated); err != nil || populated {
+			t.Fatalf("predecessor reconstruction requires empty %s: populated=%t, err=%v", table, populated, err)
+		}
+	}
+	if _, err := db.Exec(`
+DROP TABLE review_hosted_continuations;
+DROP TABLE review_automatic_selections;
+DROP TABLE review_pull_scheduling;
+DROP TABLE review_scheduling;
+DELETE FROM metadata WHERE key IN ('schema:review_hosted_continuations','schema:review_scheduling');`); err != nil {
+		t.Fatal("reconstruct pre-scheduling selection fixture", err)
+	}
+
 	// Execution v10 has no ended-at column and guards all CLI reservations
 	// with one unique per-account index. Later execution schemas can name
 	// their replacement guard differently; neither belongs to this fixture.
