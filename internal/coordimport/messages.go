@@ -98,11 +98,14 @@ func verifyRetainedMapping(project, source, key, body, hash string, v *retainedM
 // proved the full native ancestry of the starting mapping. Exact native reply
 // equality for every row makes each source edge a member of that same checked
 // native graph, including its unique root and ordered native sequence.
+// An invalid retained reply enters as NULL: it cannot extend recursion and
+// the existing non-null Go scan rejects it rather than treating it as a root.
 const sourceClosurePageSQL = `WITH RECURSIVE path(id,reply,depth) AS (
- SELECT message_id,reply_message_id,1 FROM coordination_import_messages
- WHERE project_id COLLATE BINARY=? AND message_id COLLATE BINARY=? AND source COLLATE BINARY=?
+ SELECT p.message_id,CASE WHEN typeof(p.reply_message_id)='text' AND length(CAST(p.reply_message_id AS BLOB))<=128*` + importStorageTextScale + ` THEN p.reply_message_id END,1
+ FROM coordination_import_messages p
+ WHERE p.project_id COLLATE BINARY=? AND p.message_id COLLATE BINARY=? AND p.source COLLATE BINARY=?
  UNION ALL
- SELECT p.message_id,p.reply_message_id,a.depth+1 FROM path a
+ SELECT p.message_id,CASE WHEN typeof(p.reply_message_id)='text' AND length(CAST(p.reply_message_id AS BLOB))<=128*` + importStorageTextScale + ` THEN p.reply_message_id END,a.depth+1 FROM path a
  JOIN coordination_import_messages p ON p.project_id COLLATE BINARY=? AND p.message_id COLLATE BINARY=a.reply AND p.source COLLATE BINARY=?
  WHERE a.reply<>'' AND a.depth<?
 )
