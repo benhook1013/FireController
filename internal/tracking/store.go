@@ -226,8 +226,13 @@ func checkTargets(ctx context.Context, tx *sql.Tx, project, key string, f *ItemF
 		}
 		seen[id] = keep
 		seenExact[exact] = true
-		if err := checkLinkTarget(ctx, tx, project, key, n); err != nil {
-			return err
+		// Preserve an unchanged historical reference even when another
+		// domain retired its target. New or changed links and live item
+		// relationships still require current target validation.
+		if !keep || n.Type == "item" {
+			if err := checkLinkTarget(ctx, tx, project, key, n); err != nil {
+				return err
+			}
 		}
 		links = append(links, n)
 	}

@@ -3,6 +3,7 @@ package tracking
 import (
 	"context"
 	"database/sql"
+	"errors"
 )
 
 // ValidateSnapshot checks retained tracking records inside a backup or restore
@@ -73,7 +74,10 @@ func validateMilestones(ctx context.Context, tx *sql.Tx) error {
 	}
 	for _, k := range all {
 		m, ok, err := readMilestone(ctx, tx, k.project, k.key)
-		if err != nil || !ok {
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return unavailable()
 		}
 		var last string
@@ -102,11 +106,20 @@ func validateItems(ctx context.Context, tx *sql.Tx) error {
 	}
 	for _, k := range all {
 		item, ok, err := readItem(ctx, tx, k.project, k.key)
-		if err != nil || !ok {
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return unavailable()
 		}
 		if item.Parent != "" {
 			if err := checkParentChain(ctx, tx, k.project, k.key, item.Parent, 0); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return err
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return unavailable()
 			}
 		}
@@ -119,7 +132,10 @@ func validateItems(ctx context.Context, tx *sql.Tx) error {
 			last = h
 			return h.UpdatedAt, nil
 		})
-		if err != nil || !sameJSON(last, item) {
+		if err != nil {
+			return err
+		}
+		if !sameJSON(last, item) {
 			return unavailable()
 		}
 		if err := validateLinkIndex(ctx, tx, k, item.Links); err != nil {

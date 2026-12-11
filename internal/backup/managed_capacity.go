@@ -185,10 +185,8 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// This is a supplemental byte-budget check, not permission to grow while
-// prior maintenance is unsettled. attempt must settle prior maintenance
-// before reaching this check; the byte budget does not release deletion
-// custody or permit a possibly partial unlink to be retried.
+// Unresolved deletion custody belongs to the selected destination, not the
+// latest singleton maintenance status. Available bytes cannot release it.
 func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 	diagnostics := beginCreateDiagnostics(ctx, "growth_admission")
 	defer func() { diagnostics.finish(result) }()
@@ -199,12 +197,5 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 	if held == 0 {
 		return nil
 	}
-	exhausted, err := m.retainedByteBudgetReached(ctx)
-	if err != nil {
-		return err
-	}
-	if exhausted {
-		return core.Fail("backup_retention_failed", "Snapshot deferred: unresolved retention custody remains held; existing backups are preserved.", 503)
-	}
-	return nil
+	return core.Fail("backup_retention_failed", "Snapshot deferred: unresolved retention custody remains held; existing backups are preserved.", 503)
 }

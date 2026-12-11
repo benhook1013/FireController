@@ -1792,7 +1792,8 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	}
 	if versions[opvars.Domain] > 0 {
 		if err = opvars.ValidateSnapshot(ctx, tx); err != nil {
-			if checkContext(ctx) != nil {
+			if checkContext(ctx) != nil || errors.Is(err, context.Canceled) ||
+				errors.Is(err, context.DeadlineExceeded) || inbox.IsSnapshotReadUnavailable(err) {
 				return unavailable()
 			}
 			return invalid()
@@ -1800,7 +1801,8 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	}
 	if versions[tracking.Domain] > 0 {
 		if err = tracking.ValidateSnapshot(ctx, tx); err != nil {
-			if checkContext(ctx) != nil {
+			if checkContext(ctx) != nil || errors.Is(err, context.Canceled) ||
+				errors.Is(err, context.DeadlineExceeded) || inbox.IsSnapshotReadUnavailable(err) {
 				return unavailable()
 			}
 			return invalid()

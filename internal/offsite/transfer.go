@@ -116,10 +116,12 @@ func (s *session) reclaimCompletedSpool(ctx context.Context) error {
 		return failure("offsite_state_invalid")
 	}
 	last := *s.state.LastSuccess
-	if err := receiptTransferSize(ctx, last, s.c); err != nil {
-		return err
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
 	}
-	file, hash, size, err := openHashedArchive(ctx, path, s.c.MaxBundleBytes)
+	// This only removes an exact already-published local spool. Lowering the
+	// transfer cap must not orphan it or permit reading beyond the old receipt.
+	file, hash, size, err := openHashedArchive(ctx, path, last.ArchiveBytes)
 	if err != nil {
 		return cancelOrFailure(ctx, "offsite_state_invalid")
 	}
@@ -904,7 +906,10 @@ func (s *session) pruneAbsentArchive(ctx context.Context, r Receipt, index int) 
 	actual, err := s.remoteReceipt(ctx, r)
 	admitted := s.state.ReceiptRetirement != nil && *s.state.ReceiptRetirement == r
 	missing := errors.Is(err, notFound)
-	if (err != nil && !(admitted && missing)) || (err == nil && actual != r) {
+	if err != nil && !missing {
+		return false, err
+	}
+	if (missing && !admitted) || (err == nil && actual != r) {
 		return false, cancelOrFailure(ctx, "offsite_remote_conflict")
 	}
 	if err := s.finishReceiptRetirement(ctx, r, index, missing); err != nil {

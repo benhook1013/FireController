@@ -323,6 +323,11 @@ func patchItem(store *core.Store) http.HandlerFunc {
 			if !exists {
 				return nil, notFound()
 			}
+			if p.ExpectedRevision != nil && *p.ExpectedRevision > 0 {
+				if err := guard(p.ExpectedRevision, true, current.Revision); err != nil {
+					return nil, err
+				}
+			}
 			f, err := p.Changes.apply(itemFields(current))
 			if err != nil {
 				return nil, err
@@ -358,6 +363,7 @@ func (c linkChange) apply(links []Link, repository string) ([]Link, error) {
 			return l.Type == t.Type && linkRefIdentity(l.Type, l.Ref) == linkRefIdentity(t.Type, ref) && (t.Role == "" || l.Role == t.Role)
 		})
 	}
+add:
 	for _, a := range c.Add {
 		n, err := normalizeLinkShape(a, repository)
 		if err != nil {
@@ -368,8 +374,7 @@ func (c linkChange) apply(links []Link, repository string) ([]Link, error) {
 		// Keep the old display spelling on an otherwise identical re-add.
 		for _, l := range out {
 			if l.Type == n.Type && l.Role == n.Role && linkRefIdentity(l.Type, l.Ref) == identity && l.Label == n.Label {
-				n.Ref = l.Ref
-				break
+				continue add
 			}
 		}
 		out = slices.DeleteFunc(out, func(l Link) bool {
@@ -759,7 +764,7 @@ func listItems(store *core.Store) http.HandlerFunc {
 				}
 			}
 			if q.label != "" {
-				query += ` AND EXISTS(SELECT 1 FROM json_each(record_json,'$.labels') WHERE value=?)`
+				query += ` AND (` + recordColumn + ` IS NULL OR EXISTS(SELECT 1 FROM json_each(` + recordColumn + `,'$.labels') WHERE value=?))`
 				args = append(args, q.label)
 			}
 			if q.linkType != "" {
@@ -844,7 +849,7 @@ func listMilestones(store *core.Store) http.HandlerFunc {
 			return
 		}
 		const limit = 200
-		const orderPosition = "COALESCE(json_extract(record_json,'$.position'),0)"
+		const orderPosition = "COALESCE(json_extract(" + recordColumn + ",'$.position'),0)"
 		result := Page[MilestoneSummary]{Items: []MilestoneSummary{}}
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 			query := `SELECT key FROM tracking_milestones WHERE project_id=?`

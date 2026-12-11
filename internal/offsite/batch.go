@@ -120,7 +120,12 @@ func pathsOverlap(a, b string) bool {
 	if pathWithin(a, b) || pathWithin(b, a) {
 		return true
 	}
-	a, b = resolvePrefix(a), resolvePrefix(b)
+	a, okA := resolveBatchPrefix(a)
+	b, okB := resolveBatchPrefix(b)
+	if !okA || !okB {
+		// An unresolved alias is not proof that scratch and operator data are disjoint.
+		return true
+	}
 	if pathWithin(a, b) || pathWithin(b, a) {
 		return true
 	}
@@ -144,6 +149,31 @@ func pathsOverlap(a, b string) bool {
 		}
 	}
 	return false
+}
+
+func resolveBatchPrefix(path string) (string, bool) {
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, true
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+			return "", false
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return "", false
+		}
+		tail = append(tail, filepath.Base(path))
+		path = parent
+	}
 }
 
 func pathWithin(path, root string) bool {
