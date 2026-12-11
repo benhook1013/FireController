@@ -159,17 +159,27 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 					if mode != "closed" {
 						// The initial scratch verification sees valid loose
 						// objects, but the independent sealed view must not.
-						glob, err := filepath.Glob(filepath.Join(source, "objects", "??", "*"))
+						sourceObjects := filepath.Join(source, "objects")
+						fanout, err := os.ReadDir(sourceObjects)
 						if err != nil {
 							return "", scratchFetchUnknown, err
 						}
-						for _, path := range glob {
-							dst := filepath.Join(directory, "objects", filepath.Base(filepath.Dir(path)), filepath.Base(path))
-							if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+						for _, dir := range fanout {
+							if !dir.IsDir() || len(dir.Name()) != 2 {
+								continue
+							}
+							files, err := os.ReadDir(filepath.Join(sourceObjects, dir.Name()))
+							if err != nil {
 								return "", scratchFetchUnknown, err
 							}
-							if err := copyFile(path, dst); err != nil {
-								return "", scratchFetchUnknown, err
+							for _, file := range files {
+								dst := filepath.Join(directory, "objects", dir.Name(), file.Name())
+								if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+									return "", scratchFetchUnknown, err
+								}
+								if err := copyFile(filepath.Join(sourceObjects, dir.Name(), file.Name()), dst); err != nil {
+									return "", scratchFetchUnknown, err
+								}
 							}
 						}
 					}

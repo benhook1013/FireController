@@ -244,7 +244,7 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 	}{
 		{"unterminated", "source.txt", false},
 		{"missing_all", "", false},
-		{"empty_path", "\x00", false},
+		{"empty_path", "M\x00source.txt\x00M\x00base-only.txt\x00M\x00\x00", false},
 		{"nonportable", "M\x00bad\\name\x00", false},
 		{"foreign", "M\x00source.txt\x00M\x00base-only.txt\x00M\x00" + privatePath + "\x00", false},
 		{"too_many_logical", "source.txt\x00base-only.txt\x00.gitignore\x00", false},
