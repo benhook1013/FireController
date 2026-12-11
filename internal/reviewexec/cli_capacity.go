@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -70,6 +71,29 @@ func (e *Engine) cliLimit() int64 {
 		return 1
 	}
 	return e.cliParallelLimit
+}
+
+// maxCLIWorkerSlots caps parallel CLI runs across all logins. CLI processes
+// share the controller container's memory limit (1536 MiB; one review peaked
+// at 215 MiB, the controller at 308 MiB), so four fit with headroom (Ben,
+// 11 Dec 2026).
+const maxCLIWorkerSlots = 4
+
+// cliWorkerSlots is the parallel limit times the distinct CLI logins across
+// capabilities, capped at maxCLIWorkerSlots. Per-login limits and allowance
+// still gate each start.
+func (e *Engine) cliWorkerSlots() int64 {
+	type login struct{ provider, account string }
+	logins := map[login]bool{}
+	for _, capability := range e.capabilities {
+		if !slices.Contains(capability.Channels, "cli") {
+			continue
+		}
+		for _, account := range capability.cliAccounts(capability.cliPooled("cli")) {
+			logins[login{account.Provider, account.Account}] = true
+		}
+	}
+	return min(e.cliLimit()*int64(max(len(logins), 1)), maxCLIWorkerSlots)
 }
 
 // cliAccountFree returns how many more CLI runs the account may start. It is
