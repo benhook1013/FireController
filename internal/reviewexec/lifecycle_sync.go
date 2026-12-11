@@ -35,6 +35,9 @@ type LifecycleSyncOptions struct {
 	WebhookHints                                             bool
 	OpenInterval, ClosedInterval, MergedInterval, CIInterval time.Duration
 	ScanInterval                                             time.Duration
+	// StatePath, when set, keeps the observed schedule across a graceful
+	// restart (see lifecycle_persist.go). Empty keeps it in memory only.
+	StatePath string
 }
 
 func lifecycleOptions(options []LifecycleSyncOptions) (LifecycleSyncOptions, error) {
@@ -56,6 +59,7 @@ func lifecycleOptions(options []LifecycleSyncOptions) (LifecycleSyncOptions, err
 		if c.BatchMetadata && c.QualifyMetadataPair {
 			return c, invalid()
 		}
+		c.StatePath = o.StatePath
 		c.BatchCIWitnesses = o.BatchCIWitnesses
 		c.QualifyCIBatching = o.QualifyCIBatching
 		if c.BatchCIWitnesses && c.QualifyCIBatching {
@@ -220,6 +224,10 @@ func (e *Engine) StartLifecycleSync(ctx context.Context, readers map[string]Targ
 	}
 	s := newLifecycleSchedule(c)
 	s.readers = owned
+	if restored := s.restore(c.StatePath); restored > 0 {
+		restored = e.dropStaleRestored(ctx, s)
+		slog.Info("lifecycle schedule restored", "pulls", restored)
+	}
 	e.lifecycleSchedule = s
 	e.lifecycleMu.Unlock()
 	done := make(chan error, 1)
@@ -243,6 +251,7 @@ func (e *Engine) StartLifecycleSync(ctx context.Context, readers map[string]Targ
 		e.lifecycleMu.Lock()
 		e.lifecycleRunning.Store(false)
 		e.lifecycleMu.Unlock()
+		s.saveLogged(c.StatePath)
 		s.mu.Lock()
 		for sub := range s.watchers {
 			select {
