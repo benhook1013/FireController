@@ -113,7 +113,7 @@ func normalizeMilestone(m MilestoneFields) (MilestoneFields, error) {
 		m.State = "open"
 	}
 	if !named(m.Title, maxTitleBytes) || !text(m.Description, maxMilestoneDescript) || (m.State != "open" && m.State != "closed") || !validDate(m.TargetDate) || m.Position < 0 || m.Position > maxPosition {
-		return MilestoneFields{}, invalid("Use a nonempty title (240 bytes), description up to 8 KiB, state open or closed, target_date YYYY-MM-DD and position 0..1000000.")
+		return MilestoneFields{}, invalid("Use a nonempty title (240 bytes), description up to 8 KiB subject to the 32 KiB encoded record limit, state open or closed, target_date YYYY-MM-DD and position 0..1000000.")
 	}
 	return m, nil
 }

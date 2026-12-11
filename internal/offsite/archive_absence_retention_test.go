@@ -66,11 +66,11 @@ func TestOffsitePruneHeadroomAllowsOnlyExactArchiveAbsence(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.bundle(t)
-			m.failDelete = true
-			if _, err := push(t.Context(), f.c, m); err == nil {
-				t.Fatal("expected old owned retry fixture")
+			f.c.Keep = 2 // Seed two intact copies without starting retirement.
+			if _, err := push(t.Context(), f.c, m); err != nil {
+				t.Fatal(err)
 			}
-			m.failDelete = false
+			f.c.Keep = 1
 			st := state(t, f.c)
 			if len(st.Owned) != 2 {
 				t.Fatal(st)
@@ -124,7 +124,18 @@ func TestOffsitePruneHeadroomAllowsOnlyExactArchiveAbsence(t *testing.T) {
 				tr.onProbe = cancel
 			}
 			if tc.dirtyReceipt {
-				tr.onProbe = func() { m.files[receipt] = []byte("{}") }
+				tr.onProbe = func() {
+					changed := candidate
+					changed.ArchiveSHA256 = strings.Repeat("f", 64)
+					if changed.ArchiveSHA256 == candidate.ArchiveSHA256 {
+						changed.ArchiveSHA256 = strings.Repeat("e", 64)
+					}
+					body, err := json.Marshal(changed)
+					if err != nil {
+						t.Fatal(err)
+					}
+					m.files[receipt] = body
+				}
 			}
 			if tc.saveFails {
 				tr.onRemove = func() { s.c.StateDir = filepath.Join(f.c.StateDir, "save-is-unavailable") }
@@ -159,6 +170,30 @@ func TestOffsitePruneHeadroomAllowsOnlyExactArchiveAbsence(t *testing.T) {
 			if len(s.state.Owned) != want || len(state(t, f.c).Owned) != want {
 				t.Fatal("owned custody changed before durable success", s.state.Owned, state(t, f.c).Owned)
 			}
+			if tc.saveFails {
+				held := state(t, f.c)
+				if held.ReceiptRetirement == nil || *held.ReceiptRetirement != candidate {
+					t.Fatal("receipt removal lacked durable exact intent", held)
+				}
+				if _, ok := m.files[receipt]; ok {
+					t.Fatal("fixture did not complete remote receipt removal")
+				}
+				s.close()
+				retry, err := openSession(f.c, tr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer retry.close()
+				retry.batch = &batchPreparation{space: func(string) (uint64, error) { return 24 << 20, nil }}
+				if err := retry.prune(ctx, false); err != nil {
+					t.Fatal(err)
+				}
+				got := state(t, f.c)
+				if len(got.Owned) != 1 || got.ReceiptRetirement != nil || !slices.Equal(tr.probes, []string{archive, archive}) ||
+					!slices.Equal(tr.removes, []string{receipt}) || !slices.Equal(tr.gets, []string{keeperArchive, keeperArchive}) {
+					t.Fatal("restart did not settle only the proven receipt", got, tr.probes, tr.removes, tr.gets)
+				}
+			}
 		})
 	}
 }
@@ -188,7 +223,7 @@ func TestOffsiteRcloneArchiveAbsenceRequiresSuccessfulExactListing(t *testing.T)
 			dir := t.TempDir()
 			bin := filepath.Join(dir, "rclone")
 			const verify = `while [ "$#" -gt 0 ] && [ "$1" != lsjson ]; do shift; done
-[ "$#" = 6 ] && [ "$1" = lsjson ] && [ "$2" = 'cloud:fixture/owned/exact' ] && [ "$3" = --max-depth ] && [ "$4" = 1 ] && [ "$5" = --include ] && [ "$6" = /archive.tar.gz ] || exit 9
+[ "$#" = 9 ] && [ "$1" = lsjson ] && [ "$2" = 'cloud:fixture/owned/exact' ] && [ "$3" = --max-depth ] && [ "$4" = 1 ] && [ "$5" = --ignore-case ] && [ "$6" = --include ] && [ "$7" = /archive.tar.gz ] && [ "$8" = --include ] && [ "$9" = /archive.tar.gz/ ] || exit 9
 `
 			body := "'" + strings.ReplaceAll(tc.body, "'", "'\"'\"'") + "'"
 			if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+verify+fmt.Sprintf("printf '%%s' %s; exit %d\n", body, tc.exit)), 0700); err != nil {
@@ -209,5 +244,96 @@ func TestOffsiteRcloneArchiveAbsenceRequiresSuccessfulExactListing(t *testing.T)
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestOrdinaryOffsiteReceiptRetirementRestartsAfterSettlementFailure(t *testing.T) {
+	f := newFixture(t)
+	t0 := memory()
+	old := f.bundle(t)
+	if _, err := push(t.Context(), f.c, t0); err != nil {
+		t.Fatal(err)
+	}
+	f.bundle(t)
+	t0.failDelete = true
+	if _, err := push(t.Context(), f.c, t0); err == nil {
+		t.Fatal("expected retained older copy")
+	}
+	t0.failDelete = false
+	s, err := openSession(f.c, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	var candidate Receipt
+	for _, r := range s.state.Owned {
+		if r.ID == old.ID {
+			candidate = r
+		}
+	}
+	if candidate.ID == "" {
+		t.Fatal("missing saved ownership")
+	}
+	archive, receipt := s.object(candidate, "archive.tar.gz"), s.object(candidate, "receipt.json")
+	tr := &retentionAbsenceFixture{memoryTransport: t0}
+	tr.onRemove = func() {
+		saved := state(t, f.c)
+		if saved.ReceiptRetirement == nil || *saved.ReceiptRetirement != candidate {
+			t.Fatal("remote removal attempted before durable exact intent", saved)
+		}
+		if slices.Equal(tr.removes, []string{archive, receipt}) {
+			s.c.StateDir = filepath.Join(f.c.StateDir, "unavailable-settlement")
+		}
+	}
+	s.transport = tr
+	wantCode(t, s.prune(t.Context(), false), "offsite_storage_unavailable")
+	if saved := state(t, f.c); saved.ReceiptRetirement == nil || *saved.ReceiptRetirement != candidate {
+		t.Fatal("ordinary removal did not persist exact intent", saved)
+	}
+	s.close()
+	tr.onRemove = nil
+	tr.absent = true
+	tr.probes = nil
+	retry, err := openSession(f.c, tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retry.close()
+	// Refuse new archive staging: settlement uses only exact metadata proof.
+	retry.batch = &batchPreparation{space: func(string) (uint64, error) { return 0, nil }}
+	if err := retry.prune(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if saved := state(t, f.c); saved.ReceiptRetirement != nil || len(saved.Owned) != 1 || !slices.Equal(tr.probes, []string{archive}) || !slices.Equal(tr.removes, []string{archive, receipt}) {
+		t.Fatal("restart did not settle the exact absent copy", saved, tr.probes, tr.removes)
+	}
+}
+
+func TestRcloneRetainedDirectoryAbsenceUsesSuccessfulParentListing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix executable fixture")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "rclone")
+	const configRemote = "cloud:fixture"
+	const instance = "instance_11111111111111111111111111111111"
+	const bundle = "backup_22222222222222222222222222222222"
+	parent := configRemote + "/" + instance
+	const shell = `while [ "$#" -gt 0 ] && [ "$1" != lsjson ]; do shift; done
+[ "$#" = 9 ] && [ "$3" = --max-depth ] && [ "$4" = 1 ] && [ "$5" = --ignore-case ] || exit 9
+case "$2" in
+  '%s/%s') exit 3 ;;
+  '%s') [ "$7" = '/%s' ] && [ "$9" = '/%s/' ] || exit 9
+    printf '[]' ;;
+  *) exit 9 ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+fmt.Sprintf(shell, parent, bundle, parent, bundle, bundle)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	probe := rclone{c: Config{Remote: configRemote, InstanceID: instance, RcloneBinary: bin, MaxBundleBytes: 16 << 20}, work: dir}
+	absent, err := probe.archiveAbsent(t.Context(), parent+"/"+bundle+"/archive.tar.gz")
+	if err != nil || !absent {
+		t.Fatal("successful exact parent listing did not establish absence", absent, err)
 	}
 }

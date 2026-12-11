@@ -769,6 +769,16 @@ func TestNativeCLIProjectionRecoveryPreservesHistory(t *testing.T) {
 	f := newAPIFixture(t)
 	before := captureFallback()
 	old := mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Run: &before})
+	// Simulate the admitted observation now looking future-dated after a
+	// clock step. Ordinary publications must still reject that timestamp.
+	retainedTime := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE review_snapshots SET observed_at=? WHERE project_id=? AND snapshot_id=?`, retainedTime, f.project, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	ordinary := nativeUndecidedRun("ordinary-after-clock-step", 1)
+	if _, err := nativePublish(f, NativePublication{Pull: nativePull(1), Run: &ordinary}); err == nil {
+		t.Fatal("ordinary publication accepted a future observation time")
+	}
 	oldBytes := nativeSnapshotBytes(t, f, old.ID)
 	after := nativeUndecidedRun(before.SourceRunID, 2)
 	after.Findings[0].Title = strings.Repeat("界", 1000)

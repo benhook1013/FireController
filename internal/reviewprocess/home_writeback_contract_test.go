@@ -2,7 +2,8 @@ package reviewprocess
 
 import (
 	"bytes"
-	"log/slog"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,10 +33,10 @@ func TestHomeWritebackWarnsOnlyForFailedPrivateRead(t *testing.T) {
 			}
 		}
 		var logs bytes.Buffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-		release(true, true)
-		slog.SetDefault(previous)
+		func() {
+			defer captureHomeLogs(&logs)()
+			release(true, true)
+		}()
 		if warned := strings.Contains(logs.String(), "reason=login_writeback_failed"); warned != unavailable {
 			t.Fatalf("unexpected writeback diagnostic: %q", logs.String())
 		}
@@ -45,6 +46,38 @@ func TestHomeWritebackWarnsOnlyForFailedPrivateRead(t *testing.T) {
 		if _, err := os.Stat(home); !os.IsNotExist(err) {
 			t.Fatal("private home not cleaned up", err)
 		}
+	}
+}
+
+func TestCleanHomeWritebackSurvivesCommandCancellationAfterExit(t *testing.T) {
+	f := newIsolatedHomeFixture(t)
+	shared := filepath.Join(f.dir, "shared")
+	name := ".coderabbit/machine-id"
+	if err := writeAtomic(filepath.Join(shared, name), nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(f.manager, f.executable(t, "exit 0"), map[string]string{"HOME": shared}, WithIsolatedHomes(filepath.Join(f.dir, "homes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	commandCtx, cancelCommand := context.WithCancel(t.Context())
+	defer cancelCommand()
+	env, release, err := r.prepareHome(commandCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := loginContractHome(t, env)
+	if got, err := os.ReadFile(filepath.Join(home, name)); err != nil || len(got) != 0 {
+		t.Fatal("preparation did not copy the empty login fixture", err)
+	}
+	if err := writeAtomic(filepath.Join(home, name), []byte("ordinary-fixture")); err != nil {
+		t.Fatal(err)
+	}
+	// The child has exited cleanly, but its context is done when release runs.
+	cancelCommand()
+	release(true, true)
+	if got, err := os.ReadFile(filepath.Join(shared, name)); err != nil || string(got) != "ordinary-fixture" {
+		t.Fatal("actual empty snapshot did not permit ordinary update", err)
 	}
 }
 
@@ -118,6 +151,9 @@ func loginContractHome(t *testing.T, env []string) string {
 	t.Helper()
 	for _, entry := range env {
 		if home, ok := strings.CutPrefix(entry, "HOME="); ok {
+			if !filepath.IsAbs(home) {
+				t.Fatal("isolated HOME must be absolute")
+			}
 			return home
 		}
 	}
@@ -157,6 +193,22 @@ func TestIsolatedHomesReusePrivateRootWithoutReplacingIt(t *testing.T) {
 	}
 }
 
+func TestIsolatedHomesRejectParentTraversalBeforeNormalization(t *testing.T) {
+	f := newIsolatedHomeFixture(t)
+	inside := filepath.Join(f.dir, "inside")
+	if err := os.Mkdir(inside, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root := inside + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "unintended"
+	r := &Runner{home: f.dir}
+	if err := WithIsolatedHomes(root)(r); !errorCode(err, "configuration_invalid") {
+		t.Fatal("noncanonical run-home parent accepted", err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.dir, "unintended")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("option created the lexical path", err)
+	}
+}
+
 func TestHomeLoginRevisionFollowsOrdinaryAtomicPublications(t *testing.T) {
 	newIsolatedHomeFixture(t)
 	path := filepath.Join(t.TempDir(), "ordinary-state")
@@ -187,5 +239,27 @@ func TestHomeLoginRevisionFollowsOrdinaryAtomicPublications(t *testing.T) {
 	}
 	if matches, err := sameHomeLoginRevision(first.file, second.file); err != nil || matches {
 		t.Fatal("equal content concealed a new publication", err)
+	}
+}
+
+func TestRunnerWritesBackAfterOutputCollectionCancellation(t *testing.T) {
+	f := newIsolatedHomeFixture(t)
+	shared := filepath.Join(f.dir, "shared")
+	name := ".coderabbit/machine-id"
+	if err := writeAtomic(filepath.Join(shared, name), []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(f.manager, f.executable(t, "printf refreshed > \"$HOME/.coderabbit/machine-id\"; exit 0"), map[string]string{"HOME": shared}, WithIsolatedHomes(filepath.Join(f.dir, "homes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := r.runWithCompletion(ctx, f.dir, nil, 1024, 1024, nil, nil, func([]byte, bool) { cancel() })
+	if result.err != nil || !result.capture.Exited || result.capture.ExitCode != 0 || result.commandContextErr != nil {
+		t.Fatalf("clean completion lost after output collection: %+v", result)
+	}
+	if body, err := os.ReadFile(filepath.Join(shared, name)); err != nil || string(body) != "refreshed" {
+		t.Fatal("clean writeback was discarded", err)
 	}
 }

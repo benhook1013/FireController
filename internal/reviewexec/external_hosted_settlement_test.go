@@ -187,18 +187,36 @@ func checkExternalHostedNoCreditSettlementHTTP(t *testing.T, active bool) {
 	checkCredit("idempotent replay")
 	var finalized reviews.RunsResponse
 	projectionRead(t, f, "/pulls/2/runs", &finalized)
-	var settled, accepted int64
+	var settled, accepted, verifiedDecisions int64
 	for _, run := range finalized.Items {
 		if run.Source == "github-hosted-observer" {
 			settled++
 			accepted += run.Accepted
+			var detail reviews.RunDetailResponse
+			projectionRead(t, f, "/runs/"+run.ID, &detail)
+			for _, selection := range selected {
+				if selection.RunID != run.ID {
+					continue
+				}
+				if len(detail.Findings) != len(selection.Findings) {
+					t.Fatalf("settled run has wrong finding count: %+v", detail.Findings)
+				}
+				for i, decision := range selection.Findings {
+					item := detail.Findings[i]
+					if item.SourceFindingID != decision.FindingID || item.Disposition != decision.Disposition ||
+						item.DecisionReason != decision.Reason || item.FixSHA != decision.FixSHA || item.ProofNote != decision.ProofNote {
+						t.Fatalf("settled finding lost original identity or submitted decision: %+v", item)
+					}
+					verifiedDecisions++
+				}
+			}
 			if !run.Finalized || run.HeadSHA != older || run.Accepted != run.Fixed {
 				t.Fatalf("observer identity or settlement lost: %+v", run)
 			}
 		}
 	}
-	if settled != 2 || accepted != 1 {
-		t.Fatalf("wrong current settled original runs: %d; accepted %d", settled, accepted)
+	if settled != 2 || accepted != 1 || verifiedDecisions != accepted {
+		t.Fatalf("wrong current settled original runs: %d; accepted %d; verified %d", settled, accepted, verifiedDecisions)
 	}
 	for _, want := range []struct{ id, state string }{{target.ID, "held"}, {independent.ID, "queued"}} {
 		var state string

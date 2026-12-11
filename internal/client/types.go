@@ -21,11 +21,23 @@ type CreateJobRequest struct {
 }
 
 type EditJobRequest struct {
-	ExpectedRevision int64   `json:"expected_revision"`
-	Title            *string `json:"title,omitempty"`
-	Brief            *string `json:"brief,omitempty"`
-	WorkerID         *string `json:"worker_id,omitempty"`
-	Status           *string `json:"status,omitempty"`
+	ExpectedRevision int64             `json:"expected_revision"`
+	Title            *string           `json:"title,omitempty"`
+	Brief            *string           `json:"brief,omitempty"`
+	WorkerID         *string           `json:"worker_id,omitempty"`
+	Status           *string           `json:"status,omitempty"`
+	Progress         *JobProgressPatch `json:"progress,omitempty"`
+}
+
+// JobProgressPatch changes only supplied fields. A nil pointer leaves the
+// field unchanged. Point a text field at an empty string to clear it, or
+// set Evidence to a pointer to a non-nil empty []string{} to clear evidence.
+// A pointer to a nil slice is invalid because it would send JSON null.
+type JobProgressPatch struct {
+	Summary  *string   `json:"summary,omitempty"`
+	Next     *string   `json:"next,omitempty"`
+	Blocker  *string   `json:"blocker,omitempty"`
+	Evidence *[]string `json:"evidence,omitempty"`
 }
 
 type SendMessageRequest struct {

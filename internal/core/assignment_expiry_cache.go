@@ -82,9 +82,9 @@ func (s *Store) readAssignmentGapExpiry(ctx context.Context, tx *sql.Tx, scope S
 // Cache only a lower bound on the age of a covered, append-only inbox suffix
 // in this Store, partitioned by the same event profile as normal replay.
 type inboxSuffixExpiryKey struct {
-	project    string
-	after      int64
-	controller bool
+	project, worker string
+	after           int64
+	controller      bool
 }
 
 type inboxSuffixExpiryProof struct {
@@ -97,7 +97,7 @@ type inboxSuffixExpiryProofCache struct {
 	items map[inboxSuffixExpiryKey]inboxSuffixExpiryProof
 }
 
-func (s *Store) readSplitInboxSuffixExpiry(ctx context.Context, tx *sql.Tx, project string, after, head int64, cutoff string) (bool, error) {
+func (s *Store) readSplitInboxSuffixExpiry(ctx context.Context, tx *sql.Tx, scope Scope, after, head int64, cutoff string) (bool, error) {
 	var days sql.NullFloat64
 	if err := tx.QueryRowContext(ctx, "SELECT julianday(?)", cutoff).Scan(&days); err != nil {
 		return false, err
@@ -106,7 +106,7 @@ func (s *Store) readSplitInboxSuffixExpiry(ctx context.Context, tx *sql.Tx, proj
 		return false, nil
 	}
 	profile := IncludesControllerInbox(ctx)
-	key := inboxSuffixExpiryKey{project: project, after: after, controller: profile}
+	key := inboxSuffixExpiryKey{project: scope.ProjectID, worker: scope.WorkerID, after: after, controller: profile}
 	cache := &s.inboxSuffixProofs
 	cache.mu.Lock()
 	proof, found := cache.items[key]
@@ -122,7 +122,9 @@ func (s *Store) readSplitInboxSuffixExpiry(ctx context.Context, tx *sql.Tx, proj
 		if !profile {
 			query += ` AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR json_extract(payload_json,'$.origin_kind') IS NULL)`
 		}
-		if err := tx.QueryRowContext(ctx, query, project, start, head).Scan(&oldest); err != nil {
+		// The age proof must exclude other workers' inbox-only import barriers.
+		query += " AND (event_type<>? OR json_extract(payload_json,'$.recipient_worker_id')=?)"
+		if err := tx.QueryRowContext(ctx, query, scope.ProjectID, start, head, inboxResyncEvent, scope.WorkerID).Scan(&oldest); err != nil {
 			return false, err
 		}
 		if oldest.Valid && (!earliest.Valid || oldest.Float64 < earliest.Float64) {

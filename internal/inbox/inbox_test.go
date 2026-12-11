@@ -733,6 +733,9 @@ func TestFirstAssignmentRecoveryPageAcceptsExplicitEmptyCursor(t *testing.T) {
 		Inbox       struct {
 			Cursor  string `json:"cursor"`
 			HasMore bool   `json:"has_more"`
+			Items   []struct {
+				ID string `json:"id"`
+			} `json:"items"`
 		} `json:"inbox"`
 	}
 	read := func(query string) recoveryPage {
@@ -742,7 +745,7 @@ func TestFirstAssignmentRecoveryPageAcceptsExplicitEmptyCursor(t *testing.T) {
 		return page
 	}
 
-	f.send(f.a, f.clientA, f.sender, f.recipient, "First notice", "", "")
+	first := f.send(f.a, f.clientA, f.sender, f.recipient, "First notice", "", "")
 	prior := read("limit=1").EventCursor
 	f.send(f.a, f.clientA, f.sender, f.recipient, "Second notice", "", "")
 	var job struct {
@@ -759,8 +762,14 @@ func TestFirstAssignmentRecoveryPageAcceptsExplicitEmptyCursor(t *testing.T) {
 	if latest.EventCursor == "" || latest.EventCursor == want.EventCursor || latest.EventCursor == got.EventCursor {
 		t.Fatal("assignment recovery used the fresh snapshot watermark")
 	}
-	if want != got || !got.Inbox.HasMore || got.Inbox.Cursor == "" || got.EventCursor == "" {
+	if want.EventCursor != got.EventCursor || want.Inbox.Cursor != got.Inbox.Cursor ||
+		want.Inbox.HasMore != got.Inbox.HasMore || !got.Inbox.HasMore || got.Inbox.Cursor == "" || got.EventCursor == "" {
 		t.Fatalf("empty page cursor changed assignment recovery: got %+v, want %+v", got, want)
+	}
+	for _, page := range []recoveryPage{want, got} {
+		if len(page.Inbox.Items) != 1 || page.Inbox.Items[0].ID != first.ID {
+			t.Fatalf("assignment recovery did not return the first inbox message: %+v", page.Inbox.Items)
+		}
 	}
 	var events core.EventPage
 	replay := f.path(f.a, "message-events") + "?include_assignments=true&cursor=" + url.QueryEscape(got.EventCursor)

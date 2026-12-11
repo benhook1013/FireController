@@ -55,7 +55,10 @@ func publishNative(ctx context.Context, tx *sql.Tx, scope core.Scope, p NativePu
 	if revision == int64(^uint64(0)>>1) {
 		return Receipt{}, core.Fail("revision_exhausted", "The review workspace revision cannot advance further.", 409)
 	}
-	retainedTime := p.Run == nil && p.Attempt != nil && matchesRetainedHostedRecovery(ctx, scope.ProjectID, *p.Attempt)
+	// CLI recovery has already matched the exact retained projection and
+	// may carry forward its original observation time after a clock step.
+	retainedTime := recovering != nil ||
+		p.Run == nil && p.Attempt != nil && matchesRetainedHostedRecovery(ctx, scope.ProjectID, *p.Attempt)
 	observed := previousObserved
 	if observed == "" && !retainedTime {
 		observed = time.Now().UTC().Format(time.RFC3339Nano)

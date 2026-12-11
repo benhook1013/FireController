@@ -162,6 +162,15 @@ func (m *retentionBoundaryTransport) remove(ctx context.Context, name string) er
 	}
 	return m.memoryTransport.remove(ctx, name)
 }
+func (m *retentionBoundaryTransport) archiveAbsent(ctx context.Context, name string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, found := m.files[name]
+	return !found, nil
+}
 func (m *retentionBoundaryTransport) read(ctx context.Context, name string) ([]byte, error) {
 	body, err := m.memoryTransport.read(ctx, name)
 	if m.readHook != nil {

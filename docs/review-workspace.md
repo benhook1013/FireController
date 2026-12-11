@@ -6,6 +6,22 @@ The service stores project-scoped review observations and serves queue, PR histo
 
 This slice provides the read model for the [review engine](reviews.md). Optional native execution and revision-bound policy admission are described in the [execution boundary](review-execution.md); [automatic provider observation](github-observation.md) separately updates existing enrolled PRs and retained external Hosted history. Fresh-source aggregate policy and merge-readiness assessment remain separate contracts. Explicit [captured-comparison policy assessment](review-controls.md#captured-comparison-assessment) is a separate provider-free read. Historical counts, a completed attempt, CI success and a matching head are separate facts. This API never returns a merge-ready verdict or authorizes a merge. Projects without observations return an explicitly unconfigured workspace.
 
+## Local source cache recovery
+
+Native review source fetch requires its private `fetch-scratch` directory and each Git cache's `objects/pack` directory to be on the same hard-link-capable filesystem. Mount the entire review data root together, not just the cache. Publication checks the actual paths before downloading new objects. The configured Git executable must support `index-pack --verify --object-format=sha1`; older builds without that option cannot publish a native fetch.
+
+Unindexed pack files can remain after interrupted publication. A verified exact retry can complete the matching pair; the service refuses new pack names once four unindexed packs remain and does not delete them automatically.
+
+If a normal retry cannot recover:
+
+1. **Stop all controllers that use this review root.** Verify that no Git process still uses the affected cache, including through a scratch alternate.
+2. **Check for a free cold-fetch scratch slot.** Moving the cache does not free any of the four slots in `fetch-scratch`. If all are occupied and normal cleanup cannot clear them, keep the cache in place unless you can verify that the controllers and every Git writer using the residue have exited. Only then set aside individually verified inactive directories at an offline location outside `fetch-scratch`. Leave the scratch parent and lease file intact.
+3. **Check dependencies before moving the cache.** A retained shared-clone workspace borrows objects at the original cache path even when stopped. Make any workspace you plan to retain self-contained, or configure a verified replacement alternate. Check that it can read the required objects with the original cache unavailable. An offline copy alone does not retarget an alternate.
+4. **Set aside the affected cache only after nothing retained depends on it.** Move the derived bare cache (`repositories/<repository-id>.git` under the review root) and keep it for offline recovery. Do not move the evidence store or repair an individual pack in the live cache.
+5. **Restart with the affected cache path empty.** Retry the exact comparison only if GitHub can still serve both pinned commits. Otherwise the source remains unavailable; a different SHA does not recover the original comparison.
+
+Allow space for both the incoming pack/index and an independent sealed copy during a cold fetch, in addition to retained objects and any scratch residue. Hard-link support alone does not guarantee enough space for that copy.
+
 ## API and scope
 
 All paths below are relative to `/api/v1/projects/{project_id}`. Existing instance authentication, current project grants, bounded transactions and safe error envelopes apply.

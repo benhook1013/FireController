@@ -191,19 +191,38 @@ func TestRunDetailKeepsCanonicalBudgetWithOptionalTiming(t *testing.T) {
 	recordRequest(small)
 	smallResponse := detailHTTP(small, true)
 	if smallResponse.Code != http.StatusOK ||
-		!bytes.Contains(smallResponse.Body.Bytes(), []byte(`"current_accepted":0`)) ||
 		!bytes.Contains(smallResponse.Body.Bytes(), []byte(`"display_severity":"high"`)) {
-		t.Fatalf("ordinary display lost enrichment: %d %s", smallResponse.Code, smallResponse.Body.String())
+		t.Fatalf("ordinary display lost finding severity: %d %s", smallResponse.Code, smallResponse.Body.String())
 	}
 
 	var smallDetail RunDetailResponse
+	if err := json.Unmarshal(smallResponse.Body.Bytes(), &smallDetail); err != nil {
+		t.Fatal(err)
+	}
+	// The HTTP handler may legitimately skip this lookup under load. Check
+	// successful enrichment independently of its short optional deadline.
+	ctx := t.Context()
+	tx, err := f.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.Header.Set(displayStartHeader, "v2")
+	runs := []RunSummary{summarizeRun(f.project, externalHostedSource, 1, small)}
+	if err := attachRunDisplay(displayTimingContext(ctx, request), tx, f.project, smallDetail.SnapshotID, runs); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	finished, err := time.Parse(time.RFC3339Nano, small.FinishedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantRequest := finished.Add(-time.Second).Format(time.RFC3339Nano)
-	if err := json.Unmarshal(smallResponse.Body.Bytes(), &smallDetail); err != nil || smallDetail.Run.DisplayRequestAt != wantRequest {
-		t.Fatalf("display request time = %q, want %q: %v", smallDetail.Run.DisplayRequestAt, wantRequest, err)
+	if runs[0].DisplayRequestAt != wantRequest || runs[0].CurrentAccepted == nil || *runs[0].CurrentAccepted != 0 {
+		t.Fatalf("ordinary enrichment lost request time or accepted count: %+v (want request time %q and accepted count 0)", runs[0], wantRequest)
 	}
 
 	run := externalNearDetailLimit(t)

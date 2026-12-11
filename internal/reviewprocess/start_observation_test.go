@@ -54,15 +54,18 @@ func TestRunReportsSuccessfulSpawnBeforeWaiting(t *testing.T) {
 }
 
 func TestRunReapsChildBeforePropagatingStartCallbackPanic(t *testing.T) {
-	if !processGroupsSupported {
-		t.Skip("owned process groups are unavailable on this platform")
+	if !processGroupsSupported || !supportsIsolatedHomes {
+		t.Skip("owned process groups and isolated homes are required")
 	}
 	shell, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("shell unavailable")
 	}
-	homeRoot := t.TempDir()
-	r := &Runner{executable: shell, now: time.Now, home: t.TempDir(), homeRoot: homeRoot}
+	homeRoot := filepath.Join(t.TempDir(), "isolated-homes")
+	r := &Runner{executable: shell, now: time.Now, home: t.TempDir()}
+	if err := WithIsolatedHomes(homeRoot)(r); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	sentinel := &struct{ message string }{"synthetic start callback panic"}
@@ -100,5 +103,80 @@ func TestRunReapsChildBeforePropagatingStartCallbackPanic(t *testing.T) {
 	entries, err := os.ReadDir(homeRoot)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("panic skipped owned-process reaping/home release: %v (%d homes)", err, len(entries))
+	}
+}
+
+func TestLaunchPermitVerifiesWithoutGlobalLockAndStillMustBeFresh(t *testing.T) {
+	for _, expires := range []bool{false, true} {
+		now := time.Now()
+		key := workspaceKey{directory: "fixture"}
+		permit := &usagePermit{workspace: key, issued: now}
+		r := &Runner{now: func() time.Time { return now }, permits: map[workspaceKey]*usagePermit{key: permit}}
+		verified, launches := false, 0
+		verify := func(context.Context) error {
+			if !r.mu.TryLock() {
+				t.Fatal("workspace verification blocked unrelated admission")
+			}
+			r.mu.Unlock()
+			verified = true
+			if expires {
+				now = now.Add(permitLifetime + time.Second)
+			}
+			return nil
+		}
+		launch := func() error {
+			if !verified {
+				t.Fatal("launch ran before verification")
+			}
+			launches++
+			return nil
+		}
+		err := r.startWithReviewPermit(t.Context(), key, permit, verify, launch)
+		if (!expires && (err != nil || launches != 1)) || (expires && (err == nil || launches != 0)) {
+			t.Fatalf("expires=%t launches=%d err=%v", expires, launches, err)
+		}
+		if err := r.startWithReviewPermit(t.Context(), key, permit, verify, launch); err == nil {
+			t.Fatal("consumed permit was reusable")
+		}
+	}
+}
+
+func TestReviewLaunchRefusesReplacedPermitDuringVerification(t *testing.T) {
+	now := time.Now()
+	key := workspaceKey{directory: "fixture"}
+	permit := &usagePermit{workspace: key, issued: now}
+	replacement := &usagePermit{workspace: key, issued: now}
+	r := &Runner{now: func() time.Time { return now }, permits: map[workspaceKey]*usagePermit{key: permit}}
+	err := r.startWithReviewPermit(t.Context(), key, permit, func(context.Context) error {
+		r.mu.Lock()
+		r.permits[key] = replacement
+		r.mu.Unlock()
+		return nil
+	}, func() error {
+		t.Fatal("old permit launched after replacement")
+		return nil
+	})
+	if !errorCode(err, "permit_required") || r.permits[key] != replacement {
+		t.Fatal("replacement permit was not preserved", err)
+	}
+}
+
+func TestPendingQuotaObservationScopesWaitToOlderMatchingProbes(t *testing.T) {
+	observation := workspaceKey{directory: "observing", repositoryCanonical: "owner/repo"}
+	older := workspaceKey{directory: "older", repositoryCanonical: observation.repositoryCanonical}
+	newer := workspaceKey{directory: "newer", repositoryCanonical: observation.repositoryCanonical}
+	other := workspaceKey{directory: "other", repositoryCanonical: "owner/other"}
+	r := &Runner{usageGeneration: map[workspaceKey]usageQuery{
+		older: {launched: 1, organization: "owner"},
+		other: {launched: 1, organization: "owner"},
+	}}
+	r.nextGeneration.Store(1)
+	order := r.beginPendingQuotaZero(observation, "owner")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.usageGeneration[newer] = usageQuery{launched: order + 1, organization: "owner"}
+	if r.pendingQuotaWait(older) != r.pendingQuotaZeros[order].done ||
+		r.pendingQuotaWait(other) != nil || r.pendingQuotaWait(newer) != nil {
+		t.Fatal("only older matching probes should wait for verification")
 	}
 }

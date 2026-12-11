@@ -398,10 +398,13 @@ func queueSortingConfiguration(ctx context.Context, tx *sql.Tx, project string) 
 	if len(raw) > 8192 || strictjson.Validate([]byte(raw)) != nil || json.Unmarshal([]byte(raw), &c) != nil || revision < 1 || c.Queue == nil || len(c.Queue) > 100 {
 		return "", 0, nil, core.Fail("storage_unavailable", "Stored queue sorting is unavailable.", 500)
 	}
-	if c.Mode == "" {
+	switch c.Mode {
+	case "", "independent", "stacked":
+		// Dispatch admission mode does not choose the display order. Use
+		// the default display policy for real execution configurations.
 		c.Mode = "auto"
-	}
-	if c.Mode != "auto" && c.Mode != "manual" {
+	case "auto", "manual":
+	default:
 		return "", 0, nil, core.Fail("storage_unavailable", "Stored queue sorting is unavailable.", 500)
 	}
 	seen := map[int64]bool{}
@@ -606,7 +609,25 @@ func storedReviewSize(ctx context.Context, tx *sql.Tx, project, snapshot string,
 	return reviewsize.Assess(number, limits, files, &witness.count, retained)
 }
 
+// Optional sizing must not spend the budget needed for the canonical page.
+func optionalReviewSizeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := 100 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 2*time.Millisecond {
+			return nil, nil
+		}
+		budget = min(remaining/2, budget)
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
 func attachReviewSizes(ctx context.Context, tx *sql.Tx, project, snapshot string, items []PullSummary) {
+	ctx, cancel := optionalReviewSizeContext(ctx)
+	if ctx == nil {
+		return
+	}
+	defer cancel()
 	limits, err := readSizeLimits(ctx, tx, project)
 	for i := range items {
 		p := &items[i]

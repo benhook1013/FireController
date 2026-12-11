@@ -75,6 +75,7 @@ func ReadExternalHostedIdentity(ctx context.Context, tx *sql.Tx, project string,
  AND v.version_revision=(SELECT min(initial.version_revision) FROM review_run_versions initial WHERE initial.project_id=v.project_id AND initial.id=v.id)
  AND EXISTS(SELECT 1 FROM events e WHERE e.sequence=x.origin_event_sequence AND e.project_id=s.project_id AND e.resource_id=s.snapshot_id AND e.revision=s.revision
   AND e.event_type='review.observed' AND e.actor_id=?
+  AND json_extract(e.payload_json,'$.snapshot_id')=s.snapshot_id
   AND json_extract(e.payload_json,'$.source')='github-hosted-observer' AND json_extract(e.payload_json,'$.pull_number')=x.pull_number
   AND json_type(e.payload_json,'$.native_coverage')='false')`,
 		project, run.ID, repository, pull, run.SourceRunID, run.HeadSHA, externalHostedIdentityActor).

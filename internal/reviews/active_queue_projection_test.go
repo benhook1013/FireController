@@ -1063,23 +1063,23 @@ func TestActiveQueueTreeMigratesExactV2CursorAndBoundsRealWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE counted_projection_writes(name TEXT NOT NULL)`); err != nil {
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE counted_projection_writes(name TEXT NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
 	for _, table := range []string{"versions", "positions", "snapshots", "nodes", "roots", "node_gc"} {
 		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
 			stmt := fmt.Sprintf(`CREATE TEMP TRIGGER writes_%s_%s AFTER %s ON review_active_queue_%s
    BEGIN INSERT INTO counted_projection_writes(name) VALUES('%s'); END`, table, op, op, table, table)
-			if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
 	edit := queueEditRequest(old.Revision, []QueuePullInput{{Number: 2, Title: "reopened", State: "open", CIState: "unknown", Mergeability: "unknown"}}, nil)
 	if err := validateQueueEdit(&edit); err != nil {
 		t.Fatal(err)
@@ -1102,6 +1102,16 @@ func TestActiveQueueTreeMigratesExactV2CursorAndBoundsRealWrite(t *testing.T) {
 	t.Logf("actual projection writes versions/positions/snapshots/nodes/roots/gc: %v", counts)
 	if counts[0] != 1 || counts[1] != 0 || counts[2] != 1 || counts[3] < 1 || counts[3] > 58 || counts[4] != 1 || counts[5] != 0 {
 		t.Fatalf("unexpected actual projection writes versions/positions/snapshots/nodes/roots/gc: %v", counts)
+	}
+	for _, table := range []string{"versions", "positions", "snapshots", "nodes", "roots", "node_gc"} {
+		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf("DROP TRIGGER temp.writes_%s_%s", table, op)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "DROP TABLE temp.counted_projection_writes"); err != nil {
+		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)

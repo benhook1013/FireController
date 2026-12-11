@@ -200,6 +200,105 @@ func TestAssignmentEventsOnlyNotifyOtherAffectedWorkers(t *testing.T) {
 	}
 }
 
+func TestAssignmentProofPreservesOpaqueRetainedOwnersAndActors(t *testing.T) {
+	a, project, token, _, path := progressFixture(t)
+	ctx := t.Context()
+	const owner = "previous "
+	const actor = "worker\tlegacy"
+	for id, name := range map[string]string{owner: "Retained owner", actor: "Retained dispatcher"} {
+		if _, err := a.store.DB().ExecContext(ctx, "INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", project, id, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed a trusted predecessor job under its retained owner, then hand it off
+	// through the ordinary authenticated route.
+	id := path[strings.LastIndex(path, "/")+1:]
+	if _, err := a.store.DB().ExecContext(ctx, `UPDATE jobs SET worker_id=? WHERE project_id=? AND id=?;
+	 UPDATE job_history SET state_json=json_set(state_json,'$.worker_id',?) WHERE project_id=? AND job_id=? AND revision=1`,
+		owner, project, id, owner, project, id); err != nil {
+		t.Fatal(err)
+	}
+	recipient := a.createWorker(project, "Successor")
+	noteOK(t, a.callWorker("PATCH", path, token, actor, "opaque-transfer", map[string]any{"expected_revision": 1, "worker_id": recipient}), 200)
+	boundary, err := core.ReadAssignmentEventBoundary(ctx, a.store.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := boundary.ValidatePostCutoverAssignmentEvents(ctx, a.store.DB()); err != nil {
+		t.Fatal("snapshot proof refused an ordinary retained transfer:", err)
+	}
+	events := assignmentEvents(t, a)
+	if len(events) != 2 || !strings.Contains(string(events[0].Payload), "previous ") ||
+		!strings.Contains(string(events[1].Payload), `worker\tlegacy`) {
+		t.Fatal("durable transfer lost exact old-owner or actor identity", events)
+	}
+}
+
+func TestAssignmentTransferKeepsWitnessWhenOptionalSenderWouldNotFit(t *testing.T) {
+	a, project, token, actor, path := progressFixture(t)
+	ctx := t.Context()
+	owner := strings.Repeat("w", 4062)
+	if _, err := a.store.DB().ExecContext(ctx, "INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", project, owner, "Retained owner"); err != nil {
+		t.Fatal(err)
+	}
+	id := path[strings.LastIndex(path, "/")+1:]
+	if _, err := a.store.DB().ExecContext(ctx, `UPDATE jobs SET worker_id=? WHERE project_id=? AND id=?;
+	 UPDATE job_history SET state_json=json_set(state_json,'$.worker_id',?) WHERE project_id=? AND job_id=? AND revision=1`,
+		owner, project, id, owner, project, id); err != nil {
+		t.Fatal(err)
+	}
+	next := a.createWorker(project, "Successor")
+	eventsPath := "/api/v1/projects/" + project + "/message-events"
+	r := httptest.NewRequest(http.MethodGet, eventsPath, nil).WithContext(ctx)
+	r.SetPathValue("project_id", project)
+	r.Header.Set("Authorization", "Bearer "+token)
+	r.Header.Set("X-FC-Worker", next)
+	scope, err := a.store.Scope(r, "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cursor string
+	if err := a.store.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		cursor, err = a.store.MessageEventCursor(ctx, tx, scope)
+		return err
+	}); err != nil || cursor == "" {
+		t.Fatal("could not read successor cursor:", err)
+	}
+	noteOK(t, a.callWorker("PATCH", path, token, actor, "wide-owner-transfer", map[string]any{"expected_revision": 1, "worker_id": next}), 200)
+	var witnessed string
+	var omitted bool
+	if err := a.store.DB().QueryRowContext(ctx, `SELECT actor_worker_id,sender_omitted FROM job_assignment_provenance
+	 WHERE project_id=? AND job_id=? AND revision=2`, project, id).Scan(&witnessed, &omitted); err != nil || witnessed != actor || !omitted {
+		t.Fatal("bounded transfer lost its exact durable actor", err)
+	}
+	events := assignmentEvents(t, a)
+	if len(events) != 2 {
+		t.Fatal("transfer did not notify both affected workers", len(events))
+	}
+	for i, recipient := range []string{owner, next} {
+		var payload map[string]string
+		if err := json.Unmarshal(events[i].Payload, &payload); err != nil ||
+			len(events[i].Payload) > core.MaxEventPayloadBytes || len(payload) != 1 || payload["recipient_worker_id"] != recipient {
+			t.Fatal("expected recipient-only bounded notices", i, err)
+		}
+	}
+	boundary, err := core.ReadAssignmentEventBoundary(ctx, a.store.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := boundary.ValidatePostCutoverAssignmentEvents(ctx, a.store.DB()); err != nil {
+		t.Fatal("snapshot proof did not recognize canonical joint omission:", err)
+	}
+	response := a.callWorker(http.MethodGet, eventsPath+"?include_assignments=true&cursor="+url.QueryEscape(cursor), token, next, "", nil)
+	noteOK(t, response, http.StatusOK)
+	var page core.EventPage
+	decodeResponse(t, response, &page)
+	if len(page.Items) != 1 || page.Items[0].Type != "job.assigned" || strings.Contains(string(page.Items[0].Payload), "sender_worker_id") {
+		t.Fatal("successor replay changed the bounded omission", page)
+	}
+}
+
 func TestAssignmentEventFailureRollsBackJobHistoryAndReceipt(t *testing.T) {
 	a, project, token, worker, path := progressFixture(t)
 	other := a.createWorker(project, "dispatcher")
@@ -444,6 +543,23 @@ func TestNativeJobAssignmentReplayReachesBothRecipients(t *testing.T) {
 		late.Items[0].ResourceID != late.Items[1].ResourceID {
 		t.Fatalf("late replay did not retain both transitions in order: %+v", late.Items)
 	}
+
+	// Simulate incomplete retained state only in this disposable fixture.
+	// A good prefix must not skip or be hidden by a later incomplete record.
+	if _, err := a.store.DB().ExecContext(t.Context(), `DELETE FROM job_assignment_provenance
+		WHERE project_id=? AND job_id=? AND revision=4`, project, late.Items[1].ResourceID); err != nil {
+		t.Fatal(err)
+	}
+	one := eventsPath + "?include_assignments=true&limit=1&cursor="
+	w = a.callWorker(http.MethodGet, one+url.QueryEscape(next), token, second, "", nil)
+	noteOK(t, w, http.StatusOK)
+	var firstPage core.EventPage
+	decodeResponse(t, w, &firstPage)
+	if len(firstPage.Items) != 1 || firstPage.Items[0].Sequence != late.Items[0].Sequence || !firstPage.HasMore || firstPage.Cursor == "" {
+		t.Fatalf("valid assignment prefix lost its continuation: %+v", firstPage)
+	}
+	w = a.callWorker(http.MethodGet, one+url.QueryEscape(firstPage.Cursor), token, second, "", nil)
+	noteError(t, w, http.StatusInternalServerError, "storage_unavailable")
 }
 
 func TestNativeJobAssignmentRecoveryPreservesWitnessedTransfers(t *testing.T) {

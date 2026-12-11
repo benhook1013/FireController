@@ -82,7 +82,7 @@ func replayLegacyAppend(store *core.Store, checkpoint bool) http.HandlerFunc {
 			return
 		}
 		if !found {
-			core.WriteError(w, core.Fail("job_append_retired", "No retained receipt matches this append key. Use the job update operation for new progress.", http.StatusGone))
+			core.WriteError(w, core.Fail("job_append_retired", "No retained receipt matches this append key. For new progress, send the progress field in PATCH /api/v1/projects/{project_id}/jobs/{job_id}.", http.StatusGone))
 			return
 		}
 		core.WriteJSON(w, http.StatusCreated, json.RawMessage(receipt))

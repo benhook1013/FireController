@@ -11,6 +11,10 @@ export type BrowserSessionBinding = {
 };
 type StorageAccess = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 export function sessionIdentity(value: unknown): value is string { return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(value); }
+// Match the bounded ASCII worker identifiers accepted in presentation order.
+export function workerIdentity(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 1 && value.length <= 128 && !/[^A-Za-z0-9_-]/u.test(value);
+}
 // Match core.ValidRetainedProjectID for project bindings only. A Unicode
 // surrogate that is not paired cannot represent a valid UTF-8 identity.
 export function sessionProjectIdentity(value: unknown): value is string {
@@ -30,7 +34,7 @@ function validBinding(value: unknown): value is BrowserSessionBinding {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>;
   const fields = ['version', 'projectID', 'instanceID', 'sessionID', 'expiresAt', 'selectedworkerID'];
-  return Object.keys(v).length === fields.length && fields.every(key => Object.hasOwn(v, key)) && v.version === 1 && sessionProjectIdentity(v.projectID) && sessionIdentity(v.instanceID) && sessionSelector(v.sessionID) && sessionExpiry(v.expiresAt) && (v.selectedworkerID === '' || sessionIdentity(v.selectedworkerID));
+  return Object.keys(v).length === fields.length && fields.every(key => Object.hasOwn(v, key)) && v.version === 1 && sessionProjectIdentity(v.projectID) && sessionIdentity(v.instanceID) && sessionSelector(v.sessionID) && sessionExpiry(v.expiresAt) && (v.selectedworkerID === '' || workerIdentity(v.selectedworkerID));
 }
 export function clearBrowserSession(target = storage()): void { try { target?.removeItem(browserSessionKey); } catch { /* storage may be disabled */ } }
 export function saveBrowserSession(binding: BrowserSessionBinding, target = storage(), now = Date.now()): boolean {

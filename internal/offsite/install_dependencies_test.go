@@ -38,9 +38,14 @@ func TestInspectBatchInstallationCredentialNotParsedOrExecuted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Malformed credential content must not be decoded; executable is inert and
-	// intentionally invalid. Presence cannot qualify either one's behavior.
-	for p, body := range map[string]string{c.RcloneBinary: "never execute this", c.RcloneConfig: "PRIVATE INVALID CREDENTIAL SENTINEL"} {
+	// A real Unix executable leaves a private marker if inspection runs it.
+	// On Windows the fixture still proves malformed credentials are not parsed.
+	marker := filepath.Join(filepath.Dir(path), "inspection-executed-transport")
+	executable := "never execute this"
+	if runtime.GOOS != "windows" {
+		executable = "#!/bin/sh\n: > \"${0%/*}/inspection-executed-transport\"\n"
+	}
+	for p, body := range map[string]string{c.RcloneBinary: executable, c.RcloneConfig: "PRIVATE INVALID CREDENTIAL SENTINEL"} {
 		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -56,6 +61,9 @@ func TestInspectBatchInstallationCredentialNotParsedOrExecuted(t *testing.T) {
 		if d.State != "present" {
 			t.Fatal(d)
 		}
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatal("inspection executed transport", err)
 	}
 	raw, err := os.ReadFile(c.RcloneConfig)
 	if err != nil || string(raw) != "PRIVATE INVALID CREDENTIAL SENTINEL" {

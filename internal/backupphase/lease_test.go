@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -35,6 +36,8 @@ func TestLeaseCancellationAndRelease(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	release = sync.OnceFunc(release)
+	defer release()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer cancel()
 	if r, e := Acquire(ctx, p); e == nil {
@@ -44,7 +47,9 @@ func TestLeaseCancellationAndRelease(t *testing.T) {
 		t.Fatal(e)
 	}
 	release()
-	r, e := Acquire(t.Context(), p)
+	reacquireCtx, stopReacquire := context.WithTimeout(t.Context(), time.Second)
+	defer stopReacquire()
+	r, e := Acquire(reacquireCtx, p)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -81,7 +86,9 @@ func TestLeaseProcessDeath(t *testing.T) {
 		return
 	}
 	p := leaseFile(t)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestLeaseProcessDeath$")
+	startup, cancelStartup := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelStartup()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestLeaseProcessDeath$")
 	cmd.Env = append(os.Environ(), "FC_PHASE_TEST_CHILD="+p)
 	out, e := cmd.StdoutPipe()
 	if e != nil {
@@ -91,9 +98,23 @@ func TestLeaseProcessDeath(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer func() { cmd.Process.Kill(); cmd.Wait() }()
-	buf := make([]byte, 6)
-	if _, e = io.ReadFull(out, buf); e != nil || string(buf) != "ready\n" {
-		t.Fatal(e)
+	type readiness struct {
+		text string
+		err  error
+	}
+	ready := make(chan readiness, 1)
+	go func() {
+		buf := make([]byte, 6)
+		_, err := io.ReadFull(out, buf)
+		ready <- readiness{string(buf), err}
+	}()
+	select {
+	case result := <-ready:
+		if result.err != nil || result.text != "ready\n" {
+			t.Fatalf("lease owner readiness response %q: %v", result.text, result.err)
+		}
+	case <-startup.Done():
+		t.Fatalf("lease owner readiness: %v", startup.Err())
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer cancel()

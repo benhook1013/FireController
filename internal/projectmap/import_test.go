@@ -166,7 +166,7 @@ func TestMapImportCompactPreviewAtOriginalBodyLimitRemainsApplicable(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	body = append(body, '\n')
+	body = append(body, '\r', '\n')
 	expect(t, f.raw("POST", f.importPath(), f.admin, "compact-original-limit", body), 200)
 }
 

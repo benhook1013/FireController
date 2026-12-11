@@ -13,6 +13,8 @@ func acquireSharedLoginLease(context.Context, string) (func(), error) {
 
 const supportsIsolatedHomes = false
 
+func ownedRunHomeRoot(os.FileInfo) bool { return false }
+
 func openHomeFile(string, bool) (*os.File, error) {
 	return nil, os.ErrInvalid
 }

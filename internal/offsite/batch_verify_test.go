@@ -26,8 +26,13 @@ func TestBatchVerificationExactReceiptAndRestart(t *testing.T) {
 	tr := memory()
 	s := &session{c: f.c, work: t.TempDir(), transport: tr, batch: p}
 	tr.files[s.object(r, "archive.tar.gz")] = data
+	var admissions int
+	p.space = func(string) (uint64, error) { admissions++; return ^uint64(0), nil }
 	if err = s.verifyRemote(t.Context(), r); err != nil {
 		t.Fatal(err)
+	}
+	if admissions != 1 {
+		t.Fatalf("exact receipt should admit only the compressed download, got %d probes", admissions)
 	}
 	tr.corruptDownload = true
 	if err = s.verifyRemote(t.Context(), r); err == nil {
@@ -100,7 +105,14 @@ func TestBatchMeasuredExpansionBelowConfiguredMaximum(t *testing.T) {
 	f.c.MaxBundleBytes = 2 << 30
 	// This fixture verifies measured expansion, not host capacity admission.
 	// The archive is tiny even when its configured production cap is large.
-	p := &batchPreparation{work: t.TempDir(), space: func(string) (uint64, error) { return 4 << 30, nil }}
+	var probes int
+	p := &batchPreparation{work: t.TempDir(), space: func(string) (uint64, error) {
+		probes++
+		if probes == 1 {
+			return 4 << 30, nil
+		}
+		return 128 << 20, nil
+	}}
 	archive := filepath.Join(t.TempDir(), "archive")
 	r, err := p.linkArchive(t.Context(), summary, archive, f.c)
 	if err != nil {
@@ -115,7 +127,7 @@ func TestBatchMeasuredExpansionBelowConfiguredMaximum(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if need <= 0 || need >= f.c.MaxBundleBytes {
+	if probes != 2 || need <= 0 || need >= 128<<20 {
 		t.Fatalf("not measured: %d", need)
 	}
 	t.Logf("archive=%d expansion allocation budget=%d configured bound=%d", r.ArchiveBytes, need, f.c.MaxBundleBytes)
