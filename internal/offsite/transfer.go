@@ -337,13 +337,15 @@ func removeUnpublishedMarkerWork(dir, owner string, legacy ...string) error {
 	return nil
 }
 
-func (s *session) close() {
+func (s *session) close() error {
+	var cleanup error
 	if s.work != "" {
-		_ = removeWorkspace(s.work)
+		cleanup = removeWorkspace(s.work)
 	}
 	if s.lockFile != nil {
 		s.lockFile.Close()
 	}
+	return cleanup
 }
 func (s *session) save() error {
 	return s.saveState(s.state)
@@ -585,7 +587,11 @@ func pushPrepared(ctx context.Context, c Config, t transport, shared *batchPrepa
 	if err != nil {
 		return result, err
 	}
-	defer s.close()
+	defer func() {
+		if cleanup := s.close(); err == nil && shared != nil {
+			err = cleanup
+		}
+	}()
 	s.batch = shared
 	if shared != nil {
 		timed := &batchTimedTransport{transport: s.transport}
