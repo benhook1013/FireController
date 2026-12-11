@@ -426,6 +426,7 @@ func TestMilestoneListSignedContinuation(t *testing.T) {
 		}
 		f.decode(f.call("POST", f.base()+"/batch", f.writer, map[string]any{"milestones": ms}), 200, nil)
 	}
+	f.snapshot() // Validate multiple inventory key pages against one snapshot.
 	var first, last tracking.Page[tracking.MilestoneSummary]
 	f.decode(f.call("GET", f.base()+"/milestones?state=open", f.reader, nil), 200, &first)
 	if len(first.Items) != 200 || first.Items[0].Key != "m-000" || first.Items[199].Key != "m-199" || !first.HasMore || first.Cursor == "" {
