@@ -17,6 +17,9 @@ func attachRunDisplay(ctx context.Context, tx *sql.Tx, project, snapshot string,
 	if err := attachHostedRequestTimes(ctx, tx, project, groups...); err != nil {
 		return err
 	}
+	if err := attachRunFiles(ctx, tx, project, groups...); err != nil {
+		return err
+	}
 	return attachCurrentFindings(ctx, tx, project, snapshot, false, groups...)
 }
 

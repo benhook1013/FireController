@@ -148,9 +148,25 @@ describe('per-PR inline retained review history', () => {
     const age = html.slice(html.indexOf('class="review-history-age"'), html.indexOf('class="review-history-counts"'));
     expect(age).toContain(`>${status}</span> · <time`);
     expect(age).toContain('dateTime="2026-10-18T00:00:00Z"');
-    expect(age).toContain('review-history-duration"> · 1m 0s');
+    expect(age).toContain('</time> <span class="review-history-duration">· 1m 0s');
     expect(html).toContain('aria-describedby="review-history-findings-status-row-summary"');
     expect(html).toContain('<div class="review-history-flags"></div>');
+  });
+  it('ends the heading line with the stated file count, and shows none when unknown', () => {
+    const many = markup(
+      <ReviewHistoryRow number={27} run={{ ...run('files'), files: 42 }} snapshot={snapshot} head="head" />,
+    );
+    const age = many.slice(many.indexOf('class="review-history-age"'), many.indexOf('class="review-history-counts"'));
+    expect(age).toMatch(
+      /review-history-duration">· 1m 0s<\/span> <span class="review-history-files"[^>]*>· 42 files<\/span><\/span>/u,
+    );
+    const one = markup(
+      <ReviewHistoryRow number={27} run={{ ...run('file'), files: 1 }} snapshot={snapshot} head="head" />,
+    );
+    expect(one).toContain('>· 1 file</span>');
+    expect(markup(<ReviewHistoryRow number={27} run={run('none')} snapshot={snapshot} head="head" />)).not.toContain(
+      'review-history-files',
+    );
   });
   it('interleaves channels in supplied chronology and numbers each channel across a partial newest prefix', () => {
     const items = [

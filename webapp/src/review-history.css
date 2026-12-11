@@ -169,8 +169,12 @@
 .review-timeline .review-history-age {
   font-weight: 650;
 }
-.review-history-duration {
+.review-history-duration,
+.review-history-files {
   font-weight: 400;
+  white-space: nowrap;
+}
+.review-history-age time {
   white-space: nowrap;
 }
 .review-timeline .review-history-disclosure {

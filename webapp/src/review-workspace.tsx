@@ -2892,7 +2892,20 @@ export function ReviewHistoryRow({
               {reviewRunPillStatus(run)}
             </span>{' '}
             · {age ? <RelativeTime value={age.value} label={age.label} /> : <span title="Start time unknown">—</span>}
-            {duration && <span className="review-history-duration"> · {duration}</span>}
+            {duration && (
+              <>
+                {' '}
+                <span className="review-history-duration">· {duration}</span>
+              </>
+            )}
+            {run.files !== undefined && (
+              <>
+                {' '}
+                <span className="review-history-files" title="Files in this round, as its PR comment states">
+                  · {run.files} {run.files === 1 ? 'file' : 'files'}
+                </span>
+              </>
+            )}
           </span>
           <span className="review-history-counts">
             <span className="review-count review-count-found">
