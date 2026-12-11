@@ -56,6 +56,16 @@ Generate a high-entropy secret into a new owner-private credential file without 
 
 Setup receipts are compact results, not complete resource documents. Read details deliberately when verification needs them. The [local API](https://github.com/benhook1013/FireController/blob/main/docs/local-api.md) owns exact validation, response, pagination and error contracts.
 
+## Add a worker for a new chat
+
+When the human wants a new (possibly temporary) worker in an existing project, give them one message to paste into a fresh chat and do everything else yourself:
+
+1. Create the worker (`workers create --name NAME --key KEY`, `--project` for another managed project), a board job assigned to it with the whole task in its brief, and its role brief (MCP `worker_role_replace` or `PUT .../workers/WORKER_ID/role-brief`): who it is, read/write limits, who it reports to.
+2. Pick the connection. If the human's client already has a connector or plugin whose grant covers all workers (`credentials list` shows `worker_ids: ["*"]`), the new worker needs no local setup: the chat passes `project` and `as_worker`. Otherwise mint a credential, profile and launcher as in the steps above, and add the stdio entry to that client's configuration.
+3. Write the paste: worker name and ID, project, which tools to use (and that other workers' connectors in the same chat are not its own), run `doctor`, claim wakes with `worker_wake_location_claim`, read the assigned job and do it, report and complete the job. Say plainly anything the paste cannot do, such as choosing the chat's model.
+4. Wakes for a plugin-only Codex chat need the host helper to list a manager profile for that project in `host_wake_profiles` (one per project, also in `skip` when it shares a worker with another profile), and a manager to opt the chat's claim in with `workers wake-claim WORKER_ID --kind codex --host HOST --target THREAD_ID --host-wake` after the chat has claimed. See [worker wake](https://github.com/benhook1013/FireController/blob/main/docs/worker-wake.md).
+5. When the job is completed and its messages are acknowledged, retire the worker with `workers retire` (preview with `workers retirement`).
+
 ## Private client setup
 
 Once the binding and credential file exist, create one private profile file per independently configured agent:
