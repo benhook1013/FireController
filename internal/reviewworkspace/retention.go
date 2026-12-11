@@ -133,6 +133,8 @@ type checkoutCleanupError struct{ cause error }
 func (e checkoutCleanupError) Error() string { return e.cause.Error() }
 func (e checkoutCleanupError) Unwrap() error { return e.cause }
 
+const checkoutPruneScanLimit = 64
+
 func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCursor, disposable func(context.Context, string) (bool, error), remove func(context.Context, *os.Root, string, os.FileInfo) error) (int, error) {
 	identity, err := root.Stat(".")
 	if err != nil {
@@ -143,7 +145,7 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 		c.close()
 		c.identity = identity
 	}
-	removed, attempted := 0, 0
+	removed, attempted, scanned := 0, 0, 0
 	// Keep only the first independent cleanup failure: report the pass as
 	// failed without retaining a diagnostic per candidate.
 	var cleanupErr error
@@ -167,7 +169,9 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			if ctx.Err() != nil {
 				return removed, withCleanupErr(ctx.Err())
 			}
-			if attempted == 16 {
+			// Cap names examined even when none are journal-disposable.
+			// Retain the existing cursor and never carry a decision forward.
+			if attempted == 16 || scanned == checkoutPruneScanLimit {
 				return removed, cleanupOnly()
 			}
 			retrying := scan.pending != nil
@@ -178,6 +182,7 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			if err != nil {
 				return removed, withCleanupErr(err)
 			}
+			scanned++
 			name := entry.Name()
 			if strings.HasPrefix(name, ".retired-") != resuming {
 				continue

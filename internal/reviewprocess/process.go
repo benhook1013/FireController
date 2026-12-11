@@ -116,7 +116,8 @@ type pendingQuotaZero struct {
 type usagePermit struct {
 	workspace workspaceKey
 	issued    time.Time
-	claimed   bool // guarded by Runner.mu; the permit remains quota-fenceable
+	claimed   bool          // guarded by Runner.mu; the permit remains quota-fenceable
+	withdrawn chan struct{} // closed under Runner.mu when this exact permit leaves the map
 }
 
 type workspaceKey struct {
@@ -194,7 +195,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	r.mu.Lock()
 	for other, permit := range r.permits {
 		if r.now().Sub(permit.issued) > permitLifetime {
-			delete(r.permits, other)
+			r.withdrawReviewPermit(other)
 			delete(r.usageGeneration, other)
 		}
 	}
@@ -203,7 +204,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	// match a newly created entry for the same exact workspace.
 	generation := r.nextGeneration.Add(1)
 	r.usageGeneration[key] = usageQuery{generation: generation, organization: expectedOrganization}
-	delete(r.permits, key)
+	r.withdrawReviewPermit(key)
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -289,12 +290,23 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	if query.positiveFenced {
 		return Usage{}, processError("usage_unavailable", false)
 	}
-	permit := &usagePermit{workspace: key, issued: capturedAt}
+	permit := &usagePermit{workspace: key, issued: capturedAt, withdrawn: make(chan struct{})}
 	if !freshReviewPermit(permit, key, r.now()) {
 		return Usage{}, processError("usage_unavailable", false)
 	}
 	r.permits[key] = permit
 	return usage, nil
+}
+
+// withdrawReviewPermit is called under r.mu. A waiter may already be sleeping
+// on a different quota observation; wake it without affecting that probe.
+func (r *Runner) withdrawReviewPermit(key workspaceKey) {
+	if permit := r.permits[key]; permit != nil {
+		delete(r.permits, key)
+		if permit.withdrawn != nil {
+			close(permit.withdrawn)
+		}
+	}
 }
 
 // Both probes share the original deadline. A completed retry owns its
@@ -331,7 +343,7 @@ func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, z
 			query.launched != 0 && query.launched < observedZero &&
 			other.repositoryCanonical == key.repositoryCanonical && query.organization == organization {
 			if r.permits[other] != nil {
-				delete(r.permits, other)
+				r.withdrawReviewPermit(other)
 				delete(r.usageGeneration, other)
 			} else {
 				// Do not discard the latest in-flight read for this workspace:
@@ -479,7 +491,7 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if r.permits[key] == permit {
-			delete(r.permits, key)
+			r.withdrawReviewPermit(key)
 			delete(r.usageGeneration, key)
 		}
 	}()
@@ -521,7 +533,7 @@ func (r *Runner) claimReviewPermit(key workspaceKey) *usagePermit {
 	permit := r.permits[key]
 	if !freshReviewPermit(permit, key, r.now()) {
 		if permit != nil {
-			delete(r.permits, key)
+			r.withdrawReviewPermit(key)
 			delete(r.usageGeneration, key)
 		}
 		return nil
@@ -598,7 +610,7 @@ func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, ex
 			}
 			// Consuming the permit commits this one launch reservation.
 			// No process creation or callback runs under the runner lock.
-			delete(r.permits, key)
+			r.withdrawReviewPermit(key)
 			delete(r.usageGeneration, key)
 			return nil
 		})
@@ -614,6 +626,11 @@ func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, ex
 			case <-wait:
 				timer.Stop()
 				continue
+			case <-expected.withdrawn:
+				timer.Stop()
+				// This channel belongs only to the retired permit. A
+				// replacement requires an entirely new claim.
+				return processError("permit_required", false)
 			case <-timer.C:
 				return processError("permit_required", false)
 			case <-ctx.Done():

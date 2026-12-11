@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -55,6 +56,8 @@ type Manager struct {
 	git                  string
 	env                  []string
 	fetchGate            chan struct{}
+	fetchCustodyMu       sync.Mutex
+	fetchCustody         map[string]*fetchScratchCustody
 	checkoutRootIdentity os.FileInfo
 }
 

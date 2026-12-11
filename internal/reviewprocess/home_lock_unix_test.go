@@ -511,3 +511,44 @@ func TestPrivateRunHomeRemovesReadOnlyLoginDirectory(t *testing.T) {
 		})
 	}
 }
+
+func TestPrivateRunHomeRepairsWritableCustodyForNestedXDGDirectories(t *testing.T) {
+	run := filepath.Join(t.TempDir(), "run")
+	if err := makePrivateRunDirectory(run); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := os.Lstat(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	external := t.TempDir()
+	externalBefore, err := os.Stat(external)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, filepath.Join(run, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	for _, relative := range []string{".cache", ".config", ".local/share/data"} {
+		target := filepath.Join(run, relative)
+		if err := os.MkdirAll(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(target, "fixture"), []byte("synthetic"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(target, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(target, 0700) })
+	}
+	if err := removePrivateRunHome(run, identity); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("owned run home remained", err)
+	}
+	if info, err := os.Stat(external); err != nil || !os.SameFile(externalBefore, info) || info.Mode() != externalBefore.Mode() {
+		t.Fatal("external target changed", err)
+	}
+}

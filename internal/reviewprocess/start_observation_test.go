@@ -8,9 +8,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/reviewworkspace"
 )
 
 func TestRunReportsSuccessfulSpawnBeforeWaiting(t *testing.T) {
@@ -256,5 +259,50 @@ func TestConcurrentLaunchWaitsForCapturedSameQuotaExhaustion(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("admission did not finish after the observation settled")
+	}
+}
+
+func TestPendingQuotaWaitWakesWhenNewUsageWithdrawsItsPermit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	now := time.Now()
+	workspace := reviewworkspace.Workspace{Directory: "fixture", RepositoryCanonical: "owner/repo"}
+	key := keyFor(workspace)
+	zero := workspaceKey{directory: "zero", repositoryCanonical: key.repositoryCanonical}
+	permit := &usagePermit{workspace: key, issued: now, withdrawn: make(chan struct{})}
+	r := &Runner{now: func() time.Time { return now }, permits: map[workspaceKey]*usagePermit{key: permit}, usageGeneration: map[workspaceKey]usageQuery{key: {launched: 1, organization: "owner"}}}
+	r.nextGeneration.Store(1)
+	r.beginPendingQuotaZero(zero, "owner")
+	waiting := make(chan struct{})
+	var reads atomic.Int32
+	r.now = func() time.Time {
+		if reads.Add(1) == 2 {
+			close(waiting)
+		}
+		return now
+	}
+	result := make(chan error, 1)
+	go func() {
+		result <- r.startWithReviewPermit(ctx, key, permit, func(context.Context) error { return nil }, func() error {
+			return errors.New("unexpected launch")
+		})
+	}()
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal("review did not wait on the captured quota result")
+	}
+	usageCtx, stopUsage := context.WithCancel(ctx)
+	stopUsage()
+	if _, err := r.Usage(usageCtx, workspace, key.repositoryCanonical, "owner"); !errorCode(err, "usage_unavailable") {
+		t.Fatal("cancelled refresh unexpectedly succeeded", err)
+	}
+	select {
+	case err := <-result:
+		if !errorCode(err, "permit_required") {
+			t.Fatal("older permit not withdrawn", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("review did not wake after its permit was withdrawn")
 	}
 }

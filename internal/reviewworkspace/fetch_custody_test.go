@@ -4,8 +4,10 @@ package reviewworkspace
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -25,5 +27,42 @@ func TestBoundedFetchInvocationProvesCleanWriterExit(t *testing.T) {
 	command.WaitDelay = time.Second
 	if disposed, err := runFetchWithCustody(command); err != nil || !disposed {
 		t.Fatalf("ordinary owned writer did not supply disposal evidence: %v (%v)", err, disposed)
+	}
+}
+
+func TestFetchScratchRetryReclaimsOnlyTheObservedDisposedSlot(t *testing.T) {
+	manager := &Manager{root: t.TempDir()}
+	quarantine := filepath.Join(manager.root, "fetch-scratch")
+	if err := os.Mkdir(quarantine, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path, err := os.MkdirTemp(quarantine, "fetch-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "fixture"), []byte("ordinary scratch"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	disposed := false
+	custody := newFetchScratchCustody(path)
+	custody.pending = []func() bool{func() bool { return disposed }}
+	manager.finishFetchScratch(t.Context(), path, custody)
+	if err := manager.pruneRetainedFetchScratch(t.Context()); !errors.Is(err, errMaterialize) {
+		t.Fatalf("active custody did not preserve the slot: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("active scratch was removed", err)
+	}
+
+	disposed = true
+	reopened := &Manager{root: manager.root}
+	if err := reopened.pruneRetainedFetchScratch(t.Context()); !errors.Is(err, errMaterialize) {
+		t.Fatalf("restarted manager inherited process-local proof: %v", err)
+	}
+	if err := manager.pruneRetainedFetchScratch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if dirs, err := fetchScratchDirs(quarantine); err != nil || len(dirs) != 0 {
+		t.Fatalf("confirmed-disposed slot reserved: %v, %v", dirs, err)
 	}
 }

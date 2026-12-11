@@ -15,10 +15,10 @@ func publishHomeLeaseNoReplace(from, to string) error {
 	return unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
 }
 
-func repairUnreadableLoginDirectory(root *os.Root, identity fs.FileInfo) error {
+func repairUnreadableRunDirectory(root *os.Root, name string, identity fs.FileInfo) error {
 	// O_PATH pins the actual child without needing directory-list permission.
 	// fchmodat2 with AT_EMPTY_PATH changes that pinned object, not its name.
-	d, err := root.OpenFile(".coderabbit", unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	d, err := root.OpenFile(name, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
