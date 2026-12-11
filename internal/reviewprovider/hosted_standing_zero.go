@@ -827,7 +827,13 @@ func resolveStandingZero(snapshot HostedPublicationSnapshot, result HostedPublic
 			return result
 		}
 	}
-	if summary == nil || ack == nil {
+	// CodeRabbit stopped replying to review commands after 9 Dec 2026 (the
+	// last command acknowledgement seen on either repository), so a clean
+	// run may now only update its standing summary. Without the reply, the
+	// summary must have stayed unchanged for standingSettle before this
+	// snapshot; the caller still requires its Run ID to be new against the
+	// retained baseline. A reply that is present must still be exact.
+	if summary == nil || ack == nil && (snapshot.ObservedAt.IsZero() || snapshot.ObservedAt.Sub(summary.Summary.UpdatedAt) < standingSettle) {
 		return result
 	}
 	for _, comment := range snapshot.IssueComments {
@@ -839,9 +845,12 @@ func resolveStandingZero(snapshot HostedPublicationSnapshot, result HostedPublic
 			return result
 		}
 	}
-	summary.Acknowledgement = *ack
 	result.StandingZero = summary
-	result.State, result.Reason, result.FinishedAt = "attributed", "standing_zero_inventory_attributed", ack.UpdatedAt
+	result.State, result.Reason, result.FinishedAt = "attributed", "standing_zero_inventory_attributed", summary.Summary.UpdatedAt
+	if ack != nil {
+		summary.Acknowledgement = *ack
+		result.FinishedAt = ack.UpdatedAt
+	}
 	// CodeRabbit may finish its command reply before updating the standing
 	// inventory. Both must independently fall inside this trigger's window;
 	// their relative edit order does not invalidate the final exact-run proof.
@@ -851,13 +860,21 @@ func resolveStandingZero(snapshot HostedPublicationSnapshot, result HostedPublic
 	return result
 }
 
+// A clean run's standing summary without a command reply must have been
+// unchanged for this long when observed.
+const standingSettle = 2 * time.Minute
+
 func validStandingZero(z *HostedStandingZero) bool {
 	if z == nil {
 		return false
 	}
-	if z.Summary.ID <= 0 || z.Acknowledgement.ID <= 0 || z.Summary.ID == z.Acknowledgement.ID || !publicationValidActor(z.Summary.Author) || !publicationValidActor(z.Acknowledgement.Author) || !publicationActor(z.Summary.Author, z.Acknowledgement.Author) || !hostedTriggerTime(z.Summary.CreatedAt) || !hostedTriggerTime(z.Summary.UpdatedAt) || !hostedTriggerTime(z.Acknowledgement.CreatedAt) || !hostedTriggerTime(z.Acknowledgement.UpdatedAt) || z.Summary.UpdatedAt.Before(z.Summary.CreatedAt) || z.Acknowledgement.UpdatedAt.Before(z.Acknowledgement.CreatedAt) {
+	if z.Summary.ID <= 0 || !publicationValidActor(z.Summary.Author) || !hostedTriggerTime(z.Summary.CreatedAt) || !hostedTriggerTime(z.Summary.UpdatedAt) || z.Summary.UpdatedAt.Before(z.Summary.CreatedAt) {
+		return false
+	}
+	ack := z.Acknowledgement
+	if ack != (IssueComment{}) && (ack.ID <= 0 || z.Summary.ID == ack.ID || !publicationValidActor(ack.Author) || !publicationActor(z.Summary.Author, ack.Author) || !hostedTriggerTime(ack.CreatedAt) || !hostedTriggerTime(ack.UpdatedAt) || ack.UpdatedAt.Before(ack.CreatedAt) || !standingFinishedAck(ack.Body)) {
 		return false
 	}
 	parsed, ok := parseStandingZero(z.Summary.Body)
-	return ok && parsed.ProviderRunID == z.ProviderRunID && parsed.HeadSHA == z.HeadSHA && parsed.BaseSHA == z.BaseSHA && parsed.SelectedFiles == z.SelectedFiles && parsed.IgnoredFiles == z.IgnoredFiles && standingFinishedAck(z.Acknowledgement.Body)
+	return ok && parsed.ProviderRunID == z.ProviderRunID && parsed.HeadSHA == z.HeadSHA && parsed.BaseSHA == z.BaseSHA && parsed.SelectedFiles == z.SelectedFiles && parsed.IgnoredFiles == z.IgnoredFiles
 }

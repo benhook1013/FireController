@@ -1085,3 +1085,35 @@ func TestHostedStandingZeroPathFilteredCoverage(t *testing.T) {
 		})
 	}
 }
+
+// CodeRabbit stopped replying to review commands after 9 Dec 2026. A clean
+// run's summary alone proves zero inventory once it has stayed unchanged for
+// standingSettle; a reply that is present must still be exact.
+func TestHostedStandingZeroWithoutCommandReplyNeedsSettledSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		settled bool
+		badAck  bool
+		want    bool
+	}{{"settled", true, false, true}, {"still changing", false, false, false}, {"settled with malformed reply", true, true, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, intent, poster, bot, earliest := standingTestFixture(t)
+			if tc.badAck {
+				s.IssueComments[2].Body = "Full review finished."
+			} else {
+				s.IssueComments = s.IssueComments[:2]
+			}
+			s.ObservedAt = s.IssueComments[1].UpdatedAt.Add(standingSettle - time.Second)
+			if tc.settled {
+				s.ObservedAt = s.IssueComments[1].UpdatedAt.Add(standingSettle)
+			}
+			got, err := ExtractHostedFindings(s, intent, poster, bot, earliest)
+			if err != nil || got.Complete != tc.want || (got.Publication.StandingZero != nil) != tc.want {
+				t.Fatal("complete =", got.Complete, got.Reason, err)
+			}
+			if tc.want && (!got.Publication.FinishedAt.Equal(s.IssueComments[1].UpdatedAt) || got.Publication.StandingZero.Acknowledgement != (IssueComment{})) {
+				t.Fatal("finish time must come from the summary", got.Publication.FinishedAt)
+			}
+		})
+	}
+}
