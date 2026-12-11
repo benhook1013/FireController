@@ -29,6 +29,13 @@ func TestChecklistItemPreservesPlanAndIgnoresUnrelatedJobRevision(t *testing.T) 
 	if err := a.store.DB().QueryRow("SELECT count(*) FROM events WHERE event_type='job.checklist_replaced'").Scan(&notifications); err != nil || notifications != 2 {
 		t.Fatal("item edit omitted existing live checklist-state notification", err, notifications)
 	}
+	wantJobID := base[strings.LastIndexByte(base, '/')+1:]
+	var notifiedJobID string
+	var notifiedRevision int64
+	err := a.store.DB().QueryRow("SELECT resource_id, revision FROM events WHERE event_type='job.checklist_replaced' ORDER BY sequence DESC LIMIT 1").Scan(&notifiedJobID, &notifiedRevision)
+	if err != nil || notifiedJobID != wantJobID || notifiedRevision != 2 {
+		t.Fatalf("item edit event targeted job %q at revision %d, want %q at revision 2: %v", notifiedJobID, notifiedRevision, wantJobID, err)
+	}
 	after := progressState(t, a)
 	if after["job_history"] != before["job_history"] || after["job_checklist_history"] != before["job_checklist_history"]+1 || after["events"] != before["events"]+1 {
 		t.Fatal("checklist edit duplicated job history or omitted checklist event/history", before, after)
