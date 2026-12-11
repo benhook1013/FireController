@@ -280,14 +280,32 @@ func (m *Manager) verify(ctx context.Context, w Workspace) error {
 		return err
 	}
 	if patch != w.PatchSHA256 {
-		return errVerification
+		// Retained comparisons may have a digest created before patch
+		// generation pinned gitlink inclusion. This checks only the same
+		// immutable base and candidate; new comparisons always use patch.
+		legacy, err := m.patchWithSubmodulePolicy(ctx, w, false)
+		if err != nil {
+			return err
+		}
+		if legacy != w.PatchSHA256 {
+			return errVerification
+		}
 	}
 	return nil
 }
 
 func (m *Manager) patch(ctx context.Context, w Workspace) (string, error) {
+	return m.patchWithSubmodulePolicy(ctx, w, true)
+}
+
+func (m *Manager) patchWithSubmodulePolicy(ctx context.Context, w Workspace, includeGitlinks bool) (string, error) {
 	hash := sha256.New()
-	err := m.run(ctx, w.Directory, hash, patchLimit, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary", "--full-index", "--no-renames", "--diff-algorithm=myers", "--src-prefix=a/", "--dst-prefix=b/", w.MergeBaseSHA, w.CandidateSHA, "--")
+	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary", "--full-index", "--no-renames", "--diff-algorithm=myers", "--src-prefix=a/", "--dst-prefix=b/"}
+	if includeGitlinks {
+		args = append(args, "--ignore-submodules=none")
+	}
+	args = append(args, w.MergeBaseSHA, w.CandidateSHA, "--")
+	err := m.run(ctx, w.Directory, hash, patchLimit, args...)
 	if err != nil {
 		return "", err
 	}

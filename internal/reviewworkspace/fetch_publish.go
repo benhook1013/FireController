@@ -122,6 +122,9 @@ func publishSealedPackWithLink(ctx context.Context, packDir, packSource, indexSo
 				if stop := ctx.Err(); stop != nil {
 					return errors.Join(errMaterialize, stop)
 				}
+				if fetchDiskFull(err) {
+					return errors.Join(errMaterialize, errFetchPublishDiskFull)
+				}
 				return errMaterialize
 			}
 			same, err := sameSealedPackBytes(ctx, source[i], destination[i], sizes[i])
@@ -147,6 +150,7 @@ func publishSealedPackWithLink(ctx context.Context, packDir, packSource, indexSo
 const undiscoverablePackLimit = 4
 
 var errRetainedUnindexedPackLimit = errors.New("retained unindexed pack files")
+var errFetchPublishDiskFull = errors.New("review fetch volume lacks space to publish the verified pack pair")
 
 // The caller holds the capability's fetch lease. Inert names can result from
 // an interrupted promotion or a filesystem refusing deletion. Never age-sweep

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -375,6 +376,20 @@ func TestExistingExactStockPackCanGainIndexAtRetainedLimit(t *testing.T) {
 		}
 		return verifySealedSHA1PackWithOutput(ctx, pack, index, budget, read)
 	}
+	expectedDestIndex := filepath.Join(stable, filepath.Base(exactIndex))
+	injected := func(from, to string) error {
+		if from != exactIndex || to != expectedDestIndex {
+			t.Fatalf("unexpected publication: %q -> %q", from, to)
+		}
+		return &os.LinkError{Op: "link", Old: from, New: to, Err: syscall.ENOSPC}
+	}
+	if err := publishSealedPackWithLink(ctx, stable, exactPack, exactIndex, budget, verify, injected); !errors.Is(err, errFetchPublishDiskFull) || !errors.Is(err, errMaterialize) {
+		t.Fatalf("publication did not preserve bounded pressure classification: %v", err)
+	}
+	if after, err := os.Stat(packDestination); err != nil || !os.SameFile(before, after) {
+		t.Fatalf("failed index publication modified retained pack: %v", err)
+	}
+	requireSealedPackAbsent(t, expectedDestIndex)
 	if err := publishSealedPack(ctx, stable, exactPack, exactIndex, budget, verify); err != nil {
 		t.Fatal(err)
 	}

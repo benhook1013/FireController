@@ -241,3 +241,25 @@ func TestHomeLoginRevisionFollowsOrdinaryAtomicPublications(t *testing.T) {
 		t.Fatal("equal content concealed a new publication", err)
 	}
 }
+
+func TestRunnerWritesBackAfterOutputCollectionCancellation(t *testing.T) {
+	f := newIsolatedHomeFixture(t)
+	shared := filepath.Join(f.dir, "shared")
+	name := ".coderabbit/machine-id"
+	if err := writeAtomic(filepath.Join(shared, name), []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(f.manager, f.executable(t, "printf refreshed > \"$HOME/.coderabbit/machine-id\"; exit 0"), map[string]string{"HOME": shared}, WithIsolatedHomes(filepath.Join(f.dir, "homes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := r.runWithCompletion(ctx, f.dir, nil, 1024, 1024, nil, nil, cancel)
+	if result.err != nil || !result.capture.Exited || result.capture.ExitCode != 0 || result.commandContextErr != nil {
+		t.Fatalf("clean completion lost after output collection: %+v", result)
+	}
+	if body, err := os.ReadFile(filepath.Join(shared, name)); err != nil || string(body) != "refreshed" {
+		t.Fatal("clean writeback was discarded", err)
+	}
+}

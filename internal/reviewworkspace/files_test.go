@@ -248,7 +248,7 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 		{"nonportable", "bad\\name\x00", false},
 		{"foreign", "M\x00" + privatePath + "\x00", false},
 		{"too_many_logical", "source.txt\x00base-only.txt\x00.gitignore\x00", false},
-		{"count_bound", "M\x00source.txt\x00" + strings.Repeat("M\x00base-only.txt\x00", 10000), false},
+		{"duplicate_status_rows", "M\x00source.txt\x00" + strings.Repeat("M\x00base-only.txt\x00", 10000), false},
 		{"output_bound", strings.Repeat("a", (8<<20)+6), false},
 		{"final_workspace", "M\x00source.txt\x00M\x00base-only.txt\x00", true},
 	} {
@@ -519,16 +519,18 @@ func TestCoversChangedFilesStrictClaimsAndCompleteRawFastPath(t *testing.T) {
 	if err != nil || len(raw) != 2 {
 		t.Fatal(raw, err)
 	}
-	marker := filepath.Join(t.TempDir(), "unexpected-rename-read")
-	m := reviewCountGit(t, f, "printf entered > "+reviewCountShellQuote(marker)+"\nexit 1")
-	for _, claims := range [][]string{raw, {raw[1], raw[0]}} {
-		if covered, err := m.CoversChangedFiles(t.Context(), w, claims); err != nil || !covered {
-			t.Fatal("full raw coverage added a rename read", covered, err)
+	t.Run("raw fast path", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "unexpected-rename-read")
+		m := reviewCountGit(t, f, "printf entered > "+reviewCountShellQuote(marker)+"\nexit 1")
+		for _, claims := range [][]string{raw, {raw[1], raw[0]}} {
+			if covered, err := m.CoversChangedFiles(t.Context(), w, claims); err != nil || !covered {
+				t.Fatal("full raw coverage added a rename read", covered, err)
+			}
 		}
-	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatal("full raw set invoked rename detection")
-	}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("full raw set invoked rename detection")
+		}
+	})
 	for _, tc := range []struct {
 		claims []string
 		want   reviewworkspace.ChangedFileCoverage
@@ -550,13 +552,13 @@ func TestCoversChangedFilesStrictClaimsAndCompleteRawFastPath(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if covered, err := m.CoversChangedFiles(ctx, w, raw); err == nil || covered {
+	if covered, err := f.manager.CoversChangedFiles(ctx, w, raw); err == nil || covered {
 		t.Fatal("cancelled coverage accepted")
 	}
-	if status, err := m.QualifyChangedFileCoverage(ctx, w, raw); !reviewworkspace.IsOperationalError(err) || !errors.Is(err, context.Canceled) || status != reviewworkspace.ChangedFileCoverageUnavailable {
+	if status, err := f.manager.QualifyChangedFileCoverage(ctx, w, raw); !reviewworkspace.IsOperationalError(err) || !errors.Is(err, context.Canceled) || status != reviewworkspace.ChangedFileCoverageUnavailable {
 		t.Fatal("cancelled comparison did not report unavailable proof", status, err)
 	}
-	if covered, err := m.CoversChangedFiles(nil, w, raw); err == nil || covered {
+	if covered, err := f.manager.CoversChangedFiles(nil, w, raw); err == nil || covered {
 		t.Fatal("nil coverage context accepted")
 	}
 	var absent *reviewworkspace.Manager
@@ -592,5 +594,36 @@ func TestChangedFileCoveragePreservesSanitizedLocalReadFailure(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), diagnostic) || strings.Contains(err.Error(), wrapper) || len(exit.Stderr) != 0 {
 		t.Fatal("private Git command details exposed")
+	}
+}
+
+func TestChangedGitlinkIsPartOfOrdinaryReviewComparison(t *testing.T) {
+	f := newFixture(t)
+	git(t, f.git, f.source, "switch", "candidate")
+	const module = "modules/fixture"
+	commit := func() {
+		git(t, f.git, f.source, "commit", "-m", "ordinary gitlink change")
+		f.candidate = git(t, f.git, f.source, "rev-parse", "HEAD")
+		git(t, f.git, f.cache, "fetch", "--no-tags", "--", f.source, "refs/heads/candidate:refs/heads/candidate")
+	}
+	git(t, f.git, f.source, "update-index", "--add", "--cacheinfo", "160000,"+f.ancestor+","+module)
+	commit()
+	base := f.candidate
+	git(t, f.git, f.source, "update-index", "--add", "--cacheinfo", "160000,"+base+","+module)
+	write(t, filepath.Join(f.source, "source.txt"), "ordinary accompanying edit\n", 0600)
+	git(t, f.git, f.source, "add", "--", "source.txt")
+	commit()
+	w, err := f.manager.Prepare(t.Context(), 42, "gitlink_comparison", f.candidate, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := f.manager.ReviewFileCount(t.Context(), w); err != nil || count != 2 {
+		t.Fatal(count, err)
+	}
+	if coverage, err := f.manager.QualifyChangedFileCoverage(t.Context(), w, []string{"source.txt"}); err != nil || coverage != reviewworkspace.ChangedFileCoveragePartial {
+		t.Fatal(coverage, err)
+	}
+	if covered, err := f.manager.CoversChangedFiles(t.Context(), w, []string{"source.txt", module}); err != nil || !covered {
+		t.Fatal(covered, err)
 	}
 }

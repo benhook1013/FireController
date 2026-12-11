@@ -539,8 +539,14 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	}
 	clean, removable := false, true // No child has started yet.
 	defer func() { releaseHome(clean, removable) }()
+	collected := false
+	var collectedErr error
 	defer func() {
-		result.commandContextErr = commandCtx.Err()
+		if collected {
+			result.commandContextErr = collectedErr
+		} else {
+			result.commandContextErr = commandCtx.Err()
+		}
 	}()
 	command.Env = env
 	command.WaitDelay = time.Second
@@ -578,6 +584,8 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 		onStart(startedAt)
 	}
 	err = command.Wait()
+	collectedErr = commandCtx.Err()
+	collected = true
 	// Wait has collected the bounded output. Record order before process
 	// cleanup or HOME writeback; only a later verified zero uses the marker.
 	if onCollected != nil {
@@ -596,7 +604,7 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	}
 	capture := Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: code, Started: started, Exited: command.ProcessState != nil && groupAbsent}
 	removable = capture.Exited
-	if cleanupErr != nil && !errors.Is(cleanupErr, os.ErrProcessDone) || out.overflow || stderr.overflow || commandCtx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) || err != nil && code < 0 {
+	if cleanupErr != nil && !errors.Is(cleanupErr, os.ErrProcessDone) || out.overflow || stderr.overflow || collectedErr != nil || errors.Is(err, exec.ErrWaitDelay) || err != nil && code < 0 {
 		return runResult{capture: capture, err: errOutputOrProcess}
 	}
 	clean = capture.Exited && code == 0
