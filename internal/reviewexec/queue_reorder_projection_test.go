@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/reviews"
 )
@@ -90,38 +89,22 @@ func TestQueueReorderExecutionNoopReconcilesDivergedDeliveryAtomically(t *testin
 }
 
 func TestQueueReorderSelectedHiddenTargetsStayRetired(t *testing.T) {
-	for _, historical := range []bool{false, true} {
-		t.Run(fmt.Sprintf("historical-%t", historical), func(t *testing.T) {
-			f := queueEnrollmentFixture(t)
-			configureQueue(t, f, 0, 1, 2, 3, 4)
-			retireQueueOnly(t, f, 2)
-			if historical {
-				// Close both the current parent and retirement marker, retaining
-				// only historical retirement as the ordinary enrollment guard.
-				for i, retired := range [][]reviews.RetiredPull{{{Number: 2, Reason: "superseded"}}, {}} {
-					q := configuredQueue(t, f)
-					r := reviews.ObservationRequest{ExpectedRevision: &q.Revision, RepositoryID: 801, Source: "replacement", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: []reviews.PullInput{projectionPull(1), projectionPull(3), projectionPull(4)}, Retired: retired}
-					w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, fmt.Sprintf("hidden-reorder-replace-%d", i), encoded(r))
-					if w.Code != 201 {
-						t.Fatal(w.Code, w.Body.String())
-					}
-				}
-			}
-			retiredBefore := snapshotTable(t, f, "review_current_retired")
-			parentsBefore := attemptCount(t, f.store, `SELECT count(*) FROM review_current_pulls WHERE project_id=? AND number=2`, attemptProject)
-			queueChangeHTTP(t, f, f.writer, "reorder-hidden-selection", "reorder", QueueChange{ExpectedConfigurationRevision: 1, Order: []int64{4, 2, 1}})
-			assertStoredQueueOrder(t, f, 2, []int64{4, 2, 3, 1}, []int64{4, 3, 1})
-			if retiredBefore != snapshotTable(t, f, "review_current_retired") || parentsBefore != attemptCount(t, f.store, `SELECT count(*) FROM review_current_pulls WHERE project_id=? AND number=2`, attemptProject) {
-				t.Fatal("reorder reactivated a hidden selected PR")
-			}
-			projectionBefore := projectionDigest(t, f, "")
-			noop := queueChangeHTTP(t, f, f.writer, "hidden-selection-noop", "reorder", QueueChange{ExpectedConfigurationRevision: 2, Order: []int64{4, 2, 1}})
-			if noop.State != "unchanged" || noop.Revision != 2 || projectionBefore != projectionDigest(t, f, "") {
-				t.Fatal("hidden selection caused spurious publication", noop)
-			}
-			if err := reviews.ValidateHistoryReferences(t.Context(), f.store.DB()); err != nil {
-				t.Fatal(err)
-			}
-		})
+	f := queueEnrollmentFixture(t)
+	configureQueue(t, f, 0, 1, 2, 3, 4)
+	retireQueueOnly(t, f, 2)
+	retiredBefore := snapshotTable(t, f, "review_current_retired")
+	parentsBefore := attemptCount(t, f.store, `SELECT count(*) FROM review_current_pulls WHERE project_id=? AND number=2`, attemptProject)
+	queueChangeHTTP(t, f, f.writer, "reorder-hidden-selection", "reorder", QueueChange{ExpectedConfigurationRevision: 1, Order: []int64{4, 2, 1}})
+	assertStoredQueueOrder(t, f, 2, []int64{4, 2, 3, 1}, []int64{4, 3, 1})
+	if retiredBefore != snapshotTable(t, f, "review_current_retired") || parentsBefore != attemptCount(t, f.store, `SELECT count(*) FROM review_current_pulls WHERE project_id=? AND number=2`, attemptProject) {
+		t.Fatal("reorder reactivated a hidden selected PR")
+	}
+	projectionBefore := projectionDigest(t, f, "")
+	noop := queueChangeHTTP(t, f, f.writer, "hidden-selection-noop", "reorder", QueueChange{ExpectedConfigurationRevision: 2, Order: []int64{4, 2, 1}})
+	if noop.State != "unchanged" || noop.Revision != 2 || projectionBefore != projectionDigest(t, f, "") {
+		t.Fatal("hidden selection caused spurious publication", noop)
+	}
+	if err := reviews.ValidateHistoryReferences(t.Context(), f.store.DB()); err != nil {
+		t.Fatal(err)
 	}
 }

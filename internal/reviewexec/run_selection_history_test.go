@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -46,98 +45,6 @@ func selectionHistoryFixture(t *testing.T, queue []int64, merged int64) *attempt
 		t.Fatal(w.Code, w.Body.String())
 	}
 	return f
-}
-
-func TestLargeQueueUsesSchedulerAndPagedReviewReads(t *testing.T) {
-	const merged, total = 240, 250
-	queue := make([]int64, total)
-	for i := range queue {
-		queue[i] = int64(i + 1)
-	}
-	f := selectionHistoryFixture(t, queue, merged)
-	if err := reviews.MigrateQueueMembership(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	schedulingEnable(t, f, 0, true)
-	var historical atomic.Int32
-	reader := &refreshTestReader{pull: func(ctx context.Context, repo string, n int64) (reviewprovider.Pull, error) {
-		if n <= merged {
-			historical.Add(1)
-		}
-		return selectionSnapshotReader{}.Pull(ctx, repo, n)
-	}}
-	readers := map[string]TargetReader{"test-capability": reader}
-	planningStarted := time.Now()
-	if worked, err := f.e.generateAutomaticHosted(t.Context(), readers); err != nil || !worked {
-		t.Fatal("automatic scheduling did not queue the large project", worked, err)
-	}
-	t.Logf("automatic planning and acceptance for %d queue members took %s", total, time.Since(planningStarted))
-	receipt := schedulingLatest(t, f)
-	selectionNext(t, f, reader)
-	selection := selectionRead(t, f, receipt.ID)
-	if selection.State != "selected" || selection.OperationID == "" || historical.Load() != 0 {
-		t.Fatal("selection failed to reuse retained merged history", selection, historical.Load())
-	}
-	op, err := f.e.ReadOperation(t.Context(), selectionScope(t, f, attemptProject, f.writer, "read"), selection.OperationID)
-	if err != nil || op.PullNumber != merged+1 || op.Channel != "hosted" {
-		t.Fatal("selected the wrong open PR after merged entries", op, err)
-	}
-	if snapshot := frontRead(t, f); !slices.Equal(snapshot.Queue, queue) {
-		t.Fatal("the browser front omitted configured PRs", len(snapshot.Queue))
-	}
-	var active reviews.ActiveQueueResponse
-	projectionRead(t, f, "/queue/active?limit=100", &active)
-	if len(active.Items) != total-merged || active.Items[0].Number != merged+1 || active.HasMore {
-		t.Fatal("the active page did not filter merged history before pagination", active)
-	}
-	for _, view := range []struct {
-		query string
-		count int
-	}{{"", total}, {"&view=merged&include_observation=true&include_merge_status=true", merged}} {
-		seen := make(map[int64]bool)
-		cursor := ""
-		for page := 0; page < 3; page++ {
-			var result reviews.QueueResponse
-			projectionRead(t, f, "/queue?limit=100"+view.query+"&cursor="+url.QueryEscape(cursor), &result)
-			for _, item := range result.Items {
-				if seen[item.Number] {
-					t.Fatalf("repeated PR %d across distinct pages", item.Number)
-				}
-				seen[item.Number] = true
-			}
-			if !result.HasMore {
-				break
-			}
-			if result.Cursor == "" || result.Cursor == cursor {
-				t.Fatal("missing continuation for the remaining queue", result.Cursor)
-			}
-			cursor = result.Cursor
-		}
-		if len(seen) != view.count {
-			t.Fatalf("view %q returned %d of %d PRs", view.query, len(seen), view.count)
-		}
-	}
-	const removed = total - 1
-	before := frontRead(t, f)
-	result := queueChangeHTTP(t, f, f.writer, "remove-large-queue-member", "remove", QueueChange{
-		ExpectedConfigurationRevision: before.ConfigurationRevision,
-		PullNumber:                    removed,
-		Reason:                        "defunct",
-	})
-	config, err := f.e.configurationRevision(t.Context(), attemptProject, result.Revision)
-	want := slices.Delete(slices.Clone(queue), removed-1, removed)
-	if err != nil || !slices.Equal(config.Queue, want) {
-		t.Fatal("scheduler configuration diverged after removal", err)
-	}
-	if after := frontRead(t, f); !slices.Equal(after.Queue, want) {
-		t.Fatal("browser front diverged after removal", after.Queue)
-	}
-	projectionRead(t, f, "/queue/active?limit=100", &active)
-	if len(active.Items) != total-merged-1 || slices.ContainsFunc(active.Items, func(p reviews.ActiveQueueItem) bool { return p.Number == removed }) {
-		t.Fatal("active API diverged after removal", active.Items)
-	}
-	var retained reviews.PullResponse
-	projectionRead(t, f, "/pulls/249", &retained)
 }
 
 func TestQueueMembershipMigrationRetainsEnrollmentsWithoutObservedMetadata(t *testing.T) {

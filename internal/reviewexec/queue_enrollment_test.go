@@ -274,7 +274,7 @@ func TestExecutionQueueDoesNotReactivateHistoricallyRetiredMissingEntry(t *testi
 		t.Fatal(w.Code, w.Body.String())
 	}
 	q = configuredQueue(t, f)
-	obs := reviews.ObservationRequest{ExpectedRevision: &q.Revision, RepositoryID: 801, Source: "replacement", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: []reviews.PullInput{projectionPull(4)}, Retired: []reviews.RetiredPull{{Number: 2, Reason: "defunct"}}}
+	obs := reviews.ObservationRequest{ExpectedRevision: &q.Revision, RepositoryID: 801, Source: "replacement", ObservedAt: q.ObservedAt, Queue: []reviews.PullInput{projectionPull(4)}, Retired: []reviews.RetiredPull{{Number: 2, Reason: "defunct"}}}
 	w = f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "replacement", encoded(obs))
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())
@@ -282,7 +282,7 @@ func TestExecutionQueueDoesNotReactivateHistoricallyRetiredMissingEntry(t *testi
 	q = configuredQueue(t, f)
 	obs.ExpectedRevision = &q.Revision
 	obs.Retired = []reviews.RetiredPull{}
-	obs.ObservedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	obs.ObservedAt = q.ObservedAt
 	w = f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "clear-current-retirement", encoded(obs))
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())

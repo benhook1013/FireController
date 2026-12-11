@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -47,32 +48,7 @@ func TestSupervisorPendingReadPoolExhaustionPreservesQueuedWork(t *testing.T) {
 }
 
 func TestSupervisorCooldownAdmissionContentionKeepsOriginalTimerAndSibling(t *testing.T) {
-	testSupervisorCooldownContention(t, 2250*time.Millisecond, false)
-}
-
-func TestSupervisorCooldownRolledBackDeadlineKeepsOriginalTimerAndSibling(t *testing.T) {
-	testSupervisorCooldownContention(t, 1750*time.Millisecond, true)
-}
-
-func testSupervisorCooldownContention(t *testing.T, admissionHold time.Duration, callbackDeadline bool) {
-	t.Helper()
 	f := supervisorFixture(t)
-	var publicationCalls atomic.Int32
-	if callbackDeadline {
-		publish := f.e.publishAttempt
-		f.e.publishAttempt = func(ctx context.Context, tx *sql.Tx, a Attempt) error {
-			if a.State == "held" && publicationCalls.Add(1) == 1 {
-				// Admission consumed most of this real BackgroundWrite's two-second
-				// child budget. A nonnil callback error forbids any Commit call.
-				<-ctx.Done()
-				return ctx.Err()
-			}
-			if publish != nil {
-				return publish(ctx, tx, a)
-			}
-			return nil
-		}
-	}
 	cliEntered, cliRelease := make(chan struct{}), make(chan struct{})
 	cliCancelled := make(chan struct{})
 	writerEntered, writerRelease := make(chan struct{}), make(chan struct{})
@@ -168,14 +144,13 @@ func testSupervisorCooldownContention(t *testing.T, admissionHold time.Duration,
 			t.Fatal("Hosted preflight did not retain cooldown", supervisorOperationState(t, f, hosted.ID))
 		}
 	}
-	// Exercise both refused admission and admission that leaves too little
-	// transaction time for a callback that then reaches its actual child deadline.
+	// Hold the writer past one admission budget.
 	select {
 	case err := <-done:
 		close(writerRelease)
 		<-writerDone
 		t.Fatal("refused cooldown admission killed supervisor", err)
-	case <-time.After(admissionHold):
+	case <-time.After(2250 * time.Millisecond):
 	}
 	select {
 	case <-cliCancelled:
@@ -189,13 +164,6 @@ func testSupervisorCooldownContention(t *testing.T, admissionHold time.Duration,
 		var failure *core.Error
 		if !errors.As(err, &failure) || failure.Code != "overloaded" {
 			t.Fatal(err)
-		}
-	}
-	if callbackDeadline {
-		select {
-		case err := <-done:
-			t.Fatal("rolled-back cooldown callback killed supervisor", err)
-		case <-time.After(750 * time.Millisecond):
 		}
 	}
 	waitSupervisor(t, "original cooldown timer", func() bool {
@@ -213,11 +181,48 @@ func testSupervisorCooldownContention(t *testing.T, admissionHold time.Duration,
 	if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_transitions WHERE attempt_id=?`, a.ID) != 2 || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=?`, a.ID) != 0 {
 		t.Fatal("cooldown did not settle exactly once")
 	}
-	if callbackDeadline && publicationCalls.Load() != 2 {
-		t.Fatal("callback deadline did not roll back once and retry once", publicationCalls.Load())
-	}
 	close(cliRelease)
 	waitOperationState(t, f, cli.ID, "completed")
+}
+
+func TestSupervisorCooldownRolledBackDeadlineKeepsOriginalTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, attempt, input := cooldownObservationFixture(t)
+		if err := f.e.RecordHostedCooldown(t.Context(), attemptProject, attempt.ID, attempt.Revision, input); err != nil {
+			t.Fatal(err)
+		}
+		operation := bindingOperation(t, f, f.scope(t, attemptProject, f.writer, false), attempt.OperationID)
+		operation.Revision-- // The worker retains the queued revision before starting preparation.
+		publish := f.e.publishAttempt
+		calls := 0
+		f.e.publishAttempt = func(ctx context.Context, tx *sql.Tx, updated Attempt) error {
+			calls++
+			if calls == 1 {
+				// The real child deadline fires on the virtual clock, after the
+				// transaction has entered the callback and before it can commit.
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			if publish != nil {
+				return publish(ctx, tx, updated)
+			}
+			return nil
+		}
+		if _, err := f.e.persistCooldown(t.Context(), operation, attempt); err != nil {
+			t.Fatal("rolled-back cooldown callback did not retry", err)
+		}
+		current := bindingOperation(t, f, f.scope(t, attemptProject, f.writer, false), operation.ID)
+		if calls != 2 || current.State != "queued" || current.AttemptID != "" || current.Wait == nil || current.Wait.RetryNotBefore != input.Observation.RetryNotBefore.UTC().Format(time.RFC3339Nano) {
+			t.Fatal("cooldown changed its original timer or failed to retry exactly once", calls, current)
+		}
+		var baseline string
+		if err := f.store.DB().QueryRow(`SELECT baseline_attempt_id FROM review_operation_waits WHERE operation_id=?`, operation.ID).Scan(&baseline); err != nil || baseline != attempt.ID {
+			t.Fatal("timer lost original attempt", baseline, err)
+		}
+		if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_transitions WHERE attempt_id=?`, attempt.ID) != 2 || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=?`, attempt.ID) != 0 {
+			t.Fatal("cooldown did not settle exactly once")
+		}
+	})
 }
 
 func TestSupervisorCooldownEnteredFailureIsFatalAndExactReplayReconciles(t *testing.T) {
