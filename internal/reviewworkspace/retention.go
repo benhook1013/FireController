@@ -277,6 +277,9 @@ func pruneCheckoutsWithRemoval(ctx context.Context, root *os.Root, c *pruneCurso
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return removed, withCleanupErr(err)
+	}
 	// A finished sweep gives both phases a fresh view next pass. Until then,
 	// an exhausted retired stream stays closed even across ordinary batches.
 	c.close()

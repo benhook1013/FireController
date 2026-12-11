@@ -617,6 +617,11 @@ func TestChangedGitlinkIsPartOfOrdinaryReviewComparison(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	git(t, f.git, w.Directory, "config", "diff.ignoreSubmodules", "all")
+	git(t, f.git, w.Directory, "config", "diff.submodule", "log")
+	if err := f.manager.Verify(t.Context(), w); err != nil {
+		t.Fatalf("verify canonical comparison after local config changes: %v", err)
+	}
 	if count, err := f.manager.ReviewFileCount(t.Context(), w); err != nil || count != 2 {
 		t.Fatal(count, err)
 	}
