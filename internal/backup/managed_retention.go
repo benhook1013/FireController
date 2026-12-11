@@ -72,11 +72,11 @@ func (m *Manager) retainObserved(ctx context.Context, outcome *managedRetentionO
 		return unavailable()
 	}
 	// Failed/possibly partial cleanups are not an automatic deletion retry.
-	var failed int
-	if err := m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state IN ('deleting','cleanup_failed'))`, m.config.Destination, m.store.InstanceID()).Scan(&failed); err != nil {
-		return unavailable()
+	held, err := m.deletionCustodyHeld(ctx)
+	if err != nil {
+		return err
 	}
-	if failed != 0 {
+	if held {
 		return invalid()
 	}
 	// Without an excess owned copy, retention has nothing to delete and makes
