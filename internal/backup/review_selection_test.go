@@ -237,13 +237,30 @@ func TestSelectionInventorySchemaAndPredecessor(t *testing.T) {
 func TestSelectionInventoryParentUpgradePreservesPhysicalSchemaAndRows(t *testing.T) {
 	f := newRestoreFixture(t)
 	db := f.store.DB()
-	if _, err := db.Exec(`DROP TABLE review_selections;DELETE FROM metadata WHERE key='schema:review_selection'`); err != nil {
-		t.Fatal(err)
-	}
 	reconstructReviewVersionElevenForFixture(t, f.store)
 	if _, err := db.Exec(`UPDATE metadata SET value='11' WHERE key='schema:reviews'`); err != nil {
 		t.Fatal(err)
 	}
+	const tableSQL = `SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name`
+	const allMetadata = `SELECT key,value FROM metadata ORDER BY key`
+	integratedRows := backupRows(t, db)
+	integratedSchema := restoreRows(t, db, tableSQL)
+	integratedMetadata := restoreRows(t, db, allMetadata)
+
+	// Execution v10 has no ended-at column and guards all CLI reservations
+	// with one unique per-account index. Later execution schemas can name
+	// their replacement guard differently; neither belongs to this fixture.
+	if _, err := db.Exec(`
+DROP TABLE review_selections;
+DELETE FROM metadata WHERE key='schema:review_selection';
+DROP INDEX IF EXISTS review_reservations_cli_account;
+DROP INDEX IF EXISTS review_reservations_cli_live;
+ALTER TABLE review_execution_reservations DROP COLUMN execution_ended_at;
+CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli';
+UPDATE metadata SET value='10' WHERE key='schema:review_execution';`); err != nil {
+		t.Fatal("reconstruct execution schema ten and selection predecessor", err)
+	}
+	roundV5Predecessor(t, f)
 
 	before := backupRows(t, db)
 	if _, ok := before["review_front_frames"]; !ok {
@@ -265,7 +282,8 @@ func TestSelectionInventoryParentUpgradePreservesPhysicalSchemaAndRows(t *testin
 	if _, err := Restore(t.Context(), bundle.Path, destination); err != nil {
 		t.Fatal(err)
 	}
-	if err := reviewexec.EnsureSchema(t.Context(), f.store); err != nil {
+	// Install just the independently versioned selection domain first.
+	if err := reviewexec.EnsureSelectionSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
 	after := backupRows(t, db)
@@ -296,5 +314,24 @@ func TestSelectionInventoryParentUpgradePreservesPhysicalSchemaAndRows(t *testin
 	}
 	if err := reviewexec.ValidateSelectionSnapshot(t.Context(), db); err != nil {
 		t.Fatal(err)
+	}
+
+	// Actual startup still runs the full schema installer. The two newer
+	// domains should now migrate, restoring the original current layout
+	// rather than being silently held at their predecessor versions.
+	if err := reviewexec.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("full execution schema upgrade", err)
+	}
+	if got := restoreRows(t, db, tableSQL); !reflect.DeepEqual(integratedSchema, got) {
+		t.Fatal("full upgrade did not restore current physical SQL")
+	}
+	if got := restoreRows(t, db, allMetadata); !reflect.DeepEqual(integratedMetadata, got) {
+		t.Fatal("full upgrade did not restore current metadata")
+	}
+	upgradedRows := backupRows(t, db)
+	for table, hash := range integratedRows {
+		if table != "metadata" && upgradedRows[table] != hash {
+			t.Fatal("full upgrade changed current business bytes", table)
+		}
 	}
 }
