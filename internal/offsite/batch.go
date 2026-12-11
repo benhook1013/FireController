@@ -345,47 +345,12 @@ func canonicalBatchWorkspaceOwner(b BatchConfig, configs []Config) Config {
 	return Config{StateDir: b.StateDir, InstanceID: configs[0].InstanceID, SourceRoot: configs[0].SourceRoot, Remote: "batch-v2:" + hex.EncodeToString(sum[:])}
 }
 
-func legacyBatchWorkspaceOwner(paths []string, first Config) string {
+// Retain v1 only for an otherwise empty, unpublished creation remnant.
+func legacyBatchPendingOwner(paths []string, first Config) string {
 	body, _ := json.Marshal(paths)
 	sum := sha256.Sum256(body)
 	first.Remote = "batch:" + hex.EncodeToString(sum[:])
 	return binding(first)
-}
-
-// The v1 marker used the original order and first destination credential
-// path. Verify exact published markers for the same enrolled paths, at most
-// eight factorial candidates under the existing batch lock. Never use this
-// proof for a partial marker, a different destination set, or a ledger.
-func ownsLegacyBatchWorkspace(ctx context.Context, paths []string, configs []Config, owner string) bool {
-	if len(paths) == 0 || len(paths) > 8 || len(configs) != len(paths) || len(owner) != sha256.Size*2 {
-		return false
-	}
-	order := append([]string(nil), paths...)
-	var match func(int, Config) bool
-	match = func(start int, first Config) bool {
-		if ctx.Err() != nil {
-			return false
-		}
-		if start == len(order) {
-			return owner == legacyBatchWorkspaceOwner(order, first)
-		}
-		for i := start; i < len(order); i++ {
-			order[start], order[i] = order[i], order[start]
-			if match(start+1, first) {
-				return true
-			}
-			order[start], order[i] = order[i], order[start]
-		}
-		return false
-	}
-	for i, first := range configs {
-		order[0], order[i] = order[i], order[0]
-		if match(1, first) {
-			return true
-		}
-		order[0], order[i] = order[i], order[0]
-	}
-	return false
 }
 
 // validateBatchConfiguration is shared by read-only inspection and execution.
@@ -509,13 +474,12 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 		return result, failure("offsite_busy")
 	}
 	marker := canonicalBatchWorkspaceOwner(b, configs)
-	legacy := legacyBatchWorkspaceOwner(b.Configs, configs[0])
 	if ctx.Err() != nil {
 		return result, failure("offsite_cancelled")
 	}
-	if err := reclaimWorkspace(marker.StateDir, binding(marker), legacy, func(owner string) bool {
-		return ownsLegacyBatchWorkspace(ctx, b.Configs, configs, owner)
-	}); err != nil {
+	// Legacy batch markers do not bind every destination. Preserve such work
+	// for operator inspection instead of authorizing automatic removal.
+	if err := reclaimWorkspace(marker.StateDir, binding(marker), legacyBatchPendingOwner(b.Configs, configs[0]), nil); err != nil {
 		if ctx.Err() != nil {
 			return result, failure("offsite_cancelled")
 		}
