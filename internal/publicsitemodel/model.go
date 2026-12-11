@@ -35,9 +35,6 @@ var slugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
 var keyPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 var roundKeyPattern = regexp.MustCompile(`^public_round_[a-f0-9]{32}$`)
 var repositoryPart = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}$`)
-var jobIDPattern = regexp.MustCompile(`^job_[a-f0-9]{32}$`)
-var mapEntryIDPattern = regexp.MustCompile(`^map_entry_[a-f0-9]{32}$`)
-var workerIDPattern = regexp.MustCompile(`^worker_[a-f0-9]{32}$`)
 
 func ValidSlug(slug string) bool { return slugPattern.MatchString(slug) }
 
@@ -83,24 +80,6 @@ type EnrolledReview struct {
 	URL    string `json:"url"`
 }
 
-type JobRef struct {
-	Key             string `json:"key"`
-	JobID           string `json:"job_id"`
-	SummaryRevision int64  `json:"summary_revision"`
-}
-
-type MapRef struct {
-	Key      string `json:"key"`
-	EntryID  string `json:"entry_id"`
-	Revision int64  `json:"revision"`
-}
-
-type WorkerRef struct {
-	Key      string `json:"key"`
-	WorkerID string `json:"worker_id"`
-	Label    string `json:"label"`
-}
-
 // Manifest is a complete approved editorial selection. It carries no private
 // source revision, worker identity, repository binding or publication clock.
 type Manifest struct {
@@ -112,9 +91,6 @@ type Manifest struct {
 	Progress     []Card                   `json:"progress"`
 	WorkerLanes  []WorkerLane             `json:"worker_lanes"`
 	Reviews      []EnrolledReview         `json:"reviews"`
-	JobRefs      []JobRef                 `json:"job_refs,omitempty"`
-	MapRefs      []MapRef                 `json:"map_refs,omitempty"`
-	WorkerRefs   []WorkerRef              `json:"worker_refs,omitempty"`
 }
 
 // RoundFacts is a narrow input boundary for retained review summaries. Key is
@@ -227,7 +203,7 @@ func publicAppearance(config presentationmodel.Config) presentationmodel.Config 
 		Headings: config.Headings, Theme: config.Theme}
 }
 
-func decodePublicAppearance(raw []byte, retained bool) (presentationmodel.Config, error) {
+func decodePublicAppearance(raw []byte) (presentationmodel.Config, error) {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
 		return presentationmodel.Config{}, invalidModel()
@@ -235,10 +211,6 @@ func decodePublicAppearance(raw []byte, retained bool) (presentationmodel.Config
 	for field := range fields {
 		switch field {
 		case "name", "brand_name", "tagline", "headings", "theme":
-		case "suggested_max_pr_files":
-			if !retained {
-				return presentationmodel.Config{}, invalidModel()
-			}
 		default:
 			return presentationmodel.Config{}, invalidModel()
 		}
@@ -247,32 +219,17 @@ func decodePublicAppearance(raw []byte, retained bool) (presentationmodel.Config
 }
 
 func NormalizeManifest(in Manifest) (Manifest, error) {
-	return normalizeManifest(in, false)
-}
-
-// NormalizeRetainedManifest preserves the previously public per-project size
-// hint in existing data. It is never accepted in a new publication approval.
-func NormalizeRetainedManifest(in Manifest) (Manifest, error) {
-	return normalizeManifest(in, true)
-}
-
-func normalizeManifest(in Manifest, retained bool) (Manifest, error) {
-	// The retained exception is limited to the previously approved size hint.
-	if in.Presentation.ReviewGroups != nil || in.Presentation.WorkerOrder != nil || !retained && in.Presentation.SuggestedMaxPRFiles != 0 {
+	if in.Presentation.ReviewGroups != nil || in.Presentation.WorkerOrder != nil || in.Presentation.SuggestedMaxPRFiles != 0 {
 		return Manifest{}, invalidModel()
 	}
-	if !slugPattern.MatchString(in.Slug) || !publicText(in.Description, 8<<10, true, false) || len(in.ProjectMap)+len(in.MapRefs) > MaxCards || len(in.Progress)+len(in.JobRefs) > MaxCards || len(in.WorkerLanes)+len(in.WorkerRefs) > MaxWorkerLanes || len(in.Reviews) > MaxReviews {
+	if !slugPattern.MatchString(in.Slug) || !publicText(in.Description, 8<<10, true, false) || len(in.ProjectMap) > MaxCards || len(in.Progress) > MaxCards || len(in.WorkerLanes) > MaxWorkerLanes || len(in.Reviews) > MaxReviews {
 		return Manifest{}, invalidModel()
 	}
-	appearance := publicAppearance(in.Presentation)
-	if retained {
-		appearance.SuggestedMaxPRFiles = in.Presentation.SuggestedMaxPRFiles
-	}
-	presentation, err := presentationmodel.Normalize(appearance)
+	presentation, err := presentationmodel.Normalize(publicAppearance(in.Presentation))
 	if err != nil {
 		return Manifest{}, invalidModel()
 	}
-	out := Manifest{Slug: in.Slug, Presentation: presentation, Description: in.Description, ProjectMap: make([]Card, len(in.ProjectMap)), Progress: make([]Card, len(in.Progress)), WorkerLanes: make([]WorkerLane, len(in.WorkerLanes)), Reviews: make([]EnrolledReview, len(in.Reviews)), JobRefs: make([]JobRef, len(in.JobRefs)), MapRefs: make([]MapRef, len(in.MapRefs)), WorkerRefs: make([]WorkerRef, len(in.WorkerRefs))}
+	out := Manifest{Slug: in.Slug, Presentation: publicAppearance(presentation), Description: in.Description, ProjectMap: make([]Card, len(in.ProjectMap)), Progress: make([]Card, len(in.Progress)), WorkerLanes: make([]WorkerLane, len(in.WorkerLanes)), Reviews: make([]EnrolledReview, len(in.Reviews))}
 	if out.Links, err = normalizeLinks(in.Links); err != nil {
 		return Manifest{}, err
 	}
@@ -304,36 +261,6 @@ func normalizeManifest(in Manifest, retained bool) (Manifest, error) {
 		lane.Milestones = milestones
 		out.WorkerLanes[i] = lane
 	}
-	for i, ref := range in.JobRefs {
-		if !keyPattern.MatchString(ref.Key) || keys[ref.Key] || !jobIDPattern.MatchString(ref.JobID) || ref.SummaryRevision < 1 {
-			return Manifest{}, invalidModel()
-		}
-		keys[ref.Key] = true
-		out.JobRefs[i] = ref
-	}
-	for i, ref := range in.MapRefs {
-		if !keyPattern.MatchString(ref.Key) || keys[ref.Key] || !mapEntryIDPattern.MatchString(ref.EntryID) || ref.Revision < 1 {
-			return Manifest{}, invalidModel()
-		}
-		keys[ref.Key] = true
-		out.MapRefs[i] = ref
-	}
-	for i, ref := range in.WorkerRefs {
-		if !keyPattern.MatchString(ref.Key) || keys[ref.Key] || !workerIDPattern.MatchString(ref.WorkerID) || !publicText(ref.Label, 120, false, true) {
-			return Manifest{}, invalidModel()
-		}
-		keys[ref.Key] = true
-		out.WorkerRefs[i] = ref
-	}
-	if len(out.JobRefs) == 0 {
-		out.JobRefs = nil
-	}
-	if len(out.MapRefs) == 0 {
-		out.MapRefs = nil
-	}
-	if len(out.WorkerRefs) == 0 {
-		out.WorkerRefs = nil
-	}
 	numbers := make(map[int64]bool, len(in.Reviews))
 	for i, review := range in.Reviews {
 		if review.Number < 1 || review.Number > 2147483647 || numbers[review.Number] || !publicText(review.Title, 240, false, true) || !approvedReviewURL(review.URL, review.Number) {
@@ -352,15 +279,6 @@ func normalizeManifest(in Manifest, retained bool) (Manifest, error) {
 // malformed Unicode before normalization. Omitted optional collections become
 // empty arrays; omitted presentation defaults use the shared selected theme.
 func DecodeManifest(raw []byte) (Manifest, error) {
-	return decodeManifest(raw, false)
-}
-
-// DecodeRetainedManifest validates stored settings against their historical wire contract.
-func DecodeRetainedManifest(raw []byte) (Manifest, error) {
-	return decodeManifest(raw, true)
-}
-
-func decodeManifest(raw []byte, retained bool) (Manifest, error) {
 	var in Manifest
 	if len(raw) > MaxManifestBytes || strictjson.Decode(raw, &in) != nil {
 		return Manifest{}, invalidModel()
@@ -373,12 +291,12 @@ func decodeManifest(raw []byte, retained bool) (Manifest, error) {
 	if json.Unmarshal(raw, &fields) != nil {
 		return Manifest{}, invalidModel()
 	}
-	presentation, err := decodePublicAppearance(fields["presentation"], retained)
+	presentation, err := decodePublicAppearance(fields["presentation"])
 	if err != nil {
 		return Manifest{}, invalidModel()
 	}
 	in.Presentation = presentation
-	return normalizeManifest(in, retained)
+	return NormalizeManifest(in)
 }
 
 func nonNull(value any) bool {
@@ -449,13 +367,8 @@ func publicRounds(in []RoundFacts, keys map[string]bool, limit int) ([]PublicRou
 	return out, nil
 }
 
-func normalizeContent(manifest Manifest, facts []ReviewFacts, roundLimit int, retained bool) (Content, error) {
-	// References are selections, not public content. Only the authenticated
-	// resolver can materialize them; a pure builder must not drop them.
-	if len(manifest.JobRefs) != 0 || len(manifest.MapRefs) != 0 || len(manifest.WorkerRefs) != 0 {
-		return Content{}, invalidModel()
-	}
-	approved, err := normalizeManifest(manifest, retained)
+func normalizeContent(manifest Manifest, facts []ReviewFacts, roundLimit int) (Content, error) {
+	approved, err := NormalizeManifest(manifest)
 	if err != nil {
 		return Content{}, err
 	}
@@ -490,11 +403,39 @@ func normalizeContent(manifest Manifest, facts []ReviewFacts, roundLimit int, re
 	return out, nil
 }
 
-// BuildContent remains the strict retained-content boundary. Historical reads
-// never trim a selected round or reinterpret earlier canonical content. Resolve
-// linked editorial references before calling the builder.
+// DecodeContent validates canonical retained public content against the same
+// allowlist as publication construction, independently of any private source.
+func DecodeContent(raw []byte) (Content, error) {
+	var content Content
+	if len(raw) > MaxContentBytes || strictjson.Decode(raw, &content) != nil {
+		return Content{}, invalidModel()
+	}
+	manifest := EditorialManifest(content)
+	facts := make([]ReviewFacts, len(content.Reviews))
+	for i, review := range content.Reviews {
+		manifest.Reviews[i] = EnrolledReview{Number: review.Number, Title: review.Title, URL: review.URL}
+		copyRounds := func(in []PublicRound) []RoundFacts {
+			out := make([]RoundFacts, len(in))
+			for j, round := range in {
+				out[j] = RoundFacts{Key: round.Key, Completed: true, Finalized: true, Complete: round.Complete, Found: round.Found, Accepted: round.Accepted, Routed: round.Routed, ObservedAt: round.ObservedAt, DurationMilliseconds: round.DurationMilliseconds}
+			}
+			return out
+		}
+		facts[i] = ReviewFacts{Number: review.Number, Lifecycle: review.Lifecycle, CLI: copyRounds(review.CLI), Hosted: copyRounds(review.Hosted), CLIHasMore: review.CLIHasMore, HostedHasMore: review.HostedHasMore}
+	}
+	validated, err := BuildContent(manifest, facts)
+	if err != nil {
+		return Content{}, err
+	}
+	canonical, err := json.Marshal(validated)
+	if err != nil || string(canonical) != string(raw) {
+		return Content{}, invalidModel()
+	}
+	return validated, nil
+}
+
 func BuildContent(manifest Manifest, facts []ReviewFacts) (Content, error) {
-	out, err := normalizeContent(manifest, facts, MaxChannelRounds, false)
+	out, err := normalizeContent(manifest, facts, MaxChannelRounds)
 	if err != nil {
 		return Content{}, err
 	}
@@ -504,21 +445,7 @@ func BuildContent(manifest Manifest, facts []ReviewFacts) (Content, error) {
 	return out, nil
 }
 
-// BuildWindowContent admits the bounded union of prior approved and current
-// eligible summaries. It preserves every editorial selection while exposing an
-// honest finite review window, without mutating either input. Resolve linked
-// editorial references before calling the builder.
 func BuildWindowContent(manifest Manifest, facts []ReviewFacts) (Content, error) {
-	return buildWindowContent(manifest, facts, false)
-}
-
-// BuildRetainedWindowContent refreshes an already approved retained publication
-// after its linked editorial references have been resolved.
-func BuildRetainedWindowContent(manifest Manifest, facts []ReviewFacts) (Content, error) {
-	return buildWindowContent(manifest, facts, true)
-}
-
-func buildWindowContent(manifest Manifest, facts []ReviewFacts, retained bool) (Content, error) {
 	enrolled := make(map[int64]bool, len(manifest.Reviews))
 	for _, review := range manifest.Reviews {
 		enrolled[review.Number] = true
@@ -528,7 +455,7 @@ func buildWindowContent(manifest Manifest, facts []ReviewFacts, retained bool) (
 			return Content{}, invalidModel()
 		}
 	}
-	out, err := normalizeContent(manifest, facts, 2*MaxChannelRounds, retained)
+	out, err := normalizeContent(manifest, facts, 2*MaxChannelRounds)
 	if err != nil {
 		return Content{}, err
 	}
@@ -590,35 +517,4 @@ func buildWindowContent(manifest Manifest, facts []ReviewFacts, retained bool) (
 		return Content{}, invalidModel()
 	}
 	return out, nil
-}
-
-// DecodeContent validates canonical retained public content against the same
-// allowlist as publication construction, independently of any private source.
-func DecodeContent(raw []byte) (Content, error) {
-	var content Content
-	if len(raw) > MaxContentBytes || strictjson.Decode(raw, &content) != nil {
-		return Content{}, invalidModel()
-	}
-	manifest := EditorialManifest(content)
-	facts := make([]ReviewFacts, len(content.Reviews))
-	for i, review := range content.Reviews {
-		manifest.Reviews[i] = EnrolledReview{Number: review.Number, Title: review.Title, URL: review.URL}
-		copyRounds := func(in []PublicRound) []RoundFacts {
-			out := make([]RoundFacts, len(in))
-			for j, round := range in {
-				out[j] = RoundFacts{Key: round.Key, Completed: true, Finalized: true, Complete: round.Complete, Found: round.Found, Accepted: round.Accepted, Routed: round.Routed, ObservedAt: round.ObservedAt, DurationMilliseconds: round.DurationMilliseconds}
-			}
-			return out
-		}
-		facts[i] = ReviewFacts{Number: review.Number, Lifecycle: review.Lifecycle, CLI: copyRounds(review.CLI), Hosted: copyRounds(review.Hosted), CLIHasMore: review.CLIHasMore, HostedHasMore: review.HostedHasMore}
-	}
-	validated, err := normalizeContent(manifest, facts, MaxChannelRounds, true)
-	if err != nil {
-		return Content{}, err
-	}
-	canonical, err := json.Marshal(validated)
-	if err != nil || string(canonical) != string(raw) {
-		return Content{}, invalidModel()
-	}
-	return validated, nil
 }
