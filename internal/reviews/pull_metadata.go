@@ -43,11 +43,35 @@ type PullBranches struct {
 }
 
 type PullDisplayMetadata struct {
-	Diff             *PullDiff     `json:"diff,omitempty"`
-	IsDraft          *bool         `json:"is_draft,omitempty"`
-	MergedAt         string        `json:"merged_at,omitempty"`
-	MergeStateStatus string        `json:"merge_state_status,omitempty"`
-	Branches         *PullBranches `json:"branches,omitempty"`
+	Diff             *PullDiff      `json:"diff,omitempty"`
+	IsDraft          *bool          `json:"is_draft,omitempty"`
+	MergedAt         string         `json:"merged_at,omitempty"`
+	MergeStateStatus string         `json:"merge_state_status,omitempty"`
+	AutoMerge        *PullAutoMerge `json:"auto_merge,omitempty"`
+	Branches         *PullBranches  `json:"branches,omitempty"`
+}
+
+// PullAutoMerge is GitHub's pending auto-merge request on an open PR, as last
+// observed by a provider status read. It is display-only, never merge authority.
+type PullAutoMerge struct {
+	Method    string `json:"method"`
+	EnabledBy string `json:"enabled_by"`
+	EnabledAt string `json:"enabled_at,omitempty"`
+}
+
+func (a *PullAutoMerge) valid(state string) bool {
+	if a == nil {
+		return true
+	}
+	if state != "open" || !oneOf(a.Method, "merge", "squash", "rebase") || !validText(a.EnabledBy, 64, true) {
+		return false
+	}
+	if a.EnabledAt != "" {
+		if _, err := time.Parse(time.RFC3339, a.EnabledAt); err != nil || len(a.EnabledAt) > 64 {
+			return false
+		}
+	}
+	return true
 }
 
 func (m PullDisplayMetadata) Validate(state string) error {
@@ -56,6 +80,9 @@ func (m PullDisplayMetadata) Validate(state string) error {
 	}
 	if !oneOf(m.MergeStateStatus, "", "BEHIND", "BLOCKED", "CLEAN", "DIRTY", "DRAFT", "HAS_HOOKS", "UNKNOWN", "UNSTABLE") {
 		return validationError("Merge state is unsupported.")
+	}
+	if !m.AutoMerge.valid(state) {
+		return validationError("Auto-merge belongs only to an open pull request and needs a supported method and login.")
 	}
 	if m.Diff != nil {
 		for _, n := range []int64{m.Diff.Files, m.Diff.Additions, m.Diff.Deletions} {
@@ -111,6 +138,20 @@ func inheritedPullMetadata(body []any, p PullInput) (string, error) {
 	}
 	if p.MergeStateStatus != "" && (p.MergeStateStatus != "UNKNOWN" || m.MergeStateStatus != "") {
 		m.MergeStateStatus = p.MergeStateStatus
+	}
+	if p.autoMergeObserved {
+		// REST reads carry no enabled time; keep the one an earlier GraphQL
+		// read saw for the same request.
+		if next := p.autoMerge; next != nil && next.EnabledAt == "" && m.AutoMerge != nil && m.AutoMerge.Method == next.Method && m.AutoMerge.EnabledBy == next.EnabledBy {
+			kept := *next
+			kept.EnabledAt = m.AutoMerge.EnabledAt
+			m.AutoMerge = &kept
+		} else {
+			m.AutoMerge = next
+		}
+	}
+	if p.State != "open" {
+		m.AutoMerge = nil
 	}
 	if p.IsDraft != nil {
 		m.IsDraft = p.IsDraft

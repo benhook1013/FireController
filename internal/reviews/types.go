@@ -17,22 +17,25 @@ type ObservationRequest struct {
 }
 
 type PullInput struct {
-	Branches         *PullBranches `json:"-"`
-	MergeStateStatus string        `json:"merge_state_status,omitempty"`
-	Diff             *PullDiff     `json:"diff,omitempty"`
-	IsDraft          *bool         `json:"is_draft,omitempty"`
-	MergedAt         string        `json:"merged_at,omitempty"`
-	Number           int64         `json:"number"`
-	Title            string        `json:"title"`
-	State            string        `json:"state"`
-	HeadSHA          string        `json:"head_sha"`
-	BaseRef          string        `json:"base_ref"`
-	BaseSHA          string        `json:"base_sha"`
-	CIState          string        `json:"ci_state"`
-	Mergeability     string        `json:"mergeability"`
-	Complete         bool          `json:"complete"`
-	Runs             []RunInput    `json:"runs"`
-	Attempts         []Attempt     `json:"attempts"`
+	// Auto-merge comes only from provider status publications, never from callers.
+	autoMerge         *PullAutoMerge
+	autoMergeObserved bool
+	Branches          *PullBranches `json:"-"`
+	MergeStateStatus  string        `json:"merge_state_status,omitempty"`
+	Diff              *PullDiff     `json:"diff,omitempty"`
+	IsDraft           *bool         `json:"is_draft,omitempty"`
+	MergedAt          string        `json:"merged_at,omitempty"`
+	Number            int64         `json:"number"`
+	Title             string        `json:"title"`
+	State             string        `json:"state"`
+	HeadSHA           string        `json:"head_sha"`
+	BaseRef           string        `json:"base_ref"`
+	BaseSHA           string        `json:"base_sha"`
+	CIState           string        `json:"ci_state"`
+	Mergeability      string        `json:"mergeability"`
+	Complete          bool          `json:"complete"`
+	Runs              []RunInput    `json:"runs"`
+	Attempts          []Attempt     `json:"attempts"`
 }
 
 type RetiredPull struct {
@@ -181,6 +184,7 @@ type PullSummary struct {
 	ParentBaseMoved  bool                   `json:"parent_base_moved,omitempty"`
 	ReviewSize       *reviewsize.Assessment `json:"review_size,omitempty"`
 	mergeStateStatus string
+	autoMerge        *PullAutoMerge
 	MergeStatus      *MergeStatus           `json:"merge_status,omitempty"`
 	Observation      *PullObservationHealth `json:"observation,omitempty"`
 	// QueuePosition is the original zero-based position, only on selected views.

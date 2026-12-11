@@ -97,3 +97,48 @@ func TestSourceStatusChangedComparisonClearsCreditAndOrdinaryPathRefusesStatus(t
 		t.Fatal("invented passing CI state")
 	}
 }
+
+func TestSourceStatusAutoMergeKeepsEnabledTimeAndClears(t *testing.T) {
+	f := newAPIFixture(t)
+	p := nativePull(1)
+	p.State = "open"
+	f.observe(t, reviewRequest(0, []PullInput{p}), "start")
+	publish := func(auto *PullAutoMerge) {
+		t.Helper()
+		pins := sourcePins(t, f, 1)
+		err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			_, err := PublishSourceStatus(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: "service-lifecycle-sync"}, 701, pins, []SourceStatus{{Pull: sourcePull(1, p.Title), MergeStateStatus: "BLOCKED", AutoMerge: auto}})
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() *PullAutoMerge {
+		t.Helper()
+		var got PullResponse
+		nativeRead(t, f, "/pulls/1?include_merge_status=true", &got)
+		return got.Pull.MergeStatus.AutoMerge
+	}
+	graphQL := PullAutoMerge{Method: "squash", EnabledBy: "octo-cat", EnabledAt: "2026-12-11T08:00:00Z"}
+	publish(&graphQL)
+	if got := read(); got == nil || *got != graphQL {
+		t.Fatal("GraphQL auto-merge not shown", got)
+	}
+	// A REST read has no enabled time; the earlier one stays for the same request.
+	publish(&PullAutoMerge{Method: "squash", EnabledBy: "octo-cat"})
+	if got := read(); got == nil || *got != graphQL {
+		t.Fatal("REST read dropped the enabled time", got)
+	}
+	ordinary := sourcePull(1, "Renamed")
+	if _, err := sourcePublish(f, sourcePins(t, f, 1), ordinary); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got == nil || *got != graphQL {
+		t.Fatal("a publication without provider status cleared auto-merge", got)
+	}
+	publish(nil)
+	if got := read(); got != nil {
+		t.Fatal("disabled auto-merge still shown", got)
+	}
+}

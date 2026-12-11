@@ -893,13 +893,54 @@ type githubPull struct {
 		Ref  string           `json:"ref,required"`
 		Repo githubRepository `json:"repo,required"`
 	} `json:"base,required"`
-	ChangedFiles int64   `json:"changed_files,required"`
-	Additions    *int64  `json:"additions"`
-	Deletions    *int64  `json:"deletions"`
-	Draft        *bool   `json:"draft"`
-	MergedAt     *string `json:"merged_at"`
-	Mergeable    *bool   `json:"mergeable"`
-	MergeState   string  `json:"mergeable_state"`
+	ChangedFiles int64            `json:"changed_files,required"`
+	Additions    *int64           `json:"additions"`
+	Deletions    *int64           `json:"deletions"`
+	Draft        *bool            `json:"draft"`
+	MergedAt     *string          `json:"merged_at"`
+	Mergeable    *bool            `json:"mergeable"`
+	MergeState   string           `json:"mergeable_state"`
+	AutoMerge    *githubAutoMerge `json:"auto_merge"`
+}
+
+type githubAutoMerge struct {
+	EnabledBy *struct {
+		Login string `json:"login"`
+	} `json:"enabled_by"`
+	MergeMethod string `json:"merge_method"`
+	// EnabledAt is not in REST; the GraphQL pair read fills it.
+	EnabledAt string `json:"-"`
+}
+
+// normalizeAutoMerge drops an unusable request instead of failing the read:
+// auto-merge is a display fact, never review or merge authority.
+func normalizeAutoMerge(raw *githubAutoMerge) *AutoMerge {
+	if raw == nil || raw.EnabledBy == nil || !validLogin(raw.EnabledBy.Login) {
+		return nil
+	}
+	method := strings.ToLower(raw.MergeMethod)
+	if method != "merge" && method != "squash" && method != "rebase" {
+		return nil
+	}
+	out := &AutoMerge{Method: method, EnabledBy: raw.EnabledBy.Login}
+	if raw.EnabledAt != "" && len(raw.EnabledAt) <= 64 {
+		if at, err := time.Parse(time.RFC3339Nano, raw.EnabledAt); err == nil {
+			out.EnabledAt = at.UTC().Format(time.RFC3339)
+		}
+	}
+	return out
+}
+
+func validLogin(login string) bool {
+	if login == "" || len(login) > 64 {
+		return false
+	}
+	for _, r := range login {
+		if !(r == '-' || r == '_' || r == '[' || r == ']' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			return false
+		}
+	}
+	return true
 }
 
 type githubIssueComment struct {
@@ -1106,7 +1147,7 @@ func normalizePull(raw githubPull, expectedNumber int64) (Pull, error) {
 	default:
 		mergeState = "UNKNOWN"
 	}
-	return Pull{Title: raw.Title, Number: raw.Number, RepositoryID: raw.Base.Repo.ID, State: raw.State, Merged: raw.Merged, HeadSHA: raw.Head.SHA, HeadRef: headRef, HeadRepositoryID: headRepositoryID, BaseSHA: raw.Base.SHA, BaseRef: raw.Base.Ref, ChangedFiles: raw.ChangedFiles, Additions: raw.Additions, Deletions: raw.Deletions, IsDraft: raw.Draft, MergedAt: mergedAt, Mergeability: mergeability, MergeStateStatus: mergeState}, nil
+	return Pull{Title: raw.Title, Number: raw.Number, RepositoryID: raw.Base.Repo.ID, State: raw.State, Merged: raw.Merged, HeadSHA: raw.Head.SHA, HeadRef: headRef, HeadRepositoryID: headRepositoryID, BaseSHA: raw.Base.SHA, BaseRef: raw.Base.Ref, ChangedFiles: raw.ChangedFiles, Additions: raw.Additions, Deletions: raw.Deletions, IsDraft: raw.Draft, MergedAt: mergedAt, Mergeability: mergeability, MergeStateStatus: mergeState, AutoMerge: normalizeAutoMerge(raw.AutoMerge)}, nil
 }
 
 func normalizeIssueComment(raw githubIssueComment) (IssueComment, error) {

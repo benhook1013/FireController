@@ -944,7 +944,9 @@ function validReviewPull(value: unknown): value is ReviewPullSummary {
     (value.review_size === undefined || validReviewSize(value.review_size, value.number)) &&
     (value.observation === undefined || validObservationHealth(value.observation)) &&
     (value.merge_status === undefined ||
-      ['ready', 'blocked', 'pending', 'unknown'].includes(value.merge_status.state)) &&
+      (['ready', 'blocked', 'pending', 'unknown'].includes(value.merge_status.state) &&
+        (value.merge_status.auto_merge === undefined ||
+          (value.state === 'open' && ['merge', 'squash', 'rebase'].includes(value.merge_status.auto_merge.method))))) &&
     value.recent_runs.every((item) => validReviewRun(item, value.number)) &&
     value.latest_attempts.every(validReviewAttempt)
   );

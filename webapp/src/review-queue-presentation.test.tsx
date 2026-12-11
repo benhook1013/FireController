@@ -847,6 +847,38 @@ describe('truthful stored review presentation', () => {
     }
   });
 
+  it('renames the Merge pill while GitHub auto-merge is on and keeps its tone', () => {
+    const enabled_at = new Date(Date.now() - 125 * 60000).toISOString();
+    const html = markup(
+      <ReviewPullFacts
+        pull={{
+          ...pull(2),
+          merge_status: {
+            state: 'blocked',
+            reason: 'github_blocked',
+            auto_merge: { method: 'squash', enabled_by: 'octo-cat', enabled_at },
+          },
+        }}
+      />,
+    );
+    expect(html).toContain('>Auto-merge: Blocked</span>');
+    expect(html).toContain('review-mergeability review-fact-conflicting');
+    expect(html).toContain('Auto-merge on: squash, enabled by octo-cat 2h 5m ago. GitHub merges this PR');
+    const rest = markup(
+      <ReviewPullFacts
+        pull={{
+          ...pull(2),
+          merge_status: {
+            state: 'ready',
+            reason: 'github_clean',
+            auto_merge: { method: 'merge', enabled_by: 'octo-cat' },
+          },
+        }}
+      />,
+    );
+    expect(rest).toContain('Auto-merge on: merge commit, enabled by octo-cat. GitHub');
+  });
+
   it('renders observed diff size and actual merge time without inventing values for old snapshots', () => {
     const merged = {
       ...pull(1, 'merged'),

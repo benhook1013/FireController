@@ -94,6 +94,16 @@ type Pull struct {
 	MergedAt         string `json:",omitempty"`
 	Mergeability     string `json:",omitempty"`
 	MergeStateStatus string `json:",omitempty"`
+	// AutoMerge is GitHub's pending auto-merge request; nil means none.
+	AutoMerge *AutoMerge `json:",omitempty"`
+}
+
+// AutoMerge is display-only: Method is merge, squash or rebase. REST reads
+// carry no EnabledAt, so it is empty unless the GraphQL read supplied it.
+type AutoMerge struct {
+	Method    string
+	EnabledBy string
+	EnabledAt string `json:",omitempty"`
 }
 
 type IssueComment struct {

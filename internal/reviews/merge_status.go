@@ -5,13 +5,23 @@ package reviews
 type MergeStatus struct {
 	State  string `json:"state"`
 	Reason string `json:"reason"`
+	// AutoMerge is present while GitHub's auto-merge is enabled.
+	AutoMerge *PullAutoMerge `json:"auto_merge,omitempty"`
 }
 
 func mergeStatus(p PullSummary) *MergeStatus {
+	status := githubMergeStatus(p)
+	if status != nil && p.State == "open" {
+		status.AutoMerge = p.autoMerge
+	}
+	return status
+}
+
+func githubMergeStatus(p PullSummary) *MergeStatus {
 	if p.State == "merged" || p.State == "closed" {
 		return nil
 	}
-	result := func(state, reason string) *MergeStatus { return &MergeStatus{state, reason} }
+	result := func(state, reason string) *MergeStatus { return &MergeStatus{State: state, Reason: reason} }
 	if p.State != "open" {
 		return result("unknown", "pull_state_unknown")
 	}

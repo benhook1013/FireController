@@ -18,6 +18,9 @@ type SourceStatus struct {
 	// publisher retains it only for an unchanged comparison, like empty CIState.
 	Mergeability     string
 	MergeStateStatus string
+	// AutoMerge is the observed auto-merge request; nil means none is enabled.
+	// Every status publication comes from a provider read that reports it.
+	AutoMerge *PullAutoMerge
 }
 
 // PublishSourceStatus shares source metadata's pre-I/O CAS, evidence retention

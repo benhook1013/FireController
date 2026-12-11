@@ -614,9 +614,16 @@ export interface ReviewObserverHealth {
   started_at?: string;
 }
 
+export interface ReviewAutoMerge {
+  method: 'merge'|'squash'|'rebase';
+  enabled_by: string;
+  enabled_at?: string;
+}
+
 export interface ReviewMergeStatus {
   state: 'ready'|'blocked'|'pending'|'unknown';
   reason: string;
+  auto_merge?: ReviewAutoMerge;
 }
 
 export interface ReviewPullSummary {
@@ -1250,6 +1257,7 @@ export const apiShapes = {
   ReviewAttemptItem: { source_attempt_id: 's', channel: 's', head_sha: 's', state: 's', started_at: 's', finished_at: 's', duration_seconds: '~i', source_run_id: 's', trigger_id: 's', provider_review_id: 's', reason: '?s', source: 's' },
   ReviewAttemptSummary: { source_attempt_id: 's', channel: 's', head_sha: 's', state: 's', started_at: 's', finished_at: 's', duration_seconds: '~i', source_run_id: 's', trigger_id: 's', provider_review_id: 's', reason: '?s' },
   ReviewAttempts: { project_id: 's', revision: 'i', snapshot_id: 's', source: 's', observed_at: 's', recorded_at: 's', items: '[]@ReviewAttemptItem', cursor: '?s', has_more: 'b' },
+  ReviewAutoMerge: { method: 's', enabled_by: 's', enabled_at: '?s' },
   ReviewCancelledWait: { baseline_attempt_id: 's', head_sha: 's', cancelled_at: 's' },
   ReviewFinding: { operational_proof: '?@ReviewOperationalProof', route: '?@ReviewFindingRoute', source_finding_id: 's', title: 's', detail: 's', severity: 's', disposition: 's', decision_reason: 's', actor: 's', decided_at: 's', fix_sha: 's', proof_note: 's', resolved_at: 's', display_severity: '?s' },
   ReviewFindingRoute: { id: 's', target_pull_number: 'i', revision: 'i', state: 's', disposition: 's', reason: 's', actor: 's', decided_at: 's', fix_sha: 's', proof_note: 's', fixed_at: 's' },
@@ -1257,7 +1265,7 @@ export const apiShapes = {
   ReviewFrontSourceProgress: { verified_pull_count: 'i', queue_pull_count: 'i', next_unverified_pull_number: '?i' },
   ReviewFronts: { project_id: 's', configured: 'b', repository_id: 'i', configuration_revision: 'i', policy_revision: 'i', snapshot_id: '?s', queue: '[]i', channels: '[]@ReviewFrontChannel' },
   ReviewGroup: { title: 's', pull_numbers: '[]i' },
-  ReviewMergeStatus: { state: 's', reason: 's' },
+  ReviewMergeStatus: { state: 's', reason: 's', auto_merge: '?@ReviewAutoMerge' },
   ReviewObserverHealth: { state: 's', started_at: '?s' },
   ReviewOperationWait: { queue_ahead_pull_number: '?i', source_retry: '?@ReviewSourceRetry', cli_allowance: '?@ReviewAllowanceObservation', baseline_attempt_id: '?s', retry_not_before: '?s', paused: 'b' },
   ReviewOperationalProof: { digest: 's', note: 's', actor_id: 's', recorded_at: 's' },
@@ -1371,6 +1379,7 @@ export interface ApiShapeTypes {
   ReviewAttemptItem: ReviewAttemptItem;
   ReviewAttemptSummary: ReviewAttemptSummary;
   ReviewAttempts: ReviewAttempts;
+  ReviewAutoMerge: ReviewAutoMerge;
   ReviewCancelledWait: ReviewCancelledWait;
   ReviewFinding: ReviewFinding;
   ReviewFindingRoute: ReviewFindingRoute;

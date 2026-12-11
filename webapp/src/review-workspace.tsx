@@ -88,6 +88,7 @@ import type {
   ReviewAcceptedSeverity,
   ReviewRunSummary,
   ReviewSnapshot,
+  ReviewAutoMerge,
 } from './types';
 
 const pageSize = 20;
@@ -584,6 +585,11 @@ export function reviewCIDisplay(pull: ReviewPullSummary) {
   }
   return { state: 'unknown', label: 'Checking CI', detail: 'Waiting for the first check of this PR revision.' };
 }
+const autoMergeMethods = { merge: 'merge commit', squash: 'squash', rebase: 'rebase' };
+export function autoMergeSummary(autoMerge: ReviewAutoMerge, now = Date.now()): string {
+  const when = autoMerge.enabled_at ? ` ${relativeAge(autoMerge.enabled_at, now)}` : '';
+  return `Auto-merge on: ${autoMergeMethods[autoMerge.method]}, enabled by ${autoMerge.enabled_by}${when}`;
+}
 export function ReviewMergeStatus({ pull }: { pull: ReviewPullSummary }) {
   if (pull.state === 'merged' || pull.state === 'closed') return null;
   const status = pull.merge_status ?? { state: 'unknown' as const, reason: 'merge_state_unknown' };
@@ -608,7 +614,9 @@ export function ReviewMergeStatus({ pull }: { pull: ReviewPullSummary }) {
   const states = { ready: 'Ready', blocked: 'Blocked', pending: 'Waiting', unknown: 'Unknown' };
   const colours = { ready: 'mergeable', blocked: 'conflicting', pending: 'pending', unknown: 'unknown' };
   const tones = { ready: 'ok', blocked: 'bad', pending: 'waiting', unknown: 'none' };
-  const text = `Merge: ${labels[status.reason] ?? states[status.state]}`;
+  // Auto-merge renames the pill only; its width share stays the same.
+  const autoMerge = status.auto_merge;
+  const text = `${autoMerge ? 'Auto-merge' : 'Merge'}: ${labels[status.reason] ?? states[status.state]}`;
   const reasons: Record<string, string> = {
     github_blocked: 'Open the PR on GitHub to see what’s blocking the merge.',
     github_behind: 'This PR needs changes from its base branch.',
@@ -617,7 +625,13 @@ export function ReviewMergeStatus({ pull }: { pull: ReviewPullSummary }) {
   };
   return (
     <span
-      title={[text, reasons[status.reason]].filter(Boolean).join('. ')}
+      title={[
+        text,
+        reasons[status.reason],
+        autoMerge && `${autoMergeSummary(autoMerge)}. GitHub merges this PR when its requirements pass`,
+      ]
+        .filter(Boolean)
+        .join('. ')}
       data-tone={tones[status.state]}
       className={`badge review-fact-pill review-mergeability review-fact-${colours[status.state]}`}
     >
@@ -1599,6 +1613,14 @@ export function ReviewPullView() {
                       <code>{value.pull.base_sha}</code>
                     </dd>
                   </div>
+                  {value.pull.state === 'open' && value.pull.merge_status?.auto_merge && (
+                    <div>
+                      <dt>Auto-merge</dt>
+                      <dd>
+                        <ReviewAutoMergeDetail value={value.pull.merge_status.auto_merge} />
+                      </dd>
+                    </div>
+                  )}
                   <div>
                     <dt>Source</dt>
                     <dd>{value.source}</dd>
@@ -1631,6 +1653,20 @@ export function ReviewPullView() {
         )}
       </ReadState>
     </article>
+  );
+}
+function ReviewAutoMergeDetail({ value }: { value: ReviewAutoMerge }) {
+  const method = autoMergeMethods[value.method];
+  return (
+    <>
+      {method[0].toUpperCase() + method.slice(1)}, enabled by {value.enabled_by}
+      {value.enabled_at && (
+        <>
+          {' '}
+          <RelativeTime value={value.enabled_at} label="Enabled" />
+        </>
+      )}
+    </>
   );
 }
 function reviewStart(run: ReviewRunSummary): { value: string; label: string } | undefined {

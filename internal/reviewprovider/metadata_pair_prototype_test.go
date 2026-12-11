@@ -14,12 +14,12 @@ func metadataPairFixture() map[string]any {
 		return map[string]any{"fullDatabaseId": "20", "nameWithOwner": "owner/repo", "defaultBranchRef": map[string]any{"name": "main"}}
 	}
 	pull := func(n int64) map[string]any {
-		return map[string]any{"title": "Metadata proof", "number": n, "state": "OPEN", "merged": false, "headRefOid": candidateHead, "headRefName": "feature", "headRepository": repo(), "baseRefOid": candidateBase, "baseRefName": "main", "baseRepository": repo(), "changedFiles": 3, "additions": 4, "deletions": 2, "isDraft": false, "mergedAt": nil, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
+		return map[string]any{"title": "Metadata proof", "number": n, "state": "OPEN", "merged": false, "headRefOid": candidateHead, "headRefName": "feature", "headRepository": repo(), "baseRefOid": candidateBase, "baseRefName": "main", "baseRepository": repo(), "changedFiles": 3, "additions": 4, "deletions": 2, "isDraft": false, "mergedAt": nil, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "autoMergeRequest": nil}
 	}
 	return map[string]any{"data": map[string]any{"repository": map[string]any{"fullDatabaseId": "20", "nameWithOwner": "owner/repo", "p0": pull(7), "p1": pull(8)}, "rateLimit": map[string]any{"cost": 1}}}
 }
 func TestMetadataPairPrototypeExactNormalizedFields(t *testing.T) {
-	for _, mode := range []string{"open", "draft", "unknown", "conflicting", "closed", "merged", "deleted_fork", "fork", "stale_base"} {
+	for _, mode := range []string{"open", "draft", "unknown", "conflicting", "closed", "merged", "deleted_fork", "fork", "stale_base", "auto_merge"} {
 		t.Run(mode, func(t *testing.T) {
 			f := metadataPairFixture()
 			r := f["data"].(map[string]any)["repository"].(map[string]any)
@@ -75,6 +75,11 @@ func TestMetadataPairPrototypeExactNormalizedFields(t *testing.T) {
 			case "stale_base":
 				p["baseRefOid"] = strings.Repeat("e", 40)
 				raw.Base.SHA = strings.Repeat("e", 40)
+			case "auto_merge":
+				p["autoMergeRequest"] = map[string]any{"enabledAt": "2026-12-11T08:00:00Z", "mergeMethod": "SQUASH", "enabledBy": map[string]any{"login": "octo-cat"}}
+				raw.AutoMerge = &githubAutoMerge{MergeMethod: "squash", EnabledAt: "2026-12-11T08:00:00Z", EnabledBy: &struct {
+					Login string `json:"login"`
+				}{"octo-cat"}}
 			}
 			body, _ := json.Marshal(f)
 			got := decodeMetadataPair(body, 20, "owner/repo", [2]int64{7, 8})
@@ -86,6 +91,9 @@ func TestMetadataPairPrototypeExactNormalizedFields(t *testing.T) {
 			}
 			if err != nil || got[0].Err != nil || got[1].Err != nil || !reflect.DeepEqual(got[0].Pull, want) {
 				t.Fatalf("same fields failed: %+v %+v %v", got[0], want, err)
+			}
+			if wantAuto := (mode == "auto_merge"); (got[0].Pull.AutoMerge != nil) != wantAuto || wantAuto && *got[0].Pull.AutoMerge != (AutoMerge{Method: "squash", EnabledBy: "octo-cat", EnabledAt: "2026-12-11T08:00:00Z"}) {
+				t.Fatalf("auto-merge: %+v", got[0].Pull.AutoMerge)
 			}
 		})
 	}
@@ -135,5 +143,30 @@ func TestMetadataPairPrototypeRefusesMalformedAndIsolatesMembers(t *testing.T) {
 				t.Fatal(mode, fmt.Sprint(got[0].Err), fmt.Sprint(got[1].Err))
 			}
 		})
+	}
+}
+
+func TestRESTPullAutoMergeIsDisplayOnly(t *testing.T) {
+	for _, c := range []struct {
+		raw  any
+		want *AutoMerge
+	}{
+		{nil, nil},
+		{map[string]any{"enabled_by": map[string]any{"login": "octo-cat", "id": 1}, "merge_method": "rebase", "commit_title": "x"}, &AutoMerge{Method: "rebase", EnabledBy: "octo-cat"}},
+		// An unusable request is dropped; the PR read itself still succeeds.
+		{map[string]any{"enabled_by": map[string]any{"login": "octo-cat"}, "merge_method": "fast_forward"}, nil},
+		{map[string]any{"enabled_by": nil, "merge_method": "merge"}, nil},
+	} {
+		fixture := candidatePullFixture()
+		fixture["auto_merge"] = c.raw
+		b, _ := json.Marshal(fixture)
+		var raw githubPull
+		if err := decodeProviderJSON(b, &raw); err != nil {
+			t.Fatal(err)
+		}
+		got, err := normalizePull(raw, 7)
+		if err != nil || !reflect.DeepEqual(got.AutoMerge, c.want) {
+			t.Fatalf("%v: %+v %v", c.raw, got.AutoMerge, err)
+		}
 	}
 }

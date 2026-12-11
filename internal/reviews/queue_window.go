@@ -304,7 +304,7 @@ func readQueueWindow(ctx context.Context, store *core.Store, scope core.Scope, v
 			if err != nil {
 				return err
 			}
-			item.Diff, item.IsDraft, item.MergedAt, item.mergeStateStatus = metadata.Diff, metadata.IsDraft, metadata.MergedAt, metadata.MergeStateStatus
+			item.Diff, item.IsDraft, item.MergedAt, item.mergeStateStatus, item.autoMerge = metadata.Diff, metadata.IsDraft, metadata.MergedAt, metadata.MergeStateStatus, metadata.AutoMerge
 			if displayPositions != nil {
 				position = displayPositions[position]
 				item.ParentPullNumber = parents[item.Number]

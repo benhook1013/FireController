@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const metadataPairFields = `title number state merged headRefOid headRefName headRepository{fullDatabaseId nameWithOwner defaultBranchRef{name}} baseRefOid baseRefName baseRepository{fullDatabaseId nameWithOwner defaultBranchRef{name}} changedFiles additions deletions isDraft mergedAt mergeable mergeStateStatus`
+const metadataPairFields = `title number state merged headRefOid headRefName headRepository{fullDatabaseId nameWithOwner defaultBranchRef{name}} baseRefOid baseRefName baseRepository{fullDatabaseId nameWithOwner defaultBranchRef{name}} changedFiles additions deletions isDraft mergedAt mergeable mergeStateStatus autoMergeRequest{enabledAt mergeMethod enabledBy{login}}`
 const metadataPairQuery = `query($owner:String!,$repo:String!,$n0:Int!,$n1:Int!){repository(owner:$owner,name:$repo){fullDatabaseId nameWithOwner p0:pullRequest(number:$n0){` + metadataPairFields + `} p1:pullRequest(number:$n1){` + metadataPairFields + `}} rateLimit{cost}}`
 
 type metadataPairRepo struct {
@@ -37,6 +37,13 @@ type metadataPairPull struct {
 	MergedAt   *string           `json:"mergedAt,required"`
 	Mergeable  string            `json:"mergeable,required"`
 	MergeState string            `json:"mergeStateStatus,required"`
+	AutoMerge  *struct {
+		EnabledAt   *string `json:"enabledAt,required"`
+		MergeMethod string  `json:"mergeMethod,required"`
+		EnabledBy   *struct {
+			Login string `json:"login,required"`
+		} `json:"enabledBy,required"`
+	} `json:"autoMergeRequest,required"`
 }
 type PullMetadataPairResult struct {
 	Pull       Pull
@@ -64,6 +71,14 @@ func metadataPull(p metadataPairPull, id int64, name string, number int64) (out 
 		return fail()
 	}
 	raw := githubPull{Title: p.Title, Number: p.Number, Merged: p.Merged, ChangedFiles: p.Changed, Additions: &p.Additions, Deletions: &p.Deletions, Draft: &p.Draft, MergedAt: p.MergedAt, MergeState: p.MergeState}
+	if a := p.AutoMerge; a != nil && a.EnabledBy != nil {
+		raw.AutoMerge = &githubAutoMerge{MergeMethod: a.MergeMethod, EnabledBy: &struct {
+			Login string `json:"login"`
+		}{a.EnabledBy.Login}}
+		if a.EnabledAt != nil {
+			raw.AutoMerge.EnabledAt = *a.EnabledAt
+		}
+	}
 	switch p.State {
 	case "OPEN":
 		raw.State = "open"

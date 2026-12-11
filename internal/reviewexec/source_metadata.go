@@ -11,6 +11,14 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
+// sourceAutoMerge copies the provider's auto-merge request for display.
+func sourceAutoMerge(p reviewprovider.Pull) *reviews.PullAutoMerge {
+	if p.AutoMerge == nil || p.State != "open" || p.Merged {
+		return nil
+	}
+	return &reviews.PullAutoMerge{Method: p.AutoMerge.Method, EnabledBy: p.AutoMerge.EnabledBy, EnabledAt: p.AutoMerge.EnabledAt}
+}
+
 func sourceDisplayPull(plan SourcePlan) reviews.PullInput {
 	p := plan.Pull
 	title := strings.TrimSpace(p.Title)
@@ -78,7 +86,7 @@ func publishSourceRefreshStatus(ctx context.Context, tx *sql.Tx, scope core.Scop
 	if mergeState == "" {
 		mergeState = "UNKNOWN"
 	}
-	status := reviews.SourceStatus{Pull: sourceDisplayPull(plan), Mergeability: mergeability, MergeStateStatus: mergeState}
+	status := reviews.SourceStatus{Pull: sourceDisplayPull(plan), Mergeability: mergeability, MergeStateStatus: mergeState, AutoMerge: sourceAutoMerge(plan.Pull)}
 	if ci != nil {
 		status.CIState = sourceCIQueueState(ci.State)
 	}
