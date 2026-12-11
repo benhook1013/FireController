@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/reviewworkspace"
@@ -193,6 +194,10 @@ func TestPendingQuotaObservationScopesWaitToOlderMatchingProbes(t *testing.T) {
 }
 
 func TestConcurrentLaunchWaitsForCapturedSameQuotaExhaustion(t *testing.T) {
+	synctest.Test(t, testConcurrentLaunchWaitsForCapturedSameQuotaExhaustion)
+}
+
+func testConcurrentLaunchWaitsForCapturedSameQuotaExhaustion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	now := time.Now()
@@ -239,12 +244,16 @@ func TestConcurrentLaunchWaitsForCapturedSameQuotaExhaustion(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("launch verification did not start")
 	}
+	// Let the verified worker either block on the same-quota hold or run
+	// to completion before checking for launches. A wall-clock delay
+	// cannot tell these cases apart on a busy runner.
+	synctest.Wait()
 	select {
 	case <-launched:
 		t.Fatal("older permit launched while the exhaustion observation was provisional")
 	case err := <-result:
 		t.Fatal("admission did not wait for the observation", err)
-	case <-time.After(25 * time.Millisecond):
+	default:
 	}
 
 	r.mu.Lock()

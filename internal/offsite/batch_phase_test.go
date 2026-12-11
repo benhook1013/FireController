@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/backupphase"
@@ -49,10 +50,30 @@ func TestBatchPhaseLeaseBlocksStagingAndResumes(t *testing.T) {
 	if got, err := os.ReadFile(sentinel); err != nil || string(got) != sentinelContents {
 		t.Fatalf("phase-blocked batch changed owned staging: %q, %v", got, err)
 	}
-	release()
-	if _, e = pushBatch(t.Context(), b, cs, ts); e != nil {
-		t.Fatal(e)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := pushBatch(ctx, b, cs, ts)
+			done <- err
+		}()
+		// While the lease is held, the only durable wait for this batch
+		// is the contended Acquire retry timer. No wall-clock guess.
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("batch returned before lease release: %v", err)
+		default:
+		}
+		if got, err := os.ReadFile(sentinel); err != nil || string(got) != sentinelContents {
+			t.Fatalf("waiting batch changed owned staging: %q, %v", got, err)
+		}
+		release()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
 		t.Fatalf("batch did not reclaim interrupted staging after phase release: %v", err)
 	}

@@ -3,6 +3,8 @@ package reviewworkspace
 import (
 	"errors"
 	"os/exec"
+	"runtime"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -13,19 +15,36 @@ import (
 // Start suspended so not even the first Git instruction can run unowned.
 // The job owns the whole process tree and is the writer-disposal witness.
 func runFetchWithCustody(command *exec.Cmd) (bool, error) {
+	disposed, _, err := runFetchWithObservation(command)
+	return disposed, err
+}
+
+func runFetchWithObservation(command *exec.Cmd) (bool, func() bool, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return true, err
+		return true, nil, err
 	}
-	defer windows.CloseHandle(job)
+	keep := false
+	defer func() {
+		if !keep {
+			_ = windows.CloseHandle(job)
+		}
+	}()
+	finish := func(err error) (bool, func() bool, error) {
+		if waitFetchJobEmpty(job) {
+			return true, nil, err
+		}
+		keep = true
+		return false, observeFetchJob(job), err
+	}
 	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
 	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
-		return true, err
+		return true, nil, err
 	}
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED}
 	if err := command.Start(); err != nil {
-		return true, err
+		return true, nil, err
 	}
 	pid := uint32(command.Process.Pid)
 	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
@@ -37,22 +56,51 @@ func runFetchWithCustody(command *exec.Cmd) (bool, error) {
 		// The suspended process has not run or acquired any scratch path.
 		_ = command.Process.Kill()
 		_ = command.Wait()
-		return true, err
+		return true, nil, err
 	}
 	if err := resumeFetchMainThread(pid); err != nil {
 		_ = windows.TerminateJobObject(job, 1)
 		_ = command.Process.Kill()
 		_ = command.Wait()
-		return waitFetchJobEmpty(job), err
+		return finish(err)
 	}
 	err = command.Wait()
 	if fetchJobEmpty(job) {
-		return true, err
+		return true, nil, err
 	}
 	// WaitDelay may have closed our pipes or killed the direct process only.
 	// Termination and the later count are both on the retained kernel handle.
 	_ = windows.TerminateJobObject(job, 1)
-	return waitFetchJobEmpty(job), err
+	return finish(err)
+}
+
+// The exact kernel handle is the witness. Keep it until the job positively
+// reports no writers, not merely until termination was requested.
+func observeFetchJob(job windows.Handle) func() bool {
+	type retainedJob struct {
+		mu       sync.Mutex
+		handle   windows.Handle
+		disposed bool
+	}
+	retained := &retainedJob{handle: job}
+	cleanup := runtime.AddCleanup(retained, func(handle windows.Handle) {
+		_ = windows.CloseHandle(handle)
+	}, job)
+	return func() bool {
+		defer runtime.KeepAlive(retained)
+		retained.mu.Lock()
+		defer retained.mu.Unlock()
+		if retained.disposed {
+			return true
+		}
+		if !fetchJobEmpty(retained.handle) {
+			return false
+		}
+		cleanup.Stop()
+		_ = windows.CloseHandle(retained.handle)
+		retained.disposed = true
+		return true
+	}
 }
 
 var getFetchThreadOwner = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessIdOfThread")

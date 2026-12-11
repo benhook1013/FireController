@@ -670,3 +670,21 @@ func TestBatchDanglingSourceWithTrailingSeparator(t *testing.T) {
 		t.Fatal("unresolved traversal did not fail closed")
 	}
 }
+
+func TestBatchDanglingSourceWithLeadingCurrentDirectory(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "source")
+	sep := string(filepath.Separator)
+	if err := os.Symlink("."+sep+"."+sep+"removed-volume"+sep, link); err != nil {
+		t.Skipf("cannot create source symlink: %v", err)
+	}
+	if sourcePathOverlaps(link, filepath.Join(root, "workspace")) {
+		t.Fatal("a disjoint dangling relative source was refused")
+	}
+	if !sourcePathOverlaps(link, filepath.Join(root, "removed-volume", "workspace")) {
+		t.Fatal("a workspace inside the dangling relative source was admitted")
+	}
+}
