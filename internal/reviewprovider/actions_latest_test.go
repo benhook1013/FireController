@@ -154,3 +154,37 @@ func TestLatestActionsRunsPreservesFilteredInventoryBoundary(t *testing.T) {
 		t.Fatal("bounded complete inventory rejected or changed", err)
 	}
 }
+
+func TestLatestActionsRunsSkippedRunNeverSupersedesExecutedRun(t *testing.T) {
+	skipped := func(id, number int64) ActionsHeadRun {
+		run := latestActionsRun(id, 30, number)
+		run.Conclusion = "skipped"
+		return run
+	}
+	failed := latestActionsRun(3, 30, 3)
+	failed.Conclusion = "failure"
+	for name, c := range map[string]struct {
+		runs []ActionsHeadRun
+		want int64
+	}{
+		// A PR title edit adds a skipped run after the real gate run.
+		"edit after success":    {[]ActionsHeadRun{latestActionsRun(1, 30, 1), skipped(2, 2)}, 1},
+		"newer failure wins":    {[]ActionsHeadRun{latestActionsRun(1, 30, 1), skipped(2, 2), failed}, 3},
+		"lone skipped selected": {[]ActionsHeadRun{skipped(2, 2)}, 2},
+		"newest skipped of two": {[]ActionsHeadRun{skipped(1, 1), skipped(2, 2)}, 2},
+	} {
+		for _, reverse := range []bool{false, true} {
+			in := latestActionsFixture()
+			in.Runs = append([]ActionsHeadRun(nil), c.runs...)
+			if reverse {
+				for i, j := 0, len(in.Runs)-1; i < j; i, j = i+1, j-1 {
+					in.Runs[i], in.Runs[j] = in.Runs[j], in.Runs[i]
+				}
+			}
+			got, err := LatestActionsRuns(in)
+			if err != nil || len(got.Runs) != 1 || got.Runs[0].RunNumber != c.want {
+				t.Fatal(name, got.Runs, err)
+			}
+		}
+	}
+}
