@@ -3,9 +3,12 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
-	"github.com/benhook1013/FireController/internal/core"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func continuityFixture(t *testing.T, channel string, selected bool) (*attemptFixture, Run) {
@@ -39,6 +42,52 @@ func continuityGuard(t *testing.T, f *attemptFixture, r Run) error {
 	t.Helper()
 	return f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error { return f.e.requireAutomaticRun(ctx, tx, r) })
 }
+
+func selectedContinuityCopies(t *testing.T, channel string) func(*testing.T) (*attemptFixture, Run) {
+	t.Helper()
+	seed, run := continuityFixture(t, channel, true)
+	// Snapshot the complete committed synthetic fixture before any fault is
+	// applied. Every case opens its own store and writer from that snapshot.
+	staging := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(staging, 0700); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(staging, "continuity.sqlite")
+	if err := seed.store.Snapshot(t.Context(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	database, err := os.ReadFile(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func(t *testing.T) (*attemptFixture, Run) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "private")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "firecontroller.sqlite"), database, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "bootstrap-admin.token"), []byte(seed.admin+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		store, err := core.Open(t.Context(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		f := attemptFixtureFromHTTP(t, &httpFixture{store: store, admin: seed.admin, writer: seed.writer})
+		if got := schedulingLatest(t, f); got != run {
+			t.Fatal("copied fixture changed the selected run", got, run)
+		}
+		if err := continuityGuard(t, f, run); err != nil {
+			t.Fatal("copied fixture refused the pristine selected run", err)
+		}
+		return f, run
+	}
+}
+
 func TestRetainedAutomaticAuthorizationSurvivesUnrelatedLaneToggle(t *testing.T) {
 	for _, channel := range []string{"hosted", "cli"} {
 		t.Run(channel, func(t *testing.T) {
@@ -75,9 +124,16 @@ func TestRetainedAutomaticAuthorizationSurvivesUnrelatedLaneToggle(t *testing.T)
 
 func TestRetainedAutomaticAuthorizationRequiresCompleteAuthorityAndHistory(t *testing.T) {
 	for _, channel := range []string{"hosted", "cli"} {
+		copySelected := selectedContinuityCopies(t, channel)
 		for _, fault := range []string{"lane-disabled", "lane-off-on", "missing-initial", "missing-middle", "missing-current", "duplicate-revision", "original-actor", "current-actor", "malformed-payload", "duplicate-channel", "fractional-revision", "null-lane", "revoked-original", "lost-write", "retired-original", "revoked-current", "mismatched-child", "unselected"} {
 			t.Run(channel+"/"+fault, func(t *testing.T) {
-				f, r := continuityFixture(t, channel, fault != "unselected")
+				var f *attemptFixture
+				var r Run
+				if fault == "unselected" {
+					f, r = continuityFixture(t, channel, false)
+				} else {
+					f, r = copySelected(t)
+				}
 				switch fault {
 				case "lane-disabled", "lane-off-on":
 					hosted, cli := true, true

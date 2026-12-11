@@ -73,7 +73,10 @@ type runtimeAllowanceFixture struct {
 
 func newRuntimeAllowanceFixture(t *testing.T) *runtimeAllowanceFixture {
 	t.Helper()
-	f := newCLIEvidenceFixture(t)
+	f := newRuntimeEvidenceFixture(t, t.TempDir())
+	// Bind Hosted captures to distinct, fixed comparison commits.
+	f.baseSHA, f.headSHA = strings.Repeat("21a4", 10), strings.Repeat("89bc", 10)
+	f.seedLegacyConfiguration(t)
 	raw, err := f.engine.Enqueue(t.Context(), f.scope(t, f.writer, false), "runtime-hosted-allowance", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: f.headSHA})
 	if err != nil {
 		t.Fatal(err)

@@ -42,13 +42,8 @@ type cliEvidenceFixture struct {
 	headSHA  string
 }
 
-func newCLIEvidenceFixture(t *testing.T) *cliEvidenceFixture {
+func newRuntimeEvidenceFixture(t *testing.T, root string) *cliEvidenceFixture {
 	t.Helper()
-	git, err := exec.LookPath("git")
-	if err != nil {
-		t.Skip("git is required for the isolated workspace proof")
-	}
-	root := t.TempDir()
 	storeDir := filepath.Join(root, "private-store")
 	store := fixturestore.Open(t, storeDir, "reviewruntime-evidence", reviews.EnsureSchema, reviewexec.EnsureSchema, reviewexec.EnsureEvidenceSchema)
 	adminData, err := os.ReadFile(filepath.Join(storeDir, "bootstrap-admin.token"))
@@ -70,6 +65,17 @@ func newCLIEvidenceFixture(t *testing.T) *cliEvidenceFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return f
+}
+
+func newCLIEvidenceFixture(t *testing.T) *cliEvidenceFixture {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required for the isolated workspace proof")
+	}
+	root := t.TempDir()
+	f := newRuntimeEvidenceFixture(t, root)
 	f.captures, err = NewCaptureStore(filepath.Join(root, "capture-artifacts"))
 	if err != nil {
 		t.Fatal(err)

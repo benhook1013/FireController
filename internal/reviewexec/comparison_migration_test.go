@@ -415,6 +415,7 @@ func comparisonMigrationRetainedHistory(t *testing.T) (*attemptFixture, Attempt,
 	if err != nil {
 		t.Fatal(err)
 	}
+	scope := f.scope(t, attemptProject, f.writer, false)
 	for i := 0; i < 130; i++ {
 		next := coverageNextAttempt(t, f, fmt.Sprintf("migration-history-%d", i), "cli", strings.Repeat("9", 40))
 		capture := source.Capture
@@ -427,6 +428,15 @@ func comparisonMigrationRetainedHistory(t *testing.T) (*attemptFixture, Attempt,
 		}
 		adjudicationComplete(t, f, next)
 		assertAutoFinalizedAndPublished(t, f, recorded.ID, 1, FindingCounts{})
+		if i < 102 {
+			body, err := f.e.FinalizeReviewEvidence(t.Context(), scope, fmt.Sprintf("closed-finalize-%d", i), recorded.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(1)})
+			adjudicationReceipt(t, body, err, recorded.ID, "finalized", 1)
+		}
+		if i+1 == 102 {
+			// Prove current coverage with the complete older history before
+			// exercising the larger migration page boundary.
+			assertClosedComparisonHistory(t, f, a, current, 103)
+		}
 	}
 	return f, a, current
 }
