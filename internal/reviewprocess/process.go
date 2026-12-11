@@ -81,6 +81,9 @@ type Capture struct {
 	Started  bool
 	// Exited proves the leader was reaped and the owned process group was absent.
 	Exited bool
+	// Interrupted records that a started review did not establish a clean
+	// execution result even if its process later exited.
+	Interrupted bool
 }
 
 type Runner struct {
@@ -252,13 +255,14 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 			// bounded output. A nonzero or unproven result releases it.
 			observedZero, capturedAt = r.beginPendingQuotaZero(key, expectedOrganization)
 			result, err := parseUsage(stdout, expectedRepository, expectedOrganization)
-			if err != nil || result.Remaining != 0 {
+			if !errors.Is(err, errUsageBillingActive) && (err != nil || result.Remaining != 0) {
 				releaseZero()
 			}
 		})
 	}
 	usage, err := readUsageWithLookupRetry(ctx, commandCtx, read)
-	if err != nil {
+	billingActive := errors.Is(err, errUsageBillingActive)
+	if err != nil && !billingActive {
 		if ctx.Err() != nil {
 			return Usage{}, processError("usage_unavailable", false)
 		}
@@ -276,10 +280,14 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	if ctx.Err() != nil {
 		return Usage{}, processError("usage_unavailable", false)
 	}
-	// A verified zero can retire older matching permits even when a refresh
-	// superseded this caller. Returning facts still requires its current token.
-	if usage.Remaining == 0 && observedZero != 0 {
+	// A verified zero or active billing can retire older matching permits
+	// even when a refresh superseded this caller. Returning usable allowance
+	// still requires its current token.
+	if (billingActive || usage.Remaining == 0) && observedZero != 0 {
 		r.fenceOlderQuotaPermits(key, expectedOrganization, generation, observedZero)
+	}
+	if billingActive {
+		return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageResponseUnproven}
 	}
 	if generation != query.generation {
 		return Usage{}, processError("usage_unavailable", false)
@@ -440,6 +448,9 @@ func classifyUsageRun(result runResult, repository, organization string) (Usage,
 			return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageLookupFailed}
 		}
 		if result.capture.ExitCode == 0 {
+			if errors.Is(err, errUsageBillingActive) {
+				return Usage{}, err
+			}
 			if err != nil {
 				return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageResponseUnproven}
 			}
@@ -584,6 +595,13 @@ var errQuotaObservationPending = errors.New("same-quota observation pending veri
 
 func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, expected *usagePermit, verify func(context.Context) error, launch func() error) error {
 	for {
+		select {
+		case <-expected.withdrawn:
+			if ctx.Err() == nil {
+				return processError("permit_required", false)
+			}
+		default:
+		}
 		var wait <-chan struct{}
 		err := r.lockVerifiedLaunch(ctx, func(ctx context.Context) error {
 			if err := verify(ctx); err != nil {
@@ -806,6 +824,8 @@ func validRepository(s string) bool {
 
 var errUsageLookupFailed = errors.New("provider reported an unavailable usage lookup")
 
+var errUsageBillingActive = errors.New("verified usage report has active billing")
+
 func parseUsage(data []byte, expectedRepository, expectedOrganization string) (Usage, error) {
 	var zero Usage
 	trimmed := bytes.TrimSpace(data)
@@ -859,7 +879,7 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 		return zero, processError("usage_unavailable", false)
 	}
 	var billingState, billingStatus string
-	if decodeExact(billing, "state", &billingState) != nil || decodeExact(billing, "usageBillingStatus", &billingStatus) != nil || billingState != "available" || billingStatus != "inactive" {
+	if decodeExact(billing, "state", &billingState) != nil || decodeExact(billing, "usageBillingStatus", &billingStatus) != nil || billingState != "available" || (billingStatus != "inactive" && billingStatus != "active") {
 		return zero, processError("usage_unavailable", false)
 	}
 	var raw json.RawMessage
@@ -874,6 +894,11 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 	var u Usage
 	if decodeExact(included, "state", &state) != nil || decodeExact(included, "repository", &repo) != nil || decodeExact(included, "remaining", &u.Remaining) != nil || decodeExact(included, "limit", &u.Limit) != nil || decodeExact(included, "fullCapacityInMs", &u.FullCapacityInMS) != nil || decodeExact(included, "rollingWindowMs", &u.RollingWindowMS) != nil || state != "available" || repo != expectedRepository || u.Remaining < 0 || u.Limit < 1 || u.Limit > 10000 || u.Remaining > u.Limit || u.FullCapacityInMS < 0 || u.FullCapacityInMS > 86400000 || u.RollingWindowMS < 1 || u.RollingWindowMS > 86400000 {
 		return zero, processError("usage_unavailable", false)
+	}
+	if billingStatus == "active" {
+		// This is a refusal, never usable allowance. Only the fully validated
+		// repository and organization witness can fence older permits.
+		return zero, errors.Join(processError("usage_unavailable", false), errUsageBillingActive)
 	}
 	return u, nil
 }

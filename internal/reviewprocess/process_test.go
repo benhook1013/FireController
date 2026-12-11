@@ -1517,3 +1517,41 @@ if [ "$PWD" = %s ]; then printf '%%s' %q; else printf '%%s' %q; fi`,
 		t.Fatal("older admission remained after same-quota exhaustion")
 	}
 }
+
+func TestVerifiedActiveBillingWithdrawsAnOlderMatchingPermit(t *testing.T) {
+	f := newProcessFixture(t)
+	other, err := f.manager.Prepare(t.Context(), 991, "attempt_2", f.candidate, f.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err = f.manager.BindRepository(t.Context(), other, "owner/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inactive := usageJSON("owner/repo", "owner", 1, 4, 0, 10)
+	active := strings.Replace(inactive, `"usageBillingStatus":"inactive"`, `"usageBillingStatus":"active"`, 1)
+	r := f.runner(t, fmt.Sprintf(`[ "$1" = usage ] || exit 99
+if [ "$PWD" = %s ]; then printf '%%s' %q; else printf '%%s' %q; fi`, shellPath(other.Directory), active, inactive))
+	if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	key := keyFor(f.workspace)
+	old := r.permits[key]
+	unrelated := workspaceKey{directory: "separate", repositoryCanonical: "owner/another"}
+	r.permits[unrelated] = &usagePermit{workspace: unrelated, issued: r.now()}
+	r.usageGeneration[unrelated] = usageQuery{launched: 1, organization: "owner"}
+	if _, err := r.Usage(t.Context(), other, "owner/repo", "owner"); !errorCode(err, "usage_unavailable") {
+		t.Fatal("active billing was not refused", err)
+	}
+	if old == nil || r.permits[key] != nil || r.permits[unrelated] == nil {
+		t.Fatal("billing observation changed the wrong permits")
+	}
+	select {
+	case <-old.withdrawn:
+	default:
+		t.Fatal("old permit waiters were not released")
+	}
+	if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil || r.permits[key] == nil {
+		t.Fatal("verified inactive allowance did not recover", err)
+	}
+}
