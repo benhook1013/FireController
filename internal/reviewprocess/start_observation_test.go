@@ -188,3 +188,73 @@ func TestPendingQuotaObservationScopesWaitToOlderMatchingProbes(t *testing.T) {
 		t.Fatal("only older matching probes should wait for verification")
 	}
 }
+
+func TestConcurrentLaunchWaitsForCapturedSameQuotaExhaustion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	now := time.Now()
+	positive := workspaceKey{directory: "positive", repositoryCanonical: "owner/repo"}
+	zero := workspaceKey{directory: "zero", repositoryCanonical: positive.repositoryCanonical}
+	permit := &usagePermit{workspace: positive, issued: now}
+	r := &Runner{permits: map[workspaceKey]*usagePermit{positive: permit}, usageGeneration: map[workspaceKey]usageQuery{
+		positive: {launched: 1, organization: "owner"},
+	}}
+	r.nextGeneration.Store(1)
+
+	// Capturing the observation time must be in the same critical section
+	// as publishing the hold, even before source verification finishes.
+	r.now = func() time.Time {
+		if r.mu.TryLock() {
+			r.mu.Unlock()
+			t.Fatal("capture time was taken outside the admission lock")
+		}
+		if len(r.pendingQuotaZeros) != 1 || r.pendingQuotaWait(positive) == nil {
+			t.Fatal("captured same-quota exhaustion could race an earlier permit")
+		}
+		return now
+	}
+	order, capturedAt := r.beginPendingQuotaZero(zero, "owner")
+	if !capturedAt.Equal(now) {
+		t.Fatal("missing capture timestamp", capturedAt)
+	}
+	r.now = func() time.Time { return now }
+
+	verified := make(chan struct{}, 1)
+	launched := make(chan struct{}, 1)
+	result := make(chan error, 1)
+	go func() {
+		result <- r.startWithReviewPermit(ctx, positive, permit, func(context.Context) error {
+			select {
+			case verified <- struct{}{}:
+			default:
+			}
+			return nil
+		}, func() error { launched <- struct{}{}; return nil })
+	}()
+	select {
+	case <-verified:
+	case <-ctx.Done():
+		t.Fatal("launch verification did not start")
+	}
+	select {
+	case <-launched:
+		t.Fatal("older permit launched while the exhaustion observation was provisional")
+	case err := <-result:
+		t.Fatal("admission did not wait for the observation", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	r.mu.Lock()
+	r.fenceOlderQuotaPermits(zero, "owner", 0, order)
+	close(r.pendingQuotaZeros[order].done)
+	delete(r.pendingQuotaZeros, order)
+	r.mu.Unlock()
+	select {
+	case err := <-result:
+		if !errorCode(err, "permit_required") || len(launched) != 0 {
+			t.Fatal("older permit survived proven quota exhaustion", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("admission did not finish after the observation settled")
+	}
+}

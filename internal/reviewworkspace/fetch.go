@@ -159,24 +159,12 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 			}
 			return errMaterialize
 		}
-		// Failed removal leaves this exact unique path in quarantine; another
-		// invocation retries deletion, never using it as a Git alternate.
-		startedScratch := false
+		// Lease ownership is not writer disposal. A crash, legacy caller, or
+		// unproven writer leaves the original name charged against the slot cap.
+		disposed := true
 		defer func() {
-			// A verified fetch must return before scratch cleanup can use
-			// the caller's remaining workspace preparation budget. Retained
-			// residue stays under the same lease and foreground slot limit.
-			if verified {
-				return
-			}
-			if operationCtx.Err() == nil {
-				_ = removeFetchScratch(operationCtx, root)
-			} else if !startedScratch {
-				// Only the manager's small setup tree can exist before
-				// the first Git writer. No child owns it to quarantine.
-				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(operationCtx), time.Second)
-				defer cancel()
-				_ = removeFetchScratch(cleanupCtx, root)
+			if disposed {
+				releaseDisposedFetchScratch(operationCtx, root)
 			}
 		}()
 		plan := scratchFetchPlan{
@@ -202,8 +190,9 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		}
 		scratchWriteFailed := false
 		runScratch := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
-			startedScratch = true
-			out, completion, err := m.scratchFetchOutput(ctx, directory, token, args...)
+			var invocationDisposed bool
+			out, completion, err := m.scratchFetchOutputWithCustody(ctx, directory, token, &invocationDisposed, args...)
+			disposed = disposed && invocationDisposed
 			// Git setup and transfer failures do not expose a reliable
 			// ENOSPC classification. Read-only proof failures do not
 			// trigger reclamation.
@@ -255,7 +244,12 @@ func (m *Manager) initializeFetchCache(ctx context.Context, quarantine, cache st
 		}
 		return errMaterialize
 	}
-	defer func() { _ = removeFetchScratch(ctx, root) }()
+	disposed := true
+	defer func() {
+		if disposed {
+			releaseDisposedFetchScratch(ctx, root)
+		}
+	}()
 	staged := filepath.Join(root, ".fetch-cache")
 	if err := os.Mkdir(staged, 0o700); err != nil {
 		if fetchDiskFull(err) {
@@ -263,7 +257,7 @@ func (m *Manager) initializeFetchCache(ctx context.Context, quarantine, cache st
 		}
 		return errMaterialize
 	}
-	if _, err := m.fetchOutput(ctx, m.root, "", "init", "--bare", "--template=", "--", staged); err != nil {
+	if _, _, err := m.scratchFetchOutputWithCustody(ctx, m.root, "", &disposed, "init", "--bare", "--template=", "--", staged); err != nil || !disposed {
 		return errMaterialize
 	}
 	if privateDirectory(staged, false) != nil || validateFetchCachePackPath(staged) != nil {
@@ -494,13 +488,15 @@ func (m *Manager) fetchOutput(ctx context.Context, directory, token string, args
 	return m.boundedFetchOutput(ctx, directory, token, args...)
 }
 
-// scratchFetchOutput uses only bounded direct-child observation. CommandContext uses
-// the platform's direct-child process ownership; no numeric group signal or
-// post-reap cleanup is installed. A successful bounded command is evidence
-// about the invocation, not that detached writers have stopped. Only closed
-// copies can be submitted for independent verification.
+// scratchFetchOutput reports the bounded invocation result. Physical writer
+// custody is a separate witness, and never replaces sealed-copy verification.
 func (m *Manager) scratchFetchOutput(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
-	output, err := m.boundedFetchOutput(ctx, directory, token, args...)
+	var disposed bool
+	return m.scratchFetchOutputWithCustody(ctx, directory, token, &disposed, args...)
+}
+
+func (m *Manager) scratchFetchOutputWithCustody(ctx context.Context, directory, token string, disposed *bool, args ...string) (string, scratchFetchCompletion, error) {
+	output, err := m.boundedFetchOutputWithCustody(ctx, directory, token, disposed, args...)
 	if err != nil || ctx.Err() != nil {
 		return "", scratchFetchUnknown, errors.Join(err, ctx.Err())
 	}
@@ -508,6 +504,10 @@ func (m *Manager) scratchFetchOutput(ctx context.Context, directory, token strin
 }
 
 func (m *Manager) boundedFetchOutput(ctx context.Context, directory, token string, args ...string) (string, error) {
+	return m.boundedFetchOutputWithCustody(ctx, directory, token, nil, args...)
+}
+
+func (m *Manager) boundedFetchOutputWithCustody(ctx context.Context, directory, token string, disposed *bool, args ...string) (string, error) {
 	commandCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	fixed := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "fetch.unpackLimit=1", "-c", "pack.writeReverseIndex=false"}
@@ -523,7 +523,13 @@ func (m *Manager) boundedFetchOutput(ctx context.Context, directory, token strin
 	var stdout bytes.Buffer
 	command.Stdout = &boundedWriter{writer: &stdout, remaining: fetchOutputLimit, cancel: cancel}
 	command.Stderr = &boundedWriter{writer: ioDiscard{}, remaining: fetchOutputLimit, cancel: cancel}
-	if err := command.Run(); err != nil || commandCtx.Err() != nil {
+	var err error
+	if disposed == nil {
+		err = command.Run()
+	} else {
+		*disposed, err = runFetchWithCustody(command)
+	}
+	if err != nil || commandCtx.Err() != nil {
 		return "", errMaterialize
 	}
 	if !utf8.Valid(stdout.Bytes()) {
