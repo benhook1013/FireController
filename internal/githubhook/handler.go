@@ -39,6 +39,14 @@ type Hint struct {
 	// cannot move a verdict that is already pending, so receivers may skip
 	// PRs whose current CI verdict is pending.
 	Started bool
+	// CheckName is the check run name or status context the event reports.
+	// A receiver that knows the required checks of the PR's current verdict
+	// may skip a named check outside them: it cannot move that verdict.
+	CheckName string
+	// Progress marks a workflow run or check suite that was requested or is
+	// in progress. Any required check it produces reports itself, so it
+	// cannot move a verdict already known for the same comparison.
+	Progress bool
 }
 type Callback func(context.Context, Hint) error
 

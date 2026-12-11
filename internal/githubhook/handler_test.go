@@ -142,12 +142,27 @@ func TestNormalizedEvents(t *testing.T) {
 		}{event, event, body, &Hint{RepositoryID: 42, CI: true, PullNumbers: []int64{7, 9}, HeadSHA: testSHA}})
 	}
 	for _, status := range []string{"queued", "completed"} {
-		body := `{"repository":{"id":42},"action":"created","check_run":{"status":"` + status + `","head_sha":"` + testSHA + `","pull_requests":[{"number":7}]}}`
+		body := `{"repository":{"id":42},"action":"created","check_run":{"name":"Build (a / 1)","status":"` + status + `","head_sha":"` + testSHA + `","pull_requests":[{"number":7}]}}`
 		cases = append(cases, struct {
 			name, event, body string
 			hint              *Hint
-		}{"check_run created " + status, "check_run", body, &Hint{RepositoryID: 42, CI: true, PullNumbers: []int64{7}, HeadSHA: testSHA, Started: status != "completed"}})
+		}{"check_run created " + status, "check_run", body, &Hint{RepositoryID: 42, CI: true, PullNumbers: []int64{7}, HeadSHA: testSHA, Started: status != "completed", CheckName: "Build (a / 1)"}})
 	}
+	for _, tc := range []struct {
+		event, action string
+		progress      bool
+	}{{"workflow_run", "requested", true}, {"workflow_run", "in_progress", true}, {"check_suite", "requested", true}, {"check_suite", "rerequested", false}} {
+		body := `{"repository":{"id":42},"action":"` + tc.action + `","` + tc.event + `":{"head_sha":"` + testSHA + `"}}`
+		cases = append(cases, struct {
+			name, event, body string
+			hint              *Hint
+		}{tc.event + " " + tc.action, tc.event, body, &Hint{RepositoryID: 42, CI: true, HeadSHA: testSHA, Progress: tc.progress}})
+	}
+	controlName := `{"repository":{"id":42},"action":"completed","check_run":{"name":"bad\u0007name","head_sha":"` + testSHA + `"}}`
+	cases = append(cases, struct {
+		name, event, body string
+		hint              *Hint
+	}{"unusable check name is dropped", "check_run", controlName, &Hint{RepositoryID: 42, CI: true, HeadSHA: testSHA}})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var got []Hint

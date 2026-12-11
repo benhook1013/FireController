@@ -107,18 +107,23 @@ type lifecycleKey struct {
 	number  int64
 }
 type lifecycleDue struct {
-	hints                                                [2]lifecycleHint
-	checkedAt, successAt, ciCheckedAt, hostedCheckedAt   time.Time
-	ciError, hostedError                                 string
-	hostedHead, hostedState                              string
-	baseSHA, baseRef                                     string
-	lastErrorCode                                        string
-	next, ci, enrichmentNext                             time.Time
-	head                                                 string
-	ciHead, ciBaseSHA, ciBaseRef                         string
-	ciCommit                                             string
-	ciGateRef, ciGateState                               string
-	ciRequiredChecks, ciFailedChecks                     int64
+	hints                                              [2]lifecycleHint
+	checkedAt, successAt, ciCheckedAt, hostedCheckedAt time.Time
+	ciError, hostedError                               string
+	hostedHead, hostedState                            string
+	baseSHA, baseRef                                   string
+	lastErrorCode                                      string
+	next, ci, enrichmentNext                           time.Time
+	head                                               string
+	ciHead, ciBaseSHA, ciBaseRef                       string
+	ciCommit                                           string
+	ciGateRef, ciGateState                             string
+	ciRequiredChecks, ciFailedChecks                   int64
+	// ciRequiredNames lists the required check contexts the current verdict
+	// was judged on, each followed by a NUL ("" when unknown; "\x00" for
+	// none), keeping lifecycleDue comparable. Webhook admission uses them to
+	// skip events about other checks.
+	ciRequiredNames                                      string
 	enrichmentHead, enrichmentBaseSHA, enrichmentBaseRef string
 	enrichmentError                                      string
 }
@@ -632,6 +637,7 @@ func (s *lifecycleSchedule) finish(target lifecycleTarget, state, head string, c
 			due.ciCommit = target.due.ciCommit
 			due.ciGateRef, due.ciGateState = target.due.ciGateRef, target.due.ciGateState
 			due.ciRequiredChecks, due.ciFailedChecks = target.due.ciRequiredChecks, target.due.ciFailedChecks
+			due.ciRequiredNames = target.due.ciRequiredNames
 			due.ciCheckedAt, due.ciError = target.due.ciCheckedAt, target.due.ciError
 		}
 		if published && !target.ciOnly && !target.due.hostedCheckedAt.IsZero() {

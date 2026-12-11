@@ -38,3 +38,44 @@ func TestLifecycleStartedCheckSkipsOnlyPendingVerdicts(t *testing.T) {
 		}
 	}
 }
+
+// A known verdict is judged on its required checks only. Events naming
+// another check, or a run that is only starting, skip the collection; a
+// required check, an unknown requirement set or an unsettled verdict does not.
+func TestLifecycleHintSkipsChecksThatCannotMoveTheVerdict(t *testing.T) {
+	f, s, _ := lifecycleFixture(t)
+	attachLifecycleHints(t, f, s)
+	pull := lifecyclePull(2)
+	r := externalReader(externalSnapshot(0, pull.HeadSHA))
+	r.pull = func(context.Context, string, int64) (reviewprovider.Pull, error) { return pull, nil }
+	lifecycleTick(t, f, s, r)
+	key := lifecycleKey{attemptProject, 2}
+	due := s.due[key]
+	for _, tc := range []struct {
+		name     string
+		state    string
+		required string
+		hint     githubhook.Hint
+		want     bool
+	}{
+		{"other check, pending", "pending", "\x00validate\x00", githubhook.Hint{CheckName: "lint"}, false},
+		{"other check, success", "success", "\x00validate\x00", githubhook.Hint{CheckName: "lint"}, false},
+		{"other check, failure", "failure", "\x00validate\x00", githubhook.Hint{CheckName: "lint"}, false},
+		{"required check", "pending", "\x00validate\x00", githubhook.Hint{CheckName: "validate"}, true},
+		{"requirements unknown", "pending", "", githubhook.Hint{CheckName: "lint"}, true},
+		{"unsettled verdict", "unknown", "\x00validate\x00", githubhook.Hint{CheckName: "lint"}, true},
+		{"run starting, pending", "pending", "", githubhook.Hint{Progress: true}, false},
+		{"run starting, unsettled", "", "", githubhook.Hint{Progress: true}, true},
+		{"unnamed completion", "pending", "\x00validate\x00", githubhook.Hint{}, true},
+	} {
+		d := due
+		d.ciGateState, d.ciRequiredNames, d.hints[lifecycleEnrichment] = tc.state, tc.required, lifecycleHint{}
+		s.due[key] = d
+		h := tc.hint
+		h.RepositoryID, h.CI, h.HeadSHA = 801, true, pull.HeadSHA
+		hintLifecycle(t, f, h)
+		if got := s.due[key].hints[lifecycleEnrichment].wanted > 0; got != tc.want {
+			t.Fatalf("%s: CI hint queued = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

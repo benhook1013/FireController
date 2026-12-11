@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -111,13 +112,21 @@ func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 					return err
 				}
 				sameHead := hint.HeadSHA != "" && hint.HeadSHA == head
-				knownCI, pending := false, false
+				knownCI, pending, irrelevant := false, false, false
 				if watchSchedule != nil && hint.HeadSHA != "" {
 					watchSchedule.mu.Lock()
 					due := watchSchedule.due[lifecycleKey{p.id, number}]
 					sameComparison := due.ciHead == head && due.ciBaseSHA == baseSHA && due.ciBaseRef == base
 					knownCI = sameComparison && due.ciCommit == hint.HeadSHA
 					pending = sameComparison && due.ciGateState == "pending"
+					// A verdict known for this comparison is judged on its
+					// required checks only. An event naming another check, or
+					// a run or suite that is only starting (its required
+					// checks report themselves), cannot move it.
+					if sameComparison && (knownCI || sameHead) && slices.Contains([]string{"pending", "failure", "success", "not_required"}, due.ciGateState) {
+						irrelevant = hint.Progress ||
+							hint.CheckName != "" && due.ciRequiredNames != "" && !strings.Contains(due.ciRequiredNames, "\x00"+hint.CheckName+"\x00")
+					}
 					watchSchedule.mu.Unlock()
 				}
 				basePush := hint.BranchRef != "" && hint.BranchRef == base
@@ -125,7 +134,7 @@ func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 				// A CI-only event cannot use its explicit PR number to refresh
 				// a different head. A base push concerns that PR's current merge.
 				// A newly started check cannot move an already pending verdict.
-				ci := hint.CI && (sameHead || knownCI || basePush) && !(hint.Started && pending)
+				ci := hint.CI && (sameHead || knownCI || basePush) && !(hint.Started && pending) && !irrelevant
 				if metadata || ci {
 					matches = append(matches, match{lifecycleKey{p.id, number}, metadata, ci, head, p.c.CapabilityID})
 				}
