@@ -312,7 +312,7 @@ func TestUndiscoverablePackBudgetPreservesRetainedNames(t *testing.T) {
 		linkCalls++
 		return nil
 	})
-	if !errors.Is(err, errRetainedUnindexedPackLimit) || verifyCalls != 1 || linkCalls != 0 {
+	if !errors.Is(err, errRetainedUnindexedPackLimit) || verifyCalls != 0 || linkCalls != 0 {
 		t.Fatalf("fresh publication crossed retained-pack ceiling: verify=%d link=%d err=%v", verifyCalls, linkCalls, err)
 	}
 	entries, err := os.ReadDir(f.dest)

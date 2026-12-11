@@ -404,6 +404,9 @@ func privateDirectory(path string, create bool) error {
 			}
 		}
 		if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			if fetchDiskFull(err) {
+				return &operationalError{err}
+			}
 			return errConfiguration
 		}
 		info, err = os.Lstat(path)

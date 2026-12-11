@@ -491,14 +491,17 @@ func removePrivateRunHome(path string, identity fs.FileInfo) error {
 	if statErr == nil && before.IsDir() {
 		dir, openErr := root.Open(".coderabbit")
 		if openErr != nil {
-			return err
+			if !errors.Is(openErr, fs.ErrPermission) || repairUnreadableLoginDirectory(root, before) != nil {
+				return err
+			}
+		} else {
+			defer dir.Close()
+			info, statErr := dir.Stat()
+			if statErr != nil || !os.SameFile(before, info) || dir.Chmod(0o700) != nil {
+				return err
+			}
+			_ = dir.Close()
 		}
-		defer dir.Close()
-		info, statErr := dir.Stat()
-		if statErr != nil || !os.SameFile(before, info) || dir.Chmod(0o700) != nil {
-			return err
-		}
-		_ = dir.Close()
 	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
 		return err
 	}

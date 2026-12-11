@@ -66,12 +66,6 @@ func publishSealedPackWithLink(ctx context.Context, packDir, packSource, indexSo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := verify(ctx, source[0], source[1]); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return errVerification
-	}
 	for i := range destination {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -101,6 +95,12 @@ func publishSealedPackWithLink(ctx context.Context, packDir, packSource, indexSo
 		if err := checkUndiscoverablePackBudget(ctx, packDir); err != nil {
 			return err
 		}
+	}
+	if err := verify(ctx, source[0], source[1]); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errVerification
 	}
 	createdPack, complete := false, present[1]
 	defer func() {

@@ -19,6 +19,7 @@ import (
 
 const fetchBudget = 60 * time.Second
 const fetchOutputLimit = 64 << 10
+const fetchProcessWaitDelay = time.Second
 const maxQuarantinedFetches = 4
 
 // Fetch provisions or refreshes this manager's private bare cache from one
@@ -57,6 +58,9 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 
 	quarantine := filepath.Join(m.root, "fetch-scratch")
 	if err := privateDirectory(quarantine, true); err != nil {
+		if fetchDiskFull(err) {
+			return errors.Join(errMaterialize, errFetchScratchDiskFull)
+		}
 		return err
 	}
 	lease, err := waitFetchScratch(operationCtx, quarantine)
@@ -391,18 +395,36 @@ func cleanFetchScratchDirs(ctx context.Context, quarantine string, dirs []string
 
 func (m *Manager) pinFetchObjects(cache string) func(context.Context, string, string) error {
 	return func(operationCtx context.Context, candidateSHA, baseSHA string) error {
+		if operationCtx.Err() != nil {
+			return errMaterialize
+		}
+		pinCtx := operationCtx
+		if deadline, ok := operationCtx.Deadline(); ok {
+			// Pinning is advisory. Let a lock wait and bounded child
+			// shutdown finish before the fetch's own delivery deadline.
+			cutoff := deadline.Add(-fetchProcessWaitDelay - 100*time.Millisecond)
+			if !time.Now().Before(cutoff) {
+				return nil
+			}
+			var cancel context.CancelFunc
+			pinCtx, cancel = context.WithDeadline(operationCtx, cutoff)
+			defer cancel()
+		}
 		gitDir := "--git-dir=" + cache
 		// Fixed private refs let a genuinely new pinned fetch negotiate retained
 		// ancestry. They never select source, track a remote branch or store a token.
 		for _, pin := range []struct{ ref, sha string }{{"refs/firecontroller/cache/candidate", candidateSHA}, {"refs/firecontroller/cache/base", baseSHA}} {
-			current, readErr := m.fetchOutput(operationCtx, cache, "", gitDir, "show-ref", "--verify", "--hash", pin.ref)
+			current, readErr := m.fetchOutput(pinCtx, cache, "", gitDir, "show-ref", "--verify", "--hash", pin.ref)
 			if operationCtx.Err() != nil {
 				return errMaterialize
+			}
+			if pinCtx.Err() != nil {
+				break
 			}
 			if readErr == nil && current == pin.sha {
 				continue
 			}
-			if _, err := m.fetchOutput(operationCtx, cache, "", gitDir, "update-ref", pin.ref, pin.sha); err != nil {
+			if _, err := m.fetchOutput(pinCtx, cache, "", gitDir, "update-ref", pin.ref, pin.sha); err != nil {
 				if operationCtx.Err() != nil {
 					return errMaterialize
 				}
@@ -496,7 +518,7 @@ func (m *Manager) boundedFetchOutput(ctx context.Context, directory, token strin
 		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
 		command.Env = append(command.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+basic)
 	}
-	command.WaitDelay = time.Second
+	command.WaitDelay = fetchProcessWaitDelay
 
 	var stdout bytes.Buffer
 	command.Stdout = &boundedWriter{writer: &stdout, remaining: fetchOutputLimit, cancel: cancel}
