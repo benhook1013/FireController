@@ -2,8 +2,11 @@ package reviewruntime
 
 import (
 	"context"
+	"fmt"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/instancehealth"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviewworkspace"
@@ -66,5 +69,22 @@ func NewRestacker(provider *reviewprovider.GitHub, manager *reviewworkspace.Mana
 			outcome.Retargeted = retarget
 		}
 		return outcome, nil
+	}
+}
+
+// NewRestackPermission checks the capability credential's push permission
+// and opens a controller fault when GitHub says it cannot push, since every
+// restack of that repository would then fail.
+func NewRestackPermission(store *core.Store, provider *reviewprovider.GitHub, capabilityID string) reviewexec.RestackPermission {
+	return func(ctx context.Context, repositoryID int64) (bool, error) {
+		name, allowed, err := provider.RepositoryPushAllowed(ctx, repositoryID)
+		if err != nil || allowed {
+			return allowed, err
+		}
+		detail := fmt.Sprintf("Auto-restack cannot push to %s: GitHub reports no push permission for capability %s's credential. Stacked PRs there are not restacked until the credential can push (contents: write) and FireController restarts.", name, capabilityID)
+		if err := instancehealth.ObserveControllerFault(ctx, store, fmt.Sprintf("restack_push_denied/%d", repositoryID), detail); err != nil {
+			return false, err
+		}
+		return false, nil
 	}
 }

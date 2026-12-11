@@ -26,6 +26,7 @@ func TestRestackOnlyAConflictBlocksTheOwner(t *testing.T) {
 		clear(restacks.last)
 		restacks.mu.Unlock()
 		restackRunning.Store(false)
+		clear(restacks.push)
 	})
 	blocked := func() []BlockedPull {
 		t.Helper()
@@ -52,6 +53,16 @@ func TestRestackOnlyAConflictBlocksTheOwner(t *testing.T) {
 	if got := blocked(); len(got) != 0 {
 		t.Fatal("the owner was told before a restack was tried", got)
 	}
+	// A credential that cannot push is checked once and restacks nothing.
+	checks := 0
+	f.e.SetRestackPermission("test-capability", func(context.Context, int64) (bool, error) { checks++; return false, nil })
+	f.e.restackPass(t.Context(), io.Discard)
+	f.e.restackPass(t.Context(), io.Discard)
+	if len(tried) != 0 || checks != 1 || RestackPushStatus()["test-capability/1"] {
+		t.Fatal("restacked without push permission", tried, checks)
+	}
+	clear(restacks.push)
+	f.e.SetRestackPermission("test-capability", func(context.Context, int64) (bool, error) { return true, nil })
 	f.e.restackPass(t.Context(), io.Discard)
 	if len(tried) != 1 || tried[0].PullNumber != 2 || tried[0].Head != head || tried[0].RepositoryID != 1 {
 		t.Fatal("restack target", tried)

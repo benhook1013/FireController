@@ -148,6 +148,7 @@ type Engine struct {
 	hostedRetainedDecoder    HostedRetainedDecoder
 	hostedUnreadReader       HostedUnreadReader
 	restackers               map[string]Restacker
+	restackPermissions       map[string]RestackPermission
 	sourceReadGroups         map[string]string
 	draftProbeCursor         string
 	draftProbePermit         atomic.Bool

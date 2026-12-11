@@ -90,3 +90,24 @@ func (g *GitHub) BranchHead(ctx context.Context, repository, branch string) (str
 	}
 	return raw.Commit.SHA, nil
 }
+
+// RepositoryPushAllowed reports whether this credential may push to the
+// repository, from GitHub's permissions on the repository read.
+func (g *GitHub) RepositoryPushAllowed(ctx context.Context, id int64) (string, bool, error) {
+	if id <= 0 {
+		return "", false, invalidSelector()
+	}
+	var raw struct {
+		FullName    string `json:"full_name"`
+		Permissions *struct {
+			Push bool `json:"push"`
+		} `json:"permissions"`
+	}
+	if err := g.getJSON(ctx, "/repositories/"+strconv.FormatInt(id, 10), nil, &raw); err != nil {
+		return "", false, err
+	}
+	if raw.Permissions == nil || !validRepositorySelector(raw.FullName) {
+		return "", false, invalidResponse(false, http.StatusOK)
+	}
+	return raw.FullName, raw.Permissions.Push, nil
+}

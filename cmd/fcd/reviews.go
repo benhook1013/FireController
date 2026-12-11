@@ -91,6 +91,7 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 		}
 		provider.SetReadGate(func(ctx context.Context) error { return engine.SourceReadGate(ctx, group) })
 		engine.SetRestacker(capability.ID, reviewruntime.NewRestacker(provider, manager, capability.GitHubCredential()))
+		engine.SetRestackPermission(capability.ID, reviewruntime.NewRestackPermission(store, provider, capability.ID))
 		var cli *reviewruntime.CLIDriver
 		var cliAccounts map[string]*reviewruntime.CLIDriver
 		var hosted *reviewruntime.HostedDriver

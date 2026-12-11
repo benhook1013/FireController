@@ -43,6 +43,57 @@ type RestackOutcome struct {
 // review workspace.
 type Restacker func(context.Context, RestackTarget) (RestackOutcome, error)
 
+// RestackPermission checks, once per process and repository, whether a
+// capability's credential may push there. The implementation reports a
+// refusal as a controller fault itself.
+type RestackPermission func(ctx context.Context, repositoryID int64) (bool, error)
+
+// SetRestackPermission installs the push-permission check for one capability.
+func (e *Engine) SetRestackPermission(capabilityID string, check RestackPermission) {
+	restacks.mu.Lock()
+	defer restacks.mu.Unlock()
+	if e.restackPermissions == nil {
+		e.restackPermissions = map[string]RestackPermission{}
+	}
+	e.restackPermissions[capabilityID] = check
+}
+
+// restackPushAllowed is the cached permission per capability and repository.
+func (e *Engine) restackPushAllowed(ctx context.Context, capability string, repository int64, diagnostics io.Writer) bool {
+	key := fmt.Sprintf("%s/%d", capability, repository)
+	restacks.mu.Lock()
+	if allowed, ok := restacks.push[key]; ok {
+		restacks.mu.Unlock()
+		return allowed
+	}
+	check := e.restackPermissions[capability]
+	restacks.mu.Unlock()
+	if check == nil {
+		return true
+	}
+	allowed, err := check(ctx, repository)
+	if err != nil {
+		unreadDiagnostic(diagnostics, "Auto-restack could not read push permission for repository %d: %v", repository, err)
+		return false
+	}
+	unreadDiagnostic(diagnostics, "Auto-restack push permission for repository %d (%s): push=%t.", repository, capability, allowed)
+	restacks.mu.Lock()
+	restacks.push[key] = allowed
+	restacks.mu.Unlock()
+	return allowed
+}
+
+// RestackPushStatus lists the checked push permissions, "capability/repository" to allowed.
+func RestackPushStatus() map[string]bool {
+	restacks.mu.Lock()
+	defer restacks.mu.Unlock()
+	out := make(map[string]bool, len(restacks.push))
+	for k, v := range restacks.push {
+		out[k] = v
+	}
+	return out
+}
+
 // SetRestacker installs the restacker for one capability.
 func (e *Engine) SetRestacker(capabilityID string, r Restacker) {
 	restacks.mu.Lock()
@@ -65,7 +116,8 @@ type restackRecord struct {
 var restacks = struct {
 	mu   sync.Mutex
 	last map[string]restackRecord
-}{last: map[string]restackRecord{}}
+	push map[string]bool
+}{last: map[string]restackRecord{}, push: map[string]bool{}}
 
 func restackKey(project string, pull int64, head string) string {
 	return fmt.Sprintf("%s#%d@%s", project, pull, head)
@@ -126,6 +178,7 @@ func (e *Engine) RunRestacks(ctx context.Context, diagnostics io.Writer) {
 	restacks.mu.Lock()
 	restackRunning.Store(len(e.restackers) > 0)
 	restacks.mu.Unlock()
+	e.restackPreflight(ctx, diagnostics)
 	ticker := time.NewTicker(restackInterval)
 	defer ticker.Stop()
 	for {
@@ -194,7 +247,7 @@ func (e *Engine) restackPass(ctx context.Context, diagnostics io.Writer) {
 		restacks.mu.Lock()
 		restacker := e.restackers[c.capability]
 		restacks.mu.Unlock()
-		if restacker == nil || ctx.Err() != nil {
+		if restacker == nil || ctx.Err() != nil || !e.restackPushAllowed(ctx, c.capability, c.target.RepositoryID, diagnostics) {
 			continue
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
@@ -256,4 +309,62 @@ func restackBusy(ctx context.Context, tx *sql.Tx, project string, pull int64) (b
 		}
 	}
 	return false, nil
+}
+
+// restackPreflight checks push permission at start for every project
+// repository a restacker could touch, so a credential that cannot push shows
+// as a controller fault at once instead of on the first stacked PR.
+func (e *Engine) restackPreflight(ctx context.Context, diagnostics io.Writer) {
+	type target struct {
+		capability string
+		repository int64
+	}
+	var targets []target
+	err := readOnly(ctx, e.store.DB(), func(ctx context.Context, tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id,github_repository_id FROM projects WHERE github_repository_id IS NOT NULL ORDER BY id LIMIT 200`)
+		if err != nil {
+			return err
+		}
+		type project struct {
+			id         string
+			repository int64
+		}
+		var projects []project
+		for rows.Next() {
+			var p project
+			if err = rows.Scan(&p.id, &p.repository); err != nil {
+				rows.Close()
+				return err
+			}
+			projects = append(projects, p)
+		}
+		if err = rows.Close(); err != nil {
+			return err
+		}
+		for _, p := range projects {
+			config, _, err := readConfiguration(ctx, tx, p.id)
+			if err != nil || config.CapabilityID == "" {
+				continue
+			}
+			t := target{config.CapabilityID, p.repository}
+			if !slices.Contains(targets, t) {
+				targets = append(targets, t)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		unreadDiagnostic(diagnostics, "Auto-restack could not list repositories for the push check: %v", err)
+		return
+	}
+	for _, t := range targets {
+		restacks.mu.Lock()
+		installed := e.restackers[t.capability] != nil
+		restacks.mu.Unlock()
+		if installed && ctx.Err() == nil {
+			checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			e.restackPushAllowed(checkCtx, t.capability, t.repository, diagnostics)
+			cancel()
+		}
+	}
 }
