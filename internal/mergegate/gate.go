@@ -51,7 +51,7 @@ type Reconciler struct {
 const (
 	pendingEvidence = "Waiting for an exact FireController review and CI proof."
 	unselected      = "FireController no longer has a current approval for this exact comparison."
-	headFallback    = "Waiting for the current GitHub test-merge comparison and FireController decision."
+	headFallback    = "Stays red on the PR head by design; the FireController decision is posted on GitHub's test-merge commit."
 )
 
 func headCheck(repo int64, sha string) Check {
