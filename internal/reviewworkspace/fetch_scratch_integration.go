@@ -222,10 +222,7 @@ func copyScratchFetchPack(ctx context.Context, root *os.Root, path, target strin
 	}
 	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		if fetchDiskFull(err) {
-			return 0, errFetchSealDiskFull
-		}
-		return 0, errMaterialize
+		return 0, sealedFetchSetupError(ctx, err)
 	}
 	reader := sealedPackReader{ctx, in}
 	writer := sealedPackDestination{Writer: out}

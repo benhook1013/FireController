@@ -96,8 +96,15 @@ func TestFetchScratchSequencesSealedPairsAndPins(t *testing.T) {
 					stage += " " + args[2]
 				}
 				stages = append(stages, stage)
-				if args[1] == "fetch" && (token != "fixture-token" || !reflect.DeepEqual(args[len(args)-2:], []string{p.candidateSHA, p.baseSHA})) {
-					t.Fatal("fake fetch lost its pinned comparison")
+				if args[1] == "fetch" {
+					wantTail := []string{
+						"--negotiation-tip=" + p.priorCandidate, "--negotiation-tip=" + p.priorBase,
+						"--", "https://github.com/" + p.repository + ".git", p.candidateSHA, p.baseSHA,
+					}
+					if token != "fixture-token" || len(args) < 2+len(wantTail) ||
+						!reflect.DeepEqual(args[len(args)-len(wantTail):], wantTail) {
+						t.Fatal("fake fetch lost its warm negotiation tips or pinned comparison")
+					}
 				}
 			}
 			return scratchFakeCommand(t, d, p, token, args)
