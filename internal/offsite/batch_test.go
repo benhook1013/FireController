@@ -642,3 +642,31 @@ func TestWindowsLiteralPath(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchDanglingSourceWithTrailingSeparator(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(root, "removed-volume")
+	workspace := filepath.Join(root, "workspace")
+	link := filepath.Join(root, "source")
+	sep := string(filepath.Separator)
+	if err := os.Symlink(missing+sep, link); err != nil {
+		t.Skipf("cannot create source symlink: %v", err)
+	}
+	if sourcePathOverlaps(link, workspace) {
+		t.Fatal("a dangling directory source with a trailing separator is disjoint")
+	}
+	if !sourcePathOverlaps(link, filepath.Join(missing, "workspace")) {
+		t.Fatal("a workspace inside the dangling directory source was admitted")
+	}
+
+	aliased := filepath.Join(root, "ambiguous")
+	if err := os.Symlink(missing+sep+".."+sep+"elsewhere"+sep, aliased); err != nil {
+		t.Fatal(err)
+	}
+	if !sourcePathOverlaps(aliased, workspace) {
+		t.Fatal("unresolved traversal did not fail closed")
+	}
+}

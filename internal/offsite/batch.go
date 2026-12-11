@@ -130,7 +130,14 @@ func resolveSourcePrefix(path string) (string, bool) {
 		return resolved, true
 	}
 	target, err := os.Readlink(path)
-	if err != nil || target != filepath.Clean(target) {
+	if err != nil {
+		return "", false
+	}
+	// Removing only trailing separators preserves the directory target.
+	for len(target) > len(filepath.VolumeName(target))+1 && os.IsPathSeparator(target[len(target)-1]) {
+		target = target[:len(target)-1]
+	}
+	if target != filepath.Clean(target) {
 		return "", false
 	}
 	if !filepath.IsAbs(target) {

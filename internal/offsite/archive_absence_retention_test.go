@@ -411,6 +411,9 @@ func TestOffsiteLegacyRetirementSettlesOnlyAfterBothExactAbsences(t *testing.T) 
 			if !slices.Equal(probe.receipts, []string{receipt}) {
 				t.Fatal("receipt probe did not target the exact owned key", probe.receipts)
 			}
+			if tc.receiptAbsent && tc.archiveAbsent && !slices.Equal(probe.probes, []string{archive}) {
+				t.Fatal("archive probe did not target the exact owned key", probe.probes)
+			}
 		})
 	}
 }
