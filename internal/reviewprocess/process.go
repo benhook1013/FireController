@@ -381,7 +381,7 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 		return Capture{}, processError("process_failed", false)
 	}
 	if err := r.manager.Verify(ctx, workspace); err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || reviewworkspace.IsOperationalError(err) {
 			return Capture{}, processError("process_failed", false)
 		}
 		return Capture{}, processError("source_changed", false)

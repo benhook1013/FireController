@@ -1305,7 +1305,13 @@ func TestReviewPreStartVerificationOutageDoesNotReportSourceChanged(t *testing.T
 	key := keyFor(f.workspace)
 	now := time.Now()
 	permit := &usagePermit{workspace: key, issued: now}
-	r := &Runner{now: func() time.Time { return now }, permits: map[workspaceKey]*usagePermit{key: permit}}
+	r := &Runner{manager: manager, now: func() time.Time { return now }, permits: map[workspaceKey]*usagePermit{key: permit}}
+	capture, err := r.ReviewWithStart(t.Context(), f.workspace, func(time.Time) {
+		t.Fatal("command started without initial verification")
+	})
+	if capture.Started || !errorCode(err, "process_failed") || outcomeUnknown(err) {
+		t.Fatalf("initial verification outage was not a known process failure: %+v %v", capture, err)
+	}
 	err = r.startWithReviewPermit(t.Context(), key, permit, func(ctx context.Context) error {
 		return manager.Verify(ctx, f.workspace)
 	}, func() error {
