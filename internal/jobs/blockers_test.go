@@ -111,8 +111,12 @@ func TestJobBlockerCompletionReleasesOnlyReadyDependentsInOrder(t *testing.T) {
 	a := setupAPI(t)
 	project := a.createProject("fanout", "example/fanout")
 	base := "/api/v1/projects/" + project + "/jobs"
-	create := func(title, worker string) string {
-		r := a.call(http.MethodPost, base, a.admin, "create-"+title, map[string]any{"title": title, "worker_id": worker})
+	create := func(title string, owner ...string) string {
+		body := map[string]any{"title": title}
+		if len(owner) != 0 {
+			body["worker_id"] = owner[0]
+		}
+		r := a.call(http.MethodPost, base, a.admin, "create-"+title, body)
 		progressOK(t, r, http.StatusCreated)
 		var out receipt
 		decodeResponse(t, r, &out)
@@ -128,14 +132,14 @@ func TestJobBlockerCompletionReleasesOnlyReadyDependentsInOrder(t *testing.T) {
 	if _, err := a.store.DB().ExecContext(t.Context(), `INSERT INTO workers(project_id,id,name) VALUES(?,?,?)`, project, retainedWorker, "Retained worker"); err != nil {
 		t.Fatal(err)
 	}
-	shared, other := create("shared", ""), create("other", "")
-	first, second, waiting := create("first", retainedWorker), create("second", ""), create("waiting", "")
+	shared, other := create("shared"), create("other")
+	first, second, waiting := create("first", retainedWorker), create("second"), create("waiting")
 	edit("wait-first", first, map[string]any{"blocked_by": []string{shared}})
 	edit("wait-second", second, map[string]any{"blocked_by": []string{shared}})
 	ready := []string{first, second}
 	for i := range 31 {
 		label := fmt.Sprintf("ready-%d", i)
-		id := create(label, "")
+		id := create(label)
 		edit("wait-"+label, id, map[string]any{"blocked_by": []string{shared}})
 		ready = append(ready, id)
 	}

@@ -3,6 +3,7 @@ package jobs_test
 import (
 	"context"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -22,8 +23,8 @@ func summaryRead(t *testing.T, a *testAPI, base, token string) jobs.Summary {
 	decodeResponse(t, r, &s)
 	return s
 }
-func TestSummaryIndependentHistoryReplay(t *testing.T) {
-	a, _, token, worker, base := progressFixture(t)
+func TestSummaryIndependentHistoryReplayAndDelivery(t *testing.T) {
+	a, p, token, worker, base := progressFixture(t)
 	lookups := a.lookups
 	beforeJob := a.call("GET", base, token, "", nil).Body.String()
 	beforeHistory := a.call("GET", base+"/history", token, "", nil).Body.String()
@@ -53,6 +54,19 @@ func TestSummaryIndependentHistoryReplay(t *testing.T) {
 	}
 	if got := a.call("GET", base+"/history", token, "", nil).Body.String(); got != beforeHistory {
 		t.Fatal("summary changed private history")
+	}
+	delivery := a.call("GET", "/api/v1/projects/"+p+"/delivery", token, "", nil)
+	progressOK(t, delivery, 200)
+	var cards struct {
+		Jobs struct {
+			Items []struct {
+				Summary *jobs.Summary `json:"summary"`
+			} `json:"items"`
+		} `json:"jobs"`
+	}
+	decodeResponse(t, delivery, &cards)
+	if len(cards.Jobs.Items) != 1 || cards.Jobs.Items[0].Summary == nil || !reflect.DeepEqual(*cards.Jobs.Items[0].Summary, current) {
+		t.Fatal("delivery missing exact authored summary")
 	}
 	progressOK(t, a.call("PATCH", base, token, "private-edit", map[string]any{"expected_revision": 1, "title": "Changed private title", "brief": "Changed private secret"}), 200)
 	afterPrivate := summaryRead(t, a, base, token)

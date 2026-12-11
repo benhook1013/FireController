@@ -219,7 +219,8 @@ func validateJobSummaryRows(ctx context.Context, db sqlReader) error {
 func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[string]int) error {
 	version := versions["jobs"]
 	retention := versions[jobs.ProgressRetentionDomain]
-	if retention > 0 && version < 8 {
+	assignment := versions[jobs.AssignmentProvenanceDomain]
+	if retention > 0 && version < 8 || assignment > 0 && (version < 10 || retention != 1) {
 		return invalid()
 	}
 	if retention == 0 {
@@ -263,7 +264,24 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 	if err := validateDomainPhysicalSchemaMode(ctx, db, version >= 9, jobs.BackupOwnedMigrationSQL(9), false, jobsInventoryReadError, "job_blockers"); err != nil {
 		return err
 	}
+	if assignment > 0 {
+		if err := validateJobAssignmentPhysicalSchema(ctx, db); err != nil {
+			return err
+		}
+	} else if err := validateDomainPhysicalSchemaMode(ctx, db, false, jobs.AssignmentProvenanceSchemaSQL(), false, jobsInventoryReadError, "job_assignment_cutover", "job_assignment_provenance"); err != nil {
+		return err
+	}
 	return validateJobsWorkerStatusIndex(ctx, db, version)
+}
+
+func validateJobAssignmentPhysicalSchema(ctx context.Context, db sqlReader) error {
+	if err := validateDomainPhysicalSchemaMode(ctx, db, true, jobs.AssignmentProvenanceSchemaSQL(), false, jobsInventoryReadError, "job_assignment_cutover", "job_assignment_provenance"); err != nil {
+		return err
+	}
+	if err := jobs.ValidateAssignmentProvenanceLayoutForBackup(ctx, db); err != nil {
+		return jobsInventoryReadError(ctx, err)
+	}
+	return nil
 }
 
 // The jobs validators report proven data mismatches with typed errors; raw
@@ -300,6 +318,14 @@ func validateJobsOwnedRows(ctx context.Context, tx *sql.Tx, versions map[string]
 			return jobsInventoryReadError(ctx, err)
 		}
 	}
-
+	if versions[jobs.AssignmentProvenanceDomain] > 0 {
+		boundary, err := core.ReadAssignmentEventBoundary(ctx, tx)
+		if err == nil {
+			err = boundary.ValidatePostCutoverAssignmentEvents(ctx, tx)
+		}
+		if err != nil {
+			return jobsInventoryReadError(ctx, err)
+		}
+	}
 	return nil
 }

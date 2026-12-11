@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -107,7 +108,10 @@ func restoreFixtureJobsVersion(ctx context.Context, store *core.Store, version i
 	}
 	return store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		statements := []string{
-			"DELETE FROM metadata WHERE key='schema:job_progress_retention'",
+			"DROP TRIGGER job_assignment_provenance_event",
+			"DROP TABLE job_assignment_provenance",
+			"DROP TABLE job_assignment_cutover",
+			"DELETE FROM metadata WHERE key IN ('schema:job_assignment_provenance','schema:job_progress_retention')",
 			"DROP INDEX job_progress_history_retention",
 			"DROP INDEX jobs_project_worker_status_order",
 		}
@@ -158,6 +162,9 @@ func TestJobsInventoryV6ThroughV10CreateInspectInactiveRestore(t *testing.T) {
 			}
 			if version >= 9 {
 				statements = append(statements, "SELECT * FROM job_blockers")
+			}
+			if version >= 10 {
+				statements = append(statements, "SELECT * FROM job_assignment_cutover", "SELECT * FROM job_assignment_provenance")
 			}
 			want := make([][][]any, 0, len(statements))
 			for _, statement := range statements {
@@ -282,6 +289,26 @@ func TestJobsInventoryUTF16PreservesValidProgressAndSummary(t *testing.T) {
 			if current["progress"].(map[string]any)["summary"] != progress {
 				t.Fatal("current API did not return the exact summary")
 			}
+			for _, query := range []string{"?collection=jobs", "?collection=jobs&view=cards"} {
+				delivery := f.request(t, "GET", "/api/v1/projects/"+f.project+"/delivery"+query, nil)
+				var found bool
+				for _, raw := range delivery["jobs"].(map[string]any)["items"].([]any) {
+					item := raw.(map[string]any)
+					if item["id"] != job {
+						continue
+					}
+					found = true
+					projected := item["progress"].(map[string]any)
+					summary, ok := projected["summary"].(string)
+					// Both wire views project the same 240-byte ASCII preview.
+					if !ok || len(summary) != 240 || !strings.HasPrefix(progress, summary) || projected["summary_truncated"] != true {
+						t.Fatal("delivery did not return a bounded preview of the exact progress")
+					}
+				}
+				if !found {
+					t.Fatalf("delivery %s lost the job", query)
+				}
+			}
 			page := f.request(t, "GET", path+"/progress/history?limit=1", nil)
 			items := page["items"].([]any)
 			if len(items) != 1 || items[0].(map[string]any)["progress"].(map[string]any)["summary"] != progress {
@@ -339,7 +366,23 @@ func TestJobsInventoryUTF16PreservesWideProjectHistory(t *testing.T) {
 			// Use a scoped bearer and the resolved handle, as a normal caller does.
 			f.worker = ""
 			jobsPath := "/api/v1/projects/" + handle + "/jobs"
-			created := f.request(t, "POST", jobsPath, map[string]any{"title": "Wide history"})
+			workersPath := "/api/v1/projects/" + handle + "/workers"
+			peer := f.request(t, "POST", workersPath, map[string]any{"name": "Retained owner"})["id"].(string)
+			f.request(t, "POST", workersPath, map[string]any{"name": "Next worker"})
+			f.request(t, "POST", jobsPath, map[string]any{"title": "Other open job"})
+			created := f.request(t, "POST", jobsPath, map[string]any{"title": "Wide history", "worker_id": peer})
+			delivery := "/api/v1/projects/" + handle + "/delivery"
+			for _, singular := range []string{"job", "worker"} {
+				collection := singular + "s"
+				firstPath := delivery + "?collection=" + collection + "&" + singular + "_limit=1"
+				first := f.request(t, "GET", firstPath, nil)[collection].(map[string]any)
+				token := first["cursor"].(string)
+				next := f.request(t, "GET", firstPath+"&"+singular+"_cursor="+url.QueryEscape(token), nil)[collection].(map[string]any)
+				if len(token) > 4096 || len(next["items"].([]any)) != 1 ||
+					first["items"].([]any)[0].(map[string]any)["id"] == next["items"].([]any)[0].(map[string]any)["id"] {
+					t.Fatal("delivery cursor did not bound and resume after the wide project")
+				}
+			}
 			jobID := created["id"].(string)
 			path := jobsPath + "/" + jobID
 			f.request(t, "PATCH", path, map[string]any{"expected_revision": 1, "progress": map[string]any{"summary": "Native progress"}})

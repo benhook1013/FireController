@@ -187,7 +187,7 @@ func TestUnifiedDefaultJobReadsExactPendingNotesChecklistAndNoArchives(t *testin
 	}
 	path := "/api/v1/projects/" + p + "/notes?job_id=" + id + "&status=pending&cursor=" + url.QueryEscape(got.Notes.Cursor)
 	progressOK(t, a.call("GET", path, token, "", nil), 200)
-	for _, route := range []string{base, "/api/v1/projects/" + p + "/jobs"} {
+	for _, route := range []string{base, "/api/v1/projects/" + p + "/jobs", "/api/v1/projects/" + p + "/delivery"} {
 		r := a.call("GET", route, token, "", nil)
 		progressOK(t, r, 200)
 		if bytes.Contains(r.Body.Bytes(), []byte("PRIVATE archive")) {
@@ -211,7 +211,7 @@ func TestUnifiedProgressListsHaveBoundedUTF8PreviewsAndNoEvidence(t *testing.T) 
 	summary := want + "雪suffix"
 	blocker := strings.Repeat("b", 241)
 	progressOK(t, a.call("PATCH", base, token, "preview", map[string]any{"expected_revision": 1, "progress": map[string]any{"summary": summary, "next": "Actual next", "blocker": blocker, "evidence": []string{"PRIVATE evidence"}}}), 200)
-	for _, path := range []string{"/api/v1/projects/" + p + "/jobs"} {
+	for _, path := range []string{"/api/v1/projects/" + p + "/jobs", "/api/v1/projects/" + p + "/delivery"} {
 		r := a.call("GET", path, token, "", nil)
 		progressOK(t, r, 200)
 		if bytes.Contains(r.Body.Bytes(), []byte("PRIVATE evidence")) || bytes.Contains(r.Body.Bytes(), []byte(summary)) || !utf8.Valid(r.Body.Bytes()) {
@@ -231,7 +231,23 @@ func TestUnifiedProgressListsHaveBoundedUTF8PreviewsAndNoEvidence(t *testing.T) 
 	if len(page.Items) != 1 || page.Items[0].ProgressSummary != want || page.Items[0].Blocker != strings.Repeat("b", 240) || !page.Items[0].ProgressTruncated || !page.Items[0].BlockerTruncated {
 		t.Fatal("preview bounds/truncation absent")
 	}
-
+	var delivery struct {
+		Jobs struct {
+			Items []struct {
+				Progress struct {
+					Summary          string `json:"summary"`
+					SummaryTruncated bool   `json:"summary_truncated"`
+				} `json:"progress"`
+			} `json:"items"`
+		} `json:"jobs"`
+	}
+	decodeResponse(t, a.call("GET", "/api/v1/projects/"+p+"/delivery", token, "", nil), &delivery)
+	if len(delivery.Jobs.Items) != 1 || delivery.Jobs.Items[0].Progress.Summary != want || !delivery.Jobs.Items[0].Progress.SummaryTruncated {
+		t.Fatal("delivery preview did not stop before a split UTF-8 codepoint")
+	}
+	if readWorking(t, a, base, token).Progress.Summary != summary {
+		t.Fatal("default read shortened full progress")
+	}
 }
 
 func TestUnifiedProgressConcurrentCASAndMalformedSnapshot(t *testing.T) {

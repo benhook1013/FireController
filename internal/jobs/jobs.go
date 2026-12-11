@@ -57,7 +57,9 @@ func Register(mux apiroutes.Registrar, store *core.Store, options ...Option) {
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/notes/{note_id}/history/{revision}", getNoteRevision(store))
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/jobs", createJob(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs", listJobs(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/delivery", delivery(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}", getJob(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/status", getJobStatus(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/summary", getSummary(store))
 	apiroutes.Client(mux).HandleFunc("PUT /api/v1/projects/{project_id}/jobs/{job_id}/summary", replaceSummary(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/summary/history", summaryHistory(store))
@@ -149,6 +151,15 @@ type historyPage struct {
 	HasMore bool           `json:"has_more"`
 }
 
+// A job owner is an exact retained recipient, not a replay selector.
+// Require the compact notice to fit without truncating that identity.
+func validateNewJobOwner(previous, next string) error {
+	if next != previous && !validRetainedJobOwner(next) {
+		return core.Fail("validation_failed", "This worker ID does not fit the job assignment notice.", 400)
+	}
+	return nil
+}
+
 func createJob(store *core.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scope, err := store.Scope(r, "write")
@@ -182,6 +193,9 @@ func createJob(store *core.Store) http.HandlerFunc {
 		result, err := store.Mutate(r.Context(), scope, core.Mutation{
 			Operation: "jobs.create", Target: "jobs", Key: key, Request: req,
 		}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			if err := validateNewJobOwner("", req.WorkerID); err != nil {
+				return nil, err
+			}
 			if req.WorkerID != "" {
 				if err := core.CheckActiveWorker(ctx, tx, scope.ProjectID, req.WorkerID); err != nil {
 					return nil, err
@@ -375,8 +389,8 @@ func listJobs(store *core.Store) http.HandlerFunc {
 				core.WriteError(w, progressUnavailable())
 				return
 			}
-			item.ProgressSummary, item.ProgressTruncated = compactProgressPreview(summary.String)
-			item.Blocker, item.BlockerTruncated = compactProgressPreview(blocker.String)
+			item.ProgressSummary, item.ProgressTruncated = deliveryPreview(summary.String)
+			item.Blocker, item.BlockerTruncated = deliveryPreview(blocker.String)
 			lastID, lastStatus = item.ID, item.Status
 			result.Items = append(result.Items, item)
 		}
@@ -479,6 +493,9 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 			}
 			if req.WorkerID != nil {
 				next.WorkerID = *req.WorkerID
+				if err := validateNewJobOwner(current.WorkerID, next.WorkerID); err != nil {
+					return nil, err
+				}
 			}
 			if req.Status != nil {
 				next.Status = *req.Status
@@ -786,59 +803,3 @@ func normalizeEdit(req *editRequest) {
 }
 
 func timestamp() string { return time.Now().UTC().Format(time.RFC3339Nano) }
-
-// compactProgressPreview bounds text on the durable Jobs list endpoint.
-func compactProgressPreview(value string) (string, bool) {
-	const limit = 240
-	if len(value) <= limit {
-		return value, false
-	}
-	end := limit
-	for end > 0 && !utf8.ValidString(value[:end]) {
-		end--
-	}
-	return value[:end], true
-}
-
-type assignmentEventPayload struct {
-	RecipientWorkerID string `json:"recipient_worker_id"`
-	SenderWorkerID    string `json:"sender_worker_id,omitempty"`
-}
-
-func assignmentAttentionSender(sender string, recipients ...string) string {
-	if !core.ValidMessageReplayID(sender) {
-		return ""
-	}
-	for _, recipient := range recipients {
-		if recipient == "" || recipient == sender {
-			continue
-		}
-		// Existing job owners may fit the old envelope without room for a
-		// sender. All rows of this handoff must name the same optional sender.
-		payload := assignmentEventPayload{RecipientWorkerID: recipient, SenderWorkerID: sender}
-		if data, _ := json.Marshal(payload); len(data) > core.MaxEventPayloadBytes {
-			return ""
-		}
-	}
-	return sender
-}
-
-// Assignment attention is committed with ownership, without manufacturing an
-// inbox message or notifying the worker who just performed the change.
-func appendAssignmentEvents(ctx context.Context, tx *sql.Tx, scope core.Scope, previousWorker string, next job) error {
-	if previousWorker == next.WorkerID {
-		return nil
-	}
-	// Upgrades preserve opaque predecessor worker IDs. Keep the principal
-	// actor on job history, but omit a worker sender the feed cannot represent.
-	sender := assignmentAttentionSender(scope.WorkerID, previousWorker, next.WorkerID)
-	for _, change := range []struct{ kind, worker string }{{"job.unassigned", previousWorker}, {"job.assigned", next.WorkerID}} {
-		if change.worker == "" || change.worker == scope.WorkerID {
-			continue
-		}
-		if err := core.AppendEvent(ctx, tx, scope, change.kind, next.ID, next.Revision, assignmentEventPayload{RecipientWorkerID: change.worker, SenderWorkerID: sender}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
