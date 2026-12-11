@@ -32,6 +32,33 @@ var ownerFixedHolds = []string{"parent_moved"}
 // longer reaching the PR) has no recent decision, so its PRs drop out and
 // their conditions clear. Read-only; provider-free.
 func BlockedPulls(ctx context.Context, tx *sql.Tx, since time.Time) ([]BlockedPull, error) {
+	pulls, err := blockedPullsFor(ctx, tx, since, restackHolds)
+	if err != nil {
+		return nil, err
+	}
+	// Where auto-restack runs, a moved or merged parent is the owner's to fix
+	// only once a restack tried and hit a conflict (or kept failing); a clean
+	// restack stays silent. Without it a moved parent is the owner's at once
+	// and a merged parent stays silent, as before.
+	out := pulls[:0]
+	now := time.Now()
+	for _, p := range pulls {
+		switch {
+		case !slices.Contains(restackHolds, p.Reason):
+			out = append(out, p)
+		case restackRunning.Load():
+			if outcome := lastRestack(p.ProjectID, p.PullNumber, p.Head, now); outcome == "conflict" || outcome == "failed" {
+				out = append(out, p)
+			}
+		case slices.Contains(ownerFixedHolds, p.Reason):
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// blockedPullsFor is BlockedPulls for the given selection hold reasons.
+func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []string) ([]BlockedPull, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT h.project_id,p.name,p.github_repository_id,h.channel,h.body FROM review_selection_decision_history h JOIN projects p ON p.id=h.project_id
  WHERE h.sequence IN (SELECT max(sequence) FROM review_selection_decision_history WHERE phase='selection' GROUP BY project_id,channel)
  AND h.last_seen_at>=? ORDER BY h.project_id,h.channel LIMIT 200`, since.UTC().Format(time.RFC3339Nano))
@@ -56,7 +83,7 @@ func BlockedPulls(ctx context.Context, tx *sql.Tx, since time.Time) ([]BlockedPu
 			continue
 		}
 		for _, c := range decision.Candidates {
-			if c.Outcome == "held" && slices.Contains(ownerFixedHolds, c.Reason) && sha.MatchString(c.HeadSHA) {
+			if c.Outcome == "held" && slices.Contains(holds, c.Reason) && sha.MatchString(c.HeadSHA) {
 				found = append(found, held{project, name, channel, repository.Int64, c})
 			}
 		}

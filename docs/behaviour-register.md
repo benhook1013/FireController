@@ -59,3 +59,24 @@ Add an entry when Ben decides how something should behave. Keep it to: what the 
 - **Why:** an attempt that vanished from the lane looked finished when it was not.
 - **Origin:** 91732d28 (1 Dec 2026).
 - **Pinned by:** `webapp/src/review-three-line-pill.test.tsx`: "keeps a pill for every unfinished attempt, even without a lane hold or with the round closed".
+
+### B08 An unreadable CodeRabbit review is shown raw, never read by AI
+
+- **Rule:** when the parser can't read a finished Hosted review, the controller keeps CodeRabbit's raw comments with PR, round, file and line and shows them as "couldn't read" in the tool (`review_hosted_unread_read`, `reviews hosted-unread`) and on the PR page, for the review agent to record by hand. No AI or API key runs in the controller. Each case also becomes a parser fix with a test.
+- **Why:** an unread review used to hold its lane with nothing a person or agent could act on.
+- **Origin:** b8f35df7 (11 Dec 2026).
+- **Pinned by:** `internal/reviewexec/hosted_unread_comments_test.go`: `TestReadUnreadHostedShowsTheRawReview`; `internal/reviewruntime/hosted_unread_comments_test.go`.
+
+### B09 Every controller fault carries a plain-lookup triage bundle
+
+- **Rule:** a `controller_fault` report shows, on its health issue and in its alert, GitHub's and CodeRabbit's last answers for that PR, deploys in the last 24 hours, the same fault earlier this week, matching log lines and a one-line likely cause. Plain lookups only, no AI.
+- **Why:** each fault otherwise started with the same manual digging.
+- **Origin:** e2ffc953 (11 Dec 2026).
+- **Pinned by:** `internal/instancehealth/instancehealth_test.go`: `TestControllerFaultReachesOperatorsFromAnyProject`.
+
+### B10 Auto-restack is silent unless a conflict blocks review
+
+- **Rule:** stacked PRs whose parent moved or merged are rebased and pushed with a lease (never merged, never over someone else's commits; PRs under review, with pending fixes or freshly pushed are skipped). A clean restack sends nothing. Only a conflict (or a restack failing for an hour) on a PR whose review is blocked reaches its owner, through that PR's one `review_blocked` notice worded as a conflict, on the B02 schedule. Never a health issue or banner entry.
+- **Why:** Ben: it is a notice that review is blocked, not stack staleness; a PR that keeps changing must not spam its owner.
+- **Origin:** this commit (11 Dec 2026).
+- **Pinned by:** `internal/reviewexec/restack_test.go`: `TestRestackOnlyAConflictBlocksTheOwner`; `internal/reviewworkspace/restack_test.go`.

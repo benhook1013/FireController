@@ -90,6 +90,7 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 			slog.Info("GitHub conditional cache restored", "capability", capability.ID, "entries", restored)
 		}
 		provider.SetReadGate(func(ctx context.Context) error { return engine.SourceReadGate(ctx, group) })
+		engine.SetRestacker(capability.ID, reviewruntime.NewRestacker(provider, manager, capability.GitHubCredential()))
 		var cli *reviewruntime.CLIDriver
 		var cliAccounts map[string]*reviewruntime.CLIDriver
 		var hosted *reviewruntime.HostedDriver

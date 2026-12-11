@@ -147,6 +147,7 @@ type Engine struct {
 	selection                selectionBudgets
 	hostedRetainedDecoder    HostedRetainedDecoder
 	hostedUnreadReader       HostedUnreadReader
+	restackers               map[string]Restacker
 	sourceReadGroups         map[string]string
 	draftProbeCursor         string
 	draftProbePermit         atomic.Bool

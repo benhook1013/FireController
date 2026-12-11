@@ -63,6 +63,9 @@ func startReviewWorkers(ctx context.Context, execution *reviewexec.Engine, drive
 	// retained captures, so a decoder repair clears their lane holds without
 	// an agent. Best effort: a review that still cannot be read stays held.
 	go execution.RecoverUnreadHosted(workerCtx, diagnostics)
+	// Stacked PRs held on a moved or merged parent are restacked for
+	// projects that opted in (auto_restack=on).
+	go execution.RunRestacks(workerCtx, diagnostics)
 	type worker struct {
 		done             <-chan error
 		recoveryObserver bool

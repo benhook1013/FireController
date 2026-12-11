@@ -1,0 +1,259 @@
+package reviewexec
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Auto-restack: when a stacked PR's parent moved or merged and its review is
+// blocked on that, the controller rebases the PR's own commits onto the new
+// base and pushes with a lease. It never merges and never pushes over commits
+// it did not read. Conflicts go to the PR's owner through the PR's existing
+// "review blocked" notice. See docs/review-source.md#auto-restack.
+
+// RestackTarget is one PR whose review is held because its parent moved
+// (parent_moved) or merged (parent_unavailable).
+type RestackTarget struct {
+	ProjectID    string
+	RepositoryID int64
+	PullNumber   int64
+	Head         string
+	Reason       string
+}
+
+// RestackOutcome reports what one attempt did. Outcome is pushed, conflict,
+// busy (the owner pushed moments ago) or skipped (nothing to do).
+type RestackOutcome struct {
+	Outcome    string
+	Parent     int64
+	NewBase    string
+	NewHead    string
+	Retargeted string
+	Conflicts  []string
+}
+
+// Restacker attempts one restack with a capability's GitHub credential and
+// review workspace.
+type Restacker func(context.Context, RestackTarget) (RestackOutcome, error)
+
+// SetRestacker installs the restacker for one capability.
+func (e *Engine) SetRestacker(capabilityID string, r Restacker) {
+	restacks.mu.Lock()
+	defer restacks.mu.Unlock()
+	if e.restackers == nil {
+		e.restackers = map[string]Restacker{}
+	}
+	e.restackers[capabilityID] = r
+}
+
+type restackRecord struct {
+	outcome RestackOutcome
+	at      time.Time
+	// failingSince is when consecutive failed attempts began.
+	failingSince time.Time
+}
+
+// restacks remembers the latest attempt per PR head, for retry spacing and
+// for the owner's notice. It is process memory: a restart simply retries.
+var restacks = struct {
+	mu   sync.Mutex
+	last map[string]restackRecord
+}{last: map[string]restackRecord{}}
+
+func restackKey(project string, pull int64, head string) string {
+	return fmt.Sprintf("%s#%d@%s", project, pull, head)
+}
+
+const (
+	restackInterval   = 3 * time.Minute
+	restackRetryAfter = 15 * time.Minute
+	// restackConflictRetry spaces retries of a conflicting head: only a parent
+	// that moved again can change the result.
+	restackConflictRetry = time.Hour
+	restackFailingFor    = time.Hour
+	// restackQuiet leaves a head its owner pushed this recently alone.
+	restackQuiet = 15 * time.Minute
+)
+
+// restackRunning is set once this process runs restacks with at least one
+// restacker, so the owner notice waits for a restack attempt.
+var restackRunning atomic.Bool
+
+// lastRestack is the latest attempt's outcome for a PR head. A failure counts
+// only after it has kept failing for restackFailingFor, so one GitHub blip
+// does not reach the owner.
+func lastRestack(project string, pull int64, head string, now time.Time) string {
+	restacks.mu.Lock()
+	defer restacks.mu.Unlock()
+	record := restacks.last[restackKey(project, pull, head)]
+	if record.outcome.Outcome == "failed" && now.Sub(record.failingSince) < restackFailingFor {
+		return ""
+	}
+	return record.outcome.Outcome
+}
+
+// RestackConflict returns the owner-facing text for a PR head whose last
+// restack conflicted, or "" when there is none.
+func RestackConflict(project string, pull int64, head string) string {
+	restacks.mu.Lock()
+	record, ok := restacks.last[restackKey(project, pull, head)]
+	restacks.mu.Unlock()
+	if !ok {
+		return ""
+	}
+	if record.outcome.Outcome == "failed" && time.Since(record.failingSince) >= restackFailingFor {
+		return "Review blocked: FireController could not restack this PR onto its parent (see the controller log). Rebase it onto its parent's current head and push."
+	}
+	if record.outcome.Outcome != "conflict" {
+		return ""
+	}
+	base := record.outcome.NewBase
+	if len(base) > 12 {
+		base = base[:12]
+	}
+	return fmt.Sprintf("Review blocked by conflict: FireController tried to restack this PR onto %s and it conflicts in %s. Rebase it yourself and push; nothing was pushed for you.", base, strings.Join(record.outcome.Conflicts, ", "))
+}
+
+// RunRestacks attempts restacks for blocked stacked PRs until ctx ends.
+func (e *Engine) RunRestacks(ctx context.Context, diagnostics io.Writer) {
+	restacks.mu.Lock()
+	restackRunning.Store(len(e.restackers) > 0)
+	restacks.mu.Unlock()
+	ticker := time.NewTicker(restackInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			e.restackPass(ctx, diagnostics)
+		}
+	}
+}
+
+func (e *Engine) restackPass(ctx context.Context, diagnostics io.Writer) {
+	restacks.mu.Lock()
+	installed := len(e.restackers) > 0
+	restacks.mu.Unlock()
+	if !installed {
+		return
+	}
+	type candidate struct {
+		target     RestackTarget
+		capability string
+	}
+	var due []candidate
+	now := time.Now()
+	err := readOnly(ctx, e.store.DB(), func(ctx context.Context, tx *sql.Tx) error {
+		pulls, err := blockedPullsFor(ctx, tx, now.Add(-30*time.Minute), restackHolds)
+		if err != nil {
+			return err
+		}
+		for _, p := range pulls {
+			if !slices.Contains(restackHolds, p.Reason) {
+				continue
+			}
+			restacks.mu.Lock()
+			record, tried := restacks.last[restackKey(p.ProjectID, p.PullNumber, p.Head)]
+			restacks.mu.Unlock()
+			if tried && (record.outcome.Outcome == "conflict" && now.Sub(record.at) < restackConflictRetry ||
+				record.outcome.Outcome != "busy" && now.Sub(record.at) < restackRetryAfter) {
+				continue
+			}
+			busy, err := restackBusy(ctx, tx, p.ProjectID, p.PullNumber)
+			if err != nil {
+				return err
+			}
+			if busy {
+				continue
+			}
+			config, _, err := readConfiguration(ctx, tx, p.ProjectID)
+			if err != nil {
+				continue
+			}
+			var repository sql.NullInt64
+			if err = tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, p.ProjectID).Scan(&repository); err != nil || !repository.Valid {
+				continue
+			}
+			due = append(due, candidate{RestackTarget{ProjectID: p.ProjectID, RepositoryID: repository.Int64, PullNumber: p.PullNumber, Head: p.Head, Reason: p.Reason}, config.CapabilityID})
+		}
+		return nil
+	})
+	if err != nil {
+		unreadDiagnostic(diagnostics, "Auto-restack could not list candidates: %v", err)
+		return
+	}
+	for _, c := range due {
+		restacks.mu.Lock()
+		restacker := e.restackers[c.capability]
+		restacks.mu.Unlock()
+		if restacker == nil || ctx.Err() != nil {
+			continue
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		outcome, err := restacker(attemptCtx, c.target)
+		cancel()
+		if err != nil {
+			unreadDiagnostic(diagnostics, "Auto-restack of PR #%d (%s) failed: %v", c.target.PullNumber, c.target.ProjectID, err)
+			outcome = RestackOutcome{Outcome: "failed"}
+		}
+		restacks.mu.Lock()
+		if len(restacks.last) > 4096 {
+			clear(restacks.last)
+		}
+		key := restackKey(c.target.ProjectID, c.target.PullNumber, c.target.Head)
+		previous, had := restacks.last[key]
+		record := restackRecord{outcome: outcome, at: time.Now()}
+		switch {
+		case had && previous.outcome.Outcome == "conflict" && outcome.Outcome != "pushed" && outcome.Outcome != "conflict":
+			// Keep the owner's conflict notice steady; only a new result replaces it.
+			record = previous
+			record.at = time.Now()
+		case outcome.Outcome == "failed" && had && previous.outcome.Outcome == "failed":
+			record.failingSince = previous.failingSince
+		case outcome.Outcome == "failed":
+			record.failingSince = record.at
+		}
+		restacks.last[key] = record
+		restacks.mu.Unlock()
+		switch outcome.Outcome {
+		case "pushed":
+			unreadDiagnostic(diagnostics, "Auto-restack pushed PR #%d (%s) onto %s as %s%s.", c.target.PullNumber, c.target.ProjectID, outcome.NewBase, outcome.NewHead, retargetNote(outcome))
+		case "conflict":
+			unreadDiagnostic(diagnostics, "Auto-restack of PR #%d (%s) conflicts in %s; left to its owner.", c.target.PullNumber, c.target.ProjectID, strings.Join(outcome.Conflicts, ", "))
+		}
+	}
+}
+
+func retargetNote(o RestackOutcome) string {
+	if o.Retargeted == "" {
+		return ""
+	}
+	return ", base retargeted to " + o.Retargeted
+}
+
+// restackHolds are the selection holds a restack can clear.
+var restackHolds = []string{"parent_moved", "parent_unavailable"}
+
+// restackBusy is true while an agent is working on the PR: a review is
+// running on it, or accepted findings still wait for their fixes.
+func restackBusy(ctx context.Context, tx *sql.Tx, project string, pull int64) (bool, error) {
+	var running bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND pull_number=? AND state IN ('preparing','posting','active','uncertain'))`, project, pull).Scan(&running); err != nil || running {
+		return running, err
+	}
+	for _, channel := range []string{"hosted", "cli"} {
+		pending, err := pendingReviewFixes(ctx, tx, project, pull, channel)
+		if err != nil || pending {
+			return pending, err
+		}
+	}
+	return false, nil
+}

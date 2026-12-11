@@ -154,12 +154,16 @@ func validGitHubToken(token string) bool {
 }
 
 func (m *Manager) fetchOutput(ctx context.Context, directory, token string, args ...string) (string, error) {
+	return m.gitOutput(ctx, directory, token, nil, args...)
+}
+
+func (m *Manager) gitOutput(ctx context.Context, directory, token string, extraEnv []string, args ...string) (string, error) {
 	commandCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	fixed := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "credential.helper=", "-c", "http.followRedirects=false"}
 	command := exec.CommandContext(commandCtx, m.git, append(fixed, args...)...)
 	command.Dir = directory
-	command.Env = append(append([]string(nil), m.env...), "GIT_NO_LAZY_FETCH=1")
+	command.Env = append(append(append([]string(nil), m.env...), extraEnv...), "GIT_NO_LAZY_FETCH=1")
 	if token != "" {
 		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
 		command.Env = append(command.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+basic)
