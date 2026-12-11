@@ -8,7 +8,7 @@
 
 [Job detail](job-context.md) returns current state and one bounded page of pending job-note previews. Read worker inbox, primary job and pause separately.
 
-[Deferred notes](notes.md) own reminder/source scope, explicit consumption, compact previews and immutable revisions. Note operations perform no provider work and never expand a job read.
+[Deferred notes](notes.md) own reminder/source scope, explicit consumption, compact previews and immutable revisions. Separate note tools read full bodies or continue preview pages without changing what job detail includes. No note operation performs provider work.
 
 Execution tool arguments and recovery are owned by [review execution](review-execution.md#bound-execution-tools).
 
