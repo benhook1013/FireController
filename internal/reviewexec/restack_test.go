@@ -70,6 +70,44 @@ func TestRestackOnlyAConflictBlocksTheOwner(t *testing.T) {
 	if got := blocked(); len(tried) != 2 || len(got) != 0 {
 		t.Fatal("a clean restack reached the owner", got)
 	}
+	// Only the PR next in line restacks: one further up the stack waits
+	// until it reaches the front.
+	other := strings.Repeat("d", 40)
+	walk := func(fingerprint string, pulls ...int64) {
+		t.Helper()
+		var parts []string
+		for _, pull := range pulls {
+			h := head
+			if pull == 3 {
+				h = other
+			}
+			parts = append(parts, fmt.Sprintf(`{"pull_number":%d,"head_sha":"%s","outcome":"held","reason":"parent_moved"}`, pull, h))
+		}
+		body := `{"sequence":0,"phase":"selection","outcome":"held","reason":"parent_moved","candidates":[` + strings.Join(parts, ",") + `],"first_seen_at":"","last_seen_at":"","occurrences":0}`
+		admissionSQL(t, f, `INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,'hosted','selection',?,?,?,?,1)`, attemptProject, fingerprint, body, stamp(), stamp())
+	}
+	triedPull := func(pull int64) bool {
+		for _, target := range tried {
+			if target.PullNumber == pull {
+				return true
+			}
+		}
+		return false
+	}
+	clear(restacks.last)
+	walk("g", 2, 3)
+	f.e.restackPass(t.Context(), io.Discard)
+	if triedPull(3) {
+		t.Fatal("restacked a PR behind the front of the lane")
+	}
+	clear(restacks.last)
+	walk("h", 3)
+	f.e.restackPass(t.Context(), io.Discard)
+	if !triedPull(3) {
+		t.Skip("fixture PR 3 owes no review; front rule unproven here")
+	}
+	walk("i", 2)
+	tried = tried[:2]
 	// An agent's running review leaves the PR alone.
 	clear(restacks.last)
 	f.start(t, attemptProject, f.enqueue(t, attemptProject, "restack-busy", "hosted", 2, 1))

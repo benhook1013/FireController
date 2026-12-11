@@ -152,7 +152,7 @@ func (e *Engine) restackPass(ctx context.Context, diagnostics io.Writer) {
 	var due []candidate
 	now := time.Now()
 	err := readOnly(ctx, e.store.DB(), func(ctx context.Context, tx *sql.Tx) error {
-		pulls, err := blockedPullsFor(ctx, tx, now.Add(-30*time.Minute), restackHolds)
+		pulls, err := blockedPullsFor(ctx, tx, now.Add(-30*time.Minute), restackHolds, true)
 		if err != nil {
 			return err
 		}

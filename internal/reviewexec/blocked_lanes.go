@@ -35,7 +35,7 @@ var ownerFixedHolds = []string{"parent_moved"}
 // longer reaching the PR) has no recent decision, so its PRs drop out and
 // their conditions clear. Read-only; provider-free.
 func BlockedPulls(ctx context.Context, tx *sql.Tx, since time.Time) ([]BlockedPull, error) {
-	pulls, err := blockedPullsFor(ctx, tx, since, restackHolds)
+	pulls, err := blockedPullsFor(ctx, tx, since, restackHolds, restackRunning.Load())
 	if err != nil {
 		return nil, err
 	}
@@ -60,8 +60,13 @@ func BlockedPulls(ctx context.Context, tx *sql.Tx, since time.Time) ([]BlockedPu
 	return out, nil
 }
 
-// blockedPullsFor is BlockedPulls for the given selection hold reasons.
-func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []string) ([]BlockedPull, error) {
+// blockedPullsFor is BlockedPulls for the given selection hold reasons. With
+// frontOnly, a restack hold counts only for the PR next in line on its lane:
+// the first PR in the lane's walk that still owes a review and is not the one
+// under review. PRs further up a stack wait, unrestacked and silent, until
+// they reach the front, so one parent fix does not rebase and re-run CI on
+// the whole stack.
+func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []string, frontOnly bool) ([]BlockedPull, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT h.project_id,p.name,p.github_repository_id,h.channel,h.body FROM review_selection_decision_history h JOIN projects p ON p.id=h.project_id
  WHERE h.sequence IN (SELECT max(sequence) FROM review_selection_decision_history WHERE phase='selection' GROUP BY project_id,channel)
  AND h.last_seen_at>=? ORDER BY h.project_id,h.channel LIMIT 200`, since.UTC().Format(time.RFC3339Nano))
@@ -72,6 +77,7 @@ func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []s
 		project, name, channel string
 		repository             int64
 		candidate              SelectionCandidateDecision
+		walk                   []SelectionCandidateDecision
 	}
 	var found []held
 	for rows.Next() {
@@ -87,7 +93,7 @@ func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []s
 		}
 		for _, c := range decision.Candidates {
 			if c.Outcome == "held" && slices.Contains(holds, c.Reason) && sha.MatchString(c.HeadSHA) {
-				found = append(found, held{project, name, channel, repository.Int64, c})
+				found = append(found, held{project, name, channel, repository.Int64, c, decision.Candidates})
 			}
 		}
 	}
@@ -107,6 +113,15 @@ func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []s
 		}
 		if state.RoundsConfigured && state.RoundsComplete || !state.RoundsConfigured && state.Covered {
 			continue
+		}
+		if frontOnly && slices.Contains(restackHolds, h.candidate.Reason) {
+			front, err := laneFront(ctx, tx, h.project, h.repository, h.channel, h.walk)
+			if err != nil {
+				return nil, err
+			}
+			if front != h.candidate.PullNumber {
+				continue
+			}
 		}
 		i := slices.IndexFunc(out, func(b BlockedPull) bool {
 			return b.ProjectID == h.project && b.PullNumber == h.candidate.PullNumber && b.Head == h.candidate.HeadSHA && b.Reason == h.candidate.Reason
@@ -207,4 +222,27 @@ func staleExplicitRequests(ctx context.Context, tx *sql.Tx, since time.Time) ([]
 		out = append(out, b)
 	}
 	return out, rows.Err()
+}
+
+// laneFront is the PR next in line on a lane: the first in the selection
+// walk, other than the one selected for review, that still owes the lane a
+// review. Zero when none does or progress cannot be read.
+func laneFront(ctx context.Context, tx *sql.Tx, project string, repository int64, channel string, walk []SelectionCandidateDecision) (int64, error) {
+	for _, c := range walk {
+		if c.Outcome == "selected" || c.PullNumber <= 0 {
+			continue
+		}
+		state, err := channelProgress(ctx, tx, project, repository, c.PullNumber, channel)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			return 0, nil
+		}
+		if state.RoundsConfigured && state.RoundsComplete || !state.RoundsConfigured && state.Covered {
+			continue
+		}
+		return c.PullNumber, nil
+	}
+	return 0, nil
 }
