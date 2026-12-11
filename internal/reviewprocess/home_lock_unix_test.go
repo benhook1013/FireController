@@ -469,3 +469,31 @@ func TestRunHomeRootRequiresEffectiveOwner(t *testing.T) {
 		t.Fatal("run-home ownership was not scoped to the effective user")
 	}
 }
+
+func TestPrivateRunHomeRemovesReadOnlyLoginDirectory(t *testing.T) {
+	run := filepath.Join(t.TempDir(), "run")
+	if err := makePrivateRunDirectory(run); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := os.Lstat(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(run, ".coderabbit")
+	if err := makePrivateRunDirectory(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte("synthetic login"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := removePrivateRunHome(run, identity, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("run home with private login remained", err)
+	}
+}

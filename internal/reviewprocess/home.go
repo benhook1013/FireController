@@ -100,6 +100,10 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 	if err := makePrivateRunDirectory(h.dir); err != nil {
 		return nil, nil, err
 	}
+	runIdentity, err := os.Lstat(h.dir)
+	if err != nil {
+		return nil, nil, err
+	}
 	closeSnapshots := func() {
 		for _, snapshot := range h.copied {
 			if snapshot.file != nil {
@@ -108,7 +112,7 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 		}
 	}
 	cleanup := func() {
-		if err := os.RemoveAll(h.dir); err != nil {
+		if err := removePrivateRunHome(h.dir, runIdentity, len(h.copied) != 0); err != nil {
 			slog.Warn("Isolated review home cleanup failed", "reason", "run_cleanup_failed")
 		}
 	}
@@ -440,6 +444,48 @@ func openHomeSnapshot(path string, stat func(string) (fs.FileInfo, error), follo
 		return homeLoginSnapshot{}, errHomeFileReplaced
 	}
 	return homeLoginSnapshot{data: data, file: f}, nil
+}
+
+// Retry only inside the original run directory, and only for the known
+// private login subtree. Use the opened directory handle to change its mode;
+// a replaced or symlinked entry is never chmod'ed.
+func removePrivateRunHome(path string, identity fs.FileInfo, copiedLogin bool) error {
+	current, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !current.IsDir() || !os.SameFile(identity, current) {
+		return fs.ErrInvalid
+	}
+	err = os.RemoveAll(path)
+	if !errors.Is(err, fs.ErrPermission) || !copiedLogin {
+		return err
+	}
+	root, openErr := os.OpenRoot(path)
+	if openErr != nil {
+		return err
+	}
+	defer root.Close()
+	if opened, statErr := root.Stat("."); statErr != nil || !os.SameFile(identity, opened) {
+		return err
+	}
+	before, statErr := root.Lstat(".coderabbit")
+	if statErr != nil || !before.IsDir() {
+		return err
+	}
+	dir, openErr := root.Open(".coderabbit")
+	if openErr != nil {
+		return err
+	}
+	defer dir.Close()
+	info, statErr := dir.Stat()
+	if statErr != nil || !os.SameFile(before, info) || dir.Chmod(0o700) != nil {
+		return err
+	}
+	// Windows may retain directory handles during removal.
+	_ = dir.Close()
+	_ = root.Close()
+	return os.RemoveAll(path)
 }
 
 // Apply an explicit private mode only to a directory this run just created.
