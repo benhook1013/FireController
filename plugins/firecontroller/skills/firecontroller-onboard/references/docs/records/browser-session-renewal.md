@@ -1,0 +1,11 @@
+# Browser Session Renewal: proof records
+
+Executed proof, QA and validation records moved out of the [Browser Session Renewal](../browser-session-renewal.md) contract. They describe what was checked at the time and are not part of the contract.
+
+## Executed validation
+
+The clean `f706f78e0788b83565e911287c6a682eec0ead4d` runtime checkpoint passed packaged CLI/MCP, upgrade and publication checks. Against its unchanged daemon SHA-256 `f8da199d7b9ec2b930f65d56a1e8063cd1093fe0e816234c3e5ee245ec76a5d9`, the corrected packaged browser harness passed in 3.87 seconds: three real renewals, preserved project/session/worker and secure-cookie attributes, quiet/controlled-hidden silence, activity throttling, reload and terminal missing-cookie cleanup. It used three own login/logout pairs and preserved the existing fourteen fixture writes and seven explicit browser actions, with no application/provider external HTTP or remaining owned processes.
+
+Clean combined `ee344a0d36edb98065f6761647c54c7bb1467f44` then passed full `make check build` with prepared-map imports and upstream review fixes: 280 browser tests, all Go race tests/vet, documentation and unchanged regenerated assets. The resulting clean binaries passed actual packaged CLI/MCP, upgrade, publication and map-import checks in 0.823 seconds and private/public Chromium checks in 4.971 seconds. This is Linux/WSL fixture proof; installed HTTPS checks and physical-phone behavior remain separate.
+
+The installed `ee344a0d36edb98065f6761647c54c7bb1467f44` QA artifact then passed authenticated trusted-HTTPS Chromium checks at 1440px and 390px in 50.963 seconds. Eight actual renewal POSTs across two proof sessions preserved selector, instance, project and selected worker through reloads. Fresh logins made no extra renewal call. Secure HttpOnly SameSiteStrict cookies, absent credential storage, retained project views, the five-pixel flame gap, refresh and logout passed with no JavaScript/CSP errors or overflow. The workload made 265 GETs, two session exchanges, eight renewals and two logout requests; it made no domain/provider writes and removed both proof sessions. Viewport emulation does not establish physical-phone lifecycle behavior.

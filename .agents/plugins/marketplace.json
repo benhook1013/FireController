@@ -1,0 +1,20 @@
+{
+  "name": "firecontroller",
+  "interface": {
+    "displayName": "FireController"
+  },
+  "plugins": [
+    {
+      "name": "firecontroller",
+      "source": {
+        "source": "local",
+        "path": "./plugins/firecontroller"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

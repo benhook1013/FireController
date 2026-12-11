@@ -1,0 +1,15 @@
+{
+  "name": "firecontroller",
+  "owner": {
+    "name": "FireController",
+    "url": "https://github.com/benhook1013/FireController"
+  },
+  "plugins": [
+    {
+      "name": "firecontroller",
+      "description": "Skills for working with a FireController instance: jobs, messages, notes and PR reviews.",
+      "version": "0.1.4790",
+      "source": "./plugins/firecontroller"
+    }
+  ]
+}

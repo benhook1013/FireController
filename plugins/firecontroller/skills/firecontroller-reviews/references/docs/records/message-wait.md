@@ -1,0 +1,23 @@
+# Quiet Agent Message Wait: proof records
+
+Executed proof, QA and validation records moved out of the [Quiet Agent Message Wait](../message-wait.md) contract. They describe what was checked at the time and are not part of the contract.
+
+## Executed proof
+
+Clean source `9b8451d967bc9f83b252575d4a606ca5a39eaa33` passed full `make check build` with serial package scheduling (`GOFLAGS=-p=1`): 189 browser tests, all Go race tests and vet, formatting, documentation and 19 link tests, embedded assets and three release binaries. An initial parallel run timed out during setup of the existing source-refresh write-deadline test, before its handler ran. That unchanged case passed in isolation in 1.222 seconds, and the serial full rerun passed without changing product code, assertions or deadlines; the initial failure's cause remains unproven. The failed log is retained privately. Two independent bounded source inspections of client and adapter boundaries found no further actionable defect; they do not replace executable proof.
+
+Four actual packaged CLI/service/official Go SDK groups passed first-run in 18.873 seconds. A selected 17-second CLI wait forwarded one real production keepalive while stdout/stderr stayed empty, then returned one 443-byte timeout result at 17005.493 ms with the exact last validated handling-event cursor. Backlogged and later messages, including a message already seen by another connection, returned compact new-message metadata without bodies or automatic continuation. The same MCP session completed a concurrent worker read in 47.648 ms, accepted cancellation and remained reusable; the forwarded stream closed within the asserted one-second bound. The SDK cancellation-return measurement is not an exact server-release latency claim.
+
+Invalid local CLI/raw MCP calls with missing credentials made zero HTTP requests. Revocation, scoped/instance failures, explicit restart and original-cursor replay, retention expiry and explicit fresh-snapshot recovery passed with no read-owned durable effects or acknowledgments. Eleven stream requests closed; provider/Git/review executable traps stayed at zero. All three independent packaged binaries match the full-build artifacts, and all 504 tracked source/assets remained identical throughout proof. Owned processes, listeners and fixture state were removed.
+
+These are local Linux transport/SDK observations. The intentional 17-second lifetime is separate from ordinary command latency; the slowest ordinary logged packaged subprocess was 55.914 ms on this developer machine. The former default 25-second idle lifetime and adversarial malformed/oversize streams have focused proof. Installed model-host sampling, cross-turn delivery, idle wakeup, native platforms, fleet throughput, installed QA and operational cutover remain separate boundaries.
+
+## Historical shared input and budget proof
+
+At that historical checkpoint, the typed client, CLI and MCP shared input validation and budget calculation; MCP additionally capped explicit waits at 50 seconds before credentials or network access. External explicit zero values remain invalid; typed-client zero values still select the documented defaults. Focused normal/race checks pass across all three layers, including exact 4096-byte UTF-8 cursor acceptance, oversized-cursor refusal before credentials or HTTP, the then-supported maximum 100/60 limit/wait selection, quiet delivery and cancellation. Clean checkpoint `f9cdc529925a0249401f784cf56c9caaf4978787` also passed canonical builds and the actual packaged daemon/CLI/MCP smoke in 0.201 seconds. This extraction does not change the host scheduling boundary.
+
+## Historical MCP host-budget regression proof
+
+At that historical checkpoint, the model-facing adapter capped message waits and source/checkpoint result waits at 50 seconds while preserving CLI and typed-client limits. A boundary regression first failed for all four MCP tools accepting 51 seconds, then passed with matching discovery/parser bounds and a total service budget at most 55 seconds. Official-SDK checks refuse 51/60 before credentials or HTTP and accept/cancel the selected 50-second maximum. Focused race checks passed across adapter/client/CLI packages; normal source validation and ordinary reads retain their existing budgets.
+
+Clean application source `e93a760b73017093ec9fc358cefec932c3fc2e1c` built all three packaged binaries offline. The actual packaged service/CLI/official-SDK smoke passed in 0.223 seconds, selecting the then-current 50-second MCP maximum, completing a concurrent job read, and cancelling/releasing the pending stream. It does not measure a full 50-second quiet timeout or establish an installed host deadline.
