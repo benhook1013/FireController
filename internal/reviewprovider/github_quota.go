@@ -134,6 +134,7 @@ func quotaNumber(header http.Header, name string) int64 {
 }
 
 func (q *GitHubQuota) observe(ctx context.Context, now time.Time, path string, response *http.Response, conditional, gated bool) {
+	recordGitHubAnswer(now, path, response, gated)
 	if q == nil {
 		return
 	}

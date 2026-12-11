@@ -22,6 +22,7 @@ import (
 	"github.com/benhook1013/FireController/internal/fixturestore"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/instancehealth"
+	"github.com/benhook1013/FireController/internal/logring"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviews"
 	"github.com/benhook1013/FireController/internal/server"
@@ -332,6 +333,33 @@ func TestControllerFaultReachesOperatorsFromAnyProject(t *testing.T) {
 	}
 	if w := f.do(http.MethodPut, report, reporter, worker, map[string]string{"state": "open", "detail": "another", "reference": "review_attempt_" + strings.Repeat("cd", 16)}); w.Code != http.StatusOK || len(pending(t, f.store, f.operator)) != before+2 {
 		t.Fatal("a different reference must be its own issue", w.Code, w.Body.String())
+	}
+	// Each fault arrives with its triage bundle: the same fault class seen
+	// earlier this week, matching log lines and a likely cause.
+	if !strings.Contains(last, "Likely cause:") || !strings.Contains(last, "Deploys and restarts in the last 24h") {
+		t.Fatal("fault alert has no triage", last)
+	}
+	third := "review_attempt_" + strings.Repeat("ef", 16)
+	logring.Default.Write([]byte("2026/12/11 09:00:00 WARN import failed attempt=" + third + "\n"))
+	if w := f.do(http.MethodPut, report, reporter, worker, map[string]string{"state": "open", "detail": "hosted_retained_recovery_unproven again", "reference": third}); w.Code != http.StatusOK {
+		t.Fatal("third fault", w.Code, w.Body.String())
+	}
+	notices = pending(t, f.store, f.operator)
+	last = notices[len(notices)-1]
+	if !strings.Contains(last, "Same fault class earlier this week:\n- ") || !strings.Contains(last, "import failed attempt="+third) || !strings.Contains(last, "Recurring controller fault: hosted_retained_recovery_unproven") {
+		t.Fatal("triage missed the earlier fault or the log line", last)
+	}
+	var thirdID string
+	if err := f.store.DB().QueryRow(`SELECT id FROM instance_health_issues WHERE subject LIKE ?`, "%/"+third).Scan(&thirdID); err != nil {
+		t.Fatal(err)
+	}
+	w := f.do(http.MethodGet, "/api/v1/projects/"+f.home+"/health/issues/"+thirdID+"?triage=true", f.admin, "", nil)
+	var read instancehealth.Issue
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &read) != nil || read.Triage == nil || len(read.Triage.EarlierThisWeek) != 1 || read.Triage.FaultClass != "hosted_retained_recovery_unproven" || len(read.Triage.LogLines) != 1 {
+		t.Fatal("issue read has no triage", w.Code, w.Body.String())
+	}
+	if w := f.do(http.MethodGet, "/api/v1/projects/"+f.home+"/health/issues/"+thirdID, f.admin, "", nil); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "triage") {
+		t.Fatal("triage sent without the opt-in", w.Code, w.Body.String())
 	}
 	if w := f.do(http.MethodPut, report, reporter, worker, map[string]string{"state": "open", "reference": "not an id"}); w.Code != http.StatusBadRequest {
 		t.Fatal("bad reference accepted", w.Code)

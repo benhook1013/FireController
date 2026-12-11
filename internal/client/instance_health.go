@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -32,6 +33,24 @@ type HealthIssue struct {
 	Reminders      int    `json:"reminders"`
 	LastReminderAt string `json:"last_reminder_at,omitempty"`
 	LastPushAt     string `json:"last_push_at,omitempty"`
+	// Triage is a controller_fault's evidence bundle, read with HealthIssue.
+	Triage *HealthTriage `json:"triage,omitempty"`
+}
+
+// HealthTriage is gathered by plain lookups when the issue is read: GitHub's
+// and CodeRabbit's last answers for the PR, recent deploys, the same fault
+// earlier this week, matching log lines and a rule-based likely cause.
+type HealthTriage struct {
+	Reference       string   `json:"reference,omitempty"`
+	PullNumber      int64    `json:"pull_number,omitempty"`
+	Channel         string   `json:"channel,omitempty"`
+	FaultClass      string   `json:"fault_class,omitempty"`
+	LikelyCause     string   `json:"likely_cause"`
+	GitHubAnswers   []string `json:"github_answers"`
+	ReviewAnswers   []string `json:"review_answers"`
+	Deploys         []string `json:"deploys"`
+	EarlierThisWeek []string `json:"earlier_this_week"`
+	LogLines        []string `json:"log_lines"`
 }
 
 type HealthIssueList struct {
@@ -97,7 +116,15 @@ func (c *Client) HealthIssue(ctx context.Context, id string) (HealthIssue, error
 		return HealthIssue{}, validation()
 	}
 	var result HealthIssue
-	if err := c.get(ctx, c.projectPath("health", "issues", id), nil, true, &result); err != nil {
+	path := c.projectPath("health", "issues", id)
+	err := c.get(ctx, path, url.Values{"triage": {"true"}}, true, &result)
+	var failure *Error
+	if errors.As(err, &failure) && failure.Status == http.StatusBadRequest && failure.Code == "validation_failed" {
+		// A service that predates triage refuses the opt-in; read the original shape.
+		result = HealthIssue{}
+		err = c.get(ctx, path, nil, true, &result)
+	}
+	if err != nil {
 		return HealthIssue{}, err
 	}
 	if result.ID != id || !validHealthIssue(result) {

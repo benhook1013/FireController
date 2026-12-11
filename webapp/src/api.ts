@@ -742,6 +742,21 @@ export interface HealthIssue {
   last_seen_at: string;
   detail: string;
 }
+export interface HealthTriage {
+  reference?: string;
+  pull_number?: number;
+  channel?: string;
+  fault_class?: string;
+  likely_cause: string;
+  github_answers: string[];
+  review_answers: string[];
+  deploys: string[];
+  earlier_this_week: string[];
+  log_lines: string[];
+}
+export interface HealthIssueDetail extends HealthIssue {
+  triage?: HealthTriage;
+}
 export interface HealthIssueList {
   visible: boolean;
   operations_home_project_id?: string;
@@ -1882,6 +1897,33 @@ export class Api {
     );
     if (!validHealthIssueList(value)) throw new ApiError('invalid_response', 'Instance health is unavailable.');
     return value;
+  }
+
+  async healthIssue(id: string, signal?: AbortSignal): Promise<HealthIssueDetail> {
+    if (!/^health_issue_[a-f0-9]{32}$/u.test(id)) throw new ApiError('invalid_request', 'Select a health issue.');
+    const value = await this.finiteGet(
+      this.projectRoute(`health/issues/${encodeURIComponent(id)}`) + '?triage=true',
+      signal,
+      undefined,
+      262144,
+    );
+    const strings = (items: unknown) => Array.isArray(items) && items.every((item) => typeof item === 'string');
+    const issue = value as Record<string, unknown> | null;
+    const triage = issue?.triage as Record<string, unknown> | undefined;
+    if (
+      !issue ||
+      issue.id !== id ||
+      typeof issue.detail !== 'string' ||
+      (triage !== undefined &&
+        (typeof triage.likely_cause !== 'string' ||
+          !strings(triage.github_answers) ||
+          !strings(triage.review_answers) ||
+          !strings(triage.deploys) ||
+          !strings(triage.earlier_this_week) ||
+          !strings(triage.log_lines)))
+    )
+      throw new ApiError('invalid_response', 'The health issue is unavailable.');
+    return value as HealthIssueDetail;
   }
 
   async backupHealth(signal?: AbortSignal): Promise<BackupHealth> {

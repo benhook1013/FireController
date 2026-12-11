@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,6 +29,7 @@ import (
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/instancehealth"
 	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/benhook1013/FireController/internal/logring"
 	"github.com/benhook1013/FireController/internal/mcpadapter"
 	"github.com/benhook1013/FireController/internal/oauth"
 	"github.com/benhook1013/FireController/internal/opvars"
@@ -47,6 +50,8 @@ func main() {
 	defer stop()
 	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
 }
+
+var teeLogsOnce sync.Once
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode int) {
 	stderr = &daemonDiagnosticWriter{writer: stderr}
@@ -108,6 +113,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		}
 		return 2
 	}
+	// Keep recent log and diagnostic lines in memory so a controller_fault
+	// report can quote the ones that match it (instance health triage).
+	teeLogsOnce.Do(func() { log.SetOutput(io.MultiWriter(log.Writer(), logring.Default)) })
+	stderr = io.MultiWriter(stderr, logring.Default)
 	if flags.NArg() != 0 || *dataDir == "" || !loopback(*listen) {
 		diagnostic(stderr, "configuration_invalid", "Provide --data-dir and a loopback --listen address.")
 		return 2

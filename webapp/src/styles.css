@@ -2659,3 +2659,18 @@ select {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.health-triage {
+  margin: 0.25rem 0 0.5rem;
+}
+.health-triage dt {
+  font-weight: 600;
+  margin-top: 0.25rem;
+}
+.health-triage dd {
+  margin: 0;
+}
+.health-triage code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

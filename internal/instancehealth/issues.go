@@ -44,6 +44,8 @@ type Issue struct {
 	Reminders      int    `json:"reminders"`
 	LastReminderAt string `json:"last_reminder_at,omitempty"`
 	LastPushAt     string `json:"last_push_at,omitempty"`
+	// Triage is a controller_fault's evidence bundle, built on read; see triage.go.
+	Triage *Triage `json:"triage,omitempty"`
 	// An owned condition is an agent work wait: it notifies only Recipient in
 	// ProjectID and is never an operator issue. EscalatedAt is a retired
 	// column (the 24-hour escalation was removed 11 Dec 2026) that the
@@ -351,7 +353,15 @@ func notifyIssue(ctx context.Context, tx *sql.Tx, ops operators, issue Issue, ke
 		if key != "open" {
 			lead = key
 		}
-		return notify(ctx, tx, ops, issue, key, noticeBody(issue, lead))
+		body := noticeBody(issue, lead)
+		if key == "open" && issue.Kind == "controller_fault" {
+			triage, err := buildTriage(ctx, tx, issue, now)
+			if err != nil {
+				return false, err
+			}
+			body = triageNoticeBody(body, triage)
+		}
+		return notify(ctx, tx, ops, issue, key, body)
 	}
 	id, err := inbox.PublishHealthNotice(ctx, tx, core.Scope{ProjectID: issue.ProjectID, PrincipalID: servicePrincipal}, "health:"+issue.ID+":"+key, issue.Recipient, ownerNoticeBody(issue, key, now), issue.ID, true)
 	return id != "", err
@@ -499,4 +509,18 @@ func ObserveControllerFault(ctx context.Context, store *core.Store, subject, det
 		}
 		return observe(ctx, tx, ops, time.Now().UTC(), observation{kind: "controller_fault", subject: subject, severity: "warning", escalate: reportEscalate, detail: detail})
 	})
+}
+
+// triageNoticeBody appends a fault's triage bundle to its alert, cut to fit
+// one inbox message.
+func triageNoticeBody(body string, triage *Triage) string {
+	if triage == nil {
+		return body
+	}
+	out := body + "\n\n" + triage.Text()
+	for len(out) > 16000 {
+		_, size := utf8.DecodeLastRuneInString(out)
+		out = out[:len(out)-size]
+	}
+	return out
 }

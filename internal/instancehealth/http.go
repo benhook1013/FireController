@@ -321,8 +321,16 @@ func readIssue(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, core.Fail("validation_failed", "Use a health_issue_ identity.", 400))
 			return
 		}
-		if _, err := core.QueryKeys(r, "validation_failed"); err != nil {
+		// Older strict clients refuse unknown fields, so a controller_fault's
+		// triage bundle is added only on this explicit opt-in.
+		query, err := core.QueryKeys(r, "validation_failed", "triage")
+		if err != nil {
 			core.WriteError(w, err)
+			return
+		}
+		withTriage := query.Get("triage") == "true"
+		if query.Has("triage") && !withTriage {
+			core.WriteError(w, core.Fail("validation_failed", "Use triage=true or omit it.", 400))
 			return
 		}
 		scope, err := store.Scope(r, "read")
@@ -339,6 +347,10 @@ func readIssue(store *core.Store) http.HandlerFunc {
 			if errors.Is(err, sql.ErrNoRows) {
 				return core.Fail("not_found", "The health issue is unavailable.", 404)
 			}
+			if err != nil || !withTriage {
+				return err
+			}
+			issue.Triage, err = buildTriage(ctx, tx, issue, time.Now().UTC())
 			return err
 		})
 		respond(w, issue, err)
