@@ -118,10 +118,14 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     pinned = os.environ.get(PINNED_ENV)
     if not pinned:
-        return run_pinned(require_clean_develop(), args)
+        # The one deploy queue: wait on the machine lock (holder printed, freed
+        # by the kernel if its process dies), then deploy develop as it is now.
+        head = require_clean_develop()
+        with local_machine_lock().held("deploy.py " + " ".join(args)):
+            return run_pinned(develop_after_wait(head), args)
     if out(["git", "-C", str(REPO), "rev-parse", "HEAD"]) != pinned:
         raise SystemExit("refusing: pinned deploy tree is not at " + pinned)
-    # Image builds and rollouts queue behind other heavy local work and deploys.
+    # Inherited from the parent above; taken here only for a direct pinned run.
     with local_machine_lock().held("deploy.py " + " ".join(args)):
         return deploy(a, pinned)
 
@@ -129,12 +133,29 @@ def main(argv=None):
 PINNED_ENV = "FIRECONTROLLER_DEPLOY_PINNED"
 
 
+def develop_after_wait(head):
+    """Return the develop head to deploy once this deploy holds the queue.
+
+    Other deploys may have pushed while this one waited. Deploying the older
+    commit validated before the wait would roll their work back, so the newest
+    develop is deployed instead, provided it still contains this one.
+    """
+    run(["git", "-C", str(REPO), "fetch", "-q", "origin", "develop"])
+    tip = out(["git", "-C", str(REPO), "rev-parse", "origin/develop"])
+    if tip == head:
+        return head
+    if subprocess.run(["git", "-C", str(REPO), "merge-base", "--is-ancestor", head, tip]).returncode != 0:
+        raise SystemExit("refusing: origin/develop no longer contains " + head + "; it was rewritten while this deploy waited")
+    print("develop moved to", tip, "while this deploy waited; deploying it (it contains", head + ")", flush=True)
+    return tip
+
+
 def run_pinned(source, args):
     """Run this deploy from a private detached worktree of the commit validated now.
 
-    The caller's checkout is checked once, before the machine lock wait, so edits
-    or commits made there while the deploy queues neither abort it nor leak into
-    the build: every file the deploy reads, its own code included, comes from
+    The caller's checkout is checked once, before the machine lock wait, and the
+    source is pinned after the wait, so edits or commits made there while the
+    deploy queues neither abort it nor leak into the build: every file the deploy reads, its own code included, comes from
     the pinned worktree, which is removed afterwards.
     """
     work = Path(tempfile.mkdtemp(prefix="fc-deploy-source-"))

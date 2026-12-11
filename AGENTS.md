@@ -27,7 +27,7 @@
 ## Tooling friction
 
 - When a tool, check or process causes friction or fails repeatedly, fix the cause instead of retrying. Make an obvious, small tooling fix directly. For any other tooling change, park a job with the evidence and ask the human before building it.
-- Run heavy local checks and deploys through their `make` targets or `deploy.py`, which queue behind the [machine lock](tools/ci/README.md#machine-lock). While developing use `make test-changed` or focused `go test`; `make check-predeploy` runs once on the integrated tree before a deploy, not in every worktree.
+- Run heavy local checks and deploys through their `make` targets or `deploy.py`, which queue behind the [machine lock](tools/ci/README.md#machine-lock). To deploy, push and run `deploy.py` straight away even while another deploy runs: it waits its turn, then deploys the newest develop, which includes your commit. Never write your own wait for another deploy (process checks, sleep loops); a `pgrep -f deploy.py` loop matches itself and never ends. While developing use `make test-changed` or focused `go test`; `make check-predeploy` runs once on the integrated tree before a deploy, not in every worktree.
 - On the host, run ad-hoc SQL against a `predeploy/` snapshot copy, never the live database, and always under `timeout`: an orphaned unindexed query on the live database starved a deploy's startup into a crash loop (11 Dec 2026).
 
 ## Delegation

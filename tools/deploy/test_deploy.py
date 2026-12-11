@@ -852,6 +852,28 @@ class WakeHelperRefresh(unittest.TestCase):
         self.assertIn("NOT refreshed", printed.call_args.args[0])
 
 
+class DeployQueue(unittest.TestCase):
+    def test_after_the_wait_deploys_newest_develop_that_contains_this_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, clone = Path(tmp) / "origin.git", Path(tmp) / "clone"
+            git = lambda *a, cwd=clone: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q", "--bare", "-b", "develop", str(origin), cwd=tmp)
+            git("clone", "-q", str(origin), str(clone), cwd=tmp)
+            commit = lambda: (git("commit", "-q", "--allow-empty", "-m", "c"), git("rev-parse", "HEAD"))[1]
+            mine = commit()
+            git("push", "-q", "origin", "HEAD:develop")
+            with patch.object(deploy, "REPO", clone), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(deploy.develop_after_wait(mine), mine)
+                newer = commit()  # another thread pushed and deployed while this one waited
+                git("push", "-q", "origin", "HEAD:develop")
+                self.assertEqual(deploy.develop_after_wait(mine), newer)
+                git("reset", "-q", "--hard", mine + "~0")
+                git("commit", "-q", "--amend", "--allow-empty", "-m", "rewritten")
+                git("push", "-q", "-f", "origin", "HEAD:develop")
+                with self.assertRaisesRegex(SystemExit, "rewritten"):
+                    deploy.develop_after_wait(newer)
+
+
 class DeploySettings(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
