@@ -384,7 +384,7 @@ func (m *Manager) attempt(parent context.Context) error {
 			if owned != 0 {
 				return core.Fail("backup_retention_failed", "Managed maintenance requires retained creation history; existing owned bundles are preserved.", 503)
 			}
-		} else if err := m.maintain(parent); err != nil {
+		} else if err := m.maintain(parent, resumedRetentionBudget(m.config.Timeout)); err != nil {
 			return err
 		}
 	}
@@ -451,10 +451,16 @@ func (m *Manager) attempt(parent context.Context) error {
 		}
 		return safeManaged(err)
 	}
-	return m.maintain(parent)
+	return m.maintain(parent, m.config.Timeout)
 }
 
-func (m *Manager) maintain(parent context.Context) error {
+// A retry re-verifies the keeper and candidate. Give the combined work a
+// bounded longer window; a fresh attempt keeps its configured phase budget.
+func resumedRetentionBudget(normal time.Duration) time.Duration {
+	return min(2*normal, 24*time.Hour)
+}
+
+func (m *Manager) maintain(parent context.Context, budget time.Duration) error {
 	// Persist activity before hashing; retain prior maintenance debt until a
 	// complete pass, including across cancellation, restart or a true error.
 	startCtx, startDone := context.WithTimeout(context.WithoutCancel(parent), managedSettlementTimeout)
@@ -468,7 +474,7 @@ func (m *Manager) maintain(parent context.Context) error {
 	}
 	// Retention has its own bounded phase budget, still owned by this worker's
 	// parent cancellation rather than detached from shutdown.
-	retentionCtx, cancelRetention := context.WithTimeout(parent, m.config.Timeout)
+	retentionCtx, cancelRetention := context.WithTimeout(parent, budget)
 	err := m.retain(retentionCtx)
 	cancelRetention()
 	if errors.Is(err, errManagedRetentionSafetyFloor) {
