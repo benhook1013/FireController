@@ -173,38 +173,59 @@ func (m *Manager) retain(ctx context.Context) (result error) {
 		phase = "next_candidate"
 	}
 }
-func (m *Manager) verifyKeepers(ctx context.Context) error {
-	return m.verifyKeepersCount(ctx, m.config.Keep)
-}
-func (m *Manager) verifyKeepersCount(ctx context.Context, keep int) error {
-	return m.verifyKeepersObserved(ctx, keep, nil)
-}
+
+// verifyKeepersObserved checks the safety floor: the newest retained copy must
+// pass current restore validation before any older copy can be removed. Older
+// keepers are not rehashed: they protect nothing about this deletion, their
+// bytes were verified when created, and hashing every keeper each pass grows
+// with the byte budget until the pass outlives its phase budget and blocks
+// every later snapshot (11 Dec 2026: 496 s of 600 s with six keepers).
 func (m *Manager) verifyKeepersObserved(ctx context.Context, keep int, verified func()) error {
-	rows, err := m.store.DB().QueryContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT ?`, m.config.Destination, m.store.InstanceID(), keep)
+	if keep < 1 {
+		return invalid()
+	}
+	var b ownedBundle
+	err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT 1`, m.config.Destination, m.store.InstanceID()).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return invalid()
+	}
 	if err != nil {
 		return unavailable()
 	}
-	var keepers []ownedBundle
-	for rows.Next() {
-		var b ownedBundle
-		if rows.Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state) != nil {
-			rows.Close()
-			return invalid()
+	// This slice keeps a missing older copy's ledger position so it
+	// can replace a sole copy or grow without pruning. Once deletion
+	// is contemplated, such a position is not a valid keeper. Check
+	// presence only; do not restore-validate or rehash older keepers.
+	if keep > 1 {
+		rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles
+			WHERE destination=? AND source_instance_id=? AND state='retained'
+			ORDER BY sequence DESC LIMIT ? OFFSET 1`, m.config.Destination, m.store.InstanceID(), keep-1)
+		if err != nil {
+			return unavailable()
 		}
-		keepers = append(keepers, b)
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil || !backupID.MatchString(id) {
+				return invalid()
+			}
+			info, err := os.Lstat(filepath.Join(m.config.Destination, id))
+			if err != nil {
+				return capacityReadError(err)
+			}
+			if !info.IsDir() {
+				return invalid()
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return unavailable()
+		}
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return unavailable()
+	if _, _, err := m.verifyOwnedBundleForRetention(ctx, b, true); err != nil {
+		return err
 	}
-	for i, b := range keepers {
-		if _, _, err := m.verifyOwnedBundleForRetention(ctx, b, i == 0); err != nil {
-			return err
-		}
-		if verified != nil {
-			verified()
-		}
+	if verified != nil {
+		verified()
 	}
 	return nil
 }
@@ -222,7 +243,7 @@ func (m *Manager) verifyOwnedBundleForRetention(ctx context.Context, b ownedBund
 	if err != nil || !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
 		return zero, nil, invalid()
 	}
-	// Every protected keeper and deletion candidate must match the registered
+	// The newest protected keeper and each deletion candidate must match the registered
 	// bytes and layout. Revalidate current restore semantics for the newest
 	// keeper, the safety copy that retention never prunes.
 	inspect := inspectBundleIntegrity
