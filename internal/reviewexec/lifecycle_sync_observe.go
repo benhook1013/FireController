@@ -84,22 +84,25 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 	var pull reviewprovider.Pull
 	var repo reviewprovider.Repository
 	observedAt := ""
+	var gen uint64
 	if target.prepared != nil {
 		pull, repo, err = target.prepared.pull, target.prepared.repo, target.prepared.err
-		observedAt = target.prepared.observedAt
+		observedAt, gen = target.prepared.observedAt, target.prepared.gen
 	} else {
-		gen := e.syncedPulls.generation(target.repository, target.number)
+		gen = e.syncedPulls.generation(target.repository, target.number)
 		readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		pull, repo, err = readLifecyclePull(readCtx, target)
 		cancel()
 		observedAt = stamp()
-		if err == nil && sameTarget(pull, target.repository, target.number) {
-			defer func() {
-				if result == nil && providerErr == nil {
-					e.syncedPulls.store(gen, pull, time.Now())
-				}
-			}()
-		}
+	}
+	// Batched (prepared) and single reads alike feed review selection.
+	if err == nil && sameTarget(pull, target.repository, target.number) {
+		stored := pull
+		defer func() {
+			if result == nil && providerErr == nil {
+				e.syncedPulls.store(gen, stored, time.Now())
+			}
+		}()
 	}
 	if err != nil {
 		providerErr = err

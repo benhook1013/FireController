@@ -122,6 +122,7 @@ func (e *Engine) observeMetadataCohort(ctx context.Context, first lifecycleTarge
 		}
 		return nil
 	}
+	gens := [2]uint64{e.syncedPulls.generation(first.repository, first.number), e.syncedPulls.generation(next.repository, next.number)}
 	rows := reader.PullMetadataPair(reviewprovider.WithGitHubCaller(ctx, "lifecycle_metadata"), first.repository, first.repositoryName, [2]int64{first.number, next.number})
 	// A shared-query error cannot publish successful partner evidence as if the
 	// account read completed. Preserve source evidence; invalid inventory uses
@@ -145,7 +146,7 @@ func (e *Engine) observeMetadataCohort(ctx context.Context, first lifecycleTarge
 	}
 	observedAt := stamp()
 	for i := range targets {
-		targets[i].prepared = &lifecyclePrepared{pull: rows[i].Pull, repo: rows[i].Repository, observedAt: observedAt}
+		targets[i].prepared = &lifecyclePrepared{pull: rows[i].Pull, repo: rows[i].Repository, observedAt: observedAt, gen: gens[i]}
 		if err := e.observeLifecycle(ctx, targets[i], s); err != nil {
 			return err
 		}

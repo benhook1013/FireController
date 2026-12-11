@@ -70,4 +70,13 @@ func TestSyncedPullsRefuseStaleAndRacedEntries(t *testing.T) {
 	if _, ok := s.get(801, 3, time.Now()); ok {
 		t.Fatal("expired entry was served")
 	}
+	merged := reviewprovider.Pull{RepositoryID: 801, Number: 4, State: "closed", Merged: true}
+	s.store(s.generation(801, 4), merged, time.Now().Add(-24*time.Hour))
+	if _, ok := s.get(801, 4, time.Now()); !ok {
+		t.Fatal("merged PR read expired; a merged PR cannot change")
+	}
+	s.drop(801, 4)
+	if _, ok := s.get(801, 4, time.Now()); ok {
+		t.Fatal("dropped merged entry was served")
+	}
 }

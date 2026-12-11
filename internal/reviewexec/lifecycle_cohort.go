@@ -19,6 +19,8 @@ type lifecyclePrepared struct {
 	repo       reviewprovider.Repository
 	observedAt string
 	err        error
+	// gen is the synced-pull generation captured before the read.
+	gen uint64
 }
 
 // Only unchanged, already-due periodic work may join. Hints and source movement
@@ -88,11 +90,12 @@ func (e *Engine) observeLifecycleCohort(ctx context.Context, first lifecycleTarg
 		if !bound {
 			return nil
 		}
+		gen := e.syncedPulls.generation(t.repository, t.number)
 		readCtx, readCancel := context.WithTimeout(prepCtx, 15*time.Second)
 		readCtx = reviewprovider.WithGitHubTarget(reviewprovider.WithGitHubCaller(readCtx, "lifecycle_enrichment_periodic"), t.repository, t.number)
 		pull, repo, readErr := readLifecyclePull(readCtx, *t)
 		readCancel()
-		t.prepared = &lifecyclePrepared{pull: pull, repo: repo, err: readErr, observedAt: stamp()}
+		t.prepared = &lifecyclePrepared{pull: pull, repo: repo, err: readErr, observedAt: stamp(), gen: gen}
 		if readErr != nil {
 			// Publish the ordinary failure/backoff once; do not read another member.
 			return e.observeLifecycle(ctx, *t, s)

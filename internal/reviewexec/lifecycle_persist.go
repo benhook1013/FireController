@@ -92,9 +92,13 @@ func (s *lifecycleSchedule) restore(path string) int {
 		// Metadata is always re-read at once: a push or retarget during the
 		// downtime has no webhook to announce it.
 		d.next = time.Time{}
-		finished := terminalLifecycleCI(d.ciGateState) && d.ciHead == d.head && d.ciBaseSHA == d.baseSHA && d.ciBaseRef == d.baseRef &&
+		// A PR whose CI was never collected (most of them: only some PRs are
+		// CI-tracked) keeps that state; its CI timing restores unchanged.
+		ciUntracked := d.ciGateState == "" && d.ciHead == "" && d.ciError == "" && d.ci.IsZero()
+		ciFinished := terminalLifecycleCI(d.ciGateState) && d.ciHead == d.head && d.ciBaseSHA == d.baseSHA && d.ciBaseRef == d.baseRef && d.ciError == ""
+		finished := (ciUntracked || ciFinished) &&
 			d.enrichmentHead == d.head && d.enrichmentBaseSHA == d.baseSHA && d.enrichmentBaseRef == d.baseRef &&
-			d.enrichmentError == "" && d.ciError == ""
+			d.enrichmentError == ""
 		if !finished {
 			d.enrichmentHead, d.enrichmentBaseSHA, d.enrichmentBaseRef = "", "", ""
 			d.enrichmentNext, d.ci = time.Time{}, time.Time{}

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -105,8 +106,10 @@ type runReads struct {
 	reader TargetReader
 	// synced, when set, answers member reads from the lifecycle observer's
 	// recent live reads; fromSync records which members it answered.
-	synced             func(repository, number int64) (reviewprovider.Pull, bool)
-	fromSync           map[int64]bool
+	synced   func(repository, number int64) (reviewprovider.Pull, bool)
+	fromSync map[int64]bool
+	// live counts member reads sent to the provider in this pass.
+	live               atomic.Int64
 	repos              map[int64]reviewprovider.Repository
 	pulls              map[string]map[int64]reviewprovider.Pull
 	parents            map[string]reviewprovider.Pull
@@ -134,6 +137,7 @@ func (r *runReads) Pull(ctx context.Context, repo string, n int64) (reviewprovid
 	if v, ok := r.syncedPull(repo, n); ok {
 		return v, nil
 	}
+	r.live.Add(1)
 	v, err := r.reader.Pull(ctx, repo, n)
 	if err == nil {
 		if r.pulls[repo] == nil {
@@ -210,6 +214,7 @@ func (r *runReads) pullWindow(ctx context.Context, repo string, repositoryID int
 			close(completed[i])
 			continue
 		}
+		r.live.Add(1)
 		workers.Go(func() {
 			defer close(completed[i])
 			results[i].pull, results[i].err = r.reader.Pull(ctx, repo, number)
@@ -452,6 +457,10 @@ func (e *Engine) scanRun(ctx context.Context, r Run, repo int64, c Configuration
 			return e.syncedPulls.get(repository, number, time.Now())
 		}
 	}
+	defer func() {
+		slog.Info("review selection pull reads", "repository_id", repo, "synced", len(reads.fromSync), "live", reads.live.Load(),
+			"synced_allowed", reads.synced != nil, "state", result.state, "stale", errors.Is(resultErr, errSyncedPullStale))
+	}()
 	sourceBudget := budget.source
 	source := runSourceBudget{remaining: sourceBudget, perRead: budget.perRead}
 	defer func() {
@@ -727,6 +736,7 @@ func (e *Engine) scanRun(ctx context.Context, r Run, repo int64, c Configuration
 				var live reviewprovider.Pull
 				err = source.read(ctx, func(ctx context.Context) error {
 					var err error
+					reads.live.Add(1)
 					live, err = reader.Pull(ctx, repository.FullName, target)
 					return err
 				})

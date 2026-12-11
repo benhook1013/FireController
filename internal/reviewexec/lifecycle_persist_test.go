@@ -33,6 +33,7 @@ func TestLifecycleSnapshotRestoresOnlyFinishedUnchangedPRs(t *testing.T) {
 		{"finished", "success", time.Minute, true, true, true},
 		{"failed CI is finished too", "failure", time.Minute, true, true, true},
 		{"unfinished CI is checked at once", "pending", time.Minute, true, false, true},
+		{"never CI-tracked keeps its schedule", "untracked", time.Minute, true, true, true},
 		{"stale snapshot is ignored", "success", lifecycleSnapshotMaxAge + time.Second, true, false, false},
 		{"datastore moved", "success", time.Minute, false, false, false},
 	} {
@@ -40,6 +41,9 @@ func TestLifecycleSnapshotRestoresOnlyFinishedUnchangedPRs(t *testing.T) {
 			d := observed
 			d.ciGateState, d.ciError, d.enrichmentError = tc.ciState, "", ""
 			d.enrichmentNext, d.ci, d.next = clock.Now().Add(9*time.Minute), clock.Now().Add(14*time.Minute), clock.Now().Add(9*time.Minute)
+			if tc.ciState == "untracked" {
+				d.ciGateState, d.ciHead, d.ciBaseSHA, d.ciBaseRef, d.ciCommit, d.ci = "", "", "", "", "", time.Time{}
+			}
 			if !tc.storedOK {
 				d.head = strings.Repeat("e", 40)
 			}
@@ -65,7 +69,7 @@ func TestLifecycleSnapshotRestoresOnlyFinishedUnchangedPRs(t *testing.T) {
 				t.Fatal("metadata must be re-read at once after a restart")
 			}
 			finished := got.enrichmentHead == pull.HeadSHA && got.enrichmentNext.Equal(d.enrichmentNext) && got.ci.Equal(d.ci)
-			if finished != tc.finished || got.ciGateState != tc.ciState {
+			if finished != tc.finished || got.ciGateState != d.ciGateState {
 				t.Fatalf("finished = %v, want %v: %+v", finished, tc.finished, got)
 			}
 			readers := map[string]TargetReader{"test-capability": r}

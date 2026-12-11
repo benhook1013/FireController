@@ -72,7 +72,10 @@ func (s *syncedPulls) get(repository, number int64, now time.Time) (reviewprovid
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.entries[syncedPullKey{repository, number}]
-	if !ok || now.Sub(entry.at) > syncedPullMaxAge || entry.at.After(now) {
+	// A merged PR can never change what selection reads from it, so its
+	// observed read stays usable; anything else ages out.
+	terminal := entry.pull.Merged && entry.pull.State == "closed"
+	if !ok || entry.at.After(now) || !terminal && now.Sub(entry.at) > syncedPullMaxAge {
 		return reviewprovider.Pull{}, false
 	}
 	return entry.pull, true
