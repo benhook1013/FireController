@@ -72,15 +72,29 @@ func newTransport(c Config, work string) (transport, error) {
 	return &rclone{c: c, work: work}, nil
 }
 
+type rcloneTransferMode int
+
+const (
+	rcloneReceiptStream rcloneTransferMode = iota
+	rcloneOtherCommand
+	rcloneDownload
+	rcloneUpload
+)
+
 func (r *rclone) run(ctx context.Context, args ...string) ([]byte, error) {
-	return r.runCommand(ctx, false, args...)
+	return r.runCommand(ctx, rcloneOtherCommand, args...)
 }
 
-func (r *rclone) command(ctx context.Context, transferCap bool, args ...string) *exec.Cmd {
+func (r *rclone) command(ctx context.Context, mode rcloneTransferMode, args ...string) *exec.Cmd {
 	base := []string{"--config", r.c.RcloneConfig, "--ask-password=false", "--retries", "1", "--low-level-retries", "2", "--contimeout", "10s", "--timeout", "30s", "--stats", "0", "--log-level", "ERROR"}
-	if transferCap {
+	switch mode {
+	case rcloneOtherCommand, rcloneDownload:
 		// rclone SizeSuffix interprets a bare number as KiB.
 		base = append(base, "--max-transfer", strconv.FormatInt(r.c.MaxBundleBytes, 10)+"B", "--cutoff-mode", "HARD")
+	case rcloneUpload:
+		// CAUTIOUS checks the known source size against an exclusive threshold.
+		// put bounds MaxBundleBytes before adding one so admitted files may equal it.
+		base = append(base, "--max-transfer", strconv.FormatInt(r.c.MaxBundleBytes+1, 10)+"B", "--cutoff-mode", "CAUTIOUS")
 	}
 	cmd := exec.CommandContext(ctx, r.c.RcloneBinary, append(base, args...)...)
 	cmd.Dir = r.work
@@ -98,10 +112,10 @@ func (r *rclone) command(ctx context.Context, transferCap bool, args ...string) 
 	return cmd
 }
 
-func (r *rclone) runCommand(ctx context.Context, download bool, args ...string) ([]byte, error) {
+func (r *rclone) runCommand(ctx context.Context, mode rcloneTransferMode, args ...string) ([]byte, error) {
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := r.command(child, true, args...)
+	cmd := r.command(child, mode, args...)
 	out := &boundedOutput{limit: 32 << 10, stop: cancel}
 	cmd.Stdout = out
 	err := cmd.Run()
@@ -118,7 +132,7 @@ func (r *rclone) runCommand(ctx context.Context, download bool, args ...string) 
 		}
 		// Only downloads translate rclone's hard transfer-limit exit into
 		// a size error. Uploads keep their existing transport failure contract.
-		if download && errors.As(err, &e) && e.ExitCode() == 8 {
+		if mode == rcloneDownload && errors.As(err, &e) && e.ExitCode() == 8 {
 			return nil, failure("offsite_size_limit")
 		}
 		return nil, failure("offsite_transport_failed")
@@ -247,7 +261,10 @@ func (r *rclone) read(ctx context.Context, name string) ([]byte, error) {
 	return b, nil
 }
 func (r *rclone) put(ctx context.Context, source, name string) error {
-	_, err := r.run(ctx, "copyto", source, name, "--ignore-times")
+	if r.c.MaxBundleBytes <= 0 || r.c.MaxBundleBytes > maxBundleBytes {
+		return failure("offsite_configuration_invalid")
+	}
+	_, err := r.runCommand(ctx, rcloneUpload, "copyto", source, name, "--ignore-times")
 	if errors.Is(err, notFound) {
 		return failure("offsite_transport_failed")
 	}
@@ -268,7 +285,7 @@ func (r *rclone) get(ctx context.Context, name, destination string, limits ...in
 	if len(limits) == 1 {
 		return r.getReceiptBounded(ctx, name, destination, limits[0])
 	}
-	_, err := r.runCommand(ctx, true, "copyto", name, destination, "--ignore-times", "--local-no-preallocate")
+	_, err := r.runCommand(ctx, rcloneDownload, "copyto", name, destination, "--ignore-times", "--local-no-preallocate")
 	if err == nil {
 		if chmodErr := os.Chmod(destination, 0600); chmodErr != nil {
 			// S3 can resolve an absent key as a virtual directory: copyto
@@ -302,7 +319,7 @@ func (r *rclone) getReceiptBounded(ctx context.Context, name, destination string
 	}()
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := r.command(child, false, "cat", name)
+	cmd := r.command(child, rcloneReceiptStream, "cat", name)
 	out := &receiptDownloadWriter{file: file, remaining: limit, cancel: cancel}
 	cmd.Stdout = out
 	err = cmd.Run()

@@ -37,12 +37,36 @@ var errManagedRetentionDeferred = errors.New("managed retention deferred")
 // budget. This result is emitted only once all eligible pruning has settled.
 var errManagedRetentionSafetyFloor = errors.New("managed retention safety copy exceeds byte budget")
 
-func (m *Manager) retain(ctx context.Context) (result error) {
+type managedRetentionOutcome struct {
+	phase                        string
+	elapsed                      time.Duration
+	keepers, candidates, deleted int
+	result, contextErr           error
+}
+
+func (o managedRetentionOutcome) log(ctx context.Context) {
+	if o.phase == "" {
+		return
+	}
+	slog.InfoContext(context.WithoutCancel(ctx), "Managed backup retention phase outcome", "phase", o.phase, "duration_ms", o.elapsed.Milliseconds(), "keepers_verified", o.keepers, "candidates_verified", o.candidates, "bundles_deleted", o.deleted, "failed", o.result != nil && !errors.Is(o.result, errManagedRetentionSafetyFloor), "safety_floor_over_budget", errors.Is(o.result, errManagedRetentionSafetyFloor), "deferred", errors.Is(o.result, errManagedRetentionDeferred), "deadline_exceeded", errors.Is(o.contextErr, context.DeadlineExceeded), "cancelled", errors.Is(o.contextErr, context.Canceled))
+}
+
+func (m *Manager) retain(ctx context.Context) error {
+	var outcome managedRetentionOutcome
+	err := m.retainObserved(ctx, &outcome)
+	outcome.log(ctx)
+	return err
+}
+
+func (m *Manager) retainObserved(ctx context.Context, outcome *managedRetentionOutcome) (result error) {
+	if ctx == nil {
+		return unavailable()
+	}
 	started := time.Now()
 	phase := "admission"
 	keepers, candidates, deleted := 0, 0, 0
 	defer func() {
-		slog.InfoContext(context.WithoutCancel(ctx), "Managed backup retention phase outcome", "phase", phase, "duration_ms", time.Since(started).Milliseconds(), "keepers_verified", keepers, "candidates_verified", candidates, "bundles_deleted", deleted, "failed", result != nil && !errors.Is(result, errManagedRetentionSafetyFloor), "safety_floor_over_budget", errors.Is(result, errManagedRetentionSafetyFloor), "deferred", errors.Is(result, errManagedRetentionDeferred), "deadline_exceeded", errors.Is(ctx.Err(), context.DeadlineExceeded), "cancelled", errors.Is(ctx.Err(), context.Canceled))
+		*outcome = managedRetentionOutcome{phase, time.Since(started), keepers, candidates, deleted, result, ctx.Err()}
 	}()
 	if checkContext(ctx) != nil {
 		return unavailable()

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -594,5 +595,29 @@ func TestOffsiteRealRcloneExactReceiptDownload(t *testing.T) {
 		t.Fatal("download wrote beyond the admitted byte budget")
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
+	}
+}
+
+func TestRcloneTransferFlagsByOperation(t *testing.T) {
+	const limit = 131071
+	r := &rclone{c: Config{RcloneBinary: "rclone", MaxBundleBytes: limit}}
+	tests := []struct {
+		mode rcloneTransferMode
+		args []string
+	}{
+		{rcloneUpload, []string{"--max-transfer", "131072B", "--cutoff-mode", "CAUTIOUS"}},
+		{rcloneDownload, []string{"--max-transfer", "131071B", "--cutoff-mode", "HARD"}},
+		{rcloneOtherCommand, []string{"--max-transfer", "131071B", "--cutoff-mode", "HARD"}},
+		{rcloneReceiptStream, nil},
+	}
+	for _, tt := range tests {
+		cmd := r.command(t.Context(), tt.mode)
+		if index := slices.Index(cmd.Args, "--max-transfer"); index < 0 {
+			if len(tt.args) != 0 {
+				t.Fatalf("mode %d missing transfer args", tt.mode)
+			}
+		} else if !slices.Equal(cmd.Args[index:], tt.args) {
+			t.Fatalf("mode %d flags: %v, want %v", tt.mode, cmd.Args[index:], tt.args)
+		}
 	}
 }

@@ -999,6 +999,23 @@ func (s *session) pruneAbsentArchive(ctx context.Context, r Receipt, index int) 
 	if (missing && !admitted) || (err == nil && actual != r) {
 		return false, cancelOrFailure(ctx, "offsite_remote_conflict")
 	}
+	if missing {
+		// A file-only read cannot establish that the exact receipt path is absent.
+		receipts, ok := s.transport.(receiptAbsenceProbe)
+		if !ok {
+			return false, cancelOrFailure(ctx, "offsite_remote_conflict")
+		}
+		provedAbsent, err := receipts.receiptAbsent(ctx, s.object(r, "receipt.json"))
+		if ctx.Err() != nil {
+			return false, failure("offsite_cancelled")
+		}
+		if err != nil && !errors.Is(err, notFound) {
+			return false, err
+		}
+		if err != nil || !provedAbsent {
+			return false, failure("offsite_remote_conflict")
+		}
+	}
 	if err := s.finishReceiptRetirement(ctx, r, index, missing); err != nil {
 		return false, err
 	}
