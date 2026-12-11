@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
 // Compare only with the latest post-trigger source, never an allowance baseline
@@ -31,8 +32,24 @@ func reuseHostedCompletionObservation(ctx context.Context, captures *HostedCaptu
 	left, right := previous, current
 	left.StartedAt, left.FinishedAt, left.Snapshot.ObservedAt = time.Time{}, time.Time{}, time.Time{}
 	right.StartedAt, right.FinishedAt, right.Snapshot.ObservedAt = time.Time{}, time.Time{}, time.Time{}
-	if reflect.DeepEqual(left, right) {
+	if reflect.DeepEqual(left, right) && !hostedSettledSinceCapture(previous, current) {
 		return previous, nil
 	}
 	return current, nil
+}
+
+// hostedSettledSinceCapture reports identical source that now proves more
+// than its first capture did: a standing summary without a command reply
+// proves a clean run only once it has stayed unchanged for the settle time,
+// and the reused capture's own observation time can never show that. This
+// keeps at most one more capture per provider edit.
+func hostedSettledSinceCapture(previous, current HostedCaptureRecord) bool {
+	var latest time.Time
+	for _, comment := range current.Snapshot.IssueComments {
+		if comment.UpdatedAt.After(latest) {
+			latest = comment.UpdatedAt
+		}
+	}
+	settle := reviewprovider.HostedStandingSettle
+	return !latest.IsZero() && previous.Snapshot.ObservedAt.Sub(latest) < settle && current.Snapshot.ObservedAt.Sub(latest) >= settle
 }

@@ -864,6 +864,10 @@ func resolveStandingZero(snapshot HostedPublicationSnapshot, result HostedPublic
 // unchanged for this long when observed.
 const standingSettle = 2 * time.Minute
 
+// HostedStandingSettle is how long a standing summary must stay unchanged
+// before it proves a clean run without a command reply.
+const HostedStandingSettle = standingSettle
+
 func validStandingZero(z *HostedStandingZero) bool {
 	if z == nil {
 		return false
