@@ -13,14 +13,15 @@ func (c Capability) operationFingerprint(channel string) string {
 	return c.Fingerprint
 }
 
+// A CLI request on a login list binds to the capability, not to the logins
+// configured when it was queued: it starts on whichever listed login is free
+// at that time. A started attempt keeps its own recorded account.
 func (c Capability) matchesOperation(channel, fingerprint string) bool {
-	return c.usesCLIPool(channel, fingerprint) || fingerprint != "" && fingerprint == c.Fingerprint &&
-		(channel != "cli" || c.legacyCLIAvailable())
+	return c.cliPooled(channel) || fingerprint != "" && fingerprint == c.Fingerprint && (channel != "cli" || len(c.CLIAccounts) == 0)
 }
 
-func (c Capability) usesCLIPool(channel, fingerprint string) bool {
-	return channel == "cli" && c.cliPoolFingerprint != "" && (fingerprint == c.cliPoolFingerprint ||
-		c.cliPoolLegacyFingerprint != "" && fingerprint == c.cliPoolLegacyFingerprint)
+func (c Capability) cliPooled(channel string) bool {
+	return channel == "cli" && c.cliPoolFingerprint != ""
 }
 
 func (c Capability) legacyCLIAvailable() bool {
@@ -33,7 +34,7 @@ func (c Capability) matchesAttempt(o Operation, a Attempt) bool {
 	if !c.matchesOperation(o.Channel, o.CapabilityFingerprint) || a.Provider != c.Provider {
 		return false
 	}
-	if c.usesCLIPool(o.Channel, o.CapabilityFingerprint) {
+	if c.cliPooled(o.Channel) {
 		return slices.ContainsFunc(c.CLIAccounts, func(login CLIAccount) bool {
 			return login.Account == a.Account
 		})
@@ -114,18 +115,16 @@ func (c Capability) matchesCLIRecovery(o Operation, a Attempt) bool {
 		o.CapabilityFingerprint == c.Fingerprint && a.Provider == c.Provider && a.Account == c.Account)
 }
 
-const cliRecoveryAccounts = `a.provider=? AND ((a.account=? AND o.capability_fingerprint=?) OR (o.capability_fingerprint IN (?,?) AND a.account IN (SELECT value FROM json_each(?))))`
+// A listed login recovers any CLI attempt of a project configured for this
+// capability, whatever login list was current when the request was queued.
+const cliRecoveryAccounts = `a.provider=? AND ((a.account=? AND o.capability_fingerprint=?) OR (o.channel='cli' AND a.account IN (SELECT value FROM json_each(?)) AND EXISTS (SELECT 1 FROM review_execution_config rc WHERE rc.project_id=o.project_id AND rc.revision=o.configuration_revision AND json_valid(rc.body_json) AND json_extract(rc.body_json,'$.capability_id')=?)))`
 
 func (c Capability) cliRecoveryArguments() []any {
 	accounts := make([]string, 0, len(c.CLIAccounts))
 	for _, login := range c.CLIAccounts {
 		accounts = append(accounts, login.Account)
 	}
-	legacy := c.cliPoolLegacyFingerprint
-	if legacy == "" {
-		legacy = c.cliPoolFingerprint
-	}
-	return []any{c.Provider, c.Account, c.Fingerprint, c.cliPoolFingerprint, legacy, encoded(accounts)}
+	return []any{c.Provider, c.Account, c.Fingerprint, encoded(accounts), c.ID}
 }
 
 // A queued operation keeps its original negative evidence, but the client
@@ -136,8 +135,12 @@ func (e *Engine) operationWaitView(ctx context.Context, q EvidenceQuery, o Opera
 	if wait == nil || o.Channel != "cli" || wait.BaselineAttemptID == "" {
 		return wait, nil
 	}
-	capability, ok := e.cliPoolsByFingerprint[o.CapabilityFingerprint]
-	if !ok {
+	var capabilityID string
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(json_extract(body_json,'$.capability_id'),'') FROM review_execution_config WHERE project_id=? AND revision=? AND json_valid(body_json)`, o.ProjectID, o.ConfigurationRevision).Scan(&capabilityID); err != nil {
+		return wait, nil
+	}
+	capability, ok := e.capabilities[capabilityID]
+	if !ok || !capability.cliPooled(o.Channel) {
 		return wait, nil
 	}
 	_, retryAt, err := e.availableCLIAccount(ctx, q, capability, true, e.sampleExecutionTime(), o.ProjectID)

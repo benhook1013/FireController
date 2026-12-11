@@ -161,7 +161,7 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 		if !capability.matchesOperation(o.Channel, o.CapabilityFingerprint) {
 			return e.holdOperation(ctx, tx, o, "capability_changed", at)
 		}
-		pooled := capability.usesCLIPool(o.Channel, o.CapabilityFingerprint)
+		pooled := capability.cliPooled(o.Channel)
 		if !pooled && o.Wait != nil && now.Before(mustWaitTime(o.Wait.RetryNotBefore)) {
 			return nil
 		}

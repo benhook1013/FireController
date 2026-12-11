@@ -105,8 +105,9 @@ func (e *Engine) supervise(ctx context.Context, owned map[string]Driver, skipped
 			cancelWork()
 		}
 	})
-	// One slot for Hosted and draft probes plus one per parallel CLI run.
-	for range 1 + e.cliLimit() {
+	// One slot for Hosted and draft probes plus one per parallel CLI run on
+	// every configured CLI login, so added logins add lanes.
+	for range 1 + e.cliWorkerSlots() {
 		workers.Go(func() {
 			timer := time.NewTimer(0)
 			defer timer.Stop()
@@ -269,9 +270,10 @@ func (e *Engine) pendingSchedulingCandidatesWithQuotaBudget(ctx context.Context,
 				return nil, err
 			}
 		}
-		args = append(args, capability.ID, capability.Provider, capability.Account, capability.Fingerprint, e.sourceReadGroups[capability.ID], held, false)
+		pooled := capability.cliPooled("cli")
+		args = append(args, capability.ID, capability.Provider, capability.Account, capability.Fingerprint, e.sourceReadGroups[capability.ID], held, false, pooled)
 		bindings++
-		if capability.cliPoolFingerprint != "" {
+		if pooled {
 			held = true
 			for _, login := range capability.cliAccounts(true) {
 				if !held {
@@ -282,12 +284,8 @@ func (e *Engine) pendingSchedulingCandidatesWithQuotaBudget(ctx context.Context,
 					return nil, err
 				}
 			}
-			args = append(args, capability.ID, capability.Provider, capability.Account, capability.cliPoolFingerprint, e.sourceReadGroups[capability.ID], held, true)
+			args = append(args, capability.ID, capability.Provider, capability.Account, capability.cliPoolFingerprint, e.sourceReadGroups[capability.ID], held, true, true)
 			bindings++
-			if capability.cliPoolLegacyFingerprint != "" {
-				args = append(args, capability.ID, capability.Provider, capability.Account, capability.cliPoolLegacyFingerprint, e.sourceReadGroups[capability.ID], held, true)
-				bindings++
-			}
 		}
 	}
 	cancelQuota()
@@ -295,13 +293,15 @@ func (e *Engine) pendingSchedulingCandidatesWithQuotaBudget(ctx context.Context,
 	args = append(args, stamp, stamp, stamp, stamp)
 	// Only matching retained bindings can be skipped as busy. Missing/changed
 	// capabilities remain candidates for StartAttempt's normal hold handling.
-	query := `WITH installed(id,provider,account,fingerprint,source_group,cli_quota_held,cli_pool) AS (VALUES (NULL,NULL,NULL,NULL,NULL,0,0)` + strings.Repeat(`,(?,?,?,?,?,?,?)`, bindings) + `),
+	// Every CLI request of a login-list capability uses its pool row,
+	// whatever list was configured when it was queued.
+	query := `WITH installed(id,provider,account,fingerprint,source_group,cli_quota_held,cli_pool,pooled) AS (VALUES (NULL,NULL,NULL,NULL,NULL,0,0,0)` + strings.Repeat(`,(?,?,?,?,?,?,?,?)`, bindings) + `),
  source_limited AS MATERIALIZED (SELECT DISTINCT source_group FROM review_source_retries INDEXED BY review_source_retries_due WHERE julianday(retry_not_before)>julianday(?))
 	SELECT o.project_id,o.id,o.channel,o.reason FROM review_operations o
 	JOIN review_execution_config c ON c.project_id=o.project_id AND c.revision=o.configuration_revision
 	JOIN projects p ON p.id=o.project_id
 	LEFT JOIN review_intent_rebindings li ON li.successor_operation_id=o.id AND li.project_id=o.project_id
-	LEFT JOIN installed i ON i.id=CASE WHEN json_valid(c.body_json) THEN json_extract(c.body_json,'$.capability_id') END AND i.fingerprint=o.capability_fingerprint
+	LEFT JOIN installed i ON i.id=CASE WHEN json_valid(c.body_json) THEN json_extract(c.body_json,'$.capability_id') END AND (CASE WHEN o.channel='cli' AND i.pooled=1 THEN i.cli_pool=1 ELSE i.cli_pool=0 AND i.fingerprint=o.capability_fingerprint END)
 	WHERE o.state='queued'
 AND NOT (o.channel='cli' AND COALESCE(i.cli_quota_held,0)=1)
 AND NOT EXISTS (SELECT 1 FROM review_pull_scheduling s WHERE s.project_id=o.project_id AND s.pull_number=o.pull_number AND s.paused=1)
@@ -392,7 +392,7 @@ func (e *Engine) pendingCandidate(ctx context.Context, id pendingCandidateID) (O
 		if o.Channel == "cli" {
 			if capability, ok := e.capabilities[c.CapabilityID]; ok && capability.matchesOperation(o.Channel, o.CapabilityFingerprint) {
 				now := e.sampleExecutionTime()
-				if capability.usesCLIPool(o.Channel, o.CapabilityFingerprint) {
+				if capability.cliPooled(o.Channel) {
 					selected, _, err := e.availableCLIAccount(ctx, tx, capability, true, now, o.ProjectID)
 					if err != nil || selected == "" {
 						return o, false, err

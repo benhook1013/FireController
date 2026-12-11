@@ -26,10 +26,10 @@ type Capability struct {
 	Channels              []string
 	Fingerprint           string
 	CLIAccounts           []CLIAccount
-	cliPoolFingerprint    string
-	// Earlier releases hashed public-repository logins into the pool binding.
-	// Work queued under that exact current set still matches.
-	cliPoolLegacyFingerprint string
+	// cliPoolFingerprint names the pooled CLI binding for new requests. It
+	// depends only on the capability, never on the login list: queued work
+	// uses whatever logins are configured when it starts.
+	cliPoolFingerprint string
 }
 
 type CLIAccount struct {
@@ -189,7 +189,6 @@ type Engine struct {
 	checkpointWaiterCount      int
 	store                      *core.Store
 	capabilities               map[string]Capability
-	cliPoolsByFingerprint      map[string]Capability
 	managerSelectable          map[string]bool
 	wake                       chan struct{}
 	sourceWake                 chan struct{}
@@ -266,15 +265,6 @@ func New(store *core.Store, capabilities []Capability, options ...EngineOption) 
 			return nil, invalid()
 		}
 		e.capabilities[c.ID] = c
-		if c.cliPoolFingerprint != "" {
-			if e.cliPoolsByFingerprint == nil {
-				e.cliPoolsByFingerprint = make(map[string]Capability)
-			}
-			e.cliPoolsByFingerprint[c.cliPoolFingerprint] = c
-			if c.cliPoolLegacyFingerprint != "" {
-				e.cliPoolsByFingerprint[c.cliPoolLegacyFingerprint] = c
-			}
-		}
 	}
 	for _, option := range options {
 		if option == nil {
@@ -344,30 +334,12 @@ func normalizedCapability(c Capability) (Capability, error) {
 			}
 			seen[login.Account] = true
 		}
-		// Logins limited to one public repository are dispatch-time additions:
-		// the driver rechecks visibility and allowance for each. Adding or
-		// removing one must not hold work queued for other repositories, so
-		// only unrestricted logins form the pool binding.
-		unrestricted := make([]CLIAccount, 0, len(c.CLIAccounts))
-		for _, login := range c.CLIAccounts {
-			if login.PublicRepositoryID == 0 {
-				unrestricted = append(unrestricted, login)
-			}
-		}
-		c.cliPoolFingerprint = cliPoolBinding(c.Fingerprint, unrestricted)
-		if len(unrestricted) != len(c.CLIAccounts) {
-			c.cliPoolLegacyFingerprint = cliPoolBinding(c.Fingerprint, c.CLIAccounts)
-		}
+		pool := sha256.Sum256([]byte(encoded(struct {
+			Pool, ID, Provider string
+		}{"cli-login-pool-v2", c.ID, c.Provider})))
+		c.cliPoolFingerprint = hex.EncodeToString(pool[:])
 	}
 	return c, nil
-}
-
-func cliPoolBinding(primary string, members []CLIAccount) string {
-	pool := sha256.Sum256([]byte(encoded(struct {
-		Primary string
-		Members []CLIAccount
-	}{primary, members})))
-	return hex.EncodeToString(pool[:])
 }
 
 func validChannel(s string) bool { return s == "cli" || s == "hosted" }

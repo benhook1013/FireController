@@ -136,7 +136,7 @@ func (e *Engine) queuedDiagnosticDetails(ctx context.Context, scope core.Scope, 
 			return nil
 		}
 		capability, ok := e.capabilities[original.CapabilityID]
-		pooled := capability.usesCLIPool(op.Channel, op.CapabilityFingerprint)
+		pooled := capability.cliPooled(op.Channel)
 		var available string
 		if op.Channel == "cli" && ok && capability.matchesOperation(op.Channel, op.CapabilityFingerprint) {
 			var retryAt time.Time

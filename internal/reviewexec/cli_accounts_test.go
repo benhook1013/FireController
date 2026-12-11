@@ -27,7 +27,7 @@ func TestCLIAccountPoolUsesIndependentAllowanceAndKeepsOneOperation(t *testing.T
 		t.Fatal("adding a CLI login changed the existing Hosted binding", a.Account)
 	}
 	queued := f.enqueue(t, attemptProject, "cli-pool", "cli", 2, 1)
-	if op := cliWaitRead(t, f, queued.ID); !capability.usesCLIPool(op.Channel, op.CapabilityFingerprint) {
+	if op := cliWaitRead(t, f, queued.ID); !capability.matchesOperation(op.Channel, op.CapabilityFingerprint) {
 		t.Fatal("CLI request did not retain its pool binding")
 	}
 
@@ -114,7 +114,6 @@ func (d *cliPoolTestDriver) Dispatch(ctx context.Context, _ Operation, attempt A
 func TestCLIAccountPoolDispatchesAlternateBeforePrimaryCooldownExpires(t *testing.T) {
 	f := roundFixture(t)
 	roundGrant(t, f, 2, "cli", 0, 2, 8, "cli-alternate-rounds")
-	legacy := f.enqueue(t, attemptProject, "legacy-cli", "cli", 4, 1)
 
 	capabilities := slices.Clone(attemptCapabilities)
 	primary, alternate := capabilities[0].Account, capabilities[1].Account
@@ -135,12 +134,9 @@ func TestCLIAccountPoolDispatchesAlternateBeforePrimaryCooldownExpires(t *testin
 	if !slices.Equal(driver.dispatched, []string{alternate}) || cliWaitRead(t, f, queued.ID).State != "completed" {
 		t.Fatal("alternate login could not pass the final dispatch guard", driver.prepared, driver.dispatched)
 	}
-	if a, err := f.e.StartAttempt(t.Context(), attemptProject, legacy.ID); err != nil || a.ID != "" {
-		t.Fatal("previously queued CLI work silently inherited the new account", a, err)
-	}
 }
 
-func TestCLIAccountPoolDoesNotDispatchUnlistedLegacyAccount(t *testing.T) {
+func TestSingleLoginRequestStartsOnConfiguredList(t *testing.T) {
 	f := roundFixture(t)
 	legacy := f.enqueue(t, attemptProject, "unlisted-cli", "cli", 4, 1)
 
@@ -152,15 +148,9 @@ func TestCLIAccountPoolDoesNotDispatchUnlistedLegacyAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if attempt, err := f.e.StartAttempt(t.Context(), attemptProject, legacy.ID); err != nil || attempt.ID != "" {
-		t.Fatal("a login outside the list received a new attempt", attempt, err)
-	}
-	if op := cliWaitRead(t, f, legacy.ID); op.State != "held" || op.Reason != "capability_changed" {
-		t.Fatal("removed binding did not receive a capability hold", op.State, op.Reason)
-	}
-
-	queued := f.enqueue(t, attemptProject, "listed-cli", "cli", 2, 1)
-	if attempt := f.start(t, attemptProject, queued); attempt.Account != alternate {
+	// A request queued before the list existed starts on a listed login,
+	// never on the unlisted original one.
+	if attempt := f.start(t, attemptProject, legacy); attempt.Account != alternate {
 		t.Fatal("did not select the listed account", attempt.Account)
 	}
 }
@@ -202,50 +192,55 @@ func TestPublicCLIAccountDispatchIsScopedToExactRepository(t *testing.T) {
 	}
 }
 
-func TestPublicCLIAccountChangesKeepQueuedPoolWork(t *testing.T) {
+func TestQueuedCLIRequestUsesLoginsConfiguredAtStart(t *testing.T) {
 	f := roundFixture(t)
-	roundGrant(t, f, 2, "cli", 0, 2, 8, "cli-public-added-rounds")
+	roundGrant(t, f, 2, "cli", 0, 2, 8, "cli-list-change-rounds")
 	caps := slices.Clone(attemptCapabilities)
 	primary, alternate := caps[0].Account, caps[1].Account
-	caps[0].CLIAccounts = []CLIAccount{
-		{Account: primary, Fingerprint: strings.Repeat("a", 64)},
-		{Account: alternate, Fingerprint: strings.Repeat("f", 64), PublicRepositoryID: 801},
-	}
+	caps[0].CLIAccounts = []CLIAccount{{Account: primary, Fingerprint: strings.Repeat("a", 64)}}
 	var err error
 	f.e, err = New(f.store, caps)
 	if err != nil {
 		t.Fatal(err)
 	}
-	queued := f.enqueue(t, attemptProject, "public-cli-added", "cli", 2, 1)
+	queued := f.enqueue(t, attemptProject, "cli-list-change", "cli", 2, 1)
 
-	// The operator appends another public-only login and restarts.
-	added := slices.Clone(caps)
-	added[0].CLIAccounts = append(slices.Clone(caps[0].CLIAccounts), CLIAccount{Account: "third-login", Fingerprint: strings.Repeat("c", 64), PublicRepositoryID: 801})
-	f.e, err = New(f.store, added)
+	// The operator replaces the list: a new unrestricted login goes first and
+	// the original login's credentials change.
+	changed := slices.Clone(caps)
+	changed[0].CLIAccounts = []CLIAccount{{Account: alternate, Fingerprint: strings.Repeat("d", 64)}, {Account: primary, Fingerprint: strings.Repeat("b", 64)}}
+	f.e, err = New(f.store, changed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	capability := f.e.capabilities[added[0].ID]
-	legacy := cliPoolBinding(capability.Fingerprint, capability.CLIAccounts)
-	if !capability.usesCLIPool("cli", legacy) || !capability.matchesOperation("cli", legacy) {
-		t.Fatal("work bound to the earlier all-login pool binding no longer matches")
+	if f.e.capabilities[changed[0].ID].cliPoolFingerprint != f.e.capabilities[caps[0].ID].cliPoolFingerprint {
+		t.Fatal("the pool binding must not depend on the login list")
 	}
 	driver := &cliPoolTestDriver{engine: f.e}
-	if err := f.e.processNext(t.Context(), map[string]Driver{added[0].ID: driver}); err != nil {
+	if err := f.e.processNext(t.Context(), map[string]Driver{changed[0].ID: driver}); err != nil {
 		t.Fatal(err)
 	}
-	if op := cliWaitRead(t, f, queued.ID); op.Reason == "capability_changed" || !slices.Equal(driver.dispatched, []string{primary}) {
-		t.Fatal("adding a public-only login held queued pool work", op.State, op.Reason, driver.dispatched)
+	if op := cliWaitRead(t, f, queued.ID); op.Reason == "capability_changed" || !slices.Equal(driver.dispatched, []string{alternate}) {
+		t.Fatal("a queued request did not start on the logins configured at start", op.State, op.Reason, driver.dispatched)
 	}
+}
 
-	// An unrestricted login still changes the binding, as documented.
-	changed := slices.Clone(caps)
-	changed[0].CLIAccounts = append(slices.Clone(caps[0].CLIAccounts), CLIAccount{Account: "team-login", Fingerprint: strings.Repeat("d", 64)})
-	e, err := New(f.store, changed)
+func TestCLIWorkerSlotsGrowWithLogins(t *testing.T) {
+	caps := slices.Clone(attemptCapabilities)
+	caps[0].CLIAccounts = []CLIAccount{
+		{Account: caps[0].Account, Fingerprint: strings.Repeat("a", 64)},
+		{Account: caps[1].Account, Fingerprint: strings.Repeat("f", 64)},
+		{Account: "third-login", Fingerprint: strings.Repeat("c", 64), PublicRepositoryID: 801},
+	}
+	e, err := New(nil, caps, WithCLIParallelLimit(2))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.capabilities[changed[0].ID].cliPoolFingerprint == capability.cliPoolFingerprint {
-		t.Fatal("an unrestricted login must remain part of the pool binding")
+	if got := e.cliWorkerSlots(); got != 6 {
+		t.Fatal("three logins at two runs each need six CLI workers", got)
+	}
+	e, err = New(nil, caps, WithCLIParallelLimit(16))
+	if err != nil || e.cliWorkerSlots() != maxCLIWorkerSlots {
+		t.Fatal("CLI workers must stay bounded", err)
 	}
 }

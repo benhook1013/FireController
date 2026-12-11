@@ -176,7 +176,7 @@ func (e *Engine) readQueuedReviewPosition(ctx context.Context, tx *sql.Tx, proje
 func (e *Engine) readQueueSlotHolders(ctx context.Context, tx *sql.Tx, operation Operation, capability Capability) []int64 {
 	accounts := []string{capability.Account}
 	if operation.Channel == "cli" {
-		pooled := capability.usesCLIPool(operation.Channel, operation.CapabilityFingerprint)
+		pooled := capability.cliPooled(operation.Channel)
 		account, _, err := e.availableCLIAccount(ctx, tx, capability, pooled, e.sampleExecutionTime(), operation.ProjectID)
 		if err != nil || account != "" {
 			return nil
