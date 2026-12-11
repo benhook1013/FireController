@@ -493,8 +493,11 @@ func (m *Manager) maintain(parent context.Context, budget time.Duration) error {
 	// Retention has its own bounded phase budget, still owned by this worker's
 	// parent cancellation rather than detached from shutdown.
 	retentionCtx, cancelRetention := context.WithTimeout(parent, budget)
-	err := m.retain(retentionCtx)
+	var outcome managedRetentionOutcome
+	err := m.retainObserved(retentionCtx, &outcome)
 	cancelRetention()
+	// A stalled diagnostic sink must not prevent the status update below.
+	defer outcome.log(retentionCtx)
 	if errors.Is(err, errManagedRetentionSafetyFloor) {
 		// The capacity warning does not imply unsettled deletion custody.
 		// A later successful snapshot can replace the oversize safety copy.
