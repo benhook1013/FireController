@@ -460,6 +460,68 @@ def publish_plugin(source, settings=None):
         print("plugin NOT published: %s" % error, flush=True)
         return
     refresh_local_plugins()
+    if plugin.get("codex_account_plugin"):
+        publish_account_plugin(source, plugin["codex_account_plugin"])
+
+
+ACCOUNT_PLUGIN_STATE = Path.home() / ".local/state/firecontroller/account-plugin.json"
+ACCOUNT_PLUGIN_PROMPT = """Use only the Plugin Creator tools, no shell. This updates the operator's own private plugin with the skills archive a FireController deploy built.
+1) get_plugin_metadata for plugin_id {plugin_id}; note current_release_id.
+2) update_plugin with plugin_id {plugin_id}, archive={archive}, expected_release_id=<that id>. Delete no paths.
+3) get_plugin_files and check that skills/firecontroller-use/SKILL.md, skills/firecontroller-reviews/SKILL.md, skills/firecontroller-onboard/SKILL.md and .app.json are present.
+End with one line of JSON: {{"ok": true|false, "release_id": "...", "version": "...", "diagnostics": "..."}}"""
+
+
+def publish_account_plugin(source, plugin_id):
+    """Add the deployed skills to the operator's Codex/ChatGPT account plugin.
+
+    The account plugin already carries the MCP connector app; this overlays the
+    release-matched skills so every Codex install signed in to the account gets
+    them (docs/plugin.md). Plugin Creator has no direct API here, so one
+    `codex exec` run makes the update; its update_plugin tool must be allowed
+    without a prompt in the operator's Codex config. Skipped when the skills
+    are unchanged since the last publish. A failure is reported only.
+    """
+    codex = shutil.which("codex")
+    if not codex:
+        print("account plugin NOT updated: codex not found", flush=True)
+        return
+    digest = subprocess.check_output(["git", "-C", str(REPO), "rev-parse", source + ":skills"], text=True).strip() + \
+        subprocess.check_output(["git", "-C", str(REPO), "rev-parse", source + ":docs"], text=True).strip()
+    state = json.loads(ACCOUNT_PLUGIN_STATE.read_text()) if ACCOUNT_PLUGIN_STATE.is_file() else {}
+    if state.get(plugin_id) == digest:
+        print("account plugin skills unchanged", flush=True)
+        return
+    manifests = []
+    for marker in Path.home().glob(".codex/plugins/cache/*/*/.codex-remote-plugin-install.json"):
+        try:
+            if json.loads(marker.read_text()).get("remote_plugin_id") == plugin_id:
+                manifests = sorted(marker.parent.glob("*/.codex-plugin/plugin.json"), key=lambda path: path.stat().st_mtime)
+        except (OSError, ValueError):
+            continue
+    if not manifests:
+        print("account plugin NOT updated: install it in Codex first (no cached manifest for %s)" % plugin_id, flush=True)
+        return
+    with tempfile.TemporaryDirectory(prefix="fc-account-plugin-") as work:
+        archive = Path(work) / "skills-update.tar.gz"
+        subprocess.run([sys.executable, str(REPO / "tools/release/package-clients.py"), "account-plugin-archive", "--source", source,
+                        "--base-manifest", str(manifests[-1]), "--output", str(archive)], cwd=REPO, check=True, stdout=subprocess.DEVNULL)
+        result = subprocess.run([codex, "exec", "--skip-git-repo-check", "-s", "read-only", "-C", work,
+                                 ACCOUNT_PLUGIN_PROMPT.format(plugin_id=plugin_id, archive=archive)],
+                                capture_output=True, text=True, timeout=900)
+    lines = [line for line in result.stdout.splitlines() if line.startswith("{") and '"ok"' in line]
+    outcome = {}
+    try:
+        outcome = json.loads(lines[-1]) if lines else {}
+    except ValueError:
+        pass
+    if result.returncode != 0 or outcome.get("ok") is not True:
+        print("account plugin NOT updated: %s" % (outcome.get("diagnostics") or (result.stderr or result.stdout).strip()[-300:]), flush=True)
+        return
+    state[plugin_id] = digest
+    ACCOUNT_PLUGIN_STATE.parent.mkdir(parents=True, exist_ok=True)
+    ACCOUNT_PLUGIN_STATE.write_text(json.dumps(state) + "\n")
+    print("account plugin updated: %s %s" % (outcome.get("version"), outcome.get("release_id")), flush=True)
 
 
 def _publish_plugin(source, branch, remote):

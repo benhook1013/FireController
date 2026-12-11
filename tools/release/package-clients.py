@@ -432,6 +432,51 @@ def build_plugin(revision, output):
     print(f"plugin {json.loads(files['source.json'])['version']} for {revision} in {output}")
 
 
+def account_plugin_archive(revision, base_manifest, output):
+    """Write an update archive that adds the skills to an existing account plugin.
+
+    The account plugin (for example a Codex/ChatGPT App-backed plugin that
+    already carries the MCP connector) keeps its name, app and interface from
+    base_manifest, its current `.codex-plugin/plugin.json`. The archive adds a
+    portable root manifest, the same metadata synchronized into the legacy
+    manifest, and the release-matched skills. Upload overlays the current
+    release, so the app files stay as they are.
+    """
+    base = json.loads(Path(base_manifest).read_text())
+    if not isinstance(base, dict) or not isinstance(base.get("name"), str):
+        raise ValueError("base manifest must be a plugin.json object with a name")
+    files = plugin_files(revision)
+    count = json.loads(files["source.json"])["version"].rsplit(".", 1)[1]
+    major, minor = (base.get("version") or "1.0.0").split(".")[:2]
+    version = "%s.%s.%s" % (major, minor, count)
+    openai = {key: base[key] for key in ("apps", "hooks", "requires_local_executor", "publicationPolicy", "id") if key in base}
+    if "interface" in base:
+        openai["interface"] = base["interface"]
+    root = {"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"}
+    for key in ("name", "description", "author", "homepage", "repository", "license", "keywords"):
+        if key in base:
+            root[key] = base[key]
+    root["version"] = version
+    if openai:
+        root["extensions"] = {"com.openai": openai}
+    legacy = dict(base, version=version, skills="./skills/")
+    members = {"plugin.json": json.dumps(root, indent=2) + "\n", ".codex-plugin/plugin.json": json.dumps(legacy, indent=2) + "\n"}
+    prefix = "plugins/" + PLUGIN + "/skills/"
+    output = Path(output)
+    with tarfile.open(output, "w:gz") as out:
+        for name, body in sorted(members.items()):
+            data = body.encode()
+            info = tarfile.TarInfo(name)
+            info.mode, info.size = 0o644, len(data)
+            out.addfile(info, io.BytesIO(data))
+        for name, body in sorted(files.items()):
+            if name.startswith(prefix):
+                info = tarfile.TarInfo("skills/" + name[len(prefix):])
+                info.mode, info.size = 0o644, len(body)
+                out.addfile(info, io.BytesIO(body))
+    print(json.dumps({"archive": str(output), "name": base["name"], "version": version, "source_revision": revision}))
+
+
 def build_plugin_command(arguments):
     parser = argparse.ArgumentParser(
         prog="package-clients.py build-plugin",
@@ -471,6 +516,17 @@ if __name__ == "__main__":
         install_skill_command(sys.argv[2:])
     elif sys.argv[1:2] == ["build-plugin"]:
         build_plugin_command(sys.argv[2:])
+    elif sys.argv[1:2] == ["account-plugin-archive"]:
+        parser = argparse.ArgumentParser(prog="package-clients.py account-plugin-archive",
+                                         description="Write an update archive adding the skills to an existing account plugin.")
+        parser.add_argument("--source", required=True)
+        parser.add_argument("--base-manifest", type=Path, required=True, help="the account plugin's current .codex-plugin/plugin.json")
+        parser.add_argument("--output", type=Path, required=True)
+        parsed = parser.parse_args(sys.argv[2:])
+        try:
+            account_plugin_archive(parsed.source, parsed.base_manifest, parsed.output)
+        except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
+            parser.exit(1, f"account-plugin-archive: {error}\n")
     elif len(sys.argv) == 5:
         package(*sys.argv[1:])
     else:
