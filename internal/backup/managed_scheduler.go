@@ -401,8 +401,16 @@ func (m *Manager) attempt(parent context.Context) error {
 		if prior == nil || prior.Status.LastAttempt == nil {
 			return core.Fail("backup_retention_failed", "Managed maintenance requires retained creation history; existing owned bundles are preserved.", 503)
 		}
-		if err := m.maintain(parent, resumedRetentionBudget(m.config.Timeout)); err != nil {
-			return err
+		if canGrow, err := m.maintain(parent, resumedRetentionBudget(m.config.Timeout)); err != nil {
+			if !canGrow || parent.Err() != nil {
+				return err
+			}
+			check, done := context.WithTimeout(parent, m.config.Timeout)
+			exhausted, budgetErr := m.retainedByteBudgetReached(check)
+			done()
+			if budgetErr != nil || exhausted {
+				return err
+			}
 		}
 	}
 
@@ -469,7 +477,8 @@ func (m *Manager) attempt(parent context.Context) error {
 		}
 		return safeManaged(err)
 	}
-	return m.maintain(parent, m.config.Timeout)
+	_, err = m.maintain(parent, m.config.Timeout)
+	return err
 }
 
 // A retry re-verifies the keeper and candidate. Give the combined work a
@@ -478,7 +487,7 @@ func resumedRetentionBudget(normal time.Duration) time.Duration {
 	return min(2*normal, 24*time.Hour)
 }
 
-func (m *Manager) maintain(parent context.Context, budget time.Duration) error {
+func (m *Manager) maintain(parent context.Context, budget time.Duration) (bool, error) {
 	// Persist activity before hashing; retain prior maintenance debt until a
 	// complete pass, including across cancellation, restart or a true error.
 	startCtx, startDone := context.WithTimeout(context.WithoutCancel(parent), managedSettlementTimeout)
@@ -488,7 +497,7 @@ func (m *Manager) maintain(parent context.Context, budget time.Duration) error {
 	})
 	startDone()
 	if startErr != nil {
-		return startErr
+		return false, startErr
 	}
 	// Retention has its own bounded phase budget, still owned by this worker's
 	// parent cancellation rather than detached from shutdown.
@@ -517,12 +526,15 @@ func (m *Manager) maintain(parent context.Context, budget time.Duration) error {
 		return m.storeRetentionScope(settle, tx, false)
 	})
 	if saveErr != nil {
-		return saveErr
+		return false, saveErr
 	}
 	if err != nil {
-		return core.Fail("backup_retention_failed", "Managed retention failed; the newest verified backup remains retained.", 503)
+		if errors.Is(err, errManagedRetentionKeeperSetAside) {
+			return true, core.Fail("backup_retention_failed", "A protected backup was set aside without deletion; fresh backups can replace it.", 503)
+		}
+		return false, core.Fail("backup_retention_failed", "Managed retention failed; the newest verified backup remains retained.", 503)
 	}
-	return nil
+	return false, nil
 }
 
 // A returned transaction error does not prove rollback. Recover only an exact

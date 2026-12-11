@@ -121,10 +121,13 @@ func TestManagedMissingOlderCopyAllowsRepeatedSnapshotsWithoutPruning(t *testing
 	if err := os.Rename(filepath.Join(older.destination, older.id), filepath.Join(t.TempDir(), "old-volume-copy")); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := m.attempt(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+	backupCode(t, m.attempt(t.Context()), "backup_retention_failed")
+	if err := m.attempt(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var reason string
+	if err := f.store.DB().QueryRow(`SELECT reason FROM managed_backup_unusable WHERE bundle_id=?`, older.id).Scan(&reason); err != nil || reason != "missing" {
+		t.Fatal("missing copy not recorded", reason, err)
 	}
 	if got := retentionBundleState(t, m, older); got != "retained" {
 		t.Fatal(got)

@@ -127,6 +127,19 @@ Focused real-SQLite retention regressions first reproduced unnecessary keeper ve
 
 Clean runtime `2b00cebeed2f9e46782d94659359c8eeda050040` passed the seven existing actual packaged backup groups on their first run in 6.348 seconds. Three due daemon cycles pruned to the newest two owned bundles; damaged protected keepers preserved valid history, destination failure preserved readiness/success, and read-only status, inactive restore, disabled startup and path bounds passed. All 442 source/assets, 84 prior proof files and supplied binaries remained unchanged; cleanup left no owned processes, listeners or disposable state. Phase exhaustion is covered by the focused real-SQLite tests rather than this packaged run. These local checks do not establish large-bundle throughput, an installed schedule or cloud durability.
 
+A protected bundle whose root is confirmed missing, or whose manifest was
+successfully read and no longer matches its registered digest, is marked
+set aside in managed retention. Its original receipt and any remaining bytes
+stay in place; it cannot count as a keeper or become an automatic deletion
+candidate. Its remaining measured bytes still count toward the retention
+budget. Unreadable or ambiguous data, an unknown restore-validation result,
+cancellation, and unsettled deletion custody do not prove a bad copy.
+A completed pass that sets a copy aside reports a retention warning. If
+the retained byte inventory remains verifiable and below budget, normal
+growth can replace the copy without releasing any deletion hold. This is a
+pre-creation threshold, not a filesystem quota. Leave set-aside material
+intact for operator inspection and preserve the custody ledger.
+
 ## Public website recovery
 
 Backups include the optional public publication settings and retained approved snapshots. Inspection validates their exact schema, canonical content, opaque public references and current revision pointers; a rehashed malformed bundle is still rejected. A restored instance serves no anonymous current/history/events until explicit coordination activation. Activation restores access to a retained enabled publication; a disabled publication stays disabled. Re-enabling a disabled publication starts a new generation, so old public history links and event cursors cannot cross into it. The [public website contract](public-site.md) owns publication and privacy behavior. Focused bundle tests cover preservation, inactive refusal, activation and malformed content/schema; they do not establish remote deployment recovery.

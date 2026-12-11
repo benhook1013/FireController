@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -125,9 +124,9 @@ func TestDeferredMaintenanceCompletesBeforeNewSnapshot(t *testing.T) {
 func TestDeferredMaintenanceTrueErrorBlocksNewGrowth(t *testing.T) {
 	f, m := deferredFixture(t)
 	bundles := retainedIntegrityBundles(t, m)
-	if e := os.WriteFile(filepath.Join(bundles[0].destination, bundles[0].id, "manifest.json"), []byte("corrupt keeper"), 0600); e != nil {
-		t.Fatal(e)
-	}
+	// The legacy copy still has the exact registered bytes. Its present
+	// restore semantics cannot be established, so growth remains held.
+	registerLegacyKeeperForRetention(t, m, bundles[0])
 	m.create = func(context.Context, *core.Store, string, string) (createdBundle, error) {
 		t.Fatal("created despite failed keeper proof")
 		return createdBundle{}, nil
