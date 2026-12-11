@@ -1307,15 +1307,28 @@ func TestVerifiedExhaustionFencesOnlyOlderMatchingAdmissions(t *testing.T) {
 	r := &Runner{permits: map[workspaceKey]*usagePermit{issued: {workspace: issued}, newer: {workspace: newer}, otherRepo: {workspace: otherRepo}, otherOrg: {workspace: otherOrg}},
 		usageGeneration: map[workspaceKey]usageQuery{
 			issued: {generation: 1, launched: 1, organization: "owner"}, pending: {generation: 2, launched: 2, organization: "owner"},
-			newer: {generation: 6, launched: 6, organization: "owner"}, reading: {generation: 5, launched: 5, organization: "owner"},
+			newer: {generation: 9, launched: 9, organization: "owner"}, reading: {generation: 5, launched: 5, organization: "owner"},
 			otherRepo: {generation: 3, launched: 3, organization: "owner"}, otherOrg: {generation: 4, launched: 4, organization: "another"},
 		}}
-	r.fenceOlderQuotaPermits(reading, "owner", 5)
+	r.fenceOlderQuotaPermits(reading, "owner", 5, 7)
 	if r.usageGeneration[issued] != (usageQuery{}) || r.permits[issued] != nil {
 		t.Fatal("exhaustion allowed an older matching admission")
 	}
 	if got := r.usageGeneration[pending]; got.generation != 2 || !got.positiveFenced || r.permits[pending] != nil {
 		t.Fatal("exhaustion did not retain the pending read's identity while fencing its positive result", got)
+	}
+	if r.usageGeneration[reading].positiveFenced {
+		t.Fatal("zero probe fenced itself")
+	}
+	r.usageGeneration[reading] = usageQuery{generation: 8, launched: 6, organization: "owner"}
+	r.fenceOlderQuotaPermits(reading, "owner", 5, 7)
+	if !r.usageGeneration[reading].positiveFenced {
+		t.Fatal("same-workspace replacement launched before collection was not fenced")
+	}
+	r.usageGeneration[reading] = usageQuery{generation: 9, launched: 8, organization: "owner"}
+	r.fenceOlderQuotaPermits(reading, "owner", 5, 7)
+	if r.usageGeneration[reading].positiveFenced {
+		t.Fatal("same-workspace replacement launched after collection was fenced")
 	}
 	for _, live := range []workspaceKey{newer, otherRepo, otherOrg} {
 		if r.usageGeneration[live] == (usageQuery{}) || r.permits[live] == nil {
@@ -1433,7 +1446,7 @@ func TestUsageProbeBecomesFenceableOnlyAtLaunch(t *testing.T) {
 		newer: {generation: 2, organization: "owner"},
 	}}
 	r.nextGeneration.Store(4)
-	r.fenceOlderQuotaPermits(zero, "owner", 4)
+	r.fenceOlderQuotaPermits(zero, "owner", 0, 4)
 	if r.usageGeneration[key].positiveFenced {
 		t.Fatal("unlaunched first probe was fenced")
 	}
@@ -1448,7 +1461,7 @@ func TestUsageProbeBecomesFenceableOnlyAtLaunch(t *testing.T) {
 	if err := r.startUsageProbe(t.Context(), newer, 2, verify, launch); err != nil {
 		t.Fatal(err)
 	}
-	r.fenceOlderQuotaPermits(zero, "owner", collected)
+	r.fenceOlderQuotaPermits(zero, "owner", 0, collected)
 	if q := r.usageGeneration[newer]; q.positiveFenced || q.launched <= collected {
 		t.Fatalf("probe launched after output collection was fenced: %+v", q)
 	}

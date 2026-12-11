@@ -248,7 +248,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	// A verified zero can retire older matching permits even when a refresh
 	// superseded this caller. Returning facts still requires its current token.
 	if usage.Remaining == 0 && observedZero != 0 {
-		r.fenceOlderQuotaPermits(key, expectedOrganization, observedZero)
+		r.fenceOlderQuotaPermits(key, expectedOrganization, generation, observedZero)
 	}
 	if generation != query.generation {
 		return Usage{}, processError("usage_unavailable", false)
@@ -291,9 +291,11 @@ func readUsageWithLookupRetry(ctx, commandCtx context.Context, read func() (Usag
 // which exact workspace admissions can share this exhaustion observation.
 // A read that started before the zero was captured may overlap it; its
 // eventual completion order cannot make that earlier read provably fresh.
-func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, observedZero uint64) {
+func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, zeroGeneration, observedZero uint64) {
 	for other, query := range r.usageGeneration {
-		if other != key && query.launched != 0 && query.launched < observedZero && other.repositoryCanonical == key.repositoryCanonical && query.organization == organization {
+		if !(other == key && query.generation == zeroGeneration) &&
+			query.launched != 0 && query.launched < observedZero &&
+			other.repositoryCanonical == key.repositoryCanonical && query.organization == organization {
 			if r.permits[other] != nil {
 				delete(r.permits, other)
 				delete(r.usageGeneration, other)
