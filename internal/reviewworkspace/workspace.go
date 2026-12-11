@@ -23,11 +23,12 @@ const materializationBudget = 30 * time.Second
 const patchLimit = 32 << 20
 
 var (
-	errConfiguration = errors.New("review workspace configuration is invalid")
-	errInput         = errors.New("review workspace identity is invalid")
-	errConflict      = errors.New("review workspace already exists")
-	errMaterialize   = errors.New("review workspace materialization failed")
-	errVerification  = errors.New("review workspace verification failed")
+	errConfiguration        = errors.New("review workspace configuration is invalid")
+	errInput                = errors.New("review workspace identity is invalid")
+	errConflict             = errors.New("review workspace already exists")
+	errMaterialize          = errors.New("review workspace materialization failed")
+	errVerification         = errors.New("review workspace verification failed")
+	errWorkspaceOutputLimit = workspaceOutputLimitError{}
 )
 
 // IsOperationalError identifies local execution/I/O failures that do not prove
@@ -36,6 +37,11 @@ func IsOperationalError(err error) bool {
 	var failure *operationalError
 	return errors.As(err, &failure)
 }
+
+type workspaceOutputLimitError struct{}
+
+func (workspaceOutputLimitError) Error() string { return errVerification.Error() }
+func (workspaceOutputLimitError) Unwrap() error { return errVerification }
 
 type operationalError struct{ cause error }
 
@@ -276,10 +282,10 @@ func (m *Manager) verify(ctx context.Context, w Workspace) error {
 		}
 	}
 	patch, err := m.patch(ctx, w)
-	if err != nil {
+	if err != nil && !errors.Is(err, errWorkspaceOutputLimit) {
 		return err
 	}
-	if patch != w.PatchSHA256 {
+	if err != nil || patch != w.PatchSHA256 {
 		// Retained comparisons may have a digest created before patch
 		// generation pinned gitlink inclusion. This checks only the same
 		// immutable base and candidate; new comparisons always use patch.
@@ -326,11 +332,15 @@ func (m *Manager) run(ctx context.Context, directory string, stdout io.Writer, l
 	fixed := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.autocrlf=false", "-c", "core.fsmonitor=false"}
 	command := exec.CommandContext(commandCtx, m.git, append(fixed, args...)...)
 	command.Dir, command.Env, command.WaitDelay = directory, m.env, time.Second
-	command.Stdout = &boundedWriter{writer: stdout, remaining: limit, cancel: cancel}
+	bounded := &boundedWriter{writer: stdout, remaining: limit, cancel: cancel}
+	command.Stdout = bounded
 	command.Stderr = &boundedWriter{writer: io.Discard, remaining: 64 << 10, cancel: cancel}
 	err := command.Run()
 	if ctx.Err() != nil {
 		return &operationalError{ctx.Err()}
+	}
+	if bounded.exceeded {
+		return errWorkspaceOutputLimit
 	}
 	if commandCtx.Err() != nil {
 		return errVerification
@@ -345,10 +355,12 @@ type boundedWriter struct {
 	writer    io.Writer
 	remaining int64
 	cancel    context.CancelFunc
+	exceeded  bool
 }
 
 func (w *boundedWriter) Write(data []byte) (int, error) {
 	if int64(len(data)) > w.remaining {
+		w.exceeded = true
 		w.cancel()
 		return 0, errMaterialize
 	}

@@ -95,7 +95,7 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 		return nil, nil, err
 	}
 	h := runHome{dir: filepath.Join(r.homeRoot, "run-"+hex.EncodeToString(suffix)), shared: r.home, copied: map[string]homeLoginSnapshot{}, absent: map[string]bool{}, linked: map[string]bool{}}
-	if err := os.Mkdir(h.dir, 0o700); err != nil {
+	if err := makePrivateRunDirectory(h.dir); err != nil {
 		return nil, nil, err
 	}
 	closeSnapshots := func() {
@@ -114,6 +114,13 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 		closeSnapshots()
 		cleanup()
 		return nil, nil, err
+	}
+	if len(h.copied) != 0 {
+		if err := makePrivateRunDirectory(filepath.Join(h.dir, ".coderabbit")); err != nil {
+			closeSnapshots()
+			cleanup()
+			return nil, nil, err
+		}
 	}
 	for _, name := range sharedHomeFiles {
 		if snapshot, ok := h.copied[name]; ok {
@@ -431,6 +438,18 @@ func openHomeSnapshot(path string, stat func(string) (fs.FileInfo, error), follo
 		return homeLoginSnapshot{}, errHomeFileReplaced
 	}
 	return homeLoginSnapshot{data: data, file: f}, nil
+}
+
+// Apply an explicit private mode only to a directory this run just created.
+func makePrivateRunDirectory(path string) error {
+	if err := os.Mkdir(path, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(path, 0o700); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
 }
 
 func writeAtomic(path string, data []byte) error {

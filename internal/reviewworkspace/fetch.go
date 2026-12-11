@@ -507,7 +507,7 @@ func provisionFetchScratch(ctx context.Context, p scratchFetchPlan, token string
 	}
 	scratch, err := os.MkdirTemp(p.scratchRoot, ".fetch-")
 	if err != nil {
-		return err
+		return sealedFetchSetupError(ctx, err)
 	}
 	// Keep sealing tied to the directory created by this attempt.
 	scratchRoot, err := os.OpenRoot(scratch)
@@ -519,7 +519,7 @@ func provisionFetchScratch(ctx context.Context, p scratchFetchPlan, token string
 	// Sealing must not resolve the writer's pack path after it has run.
 	packPath := filepath.Join("objects", "pack")
 	if err := scratchRoot.MkdirAll(packPath, 0o700); err != nil {
-		return errMaterialize
+		return sealedFetchSetupError(ctx, err)
 	}
 	packRoot, err := scratchRoot.OpenRoot(packPath)
 	if err != nil {
