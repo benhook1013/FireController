@@ -75,12 +75,20 @@ func TestManagedByteBudgetKeepsLatestWhenOneCopyExceedsBudget(t *testing.T) {
 	if err = f.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_bundles WHERE state='retained'`).Scan(&retained); err != nil || retained != 1 {
 		t.Fatal(retained, err)
 	}
-	// Start with retained maintenance debt, as an upgraded installation can.
-	if err = m.update(t.Context(), func(r *managedRecord, _ *sql.Tx) error {
+	// Start with pending scoped maintenance, not just failed status text.
+	if err = m.update(t.Context(), func(r *managedRecord, tx *sql.Tx) error {
 		r.Status.Retention = &RetentionStatus{AttemptedAt: managedStamp(m.now()), State: "failed", Reason: "backup_retention_failed"}
-		return nil
+		return m.storeRetentionScope(t.Context(), tx, true)
 	}); err != nil {
 		t.Fatal(err)
+	}
+	create := m.create
+	m.create = func(ctx context.Context, store *core.Store, source, dest string) (createdBundle, error) {
+		pending, err := m.pendingRetention(ctx, store.DB())
+		if err != nil || pending {
+			t.Fatalf("creator ran before scoped maintenance settled: pending=%v, err=%v", pending, err)
+		}
+		return create(ctx, store, source, dest)
 	}
 	previous := status.LastSuccess.ID
 	for range 2 {

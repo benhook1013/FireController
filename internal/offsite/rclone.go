@@ -421,11 +421,16 @@ func (r *rclone) remove(ctx context.Context, name string) error {
 	if !errors.Is(err, notFound) {
 		return err
 	}
-	if !strings.HasSuffix(name, "/archive.tar.gz") {
+	// A provider's missing-file status alone cannot clear archive or receipt custody.
+	var absent bool
+	switch {
+	case strings.HasSuffix(name, "/archive.tar.gz"):
+		absent, err = r.archiveAbsent(ctx, name)
+	case strings.HasSuffix(name, "/receipt.json"):
+		absent, err = r.receiptAbsent(ctx, name)
+	default:
 		return nil
 	}
-	// A provider's missing-file status alone cannot clear archive custody.
-	absent, err := r.archiveAbsent(ctx, name)
 	if err != nil {
 		return err
 	}

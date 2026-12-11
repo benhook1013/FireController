@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -58,10 +59,17 @@ func TestInspectBatchInstallationCredentialNotParsedOrExecuted(t *testing.T) {
 	if err != nil || got.InstallationReady {
 		t.Fatal(got, err)
 	}
-	for _, d := range got.Dependencies {
-		if d.State != "present" {
-			t.Fatal(d)
-		}
+	want := []InstallationDependency{
+		{"batch_configuration", -1, path, "present"},
+		{"batch_state", -1, b.StateDir, "present"},
+		{"source", -1, c.SourceRoot, "present"},
+		{"provider_configuration", 0, b.Configs[0], "present"},
+		{"provider_state", 0, c.StateDir, "present"},
+		{"transport_executable", 0, c.RcloneBinary, "present"},
+		{"transport_configuration", 0, c.RcloneConfig, "present"},
+	}
+	if !slices.Equal(got.Dependencies, want) {
+		t.Fatalf("unexpected dependency inventory: %v", got.Dependencies)
 	}
 	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
 		t.Fatal("inspection executed transport", err)
