@@ -8,7 +8,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -165,18 +164,20 @@ func pathsOverlapResolved(a, b string, resolveA, resolveB func(string) (string, 
 	// Existing case aliases (and other aliases to the same inode) can have
 	// different string spellings. Compare actual existing path ancestors.
 	aa, bb := pathAncestors(a), pathAncestors(b)
-	for _, x := range aa {
-		for _, y := range bb {
+	for i, x := range aa {
+		for j, y := range bb {
 			if !os.SameFile(x.info, y.info) {
 				continue
 			}
-			xt, yt := x.tail, y.tail
-			if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && (x.missing || y.missing) {
-				// Conservatively reject uncreated case aliases on platforms
-				// that may have case-insensitive volumes.
-				xt, yt = strings.ToLower(xt), strings.ToLower(yt)
+			if pathWithin(x.tail, y.tail) || pathWithin(y.tail, x.tail) {
+				return true
 			}
-			if pathWithin(xt, yt) || pathWithin(yt, xt) {
+			// Uncreated names reveal no lookup semantics. Linux can
+			// case-fold per directory, so only trust real identity and
+			// conservatively reject case aliases at either unresolved
+			// boundary. Known distinct existing ancestors stay distinct.
+			if (i == 0 && x.missing || j == 0 && y.missing) &&
+				(foldedPathWithin(x.tail, y.tail) || foldedPathWithin(y.tail, x.tail)) {
 				return true
 			}
 		}
@@ -217,6 +218,29 @@ func pathWithin(path, root string) bool {
 		root += string(filepath.Separator)
 	}
 	return strings.HasPrefix(path, root)
+}
+
+// Compare whole path components, not a byte prefix: Unicode case-equivalent
+// components can contain different byte counts.
+func foldedPathWithin(path, root string) bool {
+	if root == "." {
+		return true
+	}
+	path, root = filepath.ToSlash(path), filepath.ToSlash(root)
+	for {
+		part, pathTail, pathMore := strings.Cut(path, "/")
+		expected, rootTail, rootMore := strings.Cut(root, "/")
+		if !strings.EqualFold(part, expected) {
+			return false
+		}
+		if !rootMore {
+			return true
+		}
+		if !pathMore {
+			return false
+		}
+		path, root = pathTail, rootTail
+	}
 }
 
 type existingAncestor struct {

@@ -77,7 +77,7 @@ func (t *batchTimedTransport) receiptAbsent(ctx context.Context, name string) (_
 	return probe.receiptAbsent(ctx, name)
 }
 func (t *batchTimedTransport) report(ctx context.Context, destination int) {
-	for i, op := range []string{"read_receipt", "upload", "download", "delete_owned", "probe_archive_metadata"} {
+	for i, op := range []string{"read_receipt", "upload", "download", "delete_owned", "probe_remote_metadata"} {
 		m := t.timings[i]
 		if i == 4 && m.calls == 0 {
 			continue
