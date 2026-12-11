@@ -32,6 +32,9 @@ func lockFetchScratch(ctx context.Context, quarantine string) (*fetchScratchLeas
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
+		if fetchDiskFull(err) {
+			return nil, errors.Join(errMaterialize, errFetchScratchDiskFull)
+		}
 		return nil, errMaterialize
 	}
 	keep := false
