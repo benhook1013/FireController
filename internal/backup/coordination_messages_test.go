@@ -82,7 +82,7 @@ func messageBackupFixture(t *testing.T, mixed bool) (*restoreFixture, coordimpor
 	reply.ReplyToSourceKey = "root"
 	reply.SenderWorkerID = recipient
 	reply.RecipientWorkerID = f.worker
-	reply.Body = "Original handled reply"
+	reply.Body = "PrvC98-w Original handled reply"
 	reply.CreatedAt = "2024-01-02T04:00:00+13:00"
 	reply.SeenAt = "2024-01-02T05:00:00+13:00"
 	reply.AcknowledgedAt = "2024-01-02T06:00:00+13:00"
@@ -322,8 +322,9 @@ func receiptContainsString(t *testing.T, raw []byte, body string) bool {
 	for _, line := range strings.Split(body, "\n") {
 		if marker := strings.TrimSpace(line); marker != "" {
 			markers = append(markers, marker)
-			if prefix, _, ok := strings.Cut(marker, " "); ok && strings.HasPrefix(prefix, "Prv") {
-				markers = append(markers, prefix)
+			const shortestFixtureExcerpt = 7
+			if len(marker) >= shortestFixtureExcerpt && strings.HasPrefix(marker, "Prv") {
+				markers = append(markers, marker[:shortestFixtureExcerpt])
 			}
 		}
 	}
