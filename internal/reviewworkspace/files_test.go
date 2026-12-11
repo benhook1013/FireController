@@ -237,6 +237,12 @@ func TestReviewFileCountValidatesBothSidesBeforeCollapsingExactRename(t *testing
 
 func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(t *testing.T) {
 	f := newFixture(t)
+	cat, catErr := exec.LookPath("cat")
+	sleep, sleepErr := exec.LookPath("sleep")
+	if catErr != nil || sleepErr != nil {
+		t.Skip("Unix comparison fixture needs cat and sleep")
+	}
+	catPath, sleepPath := reviewCountShellQuote(cat), reviewCountShellQuote(sleep)
 	const privatePath = "not-in-raw-list"
 	for _, tc := range []struct {
 		name, output string
@@ -256,7 +262,7 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 			w := prepare(t, f, "count_"+tc.name)
 			output := filepath.Join(t.TempDir(), "paths")
 			write(t, output, tc.output, 0600)
-			script := "exec /bin/cat " + reviewCountShellQuote(output)
+			script := "exec " + catPath + " " + reviewCountShellQuote(output)
 			if tc.mutate {
 				control := reviewCountGit(t, f, script)
 				if count, err := control.ReviewFileCount(t.Context(), w); err != nil || count != 2 {
@@ -269,7 +275,7 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 			}
 			ctx := t.Context()
 			if tc.name == "output_bound" {
-				script = "/bin/cat " + reviewCountShellQuote(output) + "\nexec /bin/sleep 30"
+				script = catPath + " " + reviewCountShellQuote(output) + "\nexec " + sleepPath + " 30"
 				waitCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 				defer cancel()
 				ctx = waitCtx

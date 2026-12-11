@@ -522,6 +522,10 @@ func TestPrivateRunHomeRepairsWritableCustodyForNestedXDGDirectories(t *testing.
 		t.Fatal(err)
 	}
 	external := t.TempDir()
+	if err := os.Chmod(external, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(external, 0o700)
 	externalBefore, err := os.Stat(external)
 	if err != nil {
 		t.Fatal(err)
@@ -557,25 +561,60 @@ func TestPrivateRunHomeRepairsUnreadableRootWithoutFollowingNames(t *testing.T) 
 	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
 		t.Skip("requires unprivileged Linux")
 	}
+	for _, mode := range []os.FileMode{0o300, 0o600} {
+		t.Run(fmt.Sprintf("%o", mode), func(t *testing.T) {
+			run := filepath.Join(t.TempDir(), "run")
+			if err := makePrivateRunDirectory(run); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(run, 0700) })
+			identity, err := os.Lstat(run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(run, "fixture"), []byte("synthetic"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(run, mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := removePrivateRunHome(run, identity); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("unreadable owned directory remained", err)
+			}
+		})
+	}
+}
+
+func TestPrivateRunHomeRetriesRemovalAtRepairDepthLimit(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
+		t.Skip("requires unprivileged Linux")
+	}
 	run := filepath.Join(t.TempDir(), "run")
-	if err := makePrivateRunDirectory(run); err != nil {
+	deep := run
+	for range 32 {
+		deep = filepath.Join(deep, "nested")
+	}
+	if err := os.MkdirAll(deep, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(run, 0700) })
 	identity, err := os.Lstat(run)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(run, "fixture"), []byte("synthetic"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(deep, "legitimate-fixture"), []byte("synthetic"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(run, 0300); err != nil {
+	if err := os.Chmod(deep, 0o500); err != nil {
 		t.Fatal(err)
 	}
+	defer os.Chmod(deep, 0o700)
 	if err := removePrivateRunHome(run, identity); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("unreadable owned directory remained", err)
+		t.Fatal("partially repaired tree was not removed", err)
 	}
 }
