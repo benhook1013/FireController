@@ -369,7 +369,8 @@ func (m *Manager) StartPruning(ctx context.Context, disposable func(context.Cont
 // callback after a prune without custody errors. It shares the same pass deadline, worker
 // exclusion, cadence and shutdown context; it creates no second scheduler.
 // The callback owns its separate eligibility/custody rules and must obey ctx.
-// A nil callback preserves the ordinary checkout-only behavior.
+// A nil callback disables only the optional callback. Built-in scratch cleanup
+// still runs after a successful checkout pass under the same deadline.
 func (m *Manager) StartPruningWithMaintenance(ctx context.Context, disposable func(context.Context, string) (bool, error), report func(error), maintenance func(context.Context) error) (<-chan error, error) {
 	if m == nil || ctx == nil || disposable == nil || !m.pruning.CompareAndSwap(false, true) {
 		return nil, errConfiguration
