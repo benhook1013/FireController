@@ -80,7 +80,7 @@ const historyActorColumn = `CASE WHEN typeof(actor_id)='text' AND length(CAST(ac
 const historyCreatedColumn = `CASE WHEN typeof(created_at)='text' AND length(CAST(created_at AS BLOB))<=128 THEN created_at END`
 
 func validateHistory(ctx context.Context, tx *sql.Tx, table, column, project, key string, revision int64, current func(int64, string) (string, error)) error {
-	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN typeof(revision)='integer' THEN revision END,`+historyActorColumn+`,`+historyCreatedColumn+`,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? ORDER BY revision`, project, key)
+	rows, err := tx.QueryContext(ctx, `SELECT `+integerRevisionColumn+`,`+historyActorColumn+`,`+historyCreatedColumn+`,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? ORDER BY revision`, project, key)
 	if err != nil {
 		return err
 	}
