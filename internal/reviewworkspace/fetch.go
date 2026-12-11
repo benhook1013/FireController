@@ -99,14 +99,27 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 	if readErr != nil && !errors.Is(readErr, io.EOF) || closeErr != nil {
 		return errMaterialize
 	}
-	// A failed initialization may leave only our empty private directory. Retry
-	// that case without deleting anything or reinitializing nonempty state.
+	// An empty cache from an interrupted setup is retryable. Initialize
+	// under the scratch lease, so a partially written .git directory never
+	// occupies the durable cache path.
 	if len(entries) == 0 {
-		if _, err = m.fetchOutput(operationCtx, m.root, "", "init", "--bare", "--template=", "--", cache); err != nil {
-			return errMaterialize
+		if len(dirs) >= maxQuarantinedFetches {
+			dirs, err = freeFetchScratchSlot(operationCtx, quarantine, dirs, removeScratch)
+			if err != nil {
+				return err
+			}
 		}
-		if privateDirectory(cache, false) != nil {
-			return errConfiguration
+		if err := m.initializeFetchCache(operationCtx, quarantine, cache); err != nil {
+			// Git does not expose a typed ENOSPC exit. The same bounded
+			// reclamation helps the next attempt without retrying Git.
+			reclaimAfterDiskPressure()
+			return err
+		}
+		// A failed cleanup of the initialization tree still consumes a
+		// slot and must be included when reserving the fetch workspace.
+		dirs, err = fetchScratchDirs(quarantine)
+		if err != nil {
+			return err
 		}
 	}
 	gitDir := "--git-dir=" + cache
@@ -225,6 +238,52 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		return errMaterialize
 	}
 	verified = true
+	return nil
+}
+
+func (m *Manager) initializeFetchCache(ctx context.Context, quarantine, cache string) error {
+	root, err := os.MkdirTemp(quarantine, "fetch-")
+	if err != nil {
+		if fetchDiskFull(err) {
+			return errors.Join(errMaterialize, errFetchScratchDiskFull)
+		}
+		return errMaterialize
+	}
+	defer func() { _ = removeFetchScratch(ctx, root) }()
+	staged := filepath.Join(root, ".fetch-cache")
+	if err := os.Mkdir(staged, 0o700); err != nil {
+		if fetchDiskFull(err) {
+			return errors.Join(errMaterialize, errFetchScratchDiskFull)
+		}
+		return errMaterialize
+	}
+	if _, err := m.fetchOutput(ctx, m.root, "", "init", "--bare", "--template=", "--", staged); err != nil {
+		return errMaterialize
+	}
+	if privateDirectory(staged, false) != nil || validateFetchCachePackPath(staged) != nil {
+		return errConfiguration
+	}
+	bare, err := m.fetchOutput(ctx, staged, "", "--git-dir="+staged, "rev-parse", "--is-bare-repository")
+	if err != nil || bare != "true" || ctx.Err() != nil {
+		return errMaterialize
+	}
+	// Remove only the empty placeholder; never replace nonempty cache
+	// state. The shared quarantine lease serializes cooperating writers.
+	if privateDirectory(cache, false) != nil {
+		return errConfiguration
+	}
+	if err := os.Remove(cache); err != nil {
+		return errMaterialize
+	}
+	if err := ctx.Err(); err != nil {
+		return errMaterialize
+	}
+	if err := os.Rename(staged, cache); err != nil {
+		if fetchDiskFull(err) {
+			return errors.Join(errMaterialize, errFetchScratchDiskFull)
+		}
+		return errMaterialize
+	}
 	return nil
 }
 
