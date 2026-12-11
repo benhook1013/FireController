@@ -1,10 +1,10 @@
 # Worker wake-ups
 
-**In short:** when one of your agents gets a new message, or one of its jobs becomes ready to start, FireController can wake that agent's chat so it picks the work up without you typing anything. It works with Codex chats, Claude Code sessions and claude.ai routines; a ChatGPT dot is woken by the server itself through [remote MCP events](remote-mcp.md#events). To use it, run the [wake helper](https://github.com/benhook1013/FireController/blob/8bfc6c7d63537770cf4f2157f8ac3f75b83a9762/tools/wake/README.md) on the machine where the chats run, and have each chat claim its wake-ups once when it starts. The rest of this page is the detailed reference.
+**In short:** when one of your agents gets a new message, or one of its jobs becomes ready to start, FireController can wake that agent's chat so it picks the work up without you typing anything. It works with Codex chats, Claude Code sessions and claude.ai routines; a ChatGPT dot is woken by the server itself through [remote MCP events](remote-mcp.md#events). To use it, run the [wake helper](https://github.com/benhook1013/FireController/blob/68716c963116dc6f5323aefe1fdb70f2f656c98c/tools/wake/README.md) on the machine where the chats run, and have each chat claim its wake-ups once when it starts. The rest of this page is the detailed reference.
 
 ## Implementation status
 
-The wake location store, its API, typed client and MCP tools are implemented. The local helper `fc-wake` in [tools/wake](https://github.com/benhook1013/FireController/blob/8bfc6c7d63537770cf4f2157f8ac3f75b83a9762/tools/wake/README.md) wakes Codex chats, Claude Code sessions and claude.ai sessions. Codex workers can also use an explicitly enrolled host helper without a local profile for every worker.
+The wake location store, its API, typed client and MCP tools are implemented. The local helper `fc-wake` in [tools/wake](https://github.com/benhook1013/FireController/blob/68716c963116dc6f5323aefe1fdb70f2f656c98c/tools/wake/README.md) wakes Codex chats, Claude Code sessions and claude.ai sessions. Codex workers can also use an explicitly enrolled host helper without a local profile for every worker.
 
 ## Wake location
 
