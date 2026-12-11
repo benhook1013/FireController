@@ -195,6 +195,8 @@ jobs:
         env:
           GO_TEST_PACKAGES: ${{ steps.packages.outputs.packages }}
           GO_TEST_RUN: ${{ steps.partition.outputs.run || '.' }}
+          # Temporary headroom for the older backup shard layout until CI is rebalanced.
+          GO_TEST_TIMEOUT: ${{ startsWith(matrix.shard, 'backup-') && '30m' || '20m' }}
         run: make test-race
 
   qualification:
@@ -225,7 +227,7 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: Prove maximum HTTP transfer within the ordinary write budget
-        run: go test -race=false -v -count=1 -run '^TestReviewTransferMaximumBatchUsesOrdinaryWriteBudget$' ./internal/reviews
+        run: go test -race=false -v -count=1 -run '^(TestReviewTransferMaximumBatchUsesOrdinaryWriteBudget|TestCurrentSummaryBulkObservationReplacementUsesOrdinaryWriteBudget)$' ./internal/reviews
       - name: Generate pinned administration predecessor bundle
         run: bash tools/ci/generate-admin-parent-fixture.sh "$RUNNER_TEMP/admin-parent-fixture"
       - name: Verify genuine predecessor inactive restore
@@ -237,10 +239,21 @@ jobs:
         env:
           FC_ADMIN_PARENT_FIXTURE: ${{ runner.temp }}/admin-parent-fixture
         run: make smoke
+      - name: Install browser system dependencies
+        working-directory: webapp
+        timeout-minutes: 10
+        run: |
+          test -f /etc/apt/apt-mirrors.txt
+          printf '%s\tpriority:%s\n' \
+            'https://archive.ubuntu.com/ubuntu/' 1 \
+            'http://azure.archive.ubuntu.com/ubuntu/' 2 \
+            'https://security.ubuntu.com/ubuntu/' 3 \
+            | sudo tee /etc/apt/apt-mirrors.txt > /dev/null
+          npx --no-install playwright install-deps chromium
       - name: Install pinned Chromium
         working-directory: webapp
         timeout-minutes: 5
-        run: npx --no-install playwright install --with-deps chromium
+        run: npx --no-install playwright install chromium
       - name: Smoke embedded browser lifecycle
         timeout-minutes: 2
         run: make browser-smoke
@@ -329,6 +342,10 @@ jobs:
           git --version
           go test -v -run '^TestVerifiedFetchScratchPublishesOnlyExactSealedClosure$/^closed$' -count=1 -timeout=60s ./internal/reviewworkspace
           go test -v -run '^TestFetchScratchLeaseExcludesOtherManagersAndRetainsIdentity$' -count=1 -timeout=30s ./internal/reviewworkspace
+      - name: Verify native shared login lease
+        if: runner.os == 'macOS'
+        timeout-minutes: 2
+        run: go test -v -run '^TestSharedLoginLeaseReusableUnderRestrictiveUmask$' -count=1 -timeout=30s ./internal/reviewprocess
       - name: Smoke native upgrade binaries
         timeout-minutes: 2
         env:

@@ -3,6 +3,7 @@ package tracking
 import (
 	"context"
 	"database/sql"
+	"errors"
 )
 
 // ValidateSnapshot checks retained tracking records inside a backup or restore
@@ -73,7 +74,10 @@ func validateMilestones(ctx context.Context, tx *sql.Tx) error {
 	}
 	for _, k := range all {
 		m, ok, err := readMilestone(ctx, tx, k.project, k.key)
-		if err != nil || !ok {
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return unavailable()
 		}
 		var last string
@@ -102,11 +106,20 @@ func validateItems(ctx context.Context, tx *sql.Tx) error {
 	}
 	for _, k := range all {
 		item, ok, err := readItem(ctx, tx, k.project, k.key)
-		if err != nil || !ok {
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return unavailable()
 		}
 		if item.Parent != "" {
 			if err := checkParentChain(ctx, tx, k.project, k.key, item.Parent, 0); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return err
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return unavailable()
 			}
 		}
@@ -119,7 +132,10 @@ func validateItems(ctx context.Context, tx *sql.Tx) error {
 			last = h
 			return h.UpdatedAt, nil
 		})
-		if err != nil || !sameJSON(last, item) {
+		if err != nil {
+			return err
+		}
+		if !sameJSON(last, item) {
 			return unavailable()
 		}
 		if err := validateLinkIndex(ctx, tx, k, item.Links); err != nil {
@@ -147,30 +163,30 @@ func validateItems(ctx context.Context, tx *sql.Tx) error {
 
 // validateLinkIndex reads at most one row beyond the bounded retained record.
 func validateLinkIndex(ctx context.Context, tx *sql.Tx, k recordKey, links []Link) error {
-	rows, err := tx.QueryContext(ctx, `SELECT target_type,target_ref,role FROM tracking_item_links WHERE project_id=? AND item_key=? ORDER BY target_type,target_ref,role LIMIT ?`, k.project, k.key, len(links)+1)
+	rows, err := tx.QueryContext(ctx, `SELECT target_type,target_ref,role,typeof(target_type),typeof(target_ref),typeof(role) FROM tracking_item_links WHERE project_id=? AND item_key=? ORDER BY target_type,target_ref,role LIMIT ?`, k.project, k.key, len(links)+1)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	i := 0
+	expected := make(map[[3]string]bool, len(links))
+	for _, l := range links {
+		expected[[3]string{l.Type, l.Ref, l.Role}] = true
+	}
 	for rows.Next() {
-		if i == len(links) {
-			return unavailable()
-		}
-		var l Link
-		if err := rows.Scan(&l.Type, &l.Ref, &l.Role); err != nil {
+		var key [3]string
+		var kind [3]string
+		if err := rows.Scan(&key[0], &key[1], &key[2], &kind[0], &kind[1], &kind[2]); err != nil {
 			return err
 		}
-		want := links[i]
-		if l.Type != want.Type || l.Ref != want.Ref || l.Role != want.Role {
+		if kind != [3]string{"text", "text", "text"} || !expected[key] {
 			return unavailable()
 		}
-		i++
+		delete(expected, key)
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if i != len(links) {
+	if len(expected) != 0 {
 		return unavailable()
 	}
 	return rows.Close()

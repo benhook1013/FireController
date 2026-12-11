@@ -62,6 +62,11 @@ func invalidArguments() *Diagnostic {
 	return diagnostic("invalid_arguments", "Use only the declared tool fields with valid bounded values and required keys or revisions.", "Check this tool's input schema; the startup binding cannot be overridden.")
 }
 
+// A JSON escape can take six bytes per decoded byte. A job edit permits
+// a 32 KiB brief and 16 KiB of progress text/references in the same request.
+// Reserve a fixed 8 KiB for the other bounded fields and JSON structure.
+const maxJobEditArguments = 6*((32<<10)+(16<<10)) + (8 << 10)
+
 func parseArguments(name string, data json.RawMessage) (arguments, error) {
 	if name == "wait_for_ci" {
 		return ciWatchArguments(data)
@@ -74,7 +79,10 @@ func parseArguments(name string, data json.RawMessage) (arguments, error) {
 	if mutationTool(name) {
 		bound = 256 << 10
 	}
-	if name == "review_queue_edit" {
+	switch name {
+	case "job_edit":
+		bound = maxJobEditArguments
+	case "review_queue_edit":
 		bound = (256 << 10) + 1024
 	}
 	if len(data) > bound || strictjson.Validate(data) != nil {
@@ -287,15 +295,16 @@ func mutationArguments(name string, data json.RawMessage) (arguments, error) {
 		args.create = client.CreateJobRequest{Title: input.Title, Brief: input.Brief, WorkerID: input.Worker, Status: input.Status}
 	case "job_edit":
 		var input struct {
-			Key      string  `json:"idempotency_key"`
-			ID       string  `json:"job_id"`
-			Revision int64   `json:"expected_revision"`
-			Title    *string `json:"title,omitempty"`
-			Brief    *string `json:"brief,omitempty"`
-			Worker   *string `json:"worker_id,omitempty"`
-			Status   *string `json:"status,omitempty"`
+			Key      string          `json:"idempotency_key"`
+			ID       string          `json:"job_id"`
+			Revision int64           `json:"expected_revision"`
+			Title    *string         `json:"title,omitempty"`
+			Brief    *string         `json:"brief,omitempty"`
+			Worker   *string         `json:"worker_id,omitempty"`
+			Status   *string         `json:"status,omitempty"`
+			Progress json.RawMessage `json:"progress,omitempty"`
 		}
-		if strictjson.Decode(data, &input) != nil || !validID(input.ID) || input.Revision < 1 || input.Revision == math.MaxInt64 || input.Title == nil && input.Brief == nil && input.Worker == nil && input.Status == nil {
+		if strictjson.Decode(data, &input) != nil || !validID(input.ID) || input.Revision < 1 || input.Revision == math.MaxInt64 || input.Title == nil && input.Brief == nil && input.Worker == nil && input.Status == nil && input.Progress == nil {
 			return args, invalidArguments()
 		}
 		if input.Title != nil {
@@ -318,9 +327,17 @@ func mutationArguments(name string, data json.RawMessage) (arguments, error) {
 		if input.Status != nil && !validStatus(*input.Status) {
 			return args, invalidArguments()
 		}
+		var progress *client.JobProgressPatch
+		if input.Progress != nil {
+			var err error
+			progress, err = client.DecodeJobProgressPatch(input.Progress)
+			if err != nil {
+				return args, invalidArguments()
+			}
+		}
 		args.key = input.Key
 		args.id = input.ID
-		args.edit = client.EditJobRequest{ExpectedRevision: input.Revision, Title: input.Title, Brief: input.Brief, WorkerID: input.Worker, Status: input.Status}
+		args.edit = client.EditJobRequest{ExpectedRevision: input.Revision, Title: input.Title, Brief: input.Brief, WorkerID: input.Worker, Status: input.Status, Progress: progress}
 	case "inbox_send":
 		var input struct {
 			Key       string `json:"idempotency_key"`
@@ -410,10 +427,18 @@ func toolDefinitions() []definition {
 		}
 		return v
 	}
-	editSchema := schema(map[string]any{"idempotency_key": key, "job_id": id, "expected_revision": map[string]any{"type": "integer", "minimum": 1, "maximum": int64(math.MaxInt64 - 1)}, "title": title, "brief": brief, "worker_id": workerEdit, "status": status}, "idempotency_key", "job_id", "expected_revision")
+	progress := schema(map[string]any{
+		"summary":  checkpointText(8<<10, false),
+		"next":     checkpointText(8<<10, false),
+		"blocker":  checkpointText(4<<10, false),
+		"evidence": map[string]any{"type": "array", "maxItems": 10, "items": checkpointText(1024, true)},
+	})
+	progress["minProperties"] = 1
+	progress["description"] = "Edit current progress: omit fields to keep them, use an empty string or evidence array to clear them."
+	editSchema := schema(map[string]any{"idempotency_key": key, "job_id": id, "expected_revision": map[string]any{"type": "integer", "minimum": 1, "maximum": int64(math.MaxInt64 - 1)}, "title": title, "brief": brief, "worker_id": workerEdit, "status": status, "progress": progress}, "idempotency_key", "job_id", "expected_revision")
 	editSchema["anyOf"] = []any{
 		map[string]any{"required": []string{"title"}}, map[string]any{"required": []string{"brief"}},
-		map[string]any{"required": []string{"worker_id"}}, map[string]any{"required": []string{"status"}},
+		map[string]any{"required": []string{"worker_id"}}, map[string]any{"required": []string{"status"}}, map[string]any{"required": []string{"progress"}},
 	}
 	return append([]definition{
 		{"presentation_read", "Read the bound project appearance and metadata watermark explicitly. No ordinary job or inbox call includes settings; no provider work or mutation.", schema(map[string]any{})},
@@ -424,7 +449,7 @@ func toolDefinitions() []definition {
 		{"jobs_assigned", "Read one compact job page assigned to the bound worker; no primary/resume-context claim.", schema(map[string]any{"limit": limit, "cursor": cursor, "status": status})},
 		{"job_read", "Read explicit full detail and brief for one job.", schema(map[string]any{"job_id": id}, "job_id")},
 		{"job_history", "Read one explicit bounded full-state history page for a job.", schema(map[string]any{"job_id": id, "limit": limit, "cursor": cursor}, "job_id")},
-		{"job_checkpoint_append", "Append an immutable checkpoint with an explicit key and current expected job revision; return a compact receipt without changing the job or automatically retrying.", schema(map[string]any{"job_id": id, "idempotency_key": key, "expected_job_revision": map[string]any{"type": "integer", "minimum": 1, "maximum": int64(math.MaxInt64)}, "done": checkpointText(8<<10, true), "next": checkpointText(8<<10, true), "blocker": checkpointText(4<<10, false), "evidence": map[string]any{"type": "array", "maxItems": 10, "items": checkpointText(1024, true)}}, "job_id", "idempotency_key", "expected_job_revision", "done", "next")},
+		{"job_checkpoint_append", "Recover an original retained checkpoint receipt using the same principal, binding, key and request. For new progress use job_edit.progress. No automatic retry.", schema(map[string]any{"job_id": id, "idempotency_key": key, "expected_job_revision": map[string]any{"type": "integer", "minimum": 1, "maximum": int64(math.MaxInt64)}, "done": checkpointText(8<<10, true), "next": checkpointText(8<<10, true), "blocker": checkpointText(4<<10, false), "evidence": map[string]any{"type": "array", "maxItems": 10, "items": checkpointText(1024, true)}}, "job_id", "idempotency_key", "expected_job_revision", "done", "next")},
 		{"job_checkpoint_latest", "Read the current job revision and latest checkpoint, or explicit null when none exists; the captured checkpoint revision may be older.", schema(map[string]any{"job_id": id}, "job_id")},
 		{"job_checkpoint_history", "Read one explicit full checkpoint archive page in descending sequence order; no automatic archive reads.", schema(map[string]any{"job_id": id, "limit": limit, "cursor": cursor}, "job_id")},
 		{"inbox_list", "Read one compact preview page for the bound worker, or a recipient selected by worker_id, with project read permission and the acting identity unchanged; never mark seen or acknowledged.", schema(map[string]any{"worker_id": id, "limit": limit, "cursor": cursor, "unread": map[string]any{"type": "boolean"}, "unacknowledged": map[string]any{"type": "boolean"}})},
@@ -432,7 +457,7 @@ func toolDefinitions() []definition {
 		{"inbox_events", "Read one bounded incoming-message event page after an explicit cursor, optionally waiting up to 4000 ms. No cursor is saved, no automatic polling or subscription occurs, messages are never marked seen or acknowledged, and no provider work occurs.", schema(map[string]any{"cursor": map[string]any{"type": "string", "minLength": 1, "maxLength": 4096, "description": "Required explicit cursor from a scoped snapshot or replay page."}, "limit": limit, "wait_ms": map[string]any{"type": "integer", "minimum": 0, "maximum": 4000, "description": "One bounded wait; omission returns immediately."}}, "cursor")},
 		{"inbox_thread", "Read one explicit conversation page with full immutable bodies; no receipt-state change.", schema(map[string]any{"conversation_id": id, "limit": limit, "cursor": cursor}, "conversation_id")},
 		{"jobs_create", "Create a job in the bound project using an explicit key; return a compact receipt, without rereading brief/history.", schema(map[string]any{"idempotency_key": key, "title": title, "brief": brief, "worker_id": workerCreate, "status": status}, "idempotency_key", "title")},
-		{"job_edit", "Edit selected job fields with an explicit key and expected revision; empty brief/worker clears those fields. No automatic retry.", editSchema},
+		{"job_edit", "Edit selected job fields or current progress with an explicit key and expected revision; empty brief/worker clears those fields. No automatic retry.", editSchema},
 		{"inbox_send", "Send an immutable message as the bound worker with an explicit key, optionally replying to a message; return a compact receipt.", schema(map[string]any{"idempotency_key": key, "recipient_worker_id": id, "body": map[string]any{"type": "string", "minLength": 1, "maxLength": 16 << 10}, "reply_to_message_id": id}, "idempotency_key", "recipient_worker_id", "body")},
 		{"inbox_seen", "Explicitly mark a message seen as its bound recipient worker using the supplied key.", schema(map[string]any{"idempotency_key": key, "message_id": id}, "idempotency_key", "message_id")},
 		{"inbox_ack", "Explicitly acknowledge a message, also establishing seen, using the supplied key. Defaults to the bound recipient; an explicit worker_id for another recipient requires project management and keeps the acting identity unchanged.", schema(map[string]any{"worker_id": id, "idempotency_key": key, "message_id": id}, "idempotency_key", "message_id")},

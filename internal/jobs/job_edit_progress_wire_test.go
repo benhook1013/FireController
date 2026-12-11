@@ -9,7 +9,6 @@ import (
 )
 
 func TestUnifiedProgressReplaysLegacyNullOptionalFields(t *testing.T) {
-	a, _, token, _, base := progressFixture(t)
 	tests := []struct {
 		name                       string
 		first, retry               map[string]any
@@ -20,6 +19,10 @@ func TestUnifiedProgressReplaysLegacyNullOptionalFields(t *testing.T) {
 	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			a, _, token, _, base := progressFixture(t)
+			if i == 1 {
+				progressOK(t, a.call("PATCH", base, token, "seed-revision-two", map[string]any{"expected_revision": 1, "brief": "seed revision two"}), 200)
+			}
 			key := "legacy-optional-" + tc.name
 			tc.first["expected_revision"] = i + 1
 			tc.retry["expected_revision"] = i + 1
@@ -44,6 +47,35 @@ func TestUnifiedProgressReplaysLegacyNullOptionalFields(t *testing.T) {
 		})
 	}
 }
+func TestUnifiedEditRejectsEmptyProgressWithoutMutatingSiblingFields(t *testing.T) {
+	a, _, token, _, base := progressFixture(t)
+	progressOK(t, a.call("PATCH", base, token, "seed-clearable-progress", map[string]any{
+		"expected_revision": 1, "progress": map[string]any{"summary": "Original summary", "evidence": []string{"ref-one"}},
+	}), 200)
+	original := readWorking(t, a, base, token)
+	for i, fields := range []map[string]any{
+		{"expected_revision": 2, "progress": map[string]any{}},
+		{"expected_revision": 2, "progress": map[string]any{}, "title": "not written"},
+	} {
+		rejected := a.call("PATCH", base, token, fmt.Sprintf("empty-progress-%d", i), fields)
+		progressOK(t, rejected, 400)
+		if !strings.Contains(rejected.Body.String(), "empty_edit") {
+			t.Fatalf("unexpected empty progress error: %s", rejected.Body.String())
+		}
+		if current := readWorking(t, a, base, token); current.Revision != original.Revision || current.Title != original.Title {
+			t.Fatal("empty progress changed the job revision or title")
+		}
+	}
+	// Explicit empty fields actually clear stored values.
+	progressOK(t, a.call("PATCH", base, token, "clear-explicit-progress", map[string]any{
+		"expected_revision": 2, "progress": map[string]any{"summary": "", "evidence": []string{}},
+	}), 200)
+	current := readWorking(t, a, base, token)
+	if current.Revision != 3 || current.Progress.Summary != "" || current.Progress.Evidence == nil || len(current.Progress.Evidence) != 0 {
+		t.Fatal("explicit empty values did not clear stored progress")
+	}
+}
+
 func TestRetainedJobProgressHistoryBudgetsEncodedContinuation(t *testing.T) {
 	a, _, token, _, base := progressFixture(t)
 	const records = 43

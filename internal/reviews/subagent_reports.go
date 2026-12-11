@@ -424,7 +424,7 @@ func guardSubagentImport(ctx context.Context, tx HistoryQuery, project, source s
 		return nil
 	}
 	for _, pull := range pulls {
-		if len(pull.Attempts) != 0 {
+		if len(pull.Attempts) != 0 || len(pull.Runs) == 0 {
 			return transferNativeConflict()
 		}
 		for _, run := range pull.Runs {

@@ -1,6 +1,7 @@
 package reviewworkspace
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -27,6 +29,21 @@ func newSealedPackFixture(t *testing.T) sealedPackFixture {
 	writeSealedPackFixture(t, pack, fixturePackBytes)
 	writeSealedPackFixture(t, index, fixtureIndexBytes)
 	return sealedPackFixture{dest, pack, index}
+}
+
+// ReadFileIdentity captures the real file ID before releasing the handle.
+// Windows path-only Stat metadata can resolve an ID lazily after replacement.
+func readFileIdentity(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, statErr := f.Stat()
+	if err := errors.Join(statErr, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return identity
 }
 
 func writeSealedPackFixture(t *testing.T, path, contents string) {
@@ -152,11 +169,8 @@ func TestPublishSealedPackNeverOverwritesOrAcceptsDivergentExistingBytes(t *test
 				writeSealedPackFixture(t, f.final(f.pack), pack)
 			}
 			writeSealedPackFixture(t, f.final(f.index), index)
-			pin, err := os.Lstat(f.final(f.index))
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = publishSealedPackWithLink(t.Context(), f.dest, f.pack, f.index, 128, fixturePairVerifier(t, f),
+			pin := readFileIdentity(t, f.final(f.index))
+			err := publishSealedPackWithLink(t.Context(), f.dest, f.pack, f.index, 128, fixturePairVerifier(t, f),
 				func(string, string) error { t.Fatal("existing destination must not be replaced"); return nil })
 			if (err == nil) != (kind == "identical") {
 				t.Fatalf("unexpected publication result: %v", err)
@@ -176,7 +190,7 @@ func TestPublishSealedPackNeverOverwritesOrAcceptsDivergentExistingBytes(t *test
 }
 
 func TestPublishSealedPackCancellationAndUnsupportedLinkDoNotExposeIndex(t *testing.T) {
-	for _, kind := range []string{"cancel-at-verification", "cancel-after-pack", "link-unsupported", "index-link-unsupported"} {
+	for _, kind := range []string{"cancel-at-verification", "cancel-after-pack", "cancel-during-link-error", "link-unsupported", "index-link-unsupported"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newSealedPackFixture(t)
 			ctx, cancel := context.WithCancel(t.Context())
@@ -191,6 +205,10 @@ func TestPublishSealedPackCancellationAndUnsupportedLinkDoNotExposeIndex(t *test
 				},
 				func(from, to string) error {
 					links++
+					if kind == "cancel-during-link-error" {
+						cancel()
+						return errors.New("synthetic failed link after cancellation")
+					}
 					if kind == "link-unsupported" || (kind == "index-link-unsupported" && links == 2) {
 						return errors.New("synthetic unsupported hard link")
 					}
@@ -200,7 +218,10 @@ func TestPublishSealedPackCancellationAndUnsupportedLinkDoNotExposeIndex(t *test
 					}
 					return err
 				})
-			if kind == "cancel-at-verification" || kind == "cancel-after-pack" {
+			if kind == "cancel-during-link-error" && !errors.Is(err, errMaterialize) {
+				t.Fatalf("failed link lost materialization error: %v", err)
+			}
+			if kind == "cancel-at-verification" || kind == "cancel-after-pack" || kind == "cancel-during-link-error" {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("publication did not preserve caller cancellation: %v", err)
 				}
@@ -274,6 +295,26 @@ func TestUndiscoverablePackBudgetPreservesRetainedNames(t *testing.T) {
 		!strings.Contains(err.Error(), "repository has 4 retained unindexed pack files") {
 		t.Fatalf("retained unindexed pack ceiling not enforced: %v", err)
 	}
+	// Exercise the actual publisher as well as its standalone count.
+	// The incoming fixture pair needs a distinct, as-yet-absent name.
+	stem := filepath.Join(filepath.Dir(f.pack), "pack-"+strings.Repeat("f", 40))
+	pack, index := stem+".pack", stem+".idx"
+	writeSealedPackFixture(t, pack, fixturePackBytes)
+	writeSealedPackFixture(t, index, fixtureIndexBytes)
+	verifyCalls, linkCalls := 0, 0
+	err := publishSealedPackWithLink(t.Context(), f.dest, pack, index, 1<<20, func(_ context.Context, gotPack, gotIndex string) error {
+		verifyCalls++
+		if gotPack != pack || gotIndex != index {
+			t.Fatal("publisher did not verify the incoming pair")
+		}
+		return nil
+	}, func(string, string) error {
+		linkCalls++
+		return nil
+	})
+	if !errors.Is(err, errRetainedUnindexedPackLimit) || verifyCalls != 1 || linkCalls != 0 {
+		t.Fatalf("fresh publication crossed retained-pack ceiling: verify=%d link=%d err=%v", verifyCalls, linkCalls, err)
+	}
 	entries, err := os.ReadDir(f.dest)
 	if err != nil || len(entries) != undiscoverablePackLimit {
 		t.Fatalf("older retained names were changed: %v %v", entries, err)
@@ -326,11 +367,12 @@ func TestExistingExactStockPackCanGainIndexAtRetainedLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	cancel()
+	publication, stopPublication := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopPublication()
+	ctx = publication
 	packDestination := filepath.Join(stable, filepath.Base(exactPack))
-	before, err := os.Stat(packDestination)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := readFileIdentity(t, packDestination)
 	const budget = 1 << 20
 	verify := func(ctx context.Context, pack, index string) error {
 		read := func(ctx context.Context, dir, token string, args ...string) (string, error) {
@@ -338,6 +380,20 @@ func TestExistingExactStockPackCanGainIndexAtRetainedLimit(t *testing.T) {
 		}
 		return verifySealedSHA1PackWithOutput(ctx, pack, index, budget, read)
 	}
+	expectedDestIndex := filepath.Join(stable, filepath.Base(exactIndex))
+	injected := func(from, to string) error {
+		if from != exactIndex || to != expectedDestIndex {
+			t.Fatalf("unexpected publication: %q -> %q", from, to)
+		}
+		return &os.LinkError{Op: "link", Old: from, New: to, Err: syscall.ENOSPC}
+	}
+	if err := publishSealedPackWithLink(ctx, stable, exactPack, exactIndex, budget, verify, injected); !errors.Is(err, errFetchPublishDiskFull) || !errors.Is(err, errMaterialize) {
+		t.Fatalf("publication did not preserve bounded pressure classification: %v", err)
+	}
+	if after, err := os.Stat(packDestination); err != nil || !os.SameFile(before, after) {
+		t.Fatalf("failed index publication modified retained pack: %v", err)
+	}
+	requireSealedPackAbsent(t, expectedDestIndex)
 	if err := publishSealedPack(ctx, stable, exactPack, exactIndex, budget, verify); err != nil {
 		t.Fatal(err)
 	}
@@ -348,6 +404,20 @@ func TestExistingExactStockPackCanGainIndexAtRetainedLimit(t *testing.T) {
 	entries, err := os.ReadDir(stable)
 	if err != nil || len(entries) != undiscoverablePackLimit+1 {
 		t.Fatalf("repair did not add only the exact index: %v %v", entries, err)
+	}
+	expectedIndex, err := os.ReadFile(exactIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repairedIndex := filepath.Base(exactIndex)
+	actualIndex, err := os.ReadFile(filepath.Join(stable, repairedIndex))
+	if err != nil || !bytes.Equal(actualIndex, expectedIndex) {
+		t.Fatalf("repair did not publish the matching index: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".idx") && entry.Name() != repairedIndex {
+			t.Fatalf("repair indexed an unrelated retained pack: %s", entry.Name())
+		}
 	}
 	if err := checkUndiscoverablePackBudget(ctx, stable); err != nil {
 		t.Fatalf("repair did not free one retained slot: %v", err)

@@ -62,7 +62,7 @@ func (c *Client) CreateJob(ctx context.Context, key string, request CreateJobReq
 }
 
 func (c *Client) EditJob(ctx context.Context, key, id string, request EditJobRequest) (JobReceipt, error) {
-	if !validMutationKey(key) || !validID(id) || request.ExpectedRevision < 1 || request.ExpectedRevision == math.MaxInt64 || request.Title == nil && request.Brief == nil && request.WorkerID == nil && request.Status == nil {
+	if !validMutationKey(key) || !validID(id) || request.ExpectedRevision < 1 || request.ExpectedRevision == math.MaxInt64 || request.Title == nil && request.Brief == nil && request.WorkerID == nil && request.Status == nil && request.Progress == nil || request.Progress != nil && !validJobProgressPatch(request.Progress) {
 		return JobReceipt{}, mutationValidation()
 	}
 	if request.Title != nil {

@@ -2,17 +2,17 @@
 
 ## Current compatibility
 
-Current clients record progress using the normal job PATCH. The legacy `POST /checkpoints` and `POST /updates` routes are available only to recover an original successful HTTP receipt with its same request body, key, and authorized project/worker binding. A matching receipt returns the original response; a valid request with no retained matching key returns `job_append_retired` (HTTP 410), without writing to an archive. Do not generate a new key to recover an uncertain append.
+Write current progress using the [normal job PATCH](local-api.md#edit-current-job-progress). The legacy `POST /checkpoints` and `POST /updates` routes only recover original successful receipts. Replay with the same authenticated principal, project/worker binding, idempotency key and request body, with current write authorization. The server checks current write access, validates and normalizes the request, and validates the idempotency key before looking up a receipt. A valid request with no retained receipt for that principal, project, append operation, job and key returns `job_append_retired` (HTTP 410), even if the key was used in another scope. A request that differs after normalization under the same receipt scope returns `idempotency_conflict` (HTTP 409). For checkpoint replay, an omitted blocker and an empty blocker string are equivalent. Neither case writes to an archive. Do not generate a new key to recover an uncertain append.
 
-Everything below describes the original source checkpoint, not an append feature of the current client.
+Checklist replacement, current reads and checklist history remain supported. The narrative-update description and append examples below describe the original source checkpoint, not a current append feature. Retained narrative-update history remains readable.
 
 ## Implementation status
 
-The API, typed client, CLI, MCP and read-only browser implement separate narrative updates and a guarded checklist. Full repository checks/build, focused API/client/adapter race tests and actual packaged CLI/MCP/browser proof pass. Basic jobs and [checkpoints](job-checkpoints.md) remain available. [Optional primary-job focus](worker-focus.md) has a separate API and proof boundary. [Worker pause](worker-pause.md) is a separate coordination boundary. [Deferred notes](notes.md) have a separate API/client/CLI/MCP and backup boundary with validation status recorded at that owner. [Job resume context](job-context.md) combines explicit current state and selected pending coordination with its own completeness and proof boundary.
+The original implementation introduced separate narrative updates and a guarded checklist across the API, clients and read-only browser. The historical checks below describe that implementation, not current append availability. Basic jobs and [checkpoints](job-checkpoints.md) remain available. [Optional primary-job focus](worker-focus.md) has a separate API and proof boundary. [Worker pause](worker-pause.md) is a separate coordination boundary. [Deferred notes](notes.md) have a separate API/client/CLI/MCP and backup boundary with validation status recorded at that owner. [Current job reads](job-context.md) include pending notes for that exact job. Read the worker’s inbox, primary job and pause separately when relevant.
 
 ## Separate progress from standing instructions
 
-A narrative update records an immutable observation about a job. It never rewrites its brief, assignment, status, revision or revision history. Corrections are later updates; earlier attribution remains intact. A checkpoint is the structured done/next/blocker record; an update is a single body with optional evidence references. Neither substitutes for the current brief.
+A narrative update records an immutable observation about a job. It never rewrites its brief, assignment, status, revision or revision history. Historically a correction was a later update; retained attribution remains intact. A checkpoint is the structured done/next/blocker record; an update is a single body with optional evidence references. Neither substitutes for the current brief.
 
 A checklist is one bounded, explicitly ordered resource belonging to a job. Its own revisions and immutable history record changes independently of the job's brief revisions. Replacing the checklist requires the current job revision and checklist revision. This prevents a plan read against an obsolete brief from silently becoming current. Job edits and checklist edits never rewrite one another's history.
 
@@ -31,7 +31,7 @@ Each retained update contains `id`, `project_id`, `job_id`, `job_revision`, `seq
 
 Body must be nonblank UTF-8 of at most 8 KiB. Evidence permits at most ten nonblank references of at most 1,024 bytes each. Combined body and evidence are limited to 16 KiB. Accepted text and evidence order are preserved. C0 controls except tab, carriage return and newline, and DEL, are rejected. Omitted or null evidence normalizes to `[]` at the HTTP boundary; agent adapters reject explicitly null arguments before service work.
 
-A stale job revision returns `revision_conflict` with `details.current_revision`, leaving updates, receipts and events unchanged. Exact-key replay returns its original receipt after current authorization, even if the job has since changed. Changed-body/key reuse conflicts. The append, compact event and receipt commit atomically. Event payloads contain job ID and sequence, never narrative text or evidence.
+Legacy receipt recovery uses the original job revision, not the current one. See [current compatibility](#current-compatibility) for replay, conflict and retirement outcomes. Historical appends committed the update, compact event and receipt atomically; the event contains job ID and sequence, never narrative text or evidence.
 
 ## Checklist replacement and history
 
@@ -39,11 +39,14 @@ A stale job revision returns `revision_conflict` with `details.current_revision`
 | --- | --- |
 | `GET /checklist` | `{job_id, job_revision, revision, items}` from one authorized read snapshot. |
 | `PUT /checklist` | Required `expected_job_revision`, `expected_revision`, `items`. Returns HTTP 200 with `{id, revision, job_revision, outcome}`; `id` is the job ID. |
+| `PATCH /checklist/items/{item_id}` | Required positive checklist `expected_revision` and explicit boolean `done`. Returns the same receipt shape as replacement. |
 | `GET /checklist/history` | Explicit newest-first revision page `{items, cursor?, has_more}` using `limit` and `cursor`. |
 
 A job without a stored checklist reads as revision zero with `items:[]`. A missing job returns 404. The first changed replacement creates revision one. Items are ordered `{id, text, done}` objects: callers choose stable ASCII IDs matching `[A-Za-z0-9_-]{1,128}` and retain them when editing or reordering an item. IDs must be unique within the checklist. Text is nonblank UTF-8 of at most 1,024 bytes, using the update control-character rules. A checklist has at most 100 items and 16 KiB of combined item ID and text bytes. An empty array deliberately clears the checklist.
 
 Both revision guards are checked before comparing content. A stale job returns `revision_conflict`; a stale checklist returns `checklist_revision_conflict` with `details.current_revision`. An identical ordered replacement returns `outcome:"unchanged"` at its existing revision and retains only its replay receipt. The checklist guard permits revisions zero through `MaxInt64-1`; the job guard permits any positive signed 64-bit revision. A changed replacement returns `outcome:"updated"`, increments the checklist revision and atomically records current state, full immutable checklist history, one compact event and its receipt. It never changes the job revision or appends job history. Reordering, completing, reopening and removing an item are ordinary guarded replacements; history retains the preceding state. Revision overflow is rejected before any effects.
+
+Use the item PATCH to complete (`done:true`) or reopen (`done:false`) one existing item without resending the plan. Send the checklist revision (one through `MaxInt64-1`), not the job revision. A stale checklist returns HTTP 409 `checklist_revision_conflict` with `details.current_revision`; an absent item at the current revision returns 404. Repeating the same completion state with a fresh key returns `outcome:"unchanged"`; a change increments only the checklist revision and records checklist history and an event. Send an `Idempotency-Key`: an exact retry can recover the original receipt after later edits, while reusing that key for a different item or request in the same principal, project and job scope returns 409 `idempotency_conflict`.
 
 Checklist history records `revision`, `job_revision`, `actor_id`, `worker_id`, `items` and `created_at`. New checklist revisions remain distinguishable from the captured job revision. Cursors bind instance, principal, project, job, route and descending revision order; a later replacement does not alter continuation through earlier history. Current/detail reads do not load history automatically.
 

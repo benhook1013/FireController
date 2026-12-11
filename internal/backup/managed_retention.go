@@ -96,6 +96,9 @@ func (m *Manager) retain(ctx context.Context) (result error) {
 			return nil
 		}
 		if err != nil {
+			if deleted > 0 && errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return errManagedRetentionDeferred
+			}
 			return unavailable()
 		}
 		phase = "candidate_verification"

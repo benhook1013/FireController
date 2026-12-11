@@ -3,6 +3,7 @@ package jobs
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -150,11 +151,11 @@ type historyPage struct {
 	HasMore bool           `json:"has_more"`
 }
 
-// Longer retained owner IDs remain exact in existing jobs and history, but
-// are not selectable for a new assignment after the provenance cutover.
+// A job owner is an exact retained recipient, not a replay selector.
+// Require the compact notice to fit without truncating that identity.
 func validateNewJobOwner(previous, next string) error {
-	if next != previous && len(next) > 128 {
-		return core.Fail("validation_failed", "This worker ID is retained for history only. Reassign or rename the owner first.", 400)
+	if next != previous && !validRetainedJobOwner(next) {
+		return core.Fail("validation_failed", "This worker ID does not fit the job assignment notice.", 400)
 	}
 	return nil
 }
@@ -289,13 +290,29 @@ func jobsListQuery(projectID, workerID, status, after string, limit int) (string
 		query += ` ORDER BY id LIMIT ?`
 		args = append(args, limit+1)
 	}
-	query = `WITH selected AS (` + query + `) SELECT s.id,s.title,s.worker_id,s.status,s.revision,CASE WHEN typeof(p.summary)='text' AND length(CAST(p.summary AS BLOB))<=8192 THEN p.summary END,CASE WHEN typeof(p.blocker)='text' AND length(CAST(p.blocker AS BLOB))<=4096 THEN p.blocker END,p.job_revision FROM selected s LEFT JOIN job_progress p ON p.project_id=s.project_id AND p.job_id=s.id`
+	query = `WITH selected AS (` + query + `) SELECT s.id,s.title,s.worker_id,s.status,s.revision,CASE WHEN typeof(p.summary)='text' AND octet_length(p.summary)<=8192*octet_length('a') THEN p.summary END,CASE WHEN typeof(p.blocker)='text' AND octet_length(p.blocker)<=4096*octet_length('a') THEN p.blocker END,p.job_revision FROM selected s LEFT JOIN job_progress p ON p.project_id=s.project_id AND p.job_id=s.id`
 	if status == "open" {
 		query += ` ORDER BY s.status,s.id`
 	} else {
 		query += ` ORDER BY s.id`
 	}
 	return query, args, nil
+}
+
+// Keep continuation tokens bounded even when listing a retained long worker ID.
+func jobListCursorKey(projectID, workerID, status string) string {
+	filter, _ := json.Marshal([]string{projectID, workerID, status})
+	return fmt.Sprintf("jobs-list-v2:%x", sha256.Sum256(filter))
+}
+
+// A retained project can be selected by a short handle while its stored ID is
+// much larger. Scope compaction is local to Jobs reads; it signs a digest of
+// the exact resolved ID and does not alter authorization or SQL selectors.
+func boundedJobsCursorScope(scope core.Scope) core.Scope {
+	if len(scope.ProjectID) > 128 {
+		scope.ProjectID = fmt.Sprintf("jobs-project-sha256:%x", sha256.Sum256([]byte(scope.ProjectID)))
+	}
+	return scope
 }
 
 func listJobs(store *core.Store) http.HandlerFunc {
@@ -314,22 +331,31 @@ func listJobs(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		workerID := strings.TrimSpace(r.URL.Query().Get("worker_id"))
+		workerID := r.URL.Query().Get("worker_id")
 		status := r.URL.Query().Get("status")
+		if status != "open" {
+			workerID = strings.TrimSpace(workerID)
+		} else if !validRetainedJobOwner(workerID) {
+			core.WriteError(w, core.Fail("invalid_filter", "Use a valid retained worker filter.", http.StatusBadRequest))
+			return
+		}
 		if status != "" && status != "open" && !validStatuses[status] {
 			core.WriteError(w, core.Fail("invalid_status", "status is not supported", http.StatusBadRequest))
 			return
 		}
-		filter, err := json.Marshal([]string{scope.ProjectID, workerID, status})
-		if err != nil {
-			core.WriteError(w, core.Fail("invalid_filter", "job filter is invalid", http.StatusBadRequest))
-			return
+		filterKey := jobListCursorKey(scope.ProjectID, workerID, status)
+		// Existing ID-ordered filters accept their pre-digest continuation for the
+		// same instance, caller, project and filter. The open union has no legacy key.
+		legacy, _ := json.Marshal([]string{scope.ProjectID, workerID, status})
+		cursorScope := boundedJobsCursorScope(scope)
+		token := r.URL.Query().Get("cursor")
+		matches := func(candidate string) bool {
+			return candidate == filterKey || (status != "open" && candidate == string(legacy))
 		}
-		filterKey := string(filter)
-		if status == "open" {
-			filterKey = "jobs-open-v1:" + filterKey
+		_, after, err := store.ParseCursorMatching(cursorScope, token, matches)
+		if err != nil && cursorScope.ProjectID != scope.ProjectID {
+			_, after, err = store.ParseCursorMatching(scope, token, matches)
 		}
-		after, err := store.ParseCursor(scope, filterKey, r.URL.Query().Get("cursor"))
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -348,16 +374,16 @@ func listJobs(store *core.Store) http.HandlerFunc {
 		result := page{Items: make([]compactJob, 0, limit)}
 		lastID, lastStatus := "", ""
 		for rows.Next() {
+			if len(result.Items) == limit {
+				result.HasMore = true
+				break
+			}
 			var item compactJob
 			var summary, blocker sql.NullString
 			var progressRevision sql.NullInt64
 			if err := rows.Scan(&item.ID, &item.Title, &item.WorkerID, &item.Status, &item.Revision, &summary, &blocker, &progressRevision); err != nil {
 				core.WriteError(w, err)
 				return
-			}
-			if len(result.Items) == limit {
-				result.HasMore = true
-				break
 			}
 			if !summary.Valid || !blocker.Valid || !progressRevision.Valid || progressRevision.Int64 < 1 || progressRevision.Int64 > item.Revision || !validCheckpointText(summary.String, 8<<10, false) || !validCheckpointText(blocker.String, 4<<10, false) {
 				core.WriteError(w, progressUnavailable())
@@ -378,7 +404,7 @@ func listJobs(store *core.Store) http.HandlerFunc {
 				position, _ := json.Marshal([]string{lastStatus, lastID})
 				after = string(position)
 			}
-			result.Cursor = store.Cursor(scope, filterKey, after)
+			result.Cursor = store.Cursor(cursorScope, filterKey, after)
 		}
 		core.WriteJSON(w, http.StatusOK, result)
 	}
@@ -405,7 +431,7 @@ func getJob(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		writeProgressJSON(w, item, maxJobContext)
+		writeProgressJSON(w, item, currentJobResponseLimit(scope.ProjectID))
 	}
 }
 
@@ -439,6 +465,10 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 		result, err := store.Mutate(r.Context(), scope, core.Mutation{
 			Operation: "jobs.edit", Target: jobID, Key: key, Request: req,
 		}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			// Existing receipts replay before this callback, including historical empty patches.
+			if p := req.Progress; p != nil && p.Summary == nil && p.Next == nil && p.Blocker == nil && p.Evidence == nil {
+				return nil, core.Fail("empty_edit", "progress must include at least one editable field", http.StatusBadRequest)
+			}
 			current, err := readJob(ctx, tx, scope.ProjectID, jobID)
 			if err != nil {
 				return nil, err
@@ -480,6 +510,9 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 				if err != nil {
 					return nil, err
 				}
+				// Normalize only the comparison: SQLite's text order can
+				// differ from Go's on UTF-16 stores. Read order is unchanged.
+				slices.Sort(existing)
 				blockersChanged = !slices.Equal(existing, blockers)
 				if blockersChanged {
 					if err := replaceBlockers(ctx, tx, scope.ProjectID, jobID, blockers); err != nil {
@@ -542,8 +575,7 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 			if err := appendHistory(ctx, tx, scope, next); err != nil {
 				return nil, err
 			}
-			if err := core.AppendEvent(ctx, tx, scope, "job.updated", next.ID, next.Revision,
-				map[string]string{"status": next.Status, "worker_id": next.WorkerID}); err != nil {
+			if err := appendJobUpdatedEvent(ctx, tx, scope, next, ""); err != nil {
 				return nil, err
 			}
 			if err := appendAssignmentEvents(ctx, tx, scope, current.WorkerID, next); err != nil {
@@ -551,6 +583,10 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 			}
 			if current.Status != "completed" && next.Status == "completed" {
 				if err := releaseDependents(ctx, tx, scope, next.ID, projection); err != nil {
+					return nil, err
+				}
+			} else if current.Status == "completed" && next.Status != "completed" {
+				if err := reblockDependents(ctx, tx, scope, next.ID, projection); err != nil {
 					return nil, err
 				}
 			}
@@ -590,8 +626,17 @@ func jobHistory(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		filter := "job-history:" + scope.ProjectID + ":" + jobID
-		after, err := store.ParseCursor(scope, filter, r.URL.Query().Get("cursor"))
+		legacy := "job-history:" + scope.ProjectID + ":" + jobID
+		filter := legacy
+		cursorScope := boundedJobsCursorScope(scope)
+		if cursorScope.ProjectID != scope.ProjectID {
+			filter = "job-history-compact:" + jobID
+		}
+		token := r.URL.Query().Get("cursor")
+		after, err := store.ParseCursor(cursorScope, filter, token)
+		if err != nil && cursorScope.ProjectID != scope.ProjectID {
+			after, err = store.ParseCursor(scope, legacy, token)
+		}
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -605,8 +650,8 @@ func jobHistory(store *core.Store) http.HandlerFunc {
 			}
 		}
 		// Refuse damaged oversized stored text without materializing it in Go.
-		query := `SELECT revision,actor_id,CASE WHEN typeof(state_json)='text' AND length(CAST(state_json AS BLOB))<=? THEN state_json END,created_at FROM job_history WHERE project_id=? AND job_id=? AND revision>? ORDER BY revision LIMIT ?`
-		rows, err := store.DB().QueryContext(r.Context(), query, maxJobContext, scope.ProjectID, jobID, afterRevision, limit+1)
+		query := `SELECT revision,actor_id,` + boundedHistoryReadState + `,created_at FROM job_history h WHERE project_id=? AND job_id=? AND revision>? ORDER BY revision LIMIT ?`
+		rows, err := store.DB().QueryContext(r.Context(), query, maxProgressHistory, maxJobContext, scope.ProjectID, jobID, afterRevision, limit+1)
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -638,7 +683,7 @@ func jobHistory(store *core.Store) http.HandlerFunc {
 			}
 			// Reserve the exact continuation envelope for this candidate page.
 			// The final page can only be smaller, as it omits the cursor.
-			envelope, err := json.Marshal(historyPage{Items: []historyEntry{}, HasMore: true, Cursor: store.Cursor(scope, filter, fmt.Sprint(item.Revision))})
+			envelope, err := json.Marshal(historyPage{Items: []historyEntry{}, HasMore: true, Cursor: store.Cursor(cursorScope, filter, fmt.Sprint(item.Revision))})
 			if err != nil {
 				core.WriteError(w, jobHistoryUnavailable())
 				return
@@ -661,7 +706,7 @@ func jobHistory(store *core.Store) http.HandlerFunc {
 			return
 		}
 		if result.HasMore && last > 0 {
-			result.Cursor = store.Cursor(scope, filter, fmt.Sprint(last))
+			result.Cursor = store.Cursor(cursorScope, filter, fmt.Sprint(last))
 		}
 		writeProgressJSON(w, result, maxProgressHistory)
 	}

@@ -593,13 +593,13 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 				actions = append(actions, "Complete or reassign listed jobs.")
 			}
 			if blockers.Notes.Count > 0 {
-				actions = append(actions, "Finish jobs; refresh. Reassign only this worker's completed jobs; don't reopen. Refresh; clear same-owner listed notes.")
+				actions = append(actions, "Stabilize job ownership; refresh; clear listed notes only. If it shifts, stabilize and refresh. See docs/worker-retirement.md.")
 			}
 			if blockers.Messages.Count > 0 {
-				actions = append(actions, "Inspect; ACK as recipient via inbox_ack(message_id, idempotency_key) or inbox ack ID --key KEY. Project managers keep their worker; select recipient via worker_id or --worker. Notice reads: X-FC-Inbox-Origin: controller-v1.")
+				actions = append(actions, "ACK as recipient: inbox_ack(message_id, idempotency_key) or inbox ack ID --key KEY. Managers keep acting worker; select via worker_id or --worker. Notice GET /api/v1/projects/{project_id}/messages/{message_id}; X-FC-Inbox-Origin: controller-v1.")
 			}
 			if len(actions) > 0 {
-				actions = append(actions, "Refresh each batch; stop if retired, retry if can_retire.", "Lost access? Confirm via authorized binding or manager.")
+				actions = append(actions, "Refresh each batch; stop if retired, retry if can_retire.", "Lost access? Check binding/manager.")
 				result.Action = strings.Join(actions, " ")
 			}
 		}

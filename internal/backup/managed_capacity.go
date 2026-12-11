@@ -40,7 +40,18 @@ func (m *Manager) retentionCount(ctx context.Context) (int, bool, error) {
 		if !backupID.MatchString(id) {
 			return 0, false, invalid()
 		}
-		size, err := bundleDiskBytes(ctx, filepath.Join(m.config.Destination, id))
+		path := filepath.Join(m.config.Destination, id)
+		// A confirmed absence uses no byte budget. Keep its ledger position
+		// intact: retention still verifies every keeper and candidate before
+		// any unlink, so a missing copy is never proof of a usable backup.
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			if ctx.Err() != nil {
+				return 0, false, unavailable()
+			}
+			keep++
+			continue
+		}
+		size, err := bundleDiskBytes(ctx, path)
 		if err != nil {
 			return 0, false, err
 		}
@@ -152,7 +163,14 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 		if rows.Scan(&id) != nil || !backupID.MatchString(id) {
 			return false, invalid()
 		}
-		size, err := bundleDiskBytes(ctx, filepath.Join(m.config.Destination, id))
+		path := filepath.Join(m.config.Destination, id)
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			if ctx.Err() != nil {
+				return false, unavailable()
+			}
+			continue
+		}
+		size, err := bundleDiskBytes(ctx, path)
 		if err != nil {
 			return false, err
 		}
@@ -167,10 +185,8 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// This is a supplemental byte-budget check, not permission to grow while
-// prior maintenance is unsettled. attempt must settle prior maintenance
-// before reaching this check; the byte budget does not release deletion
-// custody or permit a possibly partial unlink to be retried.
+// Unresolved deletion custody belongs to the selected destination, not the
+// latest singleton maintenance status. Available bytes cannot release it.
 func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 	diagnostics := beginCreateDiagnostics(ctx, "growth_admission")
 	defer func() { diagnostics.finish(result) }()
@@ -181,12 +197,5 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 	if held == 0 {
 		return nil
 	}
-	exhausted, err := m.retainedByteBudgetReached(ctx)
-	if err != nil {
-		return err
-	}
-	if exhausted {
-		return core.Fail("backup_retention_failed", "Snapshot deferred: unresolved retention custody remains held; existing backups are preserved.", 503)
-	}
-	return nil
+	return core.Fail("backup_retention_failed", "Snapshot deferred: unresolved retention custody remains held; existing backups are preserved.", 503)
 }

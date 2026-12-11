@@ -37,6 +37,11 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 			result = nil
 		}
 	}()
+	providerFailure := func(err error) error {
+		providerErr = err
+		retainedState, err = e.lifecycleProviderRetryState(ctx, target, retainedState)
+		return err
+	}
 	// Recheck selected configuration before provider work. A pause-only change
 	// is intentionally harmless; changing repository, enrollment or capability holds.
 	var bound bool
@@ -52,15 +57,11 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 	repo, err := target.reader.Repository(readCtx, target.repository)
 	if err != nil {
 		cancel()
-		providerErr = err
-		retainedState = e.lifecycleProviderRetryState(ctx, target, retainedState)
-		return nil
+		return providerFailure(err)
 	}
 	if repo.ID != target.repository || !repository.MatchString(repo.FullName) {
 		cancel()
-		providerErr = &reviewprovider.Error{Code: "provider_invalid_response"}
-		retainedState = e.lifecycleProviderRetryState(ctx, target, retainedState)
-		return nil
+		return providerFailure(&reviewprovider.Error{Code: "provider_invalid_response"})
 	}
 	var pull reviewprovider.Pull
 	var terminalAt string
@@ -76,14 +77,10 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 	}
 	cancel()
 	if err != nil {
-		providerErr = err
-		retainedState = e.lifecycleProviderRetryState(ctx, target, retainedState)
-		return nil
+		return providerFailure(err)
 	}
 	if !sameTarget(pull, target.repository, target.number) || pull.State != "open" && pull.State != "closed" || pull.Merged && pull.State != "closed" || pull.ChangedFiles < 0 || strings.TrimSpace(pull.Title) == "" {
-		providerErr = &reviewprovider.Error{Code: "provider_invalid_response"}
-		retainedState = e.lifecycleProviderRetryState(ctx, target, retainedState)
-		return nil
+		return providerFailure(&reviewprovider.Error{Code: "provider_invalid_response"})
 	}
 	plan := SourcePlan{Repository: repo, Pull: pull, ObservedAt: stamp()}
 	display := sourceDisplayPull(plan)
@@ -91,9 +88,7 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 	// doing enrichment. The publisher can omit invalid records in a batch,
 	// but a skipped PR must never count as a successful lifecycle observation.
 	if !reviews.ValidSourceDisplayMetadata(display) {
-		providerErr = &reviewprovider.Error{Code: "provider_invalid_response"}
-		retainedState = e.lifecycleProviderRetryState(ctx, target, retainedState)
-		return nil
+		return providerFailure(&reviewprovider.Error{Code: "provider_invalid_response"})
 	}
 	state, head = display.State, pull.HeadSHA
 	mergeability := pull.Mergeability
@@ -272,12 +267,12 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 
 // A provider failure before comparison validation does not establish that a
 // terminal claim is still current. Reuse the local retained cadence if proved.
-func (e *Engine) lifecycleProviderRetryState(ctx context.Context, target lifecycleTarget, state string) string {
+func (e *Engine) lifecycleProviderRetryState(ctx context.Context, target lifecycleTarget, state string) (string, error) {
 	if (state != "closed" && state != "merged") || ctx.Err() != nil {
-		return state
+		return state, nil
 	}
 	retryState := "open"
-	_ = e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		bound, err := e.lifecycleBinding(ctx, tx, target)
 		if err != nil || !bound {
 			return err
@@ -288,7 +283,10 @@ func (e *Engine) lifecycleProviderRetryState(ctx context.Context, target lifecyc
 		}
 		return err
 	})
-	return retryState
+	if err != nil {
+		return state, err
+	}
+	return retryState, nil
 }
 
 func (e *Engine) lifecycleEnrichmentCurrent(ctx context.Context, tx *sql.Tx, target *lifecycleTarget, comparison lifecycleComparison, retainedState *string) (bool, error) {

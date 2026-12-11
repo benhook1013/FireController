@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func streamFixture(t *testing.T) (*Store, Scope, string) {
@@ -775,6 +777,20 @@ func TestSplitAssignmentFreshnessProofRechecksNewlyAgedRows(t *testing.T) {
 	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != before {
 		t.Fatalf("expected the existing scoped interval proof: %#v, found=%t", proof, ok)
 	}
+	// Exercise the inclusive proof boundary, retaining the cursor to retry
+	// the same page after the cutoff advances.
+	var boundary string
+	if err := s.DB().QueryRowContext(ctx, "SELECT created_at FROM events WHERE project_id=? AND resource_id=?",
+		scope.ProjectID, "next-normal-assignment").Scan(&boundary); err != nil {
+		t.Fatal(err)
+	}
+	atBoundary, err := s.readMessageEventsAtCutoff(ctx, scope, next, 1, true, func() string { return boundary })
+	if err != nil || len(atBoundary.Items) != 1 || atBoundary.Items[0].ResourceID != "next-normal-assignment" {
+		t.Fatalf("assignment was not replayable at the inclusive proof boundary: %#v %v", atBoundary, err)
+	}
+	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != boundary {
+		t.Fatalf("expected proof at the inclusive boundary: %#v, found=%t", proof, ok)
+	}
 	after := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
 	followup, err := s.readMessageEventsAtCutoff(ctx, scope, next, 1, true, func() string { return after })
 	var failure *Error
@@ -782,7 +798,7 @@ func TestSplitAssignmentFreshnessProofRechecksNewlyAgedRows(t *testing.T) {
 		len(followup.Items) != 0 || followup.Cursor != "" {
 		t.Fatalf("newly aged normal assignment escaped recovery: %#v %v", followup, err)
 	}
-	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != before {
+	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != boundary {
 		t.Fatalf("an expired page must not extend the freshness proof: %#v, found=%t", proof, ok)
 	}
 }
@@ -964,7 +980,7 @@ func TestSplitInboxSuffixProofHandlesNewEventsAndAging(t *testing.T) {
 				return err
 			}
 			var err error
-			expired, err = s.readSplitInboxSuffixExpiry(ctx, tx, scope.ProjectID, after, head, at.Format(time.RFC3339Nano))
+			expired, err = s.readSplitInboxSuffixExpiry(ctx, tx, scope, after, head, at.Format(time.RFC3339Nano))
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -977,10 +993,82 @@ func TestSplitInboxSuffixProofHandlesNewEventsAndAging(t *testing.T) {
 		t.Fatal("recent first event expired")
 	}
 	commitStreamEvent(t, s, scope, "second-unseen-inbox-event")
-	if expired, head := observe(cutoff); expired || s.inboxSuffixProofs.items[inboxSuffixExpiryKey{project: scope.ProjectID, after: after}].through != head {
+	if expired, head := observe(cutoff); expired || s.inboxSuffixProofs.items[inboxSuffixExpiryKey{project: scope.ProjectID, worker: scope.WorkerID, after: after}].through != head {
 		t.Fatal("proof did not include the new visible suffix")
 	}
 	if expired, _ := observe(now.Add(time.Hour)); !expired {
 		t.Fatal("an earlier proof must not suppress natural age expiry")
+	}
+}
+
+func TestSplitInboxSuffixProofKeepsImportBarriersRecipientScoped(t *testing.T) {
+	s, recipient, _ := streamFixture(t)
+	ctx := t.Context()
+	other := recipient
+	other.WorkerID = "other"
+	if _, err := s.DB().ExecContext(ctx, "INSERT INTO workers VALUES(?,?,?)", recipient.ProjectID, other.WorkerID, other.WorkerID); err != nil {
+		t.Fatal(err)
+	}
+	var after int64
+	if err := s.DB().QueryRowContext(ctx, "SELECT coalesce(max(sequence),0) FROM events WHERE project_id=?", recipient.ProjectID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Mutate(ctx, recipient, Mutation{Operation: "test.import", Target: "scoped", Key: "scoped", Request: "scoped"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		return map[string]string{"id": "scoped"}, AppendInboxResync(ctx, tx, recipient, recipient.WorkerID, 1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	for _, tc := range []struct {
+		scope Scope
+		want  bool
+	}{{other, false}, {recipient, true}, {other, false}} {
+		if err := s.Read(ctx, tc.scope, func(ctx context.Context, tx *sql.Tx) error {
+			var head int64
+			if err := tx.QueryRowContext(ctx, "SELECT max(sequence) FROM events WHERE project_id=?", tc.scope.ProjectID).Scan(&head); err != nil {
+				return err
+			}
+			expired, err := s.readSplitInboxSuffixExpiry(ctx, tx, tc.scope, after, head, cutoff)
+			if err != nil || expired != tc.want {
+				t.Fatalf("worker %q: expired=%v, want %v, error=%v", tc.scope.WorkerID, expired, tc.want, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type assignmentBoundaryTestSQLiteError int
+
+func (e assignmentBoundaryTestSQLiteError) Code() int     { return int(e) }
+func (e assignmentBoundaryTestSQLiteError) Error() string { return "fixture SQLite read failure" }
+
+func TestAssignmentBoundaryReadErrorPreservesOperationalFaults(t *testing.T) {
+	invalid := assignmentEventUnavailable()
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantRaw bool
+	}{
+		{"memory pressure", assignmentBoundaryTestSQLiteError(sqlite3.SQLITE_NOMEM), true},
+		{"extended IO error", assignmentBoundaryTestSQLiteError(sqlite3.SQLITE_IOERR_READ), true},
+		{"extended busy", assignmentBoundaryTestSQLiteError(sqlite3.SQLITE_BUSY_SNAPSHOT), true},
+		{"cancelled", context.Canceled, true},
+		{"wrong schema", assignmentBoundaryTestSQLiteError(sqlite3.SQLITE_ERROR), false},
+		{"corrupt", assignmentBoundaryTestSQLiteError(sqlite3.SQLITE_CORRUPT), false},
+		{"missing cutover", sql.ErrNoRows, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fmt.Errorf("fixture cutover read: %w", tc.err)
+			want := invalid
+			if tc.wantRaw {
+				want = err
+			}
+			if got := assignmentBoundaryReadError(err, invalid); got != want {
+				t.Fatalf("boundary classified %v as %v, want %v", tc.err, got, want)
+			}
+		})
 	}
 }

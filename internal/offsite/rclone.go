@@ -147,7 +147,7 @@ func (r *rclone) archiveAbsent(ctx context.Context, name string) (bool, error) {
 	// Match the exact leaf in its retained backup scope. Do not discard
 	// directory-shaped responses: a matching directory is a conflict, not
 	// affirmative evidence that no archive exists.
-	body, err := r.run(ctx, "lsjson", name[:i], "--max-depth", "1", "--include", "/archive.tar.gz")
+	body, err := r.run(ctx, "lsjson", name[:i], "--max-depth", "1", "--include", "/archive.tar.gz", "--include", "/archive.tar.gz/")
 	if err != nil {
 		return false, err
 	}

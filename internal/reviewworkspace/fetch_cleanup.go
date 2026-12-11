@@ -8,6 +8,37 @@ import (
 	"path/filepath"
 )
 
+// Retained residue is maintenance, not part of a successful source request.
+// Never wait for an active fetch; the cross-process lease is also held by
+// Fetch while using any of these paths.
+func (m *Manager) pruneRetainedFetchScratch(ctx context.Context) (result error) {
+	quarantine := filepath.Join(m.root, "fetch-scratch")
+	if err := privateDirectory(quarantine, false); err != nil {
+		if _, statErr := os.Lstat(quarantine); errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	lease, err := lockFetchScratch(ctx, quarantine)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if errors.Is(err, errFetchScratchLeaseBusy) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, lease.Close()) }()
+	dirs, err := fetchScratchDirs(quarantine)
+	if err != nil {
+		return err
+	}
+	return cleanFetchScratchDirs(ctx, quarantine, dirs, func(path string) error {
+		return removeFetchScratch(ctx, path)
+	})
+}
+
 // removeFetchScratch cooperatively removes one owned, uniquely named scratch
 // tree. Keep work in the lease holder and leave any unfinished tree for a
 // later owner; the lease file is outside this subtree. Individual filesystem
@@ -97,35 +128,37 @@ func removeFetchScratchEntry(ctx context.Context, root *os.Root, name string, de
 
 // Read and remove through the same pinned directory root. A replacement at
 // its original path must never become the parent of this batch's entry names.
-func emptyFetchScratchDir(ctx context.Context, root *os.Root, depth int) error {
+func emptyFetchScratchDir(ctx context.Context, root *os.Root, depth int) (result error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, dir.Close()) }()
+
+	// Retain the cursor so an unremovable first entry cannot keep the
+	// remaining entries from being visited. Store at most one entry error.
+	var first error
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		entries, done, err := readFetchScratchDirBatch(root)
-		if err != nil {
-			return err
+		entries, readErr := dir.ReadDir(32)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return errors.Join(first, readErr)
 		}
 		for _, entry := range entries {
-			if err := removeFetchScratchEntry(ctx, root, entry.Name(), depth); err != nil {
+			if err := removeFetchScratchEntry(ctx, root, entry.Name(), depth); err != nil && first == nil {
+				first = err
+			}
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		if done {
-			return nil
+		if errors.Is(readErr, io.EOF) {
+			return first
 		}
 	}
-}
-
-func readFetchScratchDirBatch(root *os.Root) ([]os.DirEntry, bool, error) {
-	dir, err := root.Open(".")
-	if err != nil {
-		return nil, false, err
-	}
-	entries, readErr := dir.ReadDir(32)
-	done := errors.Is(readErr, io.EOF)
-	if done {
-		readErr = nil
-	}
-	return entries, done, errors.Join(readErr, dir.Close())
 }

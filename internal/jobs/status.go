@@ -11,6 +11,11 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
+// At worst JSON uses six bytes per byte of the ID, title and 2,048 preview
+// bytes. Those total 14,496 bytes; the owner's encoded assignment envelope
+// adds at most 4,096 bytes, leaving room for all fixed fields under 20 KiB.
+const maxJobStatusResponseBytes = 20 << 10
+
 // jobStatus is a bounded status aid, not the complete working context.
 type jobStatus struct {
 	ID                string `json:"id"`
@@ -57,7 +62,7 @@ func getJobStatus(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		writeProgressJSON(w, out, 16<<10)
+		writeProgressJSON(w, out, maxJobStatusResponseBytes)
 	}
 }
 
@@ -70,7 +75,7 @@ func readJobStatusSnapshot(ctx context.Context, db queryer, project, id string, 
 	if err != nil {
 		return err
 	}
-	if !validPrimaryID(out.ID) || out.WorkerID != "" && !validPrimaryID(out.WorkerID) || out.Revision < 1 || out.Title != strings.TrimSpace(out.Title) || !utf8.ValidString(out.Title) || validateContent(out.Title, "", out.Status) != nil || !contextTime(out.UpdatedAt) {
+	if !validPrimaryID(out.ID) || !validRetainedJobOwner(out.WorkerID) || out.Revision < 1 || out.Title != strings.TrimSpace(out.Title) || !utf8.ValidString(out.Title) || validateContent(out.Title, "", out.Status) != nil || !contextTime(out.UpdatedAt) {
 		return contextUnavailable()
 	}
 	p, _, err := readProgress(ctx, db, project, out.ID, out.Revision)

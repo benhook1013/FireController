@@ -103,6 +103,30 @@ func TestManagedByteBudgetKeepsLatestWhenOneCopyExceedsBudget(t *testing.T) {
 
 }
 
+func TestManagedMissingOlderCopyAllowsRepeatedSnapshotsWithoutPruning(t *testing.T) {
+	f, m := newManagedFixture(t, 24)
+	if failures := runManaged(t, m, 2); len(failures) != 0 {
+		t.Fatal(failures)
+	}
+	bundles := retainedIntegrityBundles(t, m)
+	older := bundles[1]
+	if err := os.Rename(filepath.Join(older.destination, older.id), filepath.Join(t.TempDir(), "old-volume-copy")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := m.attempt(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := retentionBundleState(t, m, older); got != "retained" {
+		t.Fatal(got)
+	}
+	var count int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_bundles WHERE state='retained'`).Scan(&count); err != nil || count != 4 {
+		t.Fatal(count, err)
+	}
+}
+
 func TestManagedByteBudgetDoesNotPruneWithDamagedNewestKeeper(t *testing.T) {
 	f, m := newManagedFixture(t, 24)
 	if reports := runManaged(t, m, 2); len(reports) != 0 {
@@ -144,9 +168,7 @@ func TestManagedUnresolvedRetentionStopsGrowthOnlyAtBudget(t *testing.T) {
 			if _, err := f.store.DB().Exec(`UPDATE managed_backup_bundles SET state=? WHERE sequence=(SELECT min(sequence) FROM managed_backup_bundles)`, state); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.admitSnapshotGrowth(t.Context()); err != nil {
-				t.Fatal("ample budget unexpectedly blocked", err)
-			}
+			backupCode(t, m.admitSnapshotGrowth(t.Context()), "backup_retention_failed")
 			before, err := ReadStatus(t.Context(), f.dir)
 			if err != nil {
 				t.Fatal(err)
@@ -261,9 +283,7 @@ func TestManagedExactlyFullRetentionKeepsExistingAndRefusesGrowthDuringHold(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.admitSnapshotGrowth(t.Context()); err != nil {
-		t.Fatal("one byte of remaining budget should admit growth", err)
-	}
+	backupCode(t, m.admitSnapshotGrowth(t.Context()), "backup_retention_failed")
 }
 
 func TestManagedHeldGrowthCountsAllRetainedBytesNotKeep(t *testing.T) {
@@ -292,9 +312,7 @@ func TestManagedHeldGrowthCountsAllRetainedBytesNotKeep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.admitSnapshotGrowth(t.Context()); err != nil {
-		t.Fatal("count overflow is not exhaustion with remaining bytes", err)
-	}
+	backupCode(t, m.admitSnapshotGrowth(t.Context()), "backup_retention_failed")
 	cfg.MaxBytes = total
 	m, err = NewManager(f.store, f.dir, cfg)
 	if err != nil {
@@ -329,5 +347,39 @@ func TestManagedBundleCapacityCountsAcrossDirectoryBatches(t *testing.T) {
 	}
 	if _, err := boundedBundleDiskBytes(t.Context(), dir, files+1); err == nil {
 		t.Fatal("accepted directory entries beyond the aggregate bound")
+	}
+}
+
+func TestManagedMissingSoleCopyDoesNotPreventReplacement(t *testing.T) {
+	f, m := newManagedFixture(t, 1)
+	if err := m.attempt(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := ReadStatus(t.Context(), f.dir)
+	if err != nil || prior.LastSuccess == nil {
+		t.Fatal(prior, err)
+	}
+	if err := os.Rename(prior.LastSuccess.Path, filepath.Join(t.TempDir(), "old-volume-copy")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.update(t.Context(), func(r *managedRecord, _ *sql.Tx) error {
+		r.Status.Retention = &RetentionStatus{AttemptedAt: managedStamp(m.now()), State: "failed", Reason: "backup_retention_failed"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The post-creation pass may hold old custody, but it must not prevent
+	// creation of a fresh restorable backup or pretend the old copy was deleted.
+	_ = m.attempt(t.Context())
+	current, err := ReadStatus(t.Context(), f.dir)
+	if err != nil || current.LastSuccess == nil || current.LastSuccess.ID == prior.LastSuccess.ID {
+		t.Fatal(current, err)
+	}
+	if _, err := Inspect(t.Context(), current.LastSuccess.Path); err != nil {
+		t.Fatal(err)
+	}
+	var oldState string
+	if err := f.store.DB().QueryRow(`SELECT state FROM managed_backup_bundles WHERE id=?`, prior.LastSuccess.ID).Scan(&oldState); err != nil || oldState == "deleted" {
+		t.Fatal(oldState, err)
 	}
 }

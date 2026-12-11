@@ -164,7 +164,7 @@ func publishTransferSnapshot(ctx context.Context, tx *sql.Tx, scope core.Scope, 
 			selected := plan.pulls[pull.Number]
 			for _, run := range pull.Runs {
 				position := selected.runs[runOpaqueID(scope.ProjectID, group.Source, run.SourceRunID)]
-				if !importedHistory && group.Source == subagentSource && selected.body[13] == int64(1) {
+				if !importedHistory && group.Source == subagentSource {
 					var err error
 					position, err = orderLiveSubagentRun(ctx, write, tx, pull.Number, run, position)
 					if err != nil {

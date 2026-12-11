@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -33,7 +34,7 @@ type session struct {
 }
 
 func openSession(c Config, t transport) (*session, error) {
-	return openSessionWithAdmission(c, t, nil)
+	return openSessionWithAdmission(nil, c, t, nil)
 }
 
 func lockSession(c Config) (*session, error) {
@@ -58,6 +59,9 @@ func lockSession(c Config) (*session, error) {
 // Inspect only a destination with existing interruption artifacts. The
 // destination lock serializes the check of ledger custody and workspace ownership.
 func reclaimInterruptedDestination(ctx context.Context, c Config) error {
+	if ctx == nil || ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
 	found := false
 	for _, name := range []string{"work", "prepare.tar.gz", "pending.tar.gz"} {
 		if _, err := os.Lstat(filepath.Join(c.StateDir, name)); err == nil {
@@ -78,11 +82,20 @@ func reclaimInterruptedDestination(ctx context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
 	if err = reclaimWork(c); err != nil {
 		return err
 	}
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
 	if err = s.reclaimUncommittedPreparation(s.state.LastAttempt != nil); err != nil {
 		return err
+	}
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
 	}
 	return s.reclaimCompletedSpool(ctx)
 }
@@ -103,10 +116,12 @@ func (s *session) reclaimCompletedSpool(ctx context.Context) error {
 		return failure("offsite_state_invalid")
 	}
 	last := *s.state.LastSuccess
-	if err := receiptTransferSize(ctx, last, s.c); err != nil {
-		return err
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
 	}
-	file, hash, size, err := openHashedArchive(ctx, path, s.c.MaxBundleBytes)
+	// This only removes an exact already-published local spool. Lowering the
+	// transfer cap must not orphan it or permit reading beyond the old receipt.
+	file, hash, size, err := openHashedArchive(ctx, path, last.ArchiveBytes)
 	if err != nil {
 		return cancelOrFailure(ctx, "offsite_state_invalid")
 	}
@@ -152,7 +167,7 @@ func (s *session) reclaimUncommittedPreparation(hadPriorAttempt bool) error {
 	return nil
 }
 
-func openSessionWithAdmission(c Config, t transport, admit func() error) (*session, error) {
+func openSessionWithAdmission(ctx context.Context, c Config, t transport, admit func() error) (*session, error) {
 	s, err := lockSession(c)
 	if err != nil {
 		return nil, err
@@ -168,6 +183,10 @@ func openSessionWithAdmission(c Config, t transport, admit func() error) (*sessi
 	}
 	if admit != nil {
 		if err = s.reclaimUncommittedPreparation(s.state.LastAttempt != nil); err != nil {
+			s.close()
+			return nil, err
+		}
+		if err = s.reclaimCompletedSpool(ctx); err != nil {
 			s.close()
 			return nil, err
 		}
@@ -536,7 +555,7 @@ func pushPrepared(ctx context.Context, c Config, t transport, shared *batchPrepa
 			return shared.admit(c.StateDir, 0)
 		}
 	}
-	s, err := openSessionWithAdmission(c, t, admit)
+	s, err := openSessionWithAdmission(ctx, c, t, admit)
 	if err != nil {
 		return result, err
 	}
@@ -578,13 +597,15 @@ func pushPrepared(ctx context.Context, c Config, t transport, shared *batchPrepa
 	}()
 	archive := filepath.Join(c.StateDir, "pending.tar.gz")
 	if s.state.Pending == nil {
-		if err := s.reclaimCompletedSpool(ctx); err != nil {
-			return result, err
+		if shared == nil {
+			if err := s.reclaimCompletedSpool(ctx); err != nil {
+				return result, err
+			}
 		}
 		// Retry cleanup first, but a refusal to delete verified owned objects
 		// does not block a newer backup below the bounded ownership inventory.
 		var retentionErr error
-		if len(s.state.Owned) > c.Keep {
+		if len(s.state.Owned) > c.Keep || s.state.ReceiptRetirement != nil {
 			retentionErr = s.prune(ctx, false)
 			if retentionErr != nil {
 				if saveErr := s.save(); saveErr != nil {
@@ -614,7 +635,7 @@ func pushPrepared(ctx context.Context, c Config, t transport, shared *batchPrepa
 				// Raising Keep can remove the need for earlier refused cleanup.
 				// Clear that warning only after successful source selection;
 				// failed or canceled work retains its original diagnostics.
-				if len(s.state.Owned) <= c.Keep {
+				if len(s.state.Owned) <= c.Keep && s.state.ReceiptRetirement == nil {
 					s.state.RetentionReason = ""
 				}
 				return Result{State: "unchanged", BackupID: selected.ID, SourceInstanceID: c.InstanceID, Retained: len(s.state.Owned)}, retentionErr
@@ -747,7 +768,7 @@ func (s *session) prune(ctx context.Context, newestVerified bool) (err error) {
 	if ctx.Err() != nil {
 		return failure("offsite_cancelled")
 	}
-	if len(s.state.Owned) <= s.c.Keep {
+	if len(s.state.Owned) <= s.c.Keep && s.state.ReceiptRetirement == nil {
 		s.state.RetentionReason = ""
 		return nil
 	}
@@ -790,6 +811,19 @@ func (s *session) prune(ctx context.Context, newestVerified bool) (err error) {
 		}
 		if err = s.verifyRemote(ctx, r); err != nil {
 			return err
+		}
+	}
+	if admitted := s.state.ReceiptRetirement; admitted != nil {
+		index := slices.Index(s.state.Owned, *admitted)
+		if index < 0 || *admitted == keeper {
+			return failure("offsite_retention_conflict")
+		}
+		done, err := s.pruneAbsentArchive(ctx, *admitted, index)
+		if err != nil {
+			return err
+		}
+		if !done {
+			return failure("offsite_retention_conflict")
 		}
 	}
 	for len(s.state.Owned) > s.c.Keep {
@@ -843,23 +877,16 @@ func (s *session) prune(ctx context.Context, newestVerified bool) (err error) {
 		if err = s.transport.remove(ctx, s.object(r, "archive.tar.gz")); err != nil {
 			return retentionDeleteFailure(ctx, err)
 		}
-		if ctx.Err() != nil {
-			return failure("offsite_cancelled")
-		}
-		if err = s.transport.remove(ctx, s.object(r, "receipt.json")); err != nil {
-			return retentionDeleteFailure(ctx, err)
-		}
-		s.state.Owned = s.state.Owned[:index]
-		if err = s.save(); err != nil {
+		if err = s.finishReceiptRetirement(ctx, r, index, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// The caller already verified the keeper and the candidate's exact receipt.
-// This recovery path never downloads or deletes an archive. It retires only a
-// retained matching receipt when the exact archive metadata proves absence.
+// The caller verified the keeper. This path never downloads or deletes an
+// archive. Persist exact receipt custody before any remote mutation so a
+// restart can settle an already-removed receipt, but only with fresh proof.
 func (s *session) pruneAbsentArchive(ctx context.Context, r Receipt, index int) (bool, error) {
 	probe, ok := s.transport.(archiveAbsenceProbe)
 	if !ok {
@@ -877,22 +904,52 @@ func (s *session) pruneAbsentArchive(ctx context.Context, r Receipt, index int) 
 		return false, err
 	}
 	actual, err := s.remoteReceipt(ctx, r)
-	if err != nil || actual != r {
-		return false, cancelOrFailure(ctx, "offsite_remote_conflict")
-	}
-	if ctx.Err() != nil {
-		return false, failure("offsite_cancelled")
-	}
-	if err := s.transport.remove(ctx, s.object(r, "receipt.json")); err != nil {
-		return false, retentionDeleteFailure(ctx, err)
-	}
-	next := s.state
-	next.Owned = next.Owned[:index]
-	if err := s.saveState(next); err != nil {
+	admitted := s.state.ReceiptRetirement != nil && *s.state.ReceiptRetirement == r
+	missing := errors.Is(err, notFound)
+	if err != nil && !missing {
 		return false, err
 	}
-	s.state = next
+	if (missing && !admitted) || (err == nil && actual != r) {
+		return false, cancelOrFailure(ctx, "offsite_remote_conflict")
+	}
+	if err := s.finishReceiptRetirement(ctx, r, index, missing); err != nil {
+		return false, err
+	}
 	return true, nil
+}
+
+// The caller proved exact archive removal or absence. Persist receipt custody
+// before removal, and settle the retained entry only after that step succeeds.
+func (s *session) finishReceiptRetirement(ctx context.Context, r Receipt, index int, missing bool) error {
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
+	if s.state.ReceiptRetirement == nil {
+		next := s.state
+		next.ReceiptRetirement = &r
+		if err := s.saveState(next); err != nil {
+			return err
+		}
+		s.state = next
+	} else if *s.state.ReceiptRetirement != r {
+		return failure("offsite_retention_conflict")
+	}
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
+	if !missing {
+		if err := s.transport.remove(ctx, s.object(r, "receipt.json")); err != nil {
+			return retentionDeleteFailure(ctx, err)
+		}
+	}
+	next := s.state
+	next.ReceiptRetirement = nil
+	next.Owned = slices.Delete(slices.Clone(next.Owned), index, index+1)
+	if err := s.saveState(next); err != nil {
+		return err
+	}
+	s.state = next
+	return nil
 }
 
 // Only delete-origin failures may defer retention; verification and local

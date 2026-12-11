@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
@@ -68,24 +69,22 @@ func normalizeBlockers(ctx context.Context, tx *sql.Tx, projectID, jobID string,
 			return nil, err
 		}
 	}
-	// A cycle exists when jobID is reachable from one of its new blockers.
-	seen := map[string]bool{}
-	stack := slices.Clone(out)
-	for len(stack) > 0 {
-		id := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if id == jobID {
-			return nil, invalidBlockers("blocked_by would create a dependency cycle")
-		}
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		next, err := readBlockers(ctx, tx, projectID, id)
-		if err != nil {
+	// Check the complete project-local dependency closure in one SQL call.
+	// UNION deduplicates both convergent paths and old cycles.
+	if len(out) > 0 {
+		seeds, _ := json.Marshal(out)
+		var cycle bool
+		if err := tx.QueryRowContext(ctx, `WITH RECURSIVE reachable(id) AS (
+			SELECT value FROM json_each(?)
+			UNION
+			SELECT edge.blocker_job_id FROM job_blockers edge JOIN reachable r ON r.id=edge.job_id
+			WHERE edge.project_id=?
+		) SELECT EXISTS(SELECT 1 FROM reachable WHERE id=?)`, string(seeds), projectID, jobID).Scan(&cycle); err != nil {
 			return nil, err
 		}
-		stack = append(stack, next...)
+		if cycle {
+			return nil, invalidBlockers("blocked_by would create a dependency cycle")
+		}
 	}
 	return out, nil
 }
@@ -102,7 +101,7 @@ func replaceBlockers(ctx context.Context, tx *sql.Tx, projectID, jobID string, i
 	return nil
 }
 
-const dependentReleasePageSize = 32
+const dependentStatusPageSize = 32
 
 // readyDependentPage selects only blocked jobs whose last open blocker has
 // completed. Page in the same write transaction to bound temporary Go state.
@@ -114,12 +113,23 @@ func readyDependentPage(ctx context.Context, tx *sql.Tx, projectID, completedID,
 				ON blocker.project_id=remaining.project_id AND blocker.id=remaining.blocker_job_id
 			WHERE remaining.project_id=b.project_id AND remaining.job_id=b.job_id AND blocker.status<>'completed'
 		)
-		ORDER BY b.job_id LIMIT ?`, projectID, completedID, after, dependentReleasePageSize)
+		ORDER BY b.job_id LIMIT ?`, projectID, completedID, after, dependentStatusPageSize)
+	return readDependentIDs(rows, err)
+}
+
+func activeDependentPage(ctx context.Context, tx *sql.Tx, projectID, blockerID, after string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT b.job_id FROM job_blockers b JOIN jobs j ON j.project_id=b.project_id AND j.id=b.job_id
+		WHERE b.project_id=? AND b.blocker_job_id=? AND b.job_id>? AND j.status='active'
+		ORDER BY b.job_id LIMIT ?`, projectID, blockerID, after, dependentStatusPageSize)
+	return readDependentIDs(rows, err)
+}
+
+func readDependentIDs(rows *sql.Rows, err error) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	dependents := make([]string, 0, dependentReleasePageSize)
+	dependents := make([]string, 0, dependentStatusPageSize)
 	for rows.Next() {
 		var id string
 		if err = rows.Scan(&id); err != nil {
@@ -134,9 +144,22 @@ func readyDependentPage(ctx context.Context, tx *sql.Tx, projectID, completedID,
 // blocked and now has no open blocker returns to active, in the same
 // transaction, so agents see it again. No polling or background worker.
 func releaseDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, completedID string, projection func(context.Context, *sql.Tx, string, string) error) error {
+	return changeDependents(ctx, tx, scope, completedID, "blocked", "active", completedID, readyDependentPage, projection)
+}
+
+// Reopening a completed prerequisite makes its active direct dependents
+// blocked again. Both active and blocked already block any jobs further down.
+func reblockDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, reopenedID string, projection func(context.Context, *sql.Tx, string, string) error) error {
+	return changeDependents(ctx, tx, scope, reopenedID, "active", "blocked", "", activeDependentPage, projection)
+}
+
+func changeDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, blockerID, from, to, unblockedBy string,
+	page func(context.Context, *sql.Tx, string, string, string) ([]string, error),
+	projection func(context.Context, *sql.Tx, string, string) error,
+) error {
 	after := ""
 	for {
-		dependents, err := readyDependentPage(ctx, tx, scope.ProjectID, completedID, after)
+		dependents, err := page(ctx, tx, scope.ProjectID, blockerID, after)
 		if err != nil {
 			return err
 		}
@@ -148,18 +171,25 @@ func releaseDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, comple
 			if item.Revision == math.MaxInt64 {
 				return revisionConflict(item.Revision)
 			}
-			item.Status = "active"
+			item.Status = to
 			item.Revision++
 			item.UpdatedAt = timestamp()
-			if _, err = tx.ExecContext(ctx, `UPDATE jobs SET status='active',revision=?,updated_at=? WHERE project_id=? AND id=? AND revision=?`,
-				item.Revision, item.UpdatedAt, scope.ProjectID, id, item.Revision-1); err != nil {
+			res, err := tx.ExecContext(ctx, `UPDATE jobs SET status=?,revision=?,updated_at=? WHERE project_id=? AND id=? AND revision=? AND status=?`,
+				item.Status, item.Revision, item.UpdatedAt, scope.ProjectID, id, item.Revision-1, from)
+			if err != nil {
 				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return revisionConflict(item.Revision - 1)
 			}
 			if err = appendHistory(ctx, tx, scope, item); err != nil {
 				return err
 			}
-			if err = core.AppendEvent(ctx, tx, scope, "job.updated", item.ID, item.Revision,
-				map[string]string{"status": item.Status, "worker_id": item.WorkerID, "unblocked_by": completedID}); err != nil {
+			if err = appendJobUpdatedEvent(ctx, tx, scope, item, unblockedBy); err != nil {
 				return err
 			}
 			if projection != nil {
@@ -169,18 +199,32 @@ func releaseDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, comple
 			}
 			after = id
 		}
-		if len(dependents) < dependentReleasePageSize {
+		if len(dependents) < dependentStatusPageSize {
 			return nil
 		}
 	}
+}
+
+// Job updates invalidate project views. An opaque retained owner can fit
+// assignment delivery but not a particular job update envelope. Keep the
+// exact owner on durable job state and omit only redundant metadata if needed.
+func appendJobUpdatedEvent(ctx context.Context, tx *sql.Tx, scope core.Scope, item job, unblockedBy string) error {
+	payload := map[string]string{"status": item.Status, "worker_id": item.WorkerID}
+	if unblockedBy != "" {
+		payload["unblocked_by"] = unblockedBy
+	}
+	if data, _ := json.Marshal(payload); len(data) > core.MaxEventPayloadBytes {
+		delete(payload, "worker_id")
+	}
+	return core.AppendEvent(ctx, tx, scope, "job.updated", item.ID, item.Revision, payload)
 }
 
 // ValidateBlockersSnapshot checks the writer's graph invariants in an immutable
 // snapshot. A project-local topological pass visits each edge once.
 func ValidateBlockersSnapshot(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT b.project_id,b.job_id,b.blocker_job_id,
-		EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=b.project_id AND j.id=b.job_id),
-		EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=b.project_id AND j.id=b.blocker_job_id)
+		(SELECT j.status FROM jobs j WHERE j.project_id=b.project_id AND j.id=b.job_id),
+		(SELECT j.status FROM jobs j WHERE j.project_id=b.project_id AND j.id=b.blocker_job_id)
 		FROM job_blockers b ORDER BY b.project_id,b.job_id,b.blocker_job_id`)
 	if err != nil {
 		return err
@@ -215,19 +259,22 @@ func ValidateBlockersSnapshot(ctx context.Context, tx *sql.Tx) error {
 	}
 	for rows.Next() {
 		var project, job, blocker string
-		var jobExists, blockerExists bool
-		if err := rows.Scan(&project, &job, &blocker, &jobExists, &blockerExists); err != nil {
+		var jobStatus, blockerStatus sql.NullString
+		if err := rows.Scan(&project, &job, &blocker, &jobStatus, &blockerStatus); err != nil {
 			return err
 		}
-		if !jobExists || !blockerExists || job == blocker {
+		if !jobStatus.Valid || !blockerStatus.Valid || job == blocker ||
+			jobStatus.String == "active" && blockerStatus.String != "completed" {
 			return invalid()
 		}
 		if project != currentProject {
 			if err := check(); err != nil {
 				return err
 			}
-			clear(degree)
-			clear(dependents)
+			// Drop the previous project's map storage so checking a small
+			// project does not scan capacity retained from a larger one.
+			degree = make(map[string]int)
+			dependents = make(map[string][]string)
 			currentProject = project
 		}
 		degree[job]++

@@ -197,7 +197,7 @@ func scanEntry(value sql.NullString, rev int64, actor, at string) (Entry, error)
 
 var storedValue = `CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=` + strconv.Itoa(opvarsmodel.MaxValueBytes) + ` THEN value END, value IS NULL`
 
-var currentQuery = `SELECT h.project_id,h.key,h.revision,` + storedValue + `,h.actor_id,h.created_at FROM operator_variable_history h
+var currentQuery = `SELECT h.project_id,h.key,typeof(h.key)='text',h.revision,` + storedValue + `,h.actor_id,h.created_at FROM operator_variable_history h
  WHERE h.project_id IN ('',?) AND h.revision=(SELECT max(revision) FROM operator_variable_history m WHERE m.project_id=h.project_id AND m.key=h.key)`
 
 // current returns the latest entry per key for the instance and the project.
@@ -220,11 +220,11 @@ func current(ctx context.Context, tx *sql.Tx, project, key string, setOnly bool)
 		var p, k, actor, at string
 		var rev int64
 		var value sql.NullString
-		var unset bool
-		if err = rows.Scan(&p, &k, &rev, &value, &unset, &actor, &at); err != nil {
+		var unset, textKey bool
+		if err = rows.Scan(&p, &k, &textKey, &rev, &value, &unset, &actor, &at); err != nil {
 			return nil, nil, err
 		}
-		if !opvarsmodel.ValidKey(k) || !value.Valid && !unset {
+		if !textKey || !opvarsmodel.ValidKey(k) || !value.Valid && !unset {
 			return nil, nil, unavailable()
 		}
 		e, err := scanEntry(value, rev, actor, at)

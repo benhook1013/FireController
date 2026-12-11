@@ -15,7 +15,7 @@ func TestRenameStatusReconcilesEveryRawPath(t *testing.T) {
 	for _, record := range []string{
 		"M\x00edited.md\x00",
 		"R095\x00old name.go\x00",
-		"R095\x00old name.go\x00new name.go",
+		good[:len(good)-1],
 		"M\x00edited.md\x00R049\x00old name.go\x00new name.go\x00D\x00removed.md\x00",
 		"M\x00edited.md\x00R095\x00edited.md\x00new name.go\x00D\x00removed.md\x00",
 	} {

@@ -253,7 +253,7 @@ var tables = map[string]tableVersion{
 	"job_progress_history":              {"jobs", 8, "sequence id project_id job_id job_revision actor_id worker_id summary next blocker evidence_json created_at"},
 	"job_blockers":                      {"jobs", 9, "project_id job_id blocker_job_id"},
 	"job_assignment_cutover":            {jobs.AssignmentProvenanceDomain, 1, "singleton legacy_through_sequence"},
-	"job_assignment_provenance":         {jobs.AssignmentProvenanceDomain, 1, "project_id job_id revision actor_principal_id actor_worker_id previous_worker_id next_worker_id"},
+	"job_assignment_provenance":         {jobs.AssignmentProvenanceDomain, 1, "project_id job_id revision actor_principal_id actor_worker_id previous_worker_id next_worker_id sender_omitted"},
 	"review_active_queue_versions":      {reviews.ActiveQueueProjectionDomain, 1, "project_id id member_count gc_pending"},
 	"review_active_queue_positions":     {reviews.ActiveQueueProjectionDomain, 1, "project_id version_id position number"},
 	"review_active_queue_snapshots":     {reviews.ActiveQueueProjectionDomain, 1, "project_id snapshot_id version_id"},
@@ -697,20 +697,20 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		return nil, invalid()
 	}
 	if err := core.ValidateEventAssignmentIndex(ctx, db, versions["event_assignment_index"] > 0); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	assignmentExpiryIndexed := versions["event_assignment_expiry_index"] > 0
 	if assignmentExpiryIndexed && versions["event_assignment_index"] == 0 {
 		return nil, invalid()
 	}
 	if err := core.ValidateEventAssignmentExpiryIndex(ctx, db, assignmentExpiryIndexed); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	if err := core.ValidateEventMessageSendIndex(ctx, db, versions["event_message_send_index"] > 0); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	if err := core.ValidateEventReviewObservedIndex(ctx, db, versions["event_review_observed_index"] > 0); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	workerDisplayOrderStamped := versions["worker_display_order"] > 0
 	if version < 6 && workerDisplayOrderStamped {
@@ -1143,7 +1143,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, invalid()
 		}
 		if err := presentation.ValidateActiveWorkerDisplaySchema(ctx, db); err != nil {
-			return nil, schemaInventoryError(ctx)
+			return nil, validatedSchemaInventoryError(ctx, err)
 		}
 	} else if err := presentation.ValidateActiveWorkerDisplayPredecessor(ctx, db); err != nil {
 		return nil, schemaInventoryError(ctx)
@@ -1471,7 +1471,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	}
 	if versions["project_presentation"] >= 3 {
 		if err = presentation.ValidateActiveWorkerDisplayRows(ctx, db); err != nil {
-			return nil, schemaInventoryError(ctx)
+			return nil, validatedSchemaInventoryError(ctx, err)
 		}
 	}
 	if err := inbox.ValidateNativeWorkerHandlingBoundary(ctx, db, versions["inbox"]); err != nil {
@@ -1485,6 +1485,24 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		return nil, invalid()
 	}
 	return versions, nil
+}
+
+// Integrated v10 admitted the frontier early. Both validation paths must
+// enforce the same content contract after inventory has proved its layout.
+func validateIntegratedV10HostedFrontiers(ctx context.Context, tx *sql.Tx, version int) error {
+	if version != 10 {
+		return nil
+	}
+	var present bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_discovery_state')`).Scan(&present); err != nil {
+		return schemaInventoryError(ctx)
+	}
+	if present {
+		if err := reviews.ValidateExternalHostedFrontiers(ctx, tx); err != nil {
+			return schemaInventoryError(ctx)
+		}
+	}
+	return nil
 }
 
 // ValidateSource is a read-only preflight for operator commands before core.Open.
@@ -1516,16 +1534,8 @@ func ValidateSource(ctx context.Context, dataDir string) error {
 	if err := validateExternalHostedIdentityContent(ctx, tx, versions[reviews.ExternalHostedIdentityDomain]); err != nil {
 		return err
 	}
-	if versions["reviews"] == 10 {
-		var hostedDiscovery bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_discovery_state')`).Scan(&hostedDiscovery); err != nil {
-			return schemaInventoryError(ctx)
-		}
-		if hostedDiscovery {
-			if err = reviews.ValidateExternalHostedFrontiers(ctx, tx); err != nil {
-				return schemaInventoryError(ctx)
-			}
-		}
+	if err = validateIntegratedV10HostedFrontiers(ctx, tx, versions["reviews"]); err != nil {
+		return err
 	}
 	if err = validateReviewOperationalProofSnapshot(ctx, tx, versions["reviews"]); err != nil {
 		return err
@@ -1556,7 +1566,13 @@ func validateReviewOperationalProofSnapshot(ctx context.Context, db reviews.Hist
 		if contextErr := checkContext(ctx); contextErr != nil {
 			return contextErr
 		}
-		return invalid()
+		// The validator uses the stored-review error for invalid proof
+		// bodies, but preserves SQL read errors as storage failures.
+		var stored *core.Error
+		if errors.As(err, &stored) && stored.Code == "storage_unavailable" {
+			return invalid()
+		}
+		return unavailable()
 	}
 	if version >= reviews.ReviewSizeCompletionSchemaVersion {
 		// Reconcile each retained run revision with its own finding revisions.
@@ -1656,6 +1672,9 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		return invalid()
 	}
 	diagnostics.next(validationReviewHistory)
+	if err := validateIntegratedV10HostedFrontiers(ctx, tx, versions["reviews"]); err != nil {
+		return err
+	}
 	for _, check := range []struct {
 		since    int
 		validate func(context.Context, reviews.HistoryQuery) error
@@ -1788,7 +1807,8 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	}
 	if versions[opvars.Domain] > 0 {
 		if err = opvars.ValidateSnapshot(ctx, tx); err != nil {
-			if checkContext(ctx) != nil {
+			if checkContext(ctx) != nil || errors.Is(err, context.Canceled) ||
+				errors.Is(err, context.DeadlineExceeded) || inbox.IsSnapshotReadUnavailable(err) {
 				return unavailable()
 			}
 			return invalid()
@@ -1796,7 +1816,8 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	}
 	if versions[tracking.Domain] > 0 {
 		if err = tracking.ValidateSnapshot(ctx, tx); err != nil {
-			if checkContext(ctx) != nil {
+			if checkContext(ctx) != nil || errors.Is(err, context.Canceled) ||
+				errors.Is(err, context.DeadlineExceeded) || inbox.IsSnapshotReadUnavailable(err) {
 				return unavailable()
 			}
 			return invalid()
@@ -2365,7 +2386,10 @@ func historyInventoryHasDeliverySelection(ctx context.Context, db sqlReader, ver
 		return version >= 12, nil
 	}
 	var definition sql.NullString
-	if err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE name='review_pull_versions' AND type='table'`).Scan(&definition); err != nil || !definition.Valid {
+	if err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE name='review_pull_versions' AND type='table'`).Scan(&definition); err != nil {
+		return false, classifySchemaInventoryRead(ctx, err)
+	}
+	if !definition.Valid {
 		return false, invalid()
 	}
 	switch historyDefinitionSQL(definition.String) {
@@ -2523,20 +2547,19 @@ func validateHistoryPhysicalSchemaForLayout(ctx context.Context, db sqlReader, v
 // Query only explicitly owned tables, bounding the read to detect one extra
 // physical object without trusting the incoming database schema.
 func validatePhysicalSchemaObjects(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string) error {
-	return validatePhysicalSchemaObjectsWithLimit(ctx, db, expected, names, 16384)
+	return validateNamedPhysicalSchemaObjects(ctx, db, expected, names, false, nil)
 }
 
-func validatePhysicalSchemaObjectsWithLimit(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string, maxSQLBytes int) error {
-	return validateNamedPhysicalSchemaObjectsWithLimit(ctx, db, expected, names, maxSQLBytes, false)
+func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string, allowLookupIndexes bool, readFailure func(context.Context, error) error) error {
+	return validateNamedPhysicalSchemaObjectsWithLimit(ctx, db, expected, names, 16384, allowLookupIndexes, readFailure)
 }
 
-func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string, allowLookupIndexes bool) error {
-	return validateNamedPhysicalSchemaObjectsWithLimit(ctx, db, expected, names, 16384, allowLookupIndexes)
-}
-
-func validateNamedPhysicalSchemaObjectsWithLimit(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string, maxSQLBytes int, allowLookupIndexes bool) error {
+func validateNamedPhysicalSchemaObjectsWithLimit(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string, maxSQLBytes int, allowLookupIndexes bool, readFailure func(context.Context, error) error) error {
 	if err := checkContext(ctx); err != nil {
 		return err
+	}
+	if readFailure == nil {
+		readFailure = func(ctx context.Context, _ error) error { return schemaInventoryError(ctx) }
 	}
 	if len(expected) == 0 || len(names) == 0 {
 		return invalid()
@@ -2561,32 +2584,32 @@ func validateNamedPhysicalSchemaObjectsWithLimit(ctx context.Context, db sqlRead
 	}
 	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=`+strconv.Itoa(maxSQLBytes)+` THEN sql ELSE NULL END FROM sqlite_schema WHERE `+ownedObjects+` LIMIT `+strconv.Itoa(len(expected)+1), args...)
 	if err != nil {
-		if contextErr := checkContext(ctx); contextErr != nil {
-			return contextErr
-		}
-		return invalid()
+		return readFailure(ctx, err)
 	}
 	defer rows.Close()
 	seen := map[string]bool{}
 	for rows.Next() {
-		var kind, name string
-		var definition sql.NullString
-		if rows.Scan(&kind, &name, &definition) != nil || !definition.Valid || seen[name] {
-			if err := checkContext(ctx); err != nil {
-				return err
-			}
+		var kind string
+		var name, definition sql.NullString
+		if err := rows.Scan(&kind, &name, &definition); err != nil {
+			return readFailure(ctx, err)
+		}
+		if !name.Valid || !definition.Valid || seen[name.String] {
 			return invalid()
 		}
-		want, known := expected[name]
-		if !known || kind != want.kind || !physicalSchemaDefinitionMatches(name, definition.String, want.definition) {
+		want, known := expected[name.String]
+		if !known || kind != want.kind || !physicalSchemaDefinitionMatches(name.String, definition.String, want.definition) {
 			return invalid()
 		}
-		seen[name] = true
+		seen[name.String] = true
 	}
 	if contextErr := checkContext(ctx); contextErr != nil {
 		return contextErr
 	}
-	if rows.Err() != nil || len(seen) != len(expected) {
+	if err := rows.Err(); err != nil {
+		return readFailure(ctx, err)
+	}
+	if len(seen) != len(expected) {
 		return invalid()
 	}
 	return nil
@@ -2624,14 +2647,14 @@ func validateDomainPhysicalSchema(ctx context.Context, db sqlReader, statements 
 }
 
 func validateProjectMapImportPhysicalSchema(ctx context.Context, db sqlReader, version int, statements []string, name string) error {
-	return validateDomainPhysicalSchemaMode(ctx, db, true, statements, version >= 12, name)
+	return validateDomainPhysicalSchemaMode(ctx, db, true, statements, version >= 12, nil, name)
 }
 
 func validateDomainPhysicalSchemaPresence(ctx context.Context, db sqlReader, installed bool, statements []string, names ...string) error {
-	return validateDomainPhysicalSchemaMode(ctx, db, installed, statements, false, names...)
+	return validateDomainPhysicalSchemaMode(ctx, db, installed, statements, false, nil, names...)
 }
 
-func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, installed bool, statements []string, allowLookupIndexes bool, names ...string) error {
+func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, installed bool, statements []string, allowLookupIndexes bool, readFailure func(context.Context, error) error, names ...string) error {
 	expected := map[string]physicalSchemaObject{}
 	var reserved []any
 	tables := map[string]bool{}
@@ -2685,12 +2708,15 @@ func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, install
 		var occupied bool
 		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
  WHERE type IN ('table','index','view') AND name COLLATE NOCASE IN (`+placeholders+`))`, reserved...).Scan(&occupied)
+		if err != nil && readFailure != nil {
+			return readFailure(ctx, err)
+		}
 		if err != nil || occupied {
 			return schemaInventoryError(ctx)
 		}
 		return nil
 	}
-	return validateNamedPhysicalSchemaObjects(ctx, db, expected, names, allowLookupIndexes)
+	return validateNamedPhysicalSchemaObjects(ctx, db, expected, names, allowLookupIndexes, readFailure)
 }
 
 // Only schema four owns these exact JSON identity indexes. Older evidence
@@ -2842,6 +2868,18 @@ func validateBaseMigrationNamespace(ctx context.Context, db sqlReader, version i
 	return nil
 }
 
+// Only a confirmed mismatch proves that the validated schema is invalid.
+func validatedSchemaInventoryError(ctx context.Context, err error) error {
+	if contextErr := checkContext(ctx); contextErr != nil {
+		return contextErr
+	}
+	var failure *core.Error
+	if errors.As(err, &failure) && failure.Code == "schema_invalid" {
+		return invalid()
+	}
+	return unavailable()
+}
+
 func inboxSchemaInventoryError(ctx context.Context, err error, version int) error {
 	if version == inbox.WorkerCreationSchemaVersion && inbox.IsSnapshotReadUnavailable(err) {
 		return unavailable()
@@ -2879,13 +2917,16 @@ func validateHostedRequestTimes(ctx context.Context, db sqlReader, checkRun bool
 	}
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
-		return schemaInventoryError(ctx)
+		return unavailable()
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var requestedAt, finishedAt, project, runID, sourceID sql.NullString
 		var hasRun bool
-		if err = rows.Scan(&requestedAt, &hasRun, &finishedAt, &project, &runID, &sourceID); err != nil || !requestedAt.Valid {
+		if err = rows.Scan(&requestedAt, &hasRun, &finishedAt, &project, &runID, &sourceID); err != nil {
+			return unavailable()
+		}
+		if !requestedAt.Valid {
 			return schemaInventoryError(ctx)
 		}
 		if checkRun && (!project.Valid || !runID.Valid || !sourceID.Valid ||
@@ -2904,7 +2945,7 @@ func validateHostedRequestTimes(ctx context.Context, db sqlReader, checkRun bool
 		}
 	}
 	if rows.Err() != nil {
-		return schemaInventoryError(ctx)
+		return unavailable()
 	}
 	return nil
 }
