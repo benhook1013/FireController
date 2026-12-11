@@ -784,8 +784,8 @@ func listItems(store *core.Store) http.HandlerFunc {
 				args = append(args, q.linkType, ref)
 			}
 			if afterPos >= 0 {
-				query += ` AND (position>? OR position=? AND key>?)`
-				args = append(args, afterPos, afterPos, afterKey)
+				query += ` AND (position,key)>(?,?)`
+				args = append(args, afterPos, afterKey)
 			}
 			query += ` ORDER BY position,key LIMIT ?`
 			args = append(args, limit+1)
