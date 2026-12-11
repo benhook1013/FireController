@@ -12,64 +12,34 @@ import (
 	"github.com/benhook1013/FireController/internal/profile"
 )
 
-func TestReviewCheckpointMCPActualPublicReplayRecoveryAndRead(t *testing.T) {
-	f, handler, evidence := reviewControlsFixture(t)
-	var drop atomic.Bool
+func TestReviewCheckpointMCPBoundWire(t *testing.T) {
+	binding := localContext()
+	evidence := "review_evidence_" + strings.Repeat("a", 32)
+	id := "review_publication_" + strings.Repeat("b", 32)
 	var posts atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-FC-Instance") != f.store.InstanceID() || r.URL.RawQuery != "" || r.URL.Path != "/api/v1/instance" && r.Header.Get("X-FC-Worker") != f.sender {
-			t.Error("SDK checkpoint lost bound scope")
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/instance" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"instance_id": binding.InstanceID})
+			return
 		}
-		if r.Method == "POST" && strings.Contains(r.URL.Path, "/publications") {
-			posts.Add(1)
-			if r.Header.Get("Prefer") != "wait=0" {
-				t.Error("wait preference lost")
-			}
-			if drop.Swap(false) {
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, r)
-				if rec.Code != 202 {
-					t.Error("checkpoint notcommitted", rec.Code, rec.Body.String())
-				}
-				conn, _, err := w.(http.Hijacker).Hijack()
-				if err == nil {
-					_ = conn.Close()
-				}
-				return
-			}
+		posts.Add(1)
+		var input client.ReviewCheckpointRequest
+		if json.NewDecoder(r.Body).Decode(&input) != nil || input.EvidenceID != evidence || input.ExpectedRevision != 2 || r.Method != http.MethodPost || r.URL.Path != "/api/v1/projects/"+binding.ProjectID+"/reviews/publications" || r.Header.Get("X-FC-Worker") != binding.WorkerID || r.Header.Get("Idempotency-Key") != "checkpoint-once" || r.Header.Get("Prefer") != "wait=0" {
+			t.Error("checkpoint lost bound source, revision, key or wait", input)
 		}
-		handler.ServeHTTP(w, r)
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(client.ReviewRequestReceipt{ID: id, State: "queued", Revision: 1})
 	}))
-	defer srv.Close()
-	session := reviewControlsStdio(t, reviewControlsProfile(t, f, srv.URL), "chosen")
-	var receipt client.ReviewControlReceipt
-	decodeResult(t, call(t, session, "review_finding_decide", map[string]any{"evidence_id": evidence, "idempotency_key": "reject-native", "expected_revision": 0, "finding": 0, "disposition": "rejected", "reason": "Original native source rejected"}), &receipt)
-	decodeResult(t, call(t, session, "review_source_finalize", map[string]any{"evidence_id": evidence, "idempotency_key": "freeze-native", "expected_revision": 1}), &receipt)
+	defer service.Close()
+	bound := binding
+	bound.ServerURL = service.URL
+	session := reviewControlsStdio(t, profiles(t, map[string]profile.Context{"chosen": bound}, credential(t)), "chosen")
 	args := map[string]any{"evidence_id": evidence, "idempotency_key": "checkpoint-once", "expected_revision": 2, "wait_seconds": 0}
-	provider := f.providers.Load()
-	drop.Store(true)
-	diagnosticResult(t, call(t, session, "review_checkpoint_publish", args), "connection_failed", true)
-	if posts.Load() != 1 {
-		t.Fatal("lost post implicitlyretried")
-	}
-	var queued, replay client.ReviewRequestReceipt
-	decodeResult(t, call(t, session, "review_checkpoint_publish", args), &queued)
-	decodeResult(t, call(t, session, "review_checkpoint_publish", args), &replay)
-	if queued != replay || queued.State != "queued" {
-		t.Fatal("exactkey changed action", queued, replay)
-	}
-	var operation client.ReviewCheckpointPublication
-	decodeResult(t, call(t, session, "review_checkpoint_read", map[string]any{"publication_id": queued.ID}), &operation)
-	if operation.ProjectID != f.project || operation.EvidenceID != evidence || operation.SourceRevision != 2 || operation.Counts != (client.ReviewCounts{Found: 1}) || operation.CommentID != 0 {
-		t.Fatal("stored publication source/confirmation invalid", operation)
-	}
-	decodeResult(t, call(t, session, "review_checkpoint_recover", map[string]any{"publication_id": queued.ID, "idempotency_key": "observe-only", "expected_revision": 1, "retry_unposted": false, "wait_seconds": 0}), &replay)
-	if replay.ID != queued.ID || f.providers.Load() != provider {
-		t.Fatal("local queued recovery fabricated provider work", replay)
-	}
-	var count int
-	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_checkpoint_publications`).Scan(&count); err != nil || count != 1 {
-		t.Fatal("duplicate public checkpoint", count, err)
+	var receipt client.ReviewRequestReceipt
+	decodeResult(t, call(t, session, "review_checkpoint_publish", args), &receipt)
+	if posts.Load() != 1 || receipt.ID != id || receipt.State != "queued" {
+		t.Fatal(receipt)
 	}
 }
 

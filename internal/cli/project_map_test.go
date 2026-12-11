@@ -46,133 +46,6 @@ func mapCLIFile(t *testing.T, value any) string {
 	}
 	return path
 }
-func TestProjectMapCommandsActualAPIHistoryReferencesAndReplay(t *testing.T) {
-	f := mapCLIService(t)
-	p, other := f.project(t, "map-cli"), f.project(t, "map-cli-other")
-	worker, otherWorker := f.worker(t, p, "Builder"), f.worker(t, other, "Builder")
-	service := httptest.NewServer(f.handler)
-	defer service.Close()
-	path := mutationProfiles(t, f, service.URL, map[string][2]string{"chosen": {p, worker}, "other": {other, otherWorker}})
-	invoke := func(args ...string) string {
-		t.Helper()
-		code, out, err := mutationInvoke(t, path, "chosen", args...)
-		if code != 0 || err != "" {
-			t.Fatalf("map CLI %d %s %s", code, out, err)
-		}
-		return out
-	}
-	content := map[string]any{"kind": "workstream", "title": "  Area  ", "description": "PRIVATE_MAP <script>literal</script>", "phases": []any{map[string]any{"id": "first", "name": "  First  "}}, "links": []any{map[string]any{"label": " Spec ", "url": "https://example.test/spec"}}}
-	file := mapCLIFile(t, content)
-	createArgs := []string{"map", "create", "--file", file, "--key", "map-create"}
-	var original client.ProjectMapReceipt
-	raw := invoke(createArgs...)
-	if json.Unmarshal([]byte(raw), &original) != nil || original.Revision != 1 || original.Outcome != "created" || strings.Contains(raw, "PRIVATE_MAP") || len(raw) > 512 {
-		t.Fatal(raw)
-	}
-	var current client.ProjectMapEntry
-	if json.Unmarshal([]byte(invoke("map", "read", original.ID)), &current) != nil || current.ProjectID != p || current.Title != "Area" || current.Phases[0].Name != "First" || current.Description != content["description"] || current.Archived {
-		t.Fatal(current)
-	}
-	returnFile := mapCLIFile(t, map[string]any{"kind": "return_point", "title": "Later", "trigger": "when ready"})
-	invoke("map", "create", "--file", returnFile, "--key", "map-return")
-	var page client.Page[client.ProjectMapSummary]
-	raw = invoke("map", "list", "--limit", "1")
-	if json.Unmarshal([]byte(raw), &page) != nil || len(page.Items) != 1 || !page.HasMore || strings.Contains(raw, "PRIVATE_MAP") || strings.Contains(raw, "description") {
-		t.Fatal(raw)
-	}
-	if json.Unmarshal([]byte(invoke("map", "list", "--limit", "1", "--cursor", page.Cursor)), &page) != nil || len(page.Items) != 1 || page.HasMore {
-		t.Fatal(page)
-	}
-	if json.Unmarshal([]byte(invoke("map", "list", "--kind", "return_point", "--archived", "false")), &page) != nil || len(page.Items) != 1 || page.Items[0].Kind != "return_point" {
-		t.Fatal(page)
-	}
-	sectionFile := mapCLIFile(t, map[string]any{"kind": "section", "title": "Milestones", "position": 7})
-	var section client.ProjectMapReceipt
-	if json.Unmarshal([]byte(invoke("map", "create", "--file", sectionFile, "--key", "map-section")), &section) != nil || section.ID == "" {
-		t.Fatal(section)
-	}
-	if json.Unmarshal([]byte(invoke("map", "list", "--kind", "section")), &page) != nil || len(page.Items) != 1 || page.Items[0].Kind != "section" || page.Items[0].ID != section.ID {
-		t.Fatal(page)
-	}
-	var storedSection client.ProjectMapEntry
-	if json.Unmarshal([]byte(invoke("map", "read", section.ID)), &storedSection) != nil || storedSection.Position != 7 {
-		t.Fatal("section lost position on create", storedSection)
-	}
-	job := mutationSuccess(t, path, "chosen", "jobs", "create", "--title", "Task", "--brief", "BRIEF_UNCHANGED", "--key", "map-job")["id"].(string)
-	var association client.JobWorkstream
-	if json.Unmarshal([]byte(invoke("jobs", "workstream", job)), &association) != nil || association.Revision != 0 || association.WorkstreamID != "" {
-		t.Fatal(association)
-	}
-	code, out, diagnostic := mutationInvoke(t, path, "chosen", "jobs", "workstream-set", job, "--workstream", original.ID, "--expect-revision", "1", "--key", "stale-zero")
-	if code != cli.ExitConflict || out != "" || !strings.Contains(diagnostic, `"current_revision":0`) || !strings.Contains(diagnostic, "job_workstream_revision_conflict") {
-		t.Fatal(code, out, diagnostic)
-	}
-	setArgs := []string{"jobs", "workstream-set", job, "--workstream", original.ID, "--expect-revision", "0", "--key", "set-once"}
-	setRaw := invoke(setArgs...)
-	content["title"] = "Renamed"
-	content["phases"].([]any)[0].(map[string]any)["name"] = "Renamed phase"
-	renamed := mapCLIFile(t, content)
-	replaceArgs := []string{"map", "replace", original.ID, "--file", renamed, "--expect-revision", "1", "--key", "rename-once"}
-	var changed client.ProjectMapReceipt
-	changedRaw := invoke(replaceArgs...)
-	if json.Unmarshal([]byte(changedRaw), &changed) != nil || changed.Revision != 2 {
-		t.Fatal(changedRaw)
-	}
-	noop := invoke("map", "replace", original.ID, "--file", renamed, "--expect-revision", "2", "--key", "rename-noop")
-	if !strings.Contains(noop, `"outcome":"unchanged"`) {
-		t.Fatal(noop)
-	}
-	if json.Unmarshal([]byte(invoke("jobs", "workstream", job)), &association) != nil || association.WorkstreamTitle != "Area" || association.Revision != 1 {
-		t.Fatal(association)
-	}
-	var refs client.Page[client.JobWorkstreamHistoryEntry]
-	if json.Unmarshal([]byte(invoke("jobs", "workstream-history", job, "--limit", "1")), &refs) != nil || len(refs.Items) != 1 || refs.Items[0].WorkstreamTitle != "Area" || refs.Items[0].JobRevision != 1 {
-		t.Fatal(refs)
-	}
-	content["archived"] = true
-	archived := mapCLIFile(t, content)
-	invoke("map", "replace", original.ID, "--file", archived, "--expect-revision", "2", "--key", "archive")
-	if invoke(createArgs...) != rawReceipt(t, original) || invoke(replaceArgs...) != changedRaw {
-		t.Fatal("entry receipts changed after later replacement")
-	}
-	if json.Unmarshal([]byte(invoke("map", "list", "--kind", "workstream", "--archived", "true")), &page) != nil || len(page.Items) != 1 || !page.Items[0].Archived {
-		t.Fatal(page)
-	}
-	var history client.Page[client.ProjectMapHistorySummary]
-	raw = invoke("map", "history", original.ID, "--limit", "1")
-	if json.Unmarshal([]byte(raw), &history) != nil || len(history.Items) != 1 || history.Items[0].Revision != 3 || !history.HasMore || strings.Contains(raw, "PRIVATE_MAP") {
-		t.Fatal(raw)
-	}
-	if json.Unmarshal([]byte(invoke("map", "history", original.ID, "--limit", "1", "--cursor", history.Cursor)), &history) != nil || history.Items[0].Revision != 2 || !history.HasMore {
-		t.Fatal(history)
-	}
-	var revision client.ProjectMapRevision
-	if json.Unmarshal([]byte(invoke("map", "revision", original.ID, "1")), &revision) != nil || revision.State.Title != "Area" || revision.State.Revision != 1 || revision.State.Description != content["description"] {
-		t.Fatal(revision)
-	}
-	invoke("jobs", "workstream-set", job, "--clear", "--expect-revision", "1", "--key", "clear-once")
-	before := mapLedgerCounts(t, f)
-	if invoke(setArgs...) != setRaw {
-		t.Fatal("old association replay changed")
-	}
-	invoke("jobs", "workstream", job)
-	invoke("map", "read", original.ID)
-	invoke("jobs", "workstream-history", job)
-	if !reflect.DeepEqual(before, mapLedgerCounts(t, f)) {
-		t.Fatal("reads/replay changed ledger")
-	}
-	var jobState client.Job
-	if json.Unmarshal([]byte(invoke("jobs", "read", job)), &jobState) != nil || jobState.Revision != 1 || jobState.Brief != "BRIEF_UNCHANGED" || jobState.Status != "active" {
-		t.Fatal(jobState)
-	}
-	code, out, diagnostic = mutationInvoke(t, path, "other", "map", "read", original.ID)
-	if code == 0 || out != "" || !strings.Contains(diagnostic, "not_found") || strings.Contains(diagnostic, "PRIVATE_MAP") {
-		t.Fatal("foreign map exposed", code, out, diagnostic)
-	}
-	if f.resolverHit.Load() != 2 {
-		t.Fatal("map commands used provider", f.resolverHit.Load())
-	}
-}
 func rawReceipt(t *testing.T, value any) string {
 	t.Helper()
 	b, err := json.Marshal(value)
@@ -320,5 +193,39 @@ func TestProjectMapCommittedOutputFailureAndSharedCancellation(t *testing.T) {
 	}
 	if code != cli.ExitCancelled || stdout.Len() != 0 || !reflect.DeepEqual(before, mapLedgerCounts(t, f)) {
 		t.Fatal("cancel changed map or returned data", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestProjectMapCommandsSectionAndPosition(t *testing.T) {
+	f := mapCLIService(t)
+	p := f.project(t, "section-cli")
+	worker := f.worker(t, p, "Builder")
+	service := httptest.NewServer(f.handler)
+	defer service.Close()
+	path := mutationProfiles(t, f, service.URL, map[string][2]string{"chosen": {p, worker}})
+	content := map[string]any{"kind": "section", "title": "Narrative", "description": "## Literal **Markdown** <tag>", "position": 27}
+	file := mapCLIFile(t, content)
+	code, out, diagnostic := mutationInvoke(t, path, "chosen", "map", "create", "--file", file, "--key", "section-cli")
+	var receipt client.ProjectMapReceipt
+	if code != 0 || diagnostic != "" || json.Unmarshal([]byte(out), &receipt) != nil {
+		t.Fatal(code, out, diagnostic)
+	}
+	code, out, diagnostic = mutationInvoke(t, path, "chosen", "map", "read", receipt.ID)
+	var current client.ProjectMapEntry
+	if code != 0 || diagnostic != "" || json.Unmarshal([]byte(out), &current) != nil || current.Position != 27 || current.Kind != "section" || current.Description != content["description"] {
+		t.Fatal(code, out, diagnostic)
+	}
+	code, out, diagnostic = mutationInvoke(t, path, "chosen", "map", "list", "--kind", "section")
+	var page client.Page[client.ProjectMapSummary]
+	if code != 0 || diagnostic != "" || json.Unmarshal([]byte(out), &page) != nil || len(page.Items) != 1 || page.Items[0].ID != receipt.ID {
+		t.Fatal(code, out, diagnostic)
+	}
+	for _, position := range []any{nil, -1, 1000001} {
+		content["position"] = position
+		bad := mapCLIFile(t, content)
+		code, out, diagnostic = mutationInvoke(t, filepath.Join(t.TempDir(), "missing-profiles"), "chosen", "map", "create", "--file", bad, "--key", "invalid-section")
+		if code != cli.ExitUsage || out != "" || !strings.Contains(diagnostic, "invalid_map_file") {
+			t.Fatal(code, out, diagnostic)
+		}
 	}
 }

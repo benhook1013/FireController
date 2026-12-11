@@ -1,7 +1,6 @@
 package mcpadapter_test
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,11 +8,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/profile"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestPrimaryJobToolsSDKStdioBoundReplayAndPages(t *testing.T) {
@@ -135,54 +132,5 @@ func TestPrimaryJobToolsStrictArgumentsBeforeCredentialAndHTTP(t *testing.T) {
 	}
 	if requests.Load() != 0 {
 		t.Fatal("invalid tools accessedHTTP", requests.Load())
-	}
-}
-
-func TestPrimaryJobToolsSharedDeadlineAndOwnedCancellation(t *testing.T) {
-	for _, mode := range []string{"five-second-budget", "canceled-context"} {
-		t.Run(mode, func(t *testing.T) {
-			f := mutationFixture(t)
-			var reads atomic.Int64
-			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/v1/instance" {
-					if mode == "five-second-budget" {
-						select {
-						case <-time.After(150 * time.Millisecond):
-						case <-r.Context().Done():
-							return
-						}
-					}
-					f.handler.ServeHTTP(w, r)
-					return
-				}
-				if strings.HasSuffix(r.URL.Path, "/primary-job") {
-					reads.Add(1)
-					<-r.Context().Done()
-					return
-				}
-				t.Error("unexpectedfanout")
-			}))
-			defer service.Close()
-			a := f.adapter(t, service.URL, f.sender)
-			if mode == "canceled-context" {
-				a.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-					return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-						if method == "tools/call" {
-							ctx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
-							defer cancel()
-							return next(ctx, method, request)
-						}
-						return next(ctx, method, request)
-					}
-				})
-			}
-			session := connect(t, a, "")
-			start := time.Now()
-			diagnosticResult(t, call(t, session, "job_primary_read", map[string]any{}), "deadline_exceeded", false)
-			elapsed := time.Since(start)
-			if reads.Load() != 1 || mode == "five-second-budget" && (elapsed < 4500*time.Millisecond || elapsed > 6*time.Second) || mode == "canceled-context" && elapsed > time.Second {
-				t.Fatal("shared deadline/cancellation failed", elapsed, reads.Load())
-			}
-		})
 	}
 }

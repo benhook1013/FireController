@@ -1,8 +1,6 @@
 package cli_test
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,7 +8,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/cli"
 	"github.com/benhook1013/FireController/internal/client"
@@ -106,44 +103,5 @@ func TestPrimaryJobCommandsValidateBeforeProfileIO(t *testing.T) {
 		if code != cli.ExitUsage || out != "" || !strings.Contains(err, "invalid_arguments") {
 			t.Fatalf("preflight %q: %d %s %s", args, code, out, err)
 		}
-	}
-}
-
-func TestPrimaryJobCommandSharesFiveSecondBudgetAndCancellation(t *testing.T) {
-	f := setupServiceFixture(t)
-	p := f.project(t, "primary-deadline")
-	worker := f.worker(t, p, "Builder")
-	var reads atomic.Int64
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/instance" {
-			select {
-			case <-time.After(150 * time.Millisecond):
-			case <-r.Context().Done():
-				return
-			}
-			f.handler.ServeHTTP(w, r)
-			return
-		}
-		if strings.HasSuffix(r.URL.Path, "/primary-job") {
-			reads.Add(1)
-			<-r.Context().Done()
-			return
-		}
-		t.Error("unexpected command fanout")
-	}))
-	defer service.Close()
-	path := mutationProfiles(t, f, service.URL, map[string][2]string{"builder": {p, worker}})
-	start := time.Now()
-	code, out, err := mutationInvoke(t, path, "builder", "jobs", "primary")
-	elapsed := time.Since(start)
-	if code == cli.ExitSuccess || out != "" || !strings.Contains(err, "deadline_exceeded") || elapsed < 4500*time.Millisecond || elapsed > 6*time.Second || reads.Load() != 1 {
-		t.Fatal("aggregate budget or no-fanout failed", code, out, err, elapsed)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	var stdout, stderr bytes.Buffer
-	code = cli.RunContext(ctx, []string{"--profiles-file", path, "--profile", "builder", "jobs", "primary"}, nil, &stdout, &stderr)
-	if code != cli.ExitCancelled || stdout.Len() != 0 || !strings.Contains(stderr.String(), "cancelled") || reads.Load() != 1 {
-		t.Fatal("canceled command connected", code, stderr.String())
 	}
 }

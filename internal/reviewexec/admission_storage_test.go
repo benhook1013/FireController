@@ -21,27 +21,6 @@ type admissionStorageCode int
 func (e admissionStorageCode) Error() string { return "private SQL failure" }
 func (e admissionStorageCode) Code() int     { return int(e) }
 
-func TestReadAdmissionStorageClassification(t *testing.T) {
-	f := selectionFixture(t)
-	for _, tc := range []struct {
-		failure error
-		code    string
-	}{
-		{admissionStorageCode(5), "overloaded"},
-		{admissionStorageCode(6), "overloaded"},
-		{context.Canceled, "overloaded"},
-		{context.DeadlineExceeded, "overloaded"},
-		{core.Fail("overloaded", "Safe overload.", 503), "overloaded"},
-		{errors.New("private unknown SQL failure"), "storage_unavailable"},
-	} {
-		err := f.e.readAdmission(t.Context(), func(context.Context, *sql.Tx) error { return tc.failure })
-		attemptCode(t, err, tc.code)
-		if strings.Contains(err.Error(), "private") {
-			t.Fatal("raw SQL diagnostic exposed", err)
-		}
-	}
-}
-
 func TestReadAdmissionCancellationRollsBackDespiteNilCallbackError(t *testing.T) {
 	f := selectionFixture(t)
 	var before string

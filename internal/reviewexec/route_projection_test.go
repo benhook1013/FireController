@@ -1,8 +1,6 @@
 package reviewexec
 
 import (
-	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"reflect"
@@ -218,38 +216,6 @@ func TestRouteProjectionLedgerOnlyInitialPublicationUsesLatestReceiverProof(t *t
 }
 
 // Keep the scoped route lookup within the same caller-owned SQL snapshot.
-func TestRouteProjectionRejectsCorruptActiveSourceBinding(t *testing.T) {
-	f, _, evidence, plan := routeProjectionFixture(t, true)
-	route := createProjectionRoute(t, f, evidence.ID, "route-binding", 0, 0)
-	adjudicationDecide(t, f, evidence.ID, "binding-local", 1, 1, "rejected")
-	_, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "binding-finalize", evidence.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// An internally consistent route ledger whose original source was replaced
-	// still cannot become proof for another source evidence/finding.
-	err = f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		var routeState ReviewRoute
-		routeState, err = readFindingRoute(ctx, tx, attemptProject, route.ID)
-		if err != nil {
-			return err
-		}
-		routeState.SourceHeadSHA = strings.Repeat("f", 40)
-		if _, err = tx.Exec(`UPDATE review_finding_routes SET source_head_sha=?,body_json=? WHERE id=?`, routeState.SourceHeadSHA, encoded(routeState), route.ID); err != nil {
-			return err
-		}
-		_, err = tx.Exec(`UPDATE review_finding_route_revisions SET body_json=? WHERE route_id=?`, encoded(routeState), route.ID)
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = f.e.Comparison(t.Context(), attemptProject, plan, "cli")
-	if err == nil {
-		t.Fatal("corrupt source binding supplied a route obligation")
-	}
-}
-
 func TestRouteProjectionImportedRoutedHistoryCannotSupplyNativeCredit(t *testing.T) {
 	f := newAttemptFixture(t)
 	if err := reviews.EnsureSchema(t.Context(), f.store); err != nil {

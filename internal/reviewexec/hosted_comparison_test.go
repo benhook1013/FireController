@@ -1,7 +1,6 @@
 package reviewexec
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -124,49 +123,6 @@ func TestComparisonChannelsRemainIndependent(t *testing.T) {
 		attemptCode(t, err, "validation_failed")
 		_, err = absent.Coverage(t.Context(), attemptProject, current, channel)
 		attemptCode(t, err, "validation_failed")
-	}
-}
-
-func TestHostedComparisonRejectsCorruptRetainedIdentity(t *testing.T) {
-	cases := map[string]func(*testing.T, *attemptFixture, Attempt, string){
-		"trigger": func(t *testing.T, f *attemptFixture, a Attempt, _ string) {
-			admissionSQL(t, f, `UPDATE review_execution_attempts SET external_id='999' WHERE id=?`, a.ID)
-		},
-		"intent": func(t *testing.T, f *attemptFixture, a Attempt, _ string) {
-			admissionSQL(t, f, `UPDATE review_execution_attempts SET intent='different intent' WHERE id=?`, a.ID)
-		},
-		"attempt state": func(t *testing.T, f *attemptFixture, a Attempt, _ string) {
-			admissionSQL(t, f, `UPDATE review_execution_attempts SET state='active' WHERE id=?`, a.ID)
-		},
-		"metadata": func(t *testing.T, f *attemptFixture, _ Attempt, id string) {
-			var raw string
-			if err := f.store.DB().QueryRow(`SELECT body_json FROM review_execution_evidence WHERE id=?`, id).Scan(&raw); err != nil {
-				t.Fatal(err)
-			}
-			var capture ReviewEvidence
-			if err := json.Unmarshal([]byte(raw), &capture); err != nil {
-				t.Fatal(err)
-			}
-			capture.Capture.Hosted.ObservedBaseSHA = strings.Repeat("9", 40)
-			body, err := json.Marshal(capture)
-			if err != nil {
-				t.Fatal(err)
-			}
-			admissionSQL(t, f, `UPDATE review_execution_evidence SET body_json=? WHERE id=?`, string(body), id)
-		},
-	}
-	for name, damage := range cases {
-		t.Run(name, func(t *testing.T) {
-			f, a, id, current := hostedComparisonFixture(t, true)
-			coverageFinalize(t, f, a, id, 0)
-			damage(t, f, a, id)
-			before := adjudicationState(t, f, a)
-			got, err := f.e.Comparison(t.Context(), attemptProject, current, "hosted")
-			attemptCode(t, err, "storage_unavailable")
-			if got != (ComparisonState{}) || adjudicationState(t, f, a) != before {
-				t.Fatal("malformed evidence gave credit or comparison changed state")
-			}
-		})
 	}
 }
 

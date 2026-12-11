@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/fixturestore"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
@@ -305,7 +306,20 @@ func supervisorFixture(t *testing.T) *attemptFixture {
 		t.Fatalf("fixture jobs schema after %s: %v", time.Since(phaseStarted), err)
 	}
 	t.Logf("fixture jobs schema completed in %s", time.Since(phaseStarted))
-	phaseStarted = time.Now()
+	return configureSupervisorFixture(t, f)
+}
+
+func templateSupervisorFixture(t *testing.T) *attemptFixture {
+	t.Helper()
+	httpFixture := newHTTPFixtureWithOpener(t, true, func(t *testing.T, dir string) *core.Store {
+		return fixturestore.Open(t, dir, "reviewexec-supervisor", reviews.EnsureSchema, EnsureSchema, jobs.EnsureSchema)
+	})
+	return configureSupervisorFixture(t, attemptFixtureFromHTTP(t, httpFixture))
+}
+
+func configureSupervisorFixture(t *testing.T, f *attemptFixture) *attemptFixture {
+	t.Helper()
+	phaseStarted := time.Now()
 	if err := reviews.EnsureSchema(context.Background(), f.store); err != nil {
 		t.Fatalf("fixture reviews schema after %s: %v", time.Since(phaseStarted), err)
 	}
@@ -402,7 +416,7 @@ func proveOrdinaryCoordination(t *testing.T, f *attemptFixture, key, operation s
 }
 
 func TestSupervisorReceiptsAndCoordinationRemainFastDuringProviderWait(t *testing.T) {
-	f := supervisorFixture(t)
+	f := templateSupervisorFixture(t)
 	prepareEntered, dispatchEntered := make(chan struct{}), make(chan struct{})
 	releasePreparation, releaseDispatch := make(chan struct{}), make(chan struct{})
 	driver := &controlledDriver{}
@@ -476,7 +490,7 @@ func TestSupervisorReceiptsAndCoordinationRemainFastDuringProviderWait(t *testin
 }
 
 func TestSupervisorTwoSlotsSkipBusyAccountAndKeepChannelsIndependent(t *testing.T) {
-	f := supervisorFixture(t)
+	f := templateSupervisorFixture(t)
 	f.configure(t, otherAttemptProject, "other-account", 0, false)
 	entered := make(chan Operation, 8)
 	releaseHosted := make(chan struct{})
@@ -549,7 +563,7 @@ func TestSupervisorTwoSlotsSkipBusyAccountAndKeepChannelsIndependent(t *testing.
 func TestSupervisorPreparationChangesAndFailuresNeverDispatch(t *testing.T) {
 	for _, change := range []string{"configuration", "revocation", "preflight_error"} {
 		t.Run(change, func(t *testing.T) {
-			f := supervisorFixture(t)
+			f := templateSupervisorFixture(t)
 			entered, release := make(chan struct{}), make(chan struct{})
 			driver := &controlledDriver{prepare: func(ctx context.Context, o Operation, _ Configuration, _ Attempt) (Preparation, error) {
 				close(entered)
@@ -601,7 +615,7 @@ func TestSupervisorPreparationChangesAndFailuresNeverDispatch(t *testing.T) {
 }
 
 func TestSupervisorHostedTriggerPersistsDuringDispatch(t *testing.T) {
-	f := supervisorFixture(t)
+	f := templateSupervisorFixture(t)
 	callbackResults := make(chan []error, 1)
 	release := make(chan struct{})
 	driver := &controlledDriver{dispatch: func(ctx context.Context, _ Operation, _ Attempt, record func(context.Context, string) error) (Result, error) {
@@ -645,7 +659,7 @@ func TestSupervisorHostedTriggerPersistsDuringDispatch(t *testing.T) {
 func TestSupervisorDispatchErrorsAndInvalidResultsBecomeUncertain(t *testing.T) {
 	for _, mode := range []string{"error", "invalid_state", "invalid_reason", "invalid_external_id", "changed_external_id"} {
 		t.Run(mode, func(t *testing.T) {
-			f := supervisorFixture(t)
+			f := templateSupervisorFixture(t)
 			driver := &controlledDriver{dispatch: func(ctx context.Context, _ Operation, _ Attempt, record func(context.Context, string) error) (Result, error) {
 				switch mode {
 				case "error":
@@ -728,7 +742,7 @@ func TestSupervisorCooperativeShutdownRetainsInterruptedDispatch(t *testing.T) {
 }
 
 func TestSupervisorRejectsInvalidDriverMapsAndDuplicateOwner(t *testing.T) {
-	f := supervisorFixture(t)
+	f := templateSupervisorFixture(t)
 	driver := &controlledDriver{}
 	var nilDriver *controlledDriver
 	for _, drivers := range []map[string]Driver{nil, {"test-capability": driver}, {"test-capability": driver, "other-account": nil}, {"test-capability": driver, "other-account": nilDriver}, {"test-capability": driver, "other-account": driver, "unknown": driver}} {
@@ -1027,7 +1041,7 @@ func TestSupervisorStartRecoveryStorageFailureRemainsVisible(t *testing.T) {
 }
 
 func TestSupervisorBackgroundWriteCancelsRealSQLiteAndRollsBackJournal(t *testing.T) {
-	f := supervisorFixture(t)
+	f := templateSupervisorFixture(t)
 	r := f.enqueue(t, attemptProject, "rollback-expensive-sql", "cli", 2, 1)
 	beforeEvents := attemptCount(t, f.store, `SELECT count(*) FROM events`)
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)

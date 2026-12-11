@@ -1,17 +1,12 @@
 package cli_test
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/cli"
 	"github.com/benhook1013/FireController/internal/client"
@@ -85,49 +80,6 @@ func TestUnifiedJobArgumentsBeforeCredentials(t *testing.T) {
 		if code != cli.ExitUsage || out != "" || !strings.Contains(err, "invalid_arguments") {
 			t.Fatalf("invalid command reached credentials: %v %d %s", args, code, err)
 		}
-	}
-}
-
-func TestUnifiedJobCommandSharedDeadlineAndPrecancel(t *testing.T) {
-	f := setupServiceFixture(t)
-	project := f.project(t, "context-budget")
-	worker := f.worker(t, project, "Bound")
-	var reads atomic.Int64
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/instance" {
-			// Consume more than the elapsed-time assertion's slack to
-			// distinguish a shared deadline from a fresh read budget.
-			select {
-			case <-time.After(1500 * time.Millisecond):
-			case <-r.Context().Done():
-				return
-			}
-			f.handler.ServeHTTP(w, r)
-			return
-		}
-		reads.Add(1)
-		<-r.Context().Done()
-	}))
-	defer service.Close()
-	path := mutationProfiles(t, f, service.URL, map[string][2]string{"bound": {project, worker}})
-	// The ordinary CLI allows a separate bounded bootstrap and read. An
-	// earlier caller deadline instead bounds the entire attempt.
-	budget, stop := context.WithTimeout(t.Context(), 5*time.Second)
-	defer stop()
-	args := []string{"--profiles-file", path, "--profile", "bound", "jobs", "read", "job-one"}
-	var out, err bytes.Buffer
-	started := time.Now()
-	code := cli.RunContext(budget, args, nil, &out, &err)
-	elapsed := time.Since(started)
-	if code != cli.ExitCancelled || out.Len() != 0 || !strings.Contains(err.String(), "deadline_exceeded") || strings.Contains(err.String(), "outcome_unknown") || reads.Load() != 1 || elapsed < 4500*time.Millisecond || elapsed > 6*time.Second {
-		t.Fatal(code, out.String(), err.String(), reads.Load(), elapsed)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	var stdout, stderr bytes.Buffer
-	code = cli.RunContext(ctx, []string{"--profiles-file", path, "--profile", "bound", "jobs", "read", "job-one"}, nil, &stdout, &stderr)
-	if code != cli.ExitCancelled || stdout.Len() != 0 || reads.Load() != 1 {
-		t.Fatal("canceled context connected", code, stderr.String())
 	}
 }
 

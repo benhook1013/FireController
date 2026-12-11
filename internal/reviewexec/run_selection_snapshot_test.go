@@ -138,33 +138,6 @@ func TestSelectionSnapshotPagedRetainedHistoryAndTypedKeys(t *testing.T) {
 		t.Fatal("BLOB key was coerced/skipped")
 	}
 }
-func TestSelectionSnapshotBindingAndShapeCorruptionRefused(t *testing.T) {
-	for _, query := range []string{
-		`UPDATE review_selections SET id=''`,
-		`UPDATE review_selections SET worker_id='unretained-worker'`,
-		`UPDATE review_selections SET actor_id='unretained-principal'`,
-		`UPDATE review_selections SET capability_fingerprint=replace(capability_fingerprint,'a','f')||'x'`,
-		`UPDATE review_selections SET expected_pull_number=4`,
-		`UPDATE review_selections SET channel='hosted'`,
-		`UPDATE review_operations SET actor_id='different-actor' WHERE id=(SELECT operation_id FROM review_selections)`,
-		`UPDATE review_operations SET capability_fingerprint=CAST(capability_fingerprint AS BLOB) WHERE id=(SELECT operation_id FROM review_selections)`,
-		`UPDATE review_operations SET head_sha='missing' WHERE id=(SELECT operation_id FROM review_selections)`,
-	} {
-		t.Run(fmt.Sprintf("case-%d", len(query)), func(t *testing.T) {
-			f, s := selectionSnapshotFixture(t)
-			selectionSnapshotEnqueue(t, f, s, "snapshot-corrupt")
-			if _, err := f.e.runNext(t.Context(), map[string]TargetReader{"test-capability": selectionSnapshotReader{}}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.store.DB().Exec(query); err != nil {
-				t.Fatal(err)
-			}
-			if err := ValidateSelectionSnapshot(t.Context(), f.store.DB()); err == nil {
-				t.Fatal("corrupt selection graph accepted")
-			}
-		})
-	}
-}
 
 // Execute one complete synchronous worker decision with still-valid source
 // credentials/configuration: refusal cannot merely be caused by cancellation

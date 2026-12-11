@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/fixturestore"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviewruntime"
@@ -61,14 +62,7 @@ func (d *sourceStartupObserver) StartRecovery(ctx context.Context) (<-chan error
 
 func sourceWorkersFixture(t *testing.T) (*core.Store, *reviewexec.Engine) {
 	t.Helper()
-	store, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "private"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := reviewexec.EnsureSchema(t.Context(), store); err != nil {
-		t.Fatal(err)
-	}
+	store := fixturestore.Open(t, filepath.Join(t.TempDir(), "private"), "fcd-source-workers", reviewexec.EnsureSchema)
 	engine, err := reviewexec.New(store, []reviewexec.Capability{{ID: "source-capability", Provider: "coderabbit", Account: "source-account", Channels: []string{"cli"}}})
 	if err != nil {
 		t.Fatal(err)

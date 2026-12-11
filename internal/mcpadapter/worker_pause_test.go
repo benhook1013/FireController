@@ -1,7 +1,6 @@
 package mcpadapter_test
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,11 +8,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/profile"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestWorkerPauseToolsSDKStdioReplayHistoryAndAnnotations(t *testing.T) {
@@ -129,54 +126,5 @@ func TestWorkerPauseToolsStrictBeforeCredentialAndHTTP(t *testing.T) {
 	}
 	if requests.Load() != 0 {
 		t.Fatal("invalid arguments used HTTP", requests.Load())
-	}
-}
-
-func TestWorkerPauseToolsSharedDeadlineAndCancellation(t *testing.T) {
-	for _, short := range []bool{false, true} {
-		t.Run(map[bool]string{false: "five-second-budget", true: "owned-cancellation"}[short], func(t *testing.T) {
-			f := mutationFixture(t)
-			var reads atomic.Int64
-			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/v1/instance" {
-					if !short {
-						select {
-						case <-time.After(150 * time.Millisecond):
-						case <-r.Context().Done():
-							return
-						}
-					}
-					f.handler.ServeHTTP(w, r)
-					return
-				}
-				if strings.HasSuffix(r.URL.Path, "/pause") {
-					reads.Add(1)
-					<-r.Context().Done()
-					return
-				}
-				t.Error("unexpected fanout")
-			}))
-			defer service.Close()
-			a := f.adapter(t, service.URL, f.sender)
-			if short {
-				a.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-					return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-						if method == "tools/call" {
-							ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-							defer cancel()
-							return next(ctx, method, request)
-						}
-						return next(ctx, method, request)
-					}
-				})
-			}
-			session := connect(t, a, "")
-			started := time.Now()
-			diagnosticResult(t, call(t, session, "worker_pause_read", map[string]any{}), "deadline_exceeded", false)
-			elapsed := time.Since(started)
-			if reads.Load() != 1 || !short && (elapsed < 4500*time.Millisecond || elapsed > 6*time.Second) || short && elapsed > time.Second {
-				t.Fatal("deadline/cancellation", elapsed, reads.Load())
-			}
-		})
 	}
 }

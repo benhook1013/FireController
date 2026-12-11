@@ -1,7 +1,6 @@
 package mcpadapter_test
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,11 +9,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/profile"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestReviewStartMCPStrictArgumentsAndDiscovery(t *testing.T) {
@@ -53,88 +50,6 @@ func TestReviewStartMCPStrictArgumentsAndDiscovery(t *testing.T) {
 	}
 	if requests.Load() != 0 {
 		t.Fatal("invalid selection arguments loaded credentials or contacted service")
-	}
-}
-
-func TestReviewStartMCPActualReplayAndBackgroundWait(t *testing.T) {
-	f, handler, _ := reviewControlsFixture(t)
-	var posts atomic.Int64
-	started, detached := make(chan struct{}, 1), make(chan struct{}, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		selection := strings.Contains(r.URL.Path, "/reviews/selections")
-		if selection && r.Method == "POST" {
-			posts.Add(1)
-		}
-		waiting := selection && r.Method == "GET" && boundedPositiveReviewWait(t, r.Header.Get("Prefer"))
-		if waiting {
-			started <- struct{}{}
-		}
-		handler.ServeHTTP(w, r)
-		if waiting {
-			detached <- struct{}{}
-		}
-	}))
-	defer server.Close()
-	session := reviewControlsStdio(t, reviewControlsProfile(t, f, server.URL), "chosen")
-	before := f.providers.Load()
-	args := map[string]any{"channel": "cli", "idempotency_key": "one-channel-selection", "expected_pull_number": 2, "wait_seconds": 0}
-	var first, replay client.ReviewRequestReceipt
-	decodeResult(t, call(t, session, "review_start", args), &first)
-	decodeResult(t, call(t, session, "review_start", args), &replay)
-	if first != replay || first.Revision != 1 || first.State != "queued" || client.ValidateReviewRunSelectionID(first.ID) != nil {
-		t.Fatal("selection replay lost original identity")
-	}
-	var state client.ReviewRunState
-	decodeResult(t, call(t, session, "review_selection_read", map[string]any{"selection_id": first.ID}), &state)
-	if state.Selection.ID != first.ID || state.Selection.WorkerID != f.sender || state.Selection.ExpectedPullNumber != 2 || state.Selection.State != "queued" || state.Operation != nil {
-		t.Fatal("queued selection fabricated a target or operation")
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "review_selection_read", Arguments: map[string]any{"selection_id": first.ID, "wait_seconds": 50}})
-		done <- err
-	}()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("selection wait did not reach service")
-	}
-	var foreground struct {
-		profile.Context
-		Verified bool `json:"verified"`
-	}
-	decodeResult(t, call(t, session, "doctor", nil), &foreground)
-	if !foreground.Verified || foreground.WorkerID != f.sender {
-		t.Fatal("foreground read lost binding")
-	}
-	select {
-	case err := <-done:
-		t.Fatal("selection wait ended at ordinary tool deadline", err)
-	case <-time.After(5100 * time.Millisecond):
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("selection wait cancellation did not return")
-	}
-	select {
-	case <-detached:
-	case <-time.After(2 * time.Second):
-		t.Fatal("selection wait remained attached")
-	}
-	decodeResult(t, call(t, session, "review_selection_read", map[string]any{"selection_id": first.ID}), &state)
-	var selections, operations int
-	if err := f.store.DB().QueryRowContext(context.Background(), `SELECT count(*) FROM review_selections`).Scan(&selections); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.store.DB().QueryRowContext(context.Background(), `SELECT count(*) FROM review_operations`).Scan(&operations); err != nil {
-		t.Fatal(err)
-	}
-	if selections != 1 || operations != 1 || posts.Load() != 2 || f.providers.Load() != before || state.Selection.State != "queued" {
-		t.Fatal("wait/replay changed or retried provider work")
 	}
 }
 

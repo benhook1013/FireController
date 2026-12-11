@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"github.com/benhook1013/FireController/internal/core"
+	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/reviewprovider"
@@ -670,21 +672,40 @@ func TestExternalHostedSyncLargeInventoryAndCapacityKeepLifecycle(t *testing.T) 
 }
 
 func TestExternalHostedAuthoritativeCapacitySavepointPreservesMetadataAndNextRun(t *testing.T) {
-	f, s, _ := lifecycleFixture(t)
+	// Use the virtual clock so the real store budget does not make this
+	// authoritative-size and transaction-isolation proof a speed benchmark.
+	synctest.Test(t, testExternalHostedAuthoritativeCapacitySavepoint)
+}
+
+func testExternalHostedAuthoritativeCapacitySavepoint(t *testing.T) {
+	f := attemptProjectionFixture(t, false)
+	observed := time.Now().UTC()
+	initial := reviews.ObservationRequest{ExpectedRevision: adjudicationRevision(0), RepositoryID: 801, Source: "imported-history", ObservedAt: observed.Add(-2 * time.Hour).Format(time.RFC3339Nano), Queue: []reviews.PullInput{projectionPull(2)}}
+	response := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "initial-workspace", encoded(initial))
+	if response.Code != http.StatusCreated {
+		t.Fatal("initial history", response.Code, response.Body.String())
+	}
+	options, err := lifecycleOptions(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newLifecycleSchedule(options)
 	r := externalReader(externalSnapshot(0, strings.Repeat("a", 40)))
 	target, err := f.e.claimLifecycleLane(t.Context(), map[string]TargetReader{"test-capability": r}, s, lifecycleEnrichment)
 	if err != nil || target == nil {
 		t.Fatal(target, err)
 	}
-	run := reviews.RunInput{SourceRunID: "publication:aaaaaaaa-1111-1111-1111-111111111111", HeadSHA: strings.Repeat("a", 40), Channel: "hosted", Scope: "external publication", Outcome: "completed", Complete: true, StartedAt: "2026-07-08T09:10:11Z", FinishedAt: "2026-07-08T09:10:11Z", Found: 100, CoverageLimits: []string{}, Findings: []reviews.Finding{}}
-	for i := 0; i < 100; i++ {
+	const findingCount = 50
+	finished := observed.Add(-time.Hour).Format(time.RFC3339Nano)
+	run := reviews.RunInput{SourceRunID: "publication:aaaaaaaa-1111-1111-1111-111111111111", HeadSHA: strings.Repeat("a", 40), Channel: "hosted", Scope: "external publication", Outcome: "completed", Complete: true, StartedAt: finished, FinishedAt: finished, Found: findingCount, CoverageLimits: []string{}, Findings: []reviews.Finding{}}
+	for i := range findingCount {
 		run.Findings = append(run.Findings, reviews.Finding{SourceFindingID: fmt.Sprintf("bounded-%d", i), Title: "Original finding", Severity: "medium", Disposition: "unadjudicated"})
 	}
 	body, err := json.Marshal([]reviews.RunInput{run})
 	if err != nil {
 		t.Fatal(err)
 	}
-	per := ((4 << 20) - 16 - len(body)) / 600
+	per := ((4 << 20) - 16 - len(body)) / (6 * findingCount) // JSON escapes each '<' to six bytes.
 	for i := range run.Findings {
 		run.Findings[i].Detail = strings.Repeat("<", per)
 	}

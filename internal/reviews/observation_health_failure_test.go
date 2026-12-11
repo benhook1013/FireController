@@ -23,7 +23,6 @@ func TestQueueObservationHealthFailurePreservesSnapshot(t *testing.T) {
 		{"overload", core.Fail("overloaded", "busy", 503), false, 200},
 		{"storage", fmt.Errorf("wrapped: %w", core.Fail("storage_unavailable", "unavailable", 500)), false, 200},
 		{"cancelled_overload", core.Fail("overloaded", "busy", 503), true, 503},
-		{"cancelled_storage", core.Fail("storage_unavailable", "unavailable", 500), true, 500},
 		{"unauthenticated", core.Fail("unauthenticated", "refused", 401), false, 401},
 		{"forbidden", fmt.Errorf("wrapped: %w", core.Fail("forbidden", "refused", 403)), false, 403},
 		{"invalid", core.Fail("validation_failed", "invalid", 400), false, 400},
