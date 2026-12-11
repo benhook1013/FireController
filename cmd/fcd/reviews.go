@@ -44,6 +44,7 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 				return nil, nil, nil, err
 			}
 			options = append(options, reviewexec.WithHostedRetainedDecoder(reviewruntime.HostedRetainedDecoder(hostedCaptures)))
+			options = append(options, reviewexec.WithHostedUnreadReader(reviewruntime.HostedUnreadReader(hostedCaptures)))
 			break
 		}
 	}

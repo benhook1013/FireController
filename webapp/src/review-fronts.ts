@@ -75,7 +75,11 @@ const frontHolds = new Map<string, ReviewChannelPosition>([
   ],
   [
     'hosted_capture_needs_attention',
-    { text: 'Import pending', description: 'A finished Hosted review of this PR needs import recovery.' },
+    {
+      text: 'Couldn’t read',
+      description:
+        'FireController couldn’t read a finished CodeRabbit review of this PR. The review agent records it by hand from the raw comments in Attempts.',
+    },
   ],
   [
     'review_evidence_pending',

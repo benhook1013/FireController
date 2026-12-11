@@ -146,6 +146,7 @@ type Engine struct {
 	queuedHintBudget         time.Duration
 	selection                selectionBudgets
 	hostedRetainedDecoder    HostedRetainedDecoder
+	hostedUnreadReader       HostedUnreadReader
 	sourceReadGroups         map[string]string
 	draftProbeCursor         string
 	draftProbePermit         atomic.Bool

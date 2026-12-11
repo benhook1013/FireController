@@ -91,7 +91,7 @@ func parseReview(call invocation, args []string) (invocation, bool) {
 	}
 	list := call.subcommand == "queue" || call.subcommand == "runs" || call.subcommand == "attempts" || call.subcommand == "routes"
 	switch call.subcommand {
-	case "queue", "pull", "runs", "attempts", "run", "evidence", "adjudication", "operation", "assess", "source-operation", "route", "routes", "publication":
+	case "queue", "pull", "runs", "attempts", "run", "evidence", "adjudication", "operation", "assess", "source-operation", "route", "routes", "publication", "hosted-unread":
 	case "execution":
 		return call, len(args) == 0
 	default:
@@ -162,6 +162,9 @@ func parseReview(call invocation, args []string) (invocation, bool) {
 	if call.subcommand == "publication" {
 		return call, client.ValidateReviewCheckpointID(call.position[0]) == nil
 	}
+	if call.subcommand == "hosted-unread" {
+		return call, client.ValidateHostedUnreadAttempt(call.position[0]) == nil
+	}
 	if call.subcommand == "route" {
 		return call, client.ValidateReviewRouteID(call.position[0]) == nil
 	}
@@ -223,6 +226,8 @@ func executeReview(ctx context.Context, service *client.Client, call invocation)
 		return client.AgentCIWatch(value), err
 	case "publication":
 		return service.ReviewCheckpointPublication(ctx, call.position[0])
+	case "hosted-unread":
+		return service.HostedUnreadComments(ctx, call.position[0])
 	case "route":
 		return service.ReviewFindingRoute(ctx, call.position[0])
 	case "routes":

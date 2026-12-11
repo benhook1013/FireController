@@ -2649,3 +2649,13 @@ select {
     margin: 12px 16px;
   }
 }
+
+.review-attempts .review-unread {
+  grid-column: 1 / -1;
+}
+.review-unread-comments pre {
+  max-height: 24rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

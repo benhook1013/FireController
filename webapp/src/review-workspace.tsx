@@ -1,6 +1,7 @@
 import { recentMergedDisplayOrder, recentMergedDisplayDistances } from './review-merged-order';
 import { validSubmissionEvidence } from './review-progress';
-import { reviewAttemptCause, reviewAttemptStatus } from './review-attempt-status';
+import { hostedImportIncomplete, reviewAttemptCause, reviewAttemptStatus } from './review-attempt-status';
+import { HostedUnreadReview } from './review-hosted-unread';
 import { ReviewAttemptBadge, ReviewLaneDetailsBadge } from './review-attempt-badge';
 import { useReviewPillCapacity } from './review-pill-capacity';
 import { useReloadWindow, validQueueWindow, type QueueWindow } from './reload-window';
@@ -1505,6 +1506,9 @@ export function ReviewAttempts({
                     <span>{attempt.source_attempt_id}</span>
                     <span>{attempt.source_run_id || 'No run attached'}</span>
                   </div>
+                  {attempt.state === 'failed' && hostedImportIncomplete(attempt) && (
+                    <HostedUnreadReview attemptID={attempt.source_attempt_id} />
+                  )}
                 </li>
               );
             })}

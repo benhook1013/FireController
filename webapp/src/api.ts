@@ -87,6 +87,7 @@ import type {
   ReviewRoutedFindingDetail,
 } from './review-routed-findings';
 import type { ReviewDeferredOptions, ReviewDeferredPage } from './review-deferred-findings';
+import type { HostedUnreadComments } from './review-hosted-unread';
 
 // The service owns response sizes: list pages stop at their item and byte
 // budgets and every JSON response is capped at 16 MiB (core.MaxResponseBytes).
@@ -2837,6 +2838,24 @@ export class Api {
     )
       throw new ApiError('invalid_response', 'The service returned invalid deferred findings.');
     return value as unknown as ReviewDeferredPage;
+  }
+  async hostedUnreadComments(attemptID: string, signal?: AbortSignal): Promise<HostedUnreadComments> {
+    if (!/^review_attempt_[A-Za-z0-9_-]{1,113}$/u.test(attemptID))
+      throw new ApiError('invalid_request', 'Select a Hosted attempt.');
+    const value = await this.finiteGet(
+      this.projectRoute(`reviews/attempts/${encodeURIComponent(attemptID)}/unread-comments`),
+      signal,
+    );
+    if (
+      !record(value) ||
+      value.status !== 'couldnt_read' ||
+      value.attempt_id !== attemptID ||
+      !pullNumber(Number(value.pull_number)) ||
+      !Array.isArray(value.comments) ||
+      !value.comments.every((item) => record(item) && typeof item.body === 'string' && typeof item.kind === 'string')
+    )
+      throw new ApiError('invalid_response', 'The service returned invalid unread review comments.');
+    return value as unknown as HostedUnreadComments;
   }
   async reviewRoutedFindings(
     options: ReviewRoutedFindingsOptions = {},

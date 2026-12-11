@@ -175,7 +175,7 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 	definitions = append(definitions, trackingDefinitions()...)
 	definitions = append(definitions, messageWaitDefinition())
 	definitions = append(definitions, ciWatchDefinition())
-	definitions = append(definitions, reviewActivityDefinition(), reviewDeferredDefinition())
+	definitions = append(definitions, reviewActivityDefinition(), reviewDeferredDefinition(), hostedUnreadDefinition())
 	definitions = append(definitions, actionsDiagnosticDefinition(), actionsRunDiagnosticDefinition(), actionsJobLogDefinition())
 	definitions = append(definitions, reviewSchedulingDefinitions()...)
 	definitions = append(definitions, operationListDefinition(), reviewWatchDefinition())
@@ -429,6 +429,8 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 					value, err = service.ReviewActivity(ctx, args.reviewActivity)
 				case "review_deferred_list":
 					value, err = service.ReviewDeferred(ctx, args.reviewDeferred)
+				case "review_hosted_unread_read":
+					value, err = service.HostedUnreadComments(ctx, args.id)
 				case "review_selection_decision_history":
 					value, err = service.ReviewSelectionDecisionHistory(ctx, args.roundChannel, args.decisionBefore, args.limit)
 				case "review_lane_diagnostic":

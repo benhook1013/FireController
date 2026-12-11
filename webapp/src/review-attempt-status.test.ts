@@ -247,7 +247,7 @@ describe('visible attempt reasons', () => {
     ['hosted_finished_inventory_unproven', 'CodeRabbit finished. FireController could not verify all findings.'],
     [
       'hosted_finished_incomplete',
-      'CodeRabbit finished. FireController could not verify all findings. The Hosted slot was released.',
+      'CodeRabbit finished but FireController couldn’t read the review. The review agent records it by hand.',
     ],
     ['allowance_exhausted', 'Included CLI quota was exhausted'],
     ['constructor', 'Constructor'],

@@ -495,8 +495,8 @@ describe('unread Hosted review hold', () => {
       pull_number: 1,
       channels: [{ ...control('hosted'), unread_reviews: true }, control('cli')],
     };
-    expect(reviewChannelPosition(pull(1), snapshot, 'hosted', value(), progress)?.text).toBe('Import pending');
-    expect(reviewChannelPosition(pull(1), snapshot, 'cli', value(), progress)?.text).not.toBe('Import pending');
+    expect(reviewChannelPosition(pull(1), snapshot, 'hosted', value(), progress)?.text).toBe('Couldn’t read');
+    expect(reviewChannelPosition(pull(1), snapshot, 'cli', value(), progress)?.text).not.toBe('Couldn’t read');
   });
 });
 

@@ -19,6 +19,7 @@ import (
 func (e *Engine) Register(mux apiroutes.Registrar) {
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/reviews/attempts/{attempt_id}/retained-recovery", e.recoverHostedRetainedHTTP)
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/reviews/attempts/{attempt_id}/unread-release", e.releaseUnreadHostedHTTP)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/reviews/attempts/{attempt_id}/unread-comments", e.readUnreadHostedHTTP)
 	e.registerFollowingHTTP(mux)
 	e.registerCIWatchHTTP(mux)
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/reviews/actions-liveness/observe", e.actionsDiagnosticHTTP)

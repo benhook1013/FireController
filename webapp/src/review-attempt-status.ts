@@ -160,7 +160,7 @@ export function reviewAttemptCause(attempt: ReviewAttemptSummary): string {
     preparation_missing: 'The prepared review is no longer available',
     hosted_finished_inventory_unproven: 'CodeRabbit finished. FireController could not verify all findings.',
     hosted_finished_incomplete:
-      'CodeRabbit finished. FireController could not verify all findings. The Hosted slot was released.',
+      'CodeRabbit finished but FireController couldn’t read the review. The review agent records it by hand.',
     hosted_allowance_cooldown: 'Hosted allowance stopped this attempt',
     allowance_exhausted: 'Included CLI quota was exhausted',
     allowance_unavailable: 'CLI quota could not be checked',
@@ -169,7 +169,7 @@ export function reviewAttemptCause(attempt: ReviewAttemptSummary): string {
     cli_partial_settled: 'The CLI review ended without full coverage',
     source_rate_limit_wait: 'GitHub rate limit delayed preparation',
     cli_partial_comparison_already_reviewed: 'Automatic CLI is waiting for the comparison to change',
-    hosted_capture_needs_attention: 'Hosted is waiting: a finished review of this PR needs import recovery',
+    hosted_capture_needs_attention: 'Hosted is waiting: a finished review of this PR couldn’t be read yet',
     capture_retained: 'Review output is available in history',
     capture_retention_failed: 'The review result could not be retained',
     capture_disk_full: 'The Controller ran out of disk space while saving the review result',

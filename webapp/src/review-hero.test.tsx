@@ -408,7 +408,7 @@ describe('retained attempt diagnostics', () => {
       'failed',
       'hosted_finished_incomplete',
       'Failed',
-      'CodeRabbit finished. FireController could not verify all findings. The Hosted slot was released.',
+      'CodeRabbit finished but FireController couldn’t read the review. The review agent records it by hand.',
     ],
     ['held', 'hosted_allowance_cooldown', 'Held', 'Waiting for hosted allowance'],
     ['rate_limited', 'allowance_exhausted', 'Cooldown', 'CLI allowance exhausted'],
