@@ -12,11 +12,10 @@ Add an entry when Ben decides how something should behave. Keep it to: what the 
 
 ### B01 Hosted reply wait backs off, then re-asks once
 
-- **Rule:** when a CodeRabbit allowance query gets no reply in time, the lane holds `hosted_allowance_reply_pending` and rechecks without reposting on a 2, 5, 10, 20, 30 minute backoff inside a 2 hour window. A silent query is re-asked once after 10 minutes and the re-ask waits 30 minutes. Only a reply attributed to the waiting query files one replacement request; a stated cooldown defers it; a chain is capped at 3. A chain that ends without a replacement reminds the PR's owner (B02).
+- **Rule:** when a CodeRabbit allowance query gets no reply in time, the lane holds `hosted_allowance_reply_pending` and rechecks without reposting on a 2, 5, 10, 20, 30 minute backoff (the last step repeats, and no check passes the wait's end). The first wait lasts 10 minutes; a silent query is then re-asked once and the re-ask waits 30 minutes. Holds older than 2 hours are not picked up. Only a reply attributed to the waiting query files one replacement request; a stated cooldown defers it; a chain is capped at 3. A chain that ends without a replacement reminds the PR's owner (B02).
 - **Why:** CodeRabbit answers late under load. Without the wait a lane stalls forever; without the backoff and cap it reposts queries in a loop.
 - **Origin:** 11b39a9f (3 Dec 2026), wrongly removed in c291fe4c, restored in e97163c2 (11 Dec 2026).
-- **Pinned by:** `internal/reviewruntime/hosted_reply_wait_test.go`: `TestHostedReplyWaitRechecksWithoutRepostAndFilesOneReplacement`, `TestHostedReplyWaitEndsOnHeadChangeDeadlineAndAbandon`, `TestHostedReplyWaitHonoursStatedCooldown`, `TestHostedReplyWaitIgnoresReplyAfterNewerCommand`.
-- **Gap:** the backoff steps and the 2 hour window (`hostedReplyWaitSchedule`, `hostedReplyWaitWindow` in `internal/reviewexec/hosted_reply_wait.go`) and the chain cap of 3 are not asserted by value.
+- **Pinned by:** `internal/reviewexec/hosted_reply_wait_schedule_test.go`: `TestHostedReplyWaitScheduleIsBensDesign` (steps, 2 hour window, chain cap, 10 and 30 minute waits by value); `internal/reviewruntime/hosted_reply_wait_test.go`: `TestHostedReplyWaitRechecksWithoutRepostAndFilesOneReplacement`, `TestHostedReplyWaitEndsOnHeadChangeDeadlineAndAbandon`, `TestHostedReplyWaitHonoursStatedCooldown`, `TestHostedReplyWaitIgnoresReplyAfterNewerCommand`.
 
 ### B02 Blocked work reminds its owner: at once, 1 hour, then every 4 hours
 
