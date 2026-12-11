@@ -71,31 +71,6 @@ func TestSharedProjectBackupRetainsHandlesAndExactSummaryHistory(t *testing.T) {
 	}
 }
 
-func TestSharedProjectBackupAcceptsPriorJobsSixAndAbsentHandlesWithoutMigration(t *testing.T) {
-	f := newRestoreFixture(t)
-	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE IF EXISTS worker_host_wake_claims; DROP TABLE IF EXISTS worker_wake_locations; DROP TABLE IF EXISTS job_blockers; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history;DROP TABLE job_summaries;UPDATE metadata SET value='6' WHERE key='schema:jobs';DROP TABLE project_handles;DELETE FROM metadata WHERE key='schema:project_handles'`); err != nil {
-		t.Fatal(err)
-	}
-	bundle := restoreBundle(t, f)
-	immutable := restoreTree(t, bundle.Path)
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(t.TempDir(), "old-inactive")
-	if _, err := Restore(t.Context(), bundle.Path, target); err != nil {
-		t.Fatal(err)
-	}
-	if got := generationRead(t, target, `SELECT value FROM metadata WHERE key='schema:jobs'`)[0][0]; got != "6" {
-		t.Fatal("predecessor schema changed", got)
-	}
-	if rows := generationRead(t, target, `SELECT name FROM sqlite_schema WHERE name IN ('project_handles','job_summaries','job_summary_history')`); len(rows) != 0 {
-		t.Fatal("inspection or restore migrated predecessor")
-	}
-	if !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
-		t.Fatal("predecessor bundle changed")
-	}
-}
-
 func assertSharedProjectBundleRefused(t *testing.T, path string) {
 	t.Helper()
 	before := restoreTree(t, path)
@@ -116,6 +91,7 @@ func TestSharedProjectBackupRefusesResealedSemanticAndPhysicalCorruption(t *test
 	f := newRestoreFixture(t)
 	seedBackupJobSummaries(t, f)
 	before := backupRows(t, f.store.DB())
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	cases := []struct{ name, sql string }{
 		{"missing-handle", `DELETE FROM project_handles`},
 		{"handle-blob", `PRAGMA ignore_check_constraints=ON;UPDATE project_handles SET handle=CAST(handle AS BLOB);PRAGMA ignore_check_constraints=OFF`},
@@ -134,7 +110,7 @@ func TestSharedProjectBackupRefusesResealedSemanticAndPhysicalCorruption(t *test
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertSharedProjectBundleRefused(t, bundle.Path)
 		})

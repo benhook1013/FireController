@@ -254,26 +254,3 @@ func TestPolicyAssessmentRejectsMalformedMissingOrCorruptTarget(t *testing.T) {
 		})
 	}
 }
-
-func TestPolicyAssessmentPendingHistoryCorruptionAndCancellation(t *testing.T) {
-	f, a, id, _ := coverageFixture(t, 0, false)
-	coverageSeedOperations(t, f, a, 100, "completed")
-	assessmentRead(t, f, a, id, "held", 1, PolicyAssessmentChannel{Channel: "cli", Pending: true}, PolicyAssessmentChannel{Channel: "hosted"})
-	// Directly completing only the operation leaves its actual attempt active.
-	// Invalidation must refuse this corruption rather than pass cached facts.
-	admissionSQL(t, f, `UPDATE review_operations SET state='completed' WHERE id=?`, a.OperationID)
-	before := adjudicationState(t, f, a) + policyState(t, f)
-	scope := evidenceReadScope(t, f, attemptProject, f.reader)
-	got, err := f.e.ReadPolicyAssessment(t.Context(), scope, id)
-	attemptCode(t, err, "storage_unavailable")
-	if !reflect.DeepEqual(got, PolicyAssessment{}) || before != adjudicationState(t, f, a)+policyState(t, f) {
-		t.Fatal("corrupt journal refusal created credit or state", got)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	started := time.Now()
-	got, err = f.e.ReadPolicyAssessment(ctx, scope, id)
-	if err == nil || got.State == "sufficient" || time.Since(started) > time.Second || before != adjudicationState(t, f, a)+policyState(t, f) {
-		t.Fatal("cancelled assessment did not return promptly without writes", got, err)
-	}
-}

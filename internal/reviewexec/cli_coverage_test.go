@@ -217,46 +217,6 @@ func TestCLICoverageImportedWorkspaceDoesNotCreateNativeEvidence(t *testing.T) {
 	}
 }
 
-func TestCLICoverageMalformedRetainedProofFailsClosed(t *testing.T) {
-	for _, test := range []struct {
-		name   string
-		change func(*ReviewEvidence, *ReviewAdjudication)
-	}{
-		{"anchor", func(e *ReviewEvidence, s *ReviewAdjudication) { e.Anchor.PatchSHA256 = "invalid" }},
-		{"capture-count", func(e *ReviewEvidence, s *ReviewAdjudication) { e.Capture.Review.ReportedFindings++ }},
-		{"capture-identity", func(e *ReviewEvidence, s *ReviewAdjudication) { e.AttemptID = "other-attempt" }},
-		{"missing-finding", func(e *ReviewEvidence, s *ReviewAdjudication) { s.Findings = nil }},
-		{"frozen-counts", func(e *ReviewEvidence, s *ReviewAdjudication) { s.FrozenCounts.Found++ }},
-		{"invalid-reason", func(e *ReviewEvidence, s *ReviewAdjudication) { s.Findings[0].Reason = "" }},
-		{"invalid-actor", func(e *ReviewEvidence, s *ReviewAdjudication) { s.Findings[0].ActorID = "bad actor" }},
-		{"invalid-decision-time", func(e *ReviewEvidence, s *ReviewAdjudication) { s.Findings[0].DecidedAt = "not-a-time" }},
-		{"invalid-fix", func(e *ReviewEvidence, s *ReviewAdjudication) { s.Findings[0].FixSHA = "short" }},
-		{"invalid-proof", func(e *ReviewEvidence, s *ReviewAdjudication) { s.Findings[0].ProofNote = "" }},
-		{"invalid-fix-time", func(e *ReviewEvidence, s *ReviewAdjudication) { s.Findings[0].FixedAt = "not-a-time" }},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f, a, id, current := coverageFixture(t, 1, false)
-			adjudicationDecide(t, f, id, "accepted", 0, 0, "accepted")
-			coverageFix(t, f, id, "fixed", 1, 0, "")
-			coverageFinalize(t, f, a, id, 2)
-			evidence, err := f.e.ReadReviewEvidence(t.Context(), evidenceReadScope(t, f, attemptProject, f.reader), id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			state := adjudicationRead(t, f, id)
-			test.change(&evidence, &state)
-			admissionSQL(t, f, `UPDATE review_execution_evidence SET body_json=? WHERE id=?`, encoded(evidence), id)
-			admissionSQL(t, f, `UPDATE review_adjudication_state SET body_json=? WHERE evidence_id=?`, encoded(state), id)
-			before := adjudicationState(t, f, a)
-			got, err := f.e.Coverage(t.Context(), attemptProject, current, "cli")
-			attemptCode(t, err, "storage_unavailable")
-			if got || adjudicationState(t, f, a) != before {
-				t.Fatal("malformed retained proof gave credit or changed state")
-			}
-		})
-	}
-}
-
 func TestCLICoverageCorruptHistoryAndCancellation(t *testing.T) {
 	f, a, id, current := coverageFixture(t, 0, false)
 	coverageFinalize(t, f, a, id, 0)

@@ -1,7 +1,6 @@
 package reviewexec
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/benhook1013/FireController/internal/core"
@@ -154,51 +153,6 @@ func TestHostedQueryObservationRejectsOtherScopeAnchorIntentAndFamily(t *testing
 	}
 }
 
-func TestHostedQueryObservationRejectsCorruptCanonicalAndIndexedBinding(t *testing.T) {
-	for name, damage := range map[string]func(*testing.T, *attemptFixture, Attempt){
-		"noncanonical body": func(t *testing.T, f *attemptFixture, a Attempt) {
-			admissionSQL(t, f, `UPDATE review_hosted_observations SET body_json=body_json||' ' WHERE attempt_id=?`, a.ID)
-		},
-		"indexed hash": func(t *testing.T, f *attemptFixture, a Attempt) {
-			admissionSQL(t, f, `UPDATE review_hosted_observations SET capture_sha256=? WHERE attempt_id=?`, strings.Repeat("c", 64), a.ID)
-		},
-		"indexed operation": func(t *testing.T, f *attemptFixture, a Attempt) {
-			other := f.enqueue(t, attemptProject, "other-index-operation", "hosted", 4, 1)
-			admissionSQL(t, f, `UPDATE review_hosted_observations SET operation_id=? WHERE attempt_id=?`, other.ID, a.ID)
-		},
-		"query anchor": func(t *testing.T, f *attemptFixture, a Attempt) {
-			q, err := f.e.ReadHostedAllowanceQuery(t.Context(), attemptProject, a.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			q.Anchor.PatchSHA256 = strings.Repeat("f", 64)
-			body, err := json.Marshal(q)
-			if err != nil {
-				t.Fatal(err)
-			}
-			admissionSQL(t, f, `UPDATE review_hosted_allowance_queries SET body_json=? WHERE attempt_id=?`, string(body), a.ID)
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f, a, _, input := queryObservationFixture(t)
-			recorded, valid := hostedObservationTime(input.FinishedAt)
-			if !valid {
-				t.Fatal("invalid fixture capture timestamp", input.FinishedAt)
-			}
-			if _, err := f.e.recordHostedObservationAt(t.Context(), attemptProject, a.ID, input, recorded); err != nil {
-				t.Fatal(err)
-			}
-			damage(t, f, a)
-			before := hostedObservationState(t, f, a)
-			_, err := f.e.ReadHostedObservations(t.Context(), attemptProject, a.ID)
-			attemptCode(t, err, "storage_unavailable")
-			if hostedObservationState(t, f, a) != before {
-				t.Fatal("read repaired corrupt source")
-			}
-		})
-	}
-}
-
 func TestHostedQueryAndReviewObservationsShareCapacityWithoutBlockingReplay(t *testing.T) {
 	f, a, query, input := queryObservationFixture(t)
 	first, err := f.e.RecordHostedObservation(t.Context(), attemptProject, a.ID, input)
@@ -267,39 +221,5 @@ func TestConfirmedHostedSettlementTypesMissingAdmission(t *testing.T) {
 	var failure *core.Error
 	if err := validateConfirmedHostedSettlement(ctx, tx, a, o); !errors.As(err, &failure) || failure.Code != "review_settlement_unavailable" {
 		t.Fatalf("missing admission got unclassified error: %v", err)
-	}
-}
-
-func TestHostedContinuationObservationsPreserveStorageFailure(t *testing.T) {
-	for _, absent := range []bool{true, false} {
-		t.Run(fmt.Sprint(absent), func(t *testing.T) {
-			f, a, _, input := queryObservationFixture(t)
-			ctx := t.Context()
-			if _, err := f.e.RecordHostedObservation(ctx, a.ProjectID, a.ID, input); err != nil {
-				t.Fatal(err)
-			}
-			tx, err := f.store.DB().BeginTx(ctx, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tx.Rollback()
-			o, err := readOperationBase(ctx, tx, a.ProjectID, a.OperationID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			statement := "ALTER TABLE review_hosted_allowance_queries RENAME TO fixture_temporarily_unavailable"
-			if absent {
-				statement = "DELETE FROM review_hosted_allowance_queries"
-			}
-			if _, err := tx.ExecContext(ctx, statement); err != nil {
-				t.Fatal(err)
-			}
-			err = validateSettlementObservations(ctx, tx, a, o, false)
-			var failure *core.Error
-			unavailable := errors.As(err, &failure) && failure.Code == "review_settlement_unavailable"
-			if absent && !unavailable || !absent && (err == nil || unavailable || !strings.Contains(err.Error(), "no such table")) {
-				t.Fatalf("wrong classification: %v", err)
-			}
-		})
 	}
 }

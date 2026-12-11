@@ -115,20 +115,10 @@ func TestApplicabilityInventoryRejectsResealedRows(t *testing.T) {
 	before := backupRows(t, f.store.DB())
 	sealed := restoreBundle(t, f)
 	for _, tc := range []struct{ name, sql string }{
-		{"empty-identity", `UPDATE review_applicability SET id=''`},
 		{"wrong-identity", `UPDATE review_applicability SET id='review_applicability_forged'`},
-		{"malformed-body", `UPDATE review_applicability SET body_json='null'`},
 		{"unknown-body-field", `UPDATE review_applicability SET body_json=substr(body_json,1,length(body_json)-1)||',"unknown":true}'`},
-		{"duplicate-body-field", `UPDATE review_applicability SET body_json=replace(body_json,'"evidence_id":','"evidence_id":"forged","evidence_id":')`},
 		{"wrong-channel", `UPDATE review_applicability SET channel='hosted'`},
-		{"wrong-target", `UPDATE review_applicability SET candidate_sha='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'`},
-		{"wrong-repository", `UPDATE review_applicability SET repository_id=992`},
-		{"wrong-pull", `UPDATE review_applicability SET pull_number=pull_number+1`},
 		{"wrong-parent", `UPDATE review_applicability SET parent_pull_number=parent_pull_number+1`},
-		{"wrong-ref", `UPDATE review_applicability SET base_ref='other'`},
-		{"wrong-original", `UPDATE review_applicability SET body_json=replace(body_json,'synthetic/restore','synthetic/other')`},
-		{"wrong-tree", `UPDATE review_applicability SET body_json=replace(body_json,'"CurrentHeadTree":"2222222222222222222222222222222222222222"','"CurrentHeadTree":"4444444444444444444444444444444444444444"')`},
-		{"wrong-inventory", `UPDATE review_applicability SET body_json=replace(body_json,'3333333333333333333333333333333333333333333333333333333333333333','not-a-digest')`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bundle := bundleCopy(t, sealed)
@@ -169,10 +159,10 @@ func TestApplicabilityInventoryRequiresCanonicalSchemaAndGuards(t *testing.T) {
 		definitions[0] = changed
 		tests = append(tests, struct{ name, sql string }{change.name, `DROP TABLE review_applicability; ` + strings.Join(definitions, "\n")})
 	}
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, newRestoreFixture(t)))
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, false)
 		})

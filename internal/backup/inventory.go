@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -237,9 +238,17 @@ type tableVersion struct {
 	columns string
 }
 
-// Fixed application schema bounds are intentionally independent of migration
-// execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{jobs.ProgressRetentionDomain: 1, reviews.ActiveQueueProjectionDomain: 1, reviews.ActivityIndexDomain: 1, reviewexec.HostedCaptureReleaseDomain: 1, reviewexec.CLICaptureReleaseDomain: 1, reviewexec.HostedUnreadReleaseDomain: 1, reviewexec.HostedObservationPruneDomain: 1, "review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_queue_membership": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "project_archives": 1, "credential_labels": 1, "connector_workers": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 13, "inbox": 6, "inbox_attention": 4, "review_notifications": 1, inbox.RolesDomain: 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1, core.ConnectorEventsDomain: 1, instancehealth.Domain: 4}
+// Installed domains must meet the physical schema floor from 2026-12-09 at
+// 00:00 UTC. New reader support does not advance this floor.
+var minimumDomainVersions = map[string]int{jobs.ProgressRetentionDomain: 1, reviews.ActiveQueueProjectionDomain: 1, reviews.ActivityIndexDomain: 1, reviewexec.HostedCaptureReleaseDomain: 1, reviewexec.CLICaptureReleaseDomain: 1, reviewexec.HostedUnreadReleaseDomain: 1, reviewexec.HostedObservationPruneDomain: 1, "review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_queue_membership": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "project_archives": 1, "credential_labels": 1, "connector_workers": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 12, "inbox": 6, "inbox_attention": 4, "review_notifications": 1, inbox.RolesDomain: 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1, core.ConnectorEventsDomain: 1, instancehealth.Domain: 3}
+
+// The validator can recognize these newer layouts without opening a Store.
+var supportedDomains = func() map[string]int {
+	versions := maps.Clone(minimumDomainVersions)
+	versions["jobs"] = 13
+	versions[instancehealth.Domain] = 4
+	return versions
+}()
 var tables = map[string]tableVersion{
 	"review_active_queue_versions":      {reviews.ActiveQueueProjectionDomain, 1, "project_id id member_count gc_pending"},
 	"review_active_queue_positions":     {reviews.ActiveQueueProjectionDomain, 1, "project_id version_id position number"},
@@ -642,9 +651,20 @@ func validateJobUpdateIdentity(ctx context.Context, db sqlReader) error {
 	return nil
 }
 
+const (
+	minimumBaseSchemaVersion = 7
+	maximumBaseSchemaVersion = 7
+)
+
 func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[string]int, error) {
+	return validateSchemaLayout(ctx, db, allowInactive, minimumBaseSchemaVersion, minimumDomainVersions)
+}
+
+// Backup and recovery use validateSchema so they apply the same version floor.
+// Focused fixtures can check a historical layout without that intake policy.
+func validateSchemaLayout(ctx context.Context, db sqlReader, allowInactive bool, minimumBase int, minimumDomains map[string]int) (map[string]int, error) {
 	var version int
-	if db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil || (version < 1 || version > 7) {
+	if db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil || version < minimumBase || version > maximumBaseSchemaVersion {
 		return nil, invalid()
 	}
 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 257`)
@@ -716,9 +736,11 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			continue // Exact recovery state and history are validated below.
 		}
 		name := strings.TrimPrefix(key, "schema:")
-		max, ok := supportedDomains[name]
+		maximum, ok := supportedDomains[name]
 		n, e := strconv.Atoi(value)
-		if !ok || e != nil || n < 1 || n > max || strconv.Itoa(n) != value {
+		// Only enforce a floor for present domains. The physical checks below
+		// still distinguish optional absence from orphaned tables and markers.
+		if !ok || e != nil || n < 1 || n < minimumDomains[name] || n > maximum || strconv.Itoa(n) != value {
 			rows.Close()
 			return nil, invalid()
 		}

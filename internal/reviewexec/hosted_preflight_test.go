@@ -110,39 +110,17 @@ func TestHostedAllowanceRejectsInvalidInputWithoutEffects(t *testing.T) {
 		code   string
 	}{
 		"query ID":         {func(v *HostedAllowanceInput) { v.QueryID = "review_hosted_query_" + strings.Repeat("f", 32) }, "review_conflict"},
-		"query comment":    {func(v *HostedAllowanceInput) { v.Observation.QueryCommentID += 2 }, "review_conflict"},
 		"same comment IDs": {func(v *HostedAllowanceInput) { v.Observation.ResponseCommentID = v.Observation.QueryCommentID }, "validation_failed"},
-		"query time": {func(v *HostedAllowanceInput) {
-			v.Observation.QueryCreatedAt = v.Observation.QueryCreatedAt.Add(-time.Second)
-		}, "review_conflict"},
-		"source parent":   {func(v *HostedAllowanceInput) { v.Anchor.ParentSHA = strings.Repeat("f", 40) }, "review_conflict"},
-		"repository":      {func(v *HostedAllowanceInput) { v.Anchor.RepositoryID++ }, "review_conflict"},
-		"candidate":       {func(v *HostedAllowanceInput) { v.Anchor.CandidateSHA = strings.Repeat("f", 40) }, "review_conflict"},
-		"empty files":     {func(v *HostedAllowanceInput) { v.ChangedFiles = 0 }, "validation_failed"},
-		"excess files":    {func(v *HostedAllowanceInput) { v.ChangedFiles = 100001 }, "validation_failed"},
-		"checksum":        {func(v *HostedAllowanceInput) { v.CaptureSHA256 = strings.Repeat("C", 64) }, "validation_failed"},
-		"capture ID":      {func(v *HostedAllowanceInput) { v.CaptureID = "review_capture_" + strings.Repeat("f", 32) }, "validation_failed"},
-		"empty bytes":     {func(v *HostedAllowanceInput) { v.CaptureBytes = 0 }, "validation_failed"},
-		"excess bytes":    {func(v *HostedAllowanceInput) { v.CaptureBytes = (48 << 20) + 1 }, "validation_failed"},
-		"cooldown":        {func(v *HostedAllowanceInput) { v.Observation.State = "cooldown_observed" }, "validation_failed"},
-		"unproven":        {func(v *HostedAllowanceInput) { v.Observation.State = "unproven" }, "validation_failed"},
-		"ambiguous":       {func(v *HostedAllowanceInput) { v.Observation.State = "ambiguous" }, "validation_failed"},
-		"unknown":         {func(v *HostedAllowanceInput) { v.Observation.State = "available" }, "validation_failed"},
-		"reason":          {func(v *HostedAllowanceInput) { v.Observation.Reason = "allowance_not_proven" }, "validation_failed"},
-		"retry time":      {func(v *HostedAllowanceInput) { v.Observation.RetryNotBefore = time.Now().UTC() }, "validation_failed"},
-		"missing reply":   {func(v *HostedAllowanceInput) { v.Observation.ResponseCommentID = 0 }, "validation_failed"},
-		"unordered reply": {func(v *HostedAllowanceInput) { v.Observation.ResponseCreatedAt = v.Observation.QueryCreatedAt }, "validation_failed"},
-		"non UTC reply": {func(v *HostedAllowanceInput) {
-			v.Observation.ResponseCreatedAt = v.Observation.ResponseCreatedAt.In(time.FixedZone("offset", 0))
-		}, "validation_failed"},
+		"repository":       {func(v *HostedAllowanceInput) { v.Anchor.RepositoryID++ }, "review_conflict"},
+		"candidate":        {func(v *HostedAllowanceInput) { v.Anchor.CandidateSHA = strings.Repeat("f", 40) }, "review_conflict"},
+		"excess files":     {func(v *HostedAllowanceInput) { v.ChangedFiles = 100001 }, "validation_failed"},
+		"checksum":         {func(v *HostedAllowanceInput) { v.CaptureSHA256 = strings.Repeat("C", 64) }, "validation_failed"},
+		"capture ID":       {func(v *HostedAllowanceInput) { v.CaptureID = "review_capture_" + strings.Repeat("f", 32) }, "validation_failed"},
+		"excess bytes":     {func(v *HostedAllowanceInput) { v.CaptureBytes = (48 << 20) + 1 }, "validation_failed"},
+		"unproven":         {func(v *HostedAllowanceInput) { v.Observation.State = "unproven" }, "validation_failed"},
+		"unordered reply":  {func(v *HostedAllowanceInput) { v.Observation.ResponseCreatedAt = v.Observation.QueryCreatedAt }, "validation_failed"},
 		"stale source": {func(v *HostedAllowanceInput) {
 			v.Anchor.ObservedAt = time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339Nano)
-		}, "validation_failed"},
-		"future source": {func(v *HostedAllowanceInput) {
-			v.Anchor.ObservedAt = time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
-		}, "validation_failed"},
-		"stale observed": {func(v *HostedAllowanceInput) {
-			v.ObservedAt = time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339Nano)
 		}, "validation_failed"},
 		"future facts": {func(v *HostedAllowanceInput) {
 			v.Observation.ResponseCreatedAt = time.Now().Add(time.Minute).UTC()

@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/cli"
 	"github.com/benhook1013/FireController/internal/client"
@@ -165,29 +164,6 @@ func TestReviewTransferCLIArgumentsAndPrivateFilesBeforeCredentials(t *testing.T
 	var outbuf, errbuf bytes.Buffer
 	if code = cli.RunContext(ctx, []string{"reviews", "transfer-preview", "--file", file}, nil, &outbuf, &errbuf); code != cli.ExitCancelled || outbuf.Len() != 0 || strings.Contains(errbuf.String(), "outcome_unknown") {
 		t.Fatal("unsent cancellation loaded credentials", code, errbuf.String())
-	}
-}
-
-func TestReviewTransferCLIOrdinaryFiveSecondBudget(t *testing.T) {
-	f, project, worker := importCLISetup(t)
-	var calls atomic.Int64
-	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/instance" {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]string{"instance_id": f.store.InstanceID()})
-			return
-		}
-		calls.Add(1)
-		_, _ = io.Copy(io.Discard, r.Body)
-		<-r.Context().Done()
-	}))
-	defer slow.Close()
-	profiles := mutationProfiles(t, f, slow.URL, map[string][2]string{"admin": {project, worker}})
-	file := importCLIFile(t, transferCLIBytes())
-	start := time.Now()
-	code, out, stderr := mutationInvoke(t, profiles, "admin", "reviews", "transfer-preview", "--file", file)
-	if code != cli.ExitService || out != "" || !strings.Contains(stderr, "deadline_exceeded") || strings.Contains(stderr, "outcome_unknown") || calls.Load() != 1 || time.Since(start) > 6*time.Second {
-		t.Fatal("transfer preview changed ordinary deadline/direct result semantics", code, out, stderr)
 	}
 }
 

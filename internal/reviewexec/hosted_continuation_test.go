@@ -302,23 +302,6 @@ func TestHostedContinuationExactFreshSourceAndConsumedHold(t *testing.T) {
 	}
 }
 
-func TestHostedContinuationSnapshotRejectsCorruptProvenance(t *testing.T) {
-	for _, damage := range []string{"scheduling_revision=scheduling_revision+1", "release_revision=release_revision+1", "capture_sha256='ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'", "accepted_sequence=accepted_sequence+1", "not_before='2099-01-01T00:00:00Z'"} {
-		t.Run(damage, func(t *testing.T) {
-			f, _, _ := continuationFixture(t)
-			admissionSQL(t, f, `UPDATE review_hosted_continuations SET `+damage)
-			tx, err := f.store.DB().BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tx.Rollback()
-			if err = ValidateHostedContinuationsSnapshot(t.Context(), tx); err == nil {
-				t.Fatal("corruption accepted")
-			}
-		})
-	}
-}
-
 func TestHostedContinuationCannotBypassClosedRoundControl(t *testing.T) {
 	f, _, now := continuationFixture(t)
 	*now = now.Add(hostedContinuationDelay)

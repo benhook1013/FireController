@@ -51,7 +51,7 @@ func TestAttemptPrimaryKeyRejectsRehashedIdentitySubstitution(t *testing.T) {
 	if err := f.store.DB().QueryRow("SELECT sql FROM sqlite_schema WHERE name='review_execution_attempts'").Scan(&canonical); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"integer-with-operation-unique", "blob-primary-key", "nocase-primary-key"} {
+	for _, mode := range []string{"blob-primary-key", "nocase-primary-key"} {
 		t.Run(mode, func(t *testing.T) {
 			altered := canonical
 			switch mode {

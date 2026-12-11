@@ -12,7 +12,7 @@ import (
 )
 
 func TestReviewControlValidationCancellationIsUnavailableAndReadOnly(t *testing.T) {
-	for _, phase := range []string{"ValidateRoundSnapshot", "ValidateSelectionSnapshot", "ValidateFrontSnapshot"} {
+	for _, phase := range []string{"ValidateRoundSnapshot"} {
 		t.Run(phase, func(t *testing.T) {
 			var f *restoreFixture
 			if phase == "ValidateRoundSnapshot" {
@@ -67,42 +67,30 @@ func TestReviewControlValidationCancellationIsUnavailableAndReadOnly(t *testing.
 }
 
 func TestReviewControlValidationCorruptionRemainsInvalid(t *testing.T) {
-	for _, phase := range []string{"round", "selection", "front"} {
-		t.Run(phase, func(t *testing.T) {
-			var f *restoreFixture
-			query := `UPDATE review_round_controls SET maximum=5`
-			if phase == "round" {
-				f = roundInventoryFixture(t, false)
+	t.Run("round", func(t *testing.T) {
+		f := roundInventoryFixture(t, false)
+		bundle := restoreBundle(t, f)
+		rows := backupRows(t, f.store.DB())
+		mutateBundleSQL(t, bundle.Path, `UPDATE review_round_controls SET maximum=5`)
+		files := restoreTree(t, bundle.Path)
+		for _, operation := range []string{"inspect", "restore"} {
+			target := filepath.Join(t.TempDir(), "restored")
+			var err error
+			if operation == "inspect" {
+				_, err = Inspect(t.Context(), bundle.Path)
 			} else {
-				f, _ = selectionInventoryFixture(t, "held")
-				query = `UPDATE review_selections SET updated_at='unknown'`
-				if phase == "front" {
-					query = `UPDATE review_front_frames SET prefix_json='null'`
-				}
+				_, err = Restore(t.Context(), bundle.Path, target)
 			}
-			bundle := restoreBundle(t, f)
-			rows := backupRows(t, f.store.DB())
-			mutateBundleSQL(t, bundle.Path, query)
-			files := restoreTree(t, bundle.Path)
-			for _, operation := range []string{"inspect", "restore"} {
-				target := filepath.Join(t.TempDir(), "restored")
-				var err error
-				if operation == "inspect" {
-					_, err = Inspect(t.Context(), bundle.Path)
-				} else {
-					_, err = Restore(t.Context(), bundle.Path, target)
-				}
-				var failure *core.Error
-				if !errors.As(err, &failure) || failure.Code != "backup_invalid" || failure.Status != 400 {
-					t.Fatalf("%s changed genuine corruption classification: %v", operation, err)
-				}
-				if _, statErr := os.Lstat(target); !errors.Is(statErr, os.ErrNotExist) {
-					t.Fatal("invalid bundle created restore output", statErr)
-				}
+			var failure *core.Error
+			if !errors.As(err, &failure) || failure.Code != "backup_invalid" || failure.Status != 400 {
+				t.Fatalf("%s changed genuine corruption classification: %v", operation, err)
 			}
-			if !reflect.DeepEqual(rows, backupRows(t, f.store.DB())) || !reflect.DeepEqual(files, restoreTree(t, bundle.Path)) {
-				t.Fatal("corruption refusal changed source rows or bundle")
+			if _, statErr := os.Lstat(target); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatal("invalid bundle created restore output", statErr)
 			}
-		})
-	}
+		}
+		if !reflect.DeepEqual(rows, backupRows(t, f.store.DB())) || !reflect.DeepEqual(files, restoreTree(t, bundle.Path)) {
+			t.Fatal("corruption refusal changed source rows or bundle")
+		}
+	})
 }

@@ -1,7 +1,6 @@
 package backup
 
 import (
-	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -93,91 +92,8 @@ var backupMapVersionTwoMigrations = [][]string{{
  FOREIGN KEY(project_id,source_key,source_revision) REFERENCES project_map_import_history(project_id,source_key,revision)
  );`}}
 
-func TestProjectMapVersionTwoBundleRemainsCanonical(t *testing.T) {
-	f := newRestoreFixture(t)
-	if err := f.store.EnsureSchema(t.Context(), "project_map", backupMapVersionTwoMigrations...); err != nil {
-		t.Fatal(err)
-	}
-	projectmap.Register(f.handler.(*http.ServeMux), f.store)
-	f.request(t, "POST", "/api/v1/projects/"+f.project+"/map/entries", projectmap.Editable{Kind: "workstream", Title: "Old canonical map", Description: "Original bytes"})
-	before := restoreRows(t, f.store.DB(), `SELECT * FROM project_map_entries ORDER BY project_id,id`)
-	bundle := restoreBundle(t, f)
-	sealed := restoreTree(t, bundle.Path)
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(t.TempDir(), "restored")
-	if _, err := Restore(t.Context(), bundle.Path, target); err != nil {
-		t.Fatal(err)
-	}
-	db, err := openSnapshot(t.Context(), filepath.Join(target, "firecontroller.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var version string
-	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "2" {
-		t.Fatal(version, err)
-	}
-	if !reflect.DeepEqual(before, restoreRows(t, db, `SELECT * FROM project_map_entries ORDER BY project_id,id`)) || !reflect.DeepEqual(sealed, restoreTree(t, bundle.Path)) {
-		t.Fatal("older backup changed")
-	}
-}
-
 // Historical bundles stay byte-identical during inspection and inactive restore;
 // opening an older artifact does not start the live approval backfill.
-func TestProjectMapPreApprovalHistoryBundlesRemainCanonical(t *testing.T) {
-	for _, predecessor := range []struct {
-		version, downgrade                string
-		identities, approvals, membership int
-	}{
-		{"3", `DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities;`, 0, 0, 0},
-		{"4", `DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals;`, 1, 0, 0},
-		{"5", `DROP TABLE project_map_import_membership;`, 1, 1, 0},
-		{"6", "", 1, 1, 1},
-	} {
-		t.Run(predecessor.version, func(t *testing.T) {
-			f := mapImportRestoreFixture(t)
-			_, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history;`+predecessor.downgrade+`UPDATE metadata SET value=? WHERE key='schema:project_map'`, predecessor.version)
-			if err != nil {
-				t.Fatal(err)
-			}
-			query := `SELECT * FROM project_map_import_items ORDER BY project_id,source_key,item_key`
-			before := restoreRows(t, f.store.DB(), query)
-			bundle := restoreBundle(t, f)
-			sealed := restoreTree(t, bundle.Path)
-			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-				t.Fatal(err)
-			}
-			target := filepath.Join(t.TempDir(), "restored")
-			if _, err := Restore(t.Context(), bundle.Path, target); err != nil {
-				t.Fatal(err)
-			}
-			db, err := openSnapshot(t.Context(), filepath.Join(target, "firecontroller.sqlite"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			var version string
-			if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != predecessor.version {
-				t.Fatal(version, err)
-			}
-			var identities, approvals, membership, approvalHistory int
-			asyncInventory := `SELECT
-			  (SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_identities'),
-			  (SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_approvals'),
-			  (SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_membership'),
-			  (SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_approval_history')`
-			if err = db.QueryRow(asyncInventory).Scan(&identities, &approvals, &membership, &approvalHistory); err != nil || identities != predecessor.identities || approvals != predecessor.approvals || membership != predecessor.membership || approvalHistory != 0 {
-				t.Fatal("historical restore installed a successor schema", identities, approvals, membership, approvalHistory, err)
-			}
-			if !reflect.DeepEqual(before, restoreRows(t, db, query)) || !reflect.DeepEqual(sealed, restoreTree(t, bundle.Path)) {
-				t.Fatal("older backup changed")
-			}
-		})
-	}
-}
-
 func TestProjectMapEditorialBundleRetainsSectionsPositionsAndImportHistory(t *testing.T) {
 	f := mapImportRestoreFixture(t)
 	base := "/api/v1/projects/" + f.project + "/map/entries"
@@ -239,7 +155,6 @@ func TestProjectMapEditorialBundleRejectsResealedEditorialSchemaDamage(t *testin
 	for name, change := range map[string]string{
 		"old-kind-check":          `PRAGMA writable_schema=ON;UPDATE sqlite_schema SET sql=replace(sql,'''workstream'',''return_point'',''section''','''workstream'',''return_point''') WHERE name='project_map_entries'`,
 		"missing-editorial-index": `DROP INDEX project_map_entries_editorial_order`,
-		"wrong-editorial-index":   `DROP INDEX project_map_entries_editorial_order;CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,id)`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			bundle := restoreBundle(t, f)

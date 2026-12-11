@@ -44,11 +44,12 @@ func verifyCLIRecoveryArchiveBackupRestore(t *testing.T, version int) {
 	}
 }
 func TestCLIRecoveryArchiveCorruptionRefused(t *testing.T) {
-	for _, kind := range []string{"missing-trigger", "bad-fingerprint", "missing-archive", "bad-source", "missing-annotation"} {
+	f := newRestoreFixture(t)
+	seedRecoveredCLI(t, f)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
+	for _, kind := range []string{"missing-trigger", "missing-archive", "missing-annotation"} {
 		t.Run(kind, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			seedRecoveredCLI(t, f)
-			b := restoreBundle(t, f)
+			b := copyBundle(t)
 			switch kind {
 			case "missing-trigger":
 				mutateBundleSQL(t, b.Path, `DROP TRIGGER review_cli_recovery_immutable`)

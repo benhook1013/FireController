@@ -4,9 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"github.com/benhook1013/FireController/internal/coordimport"
 	"testing"
-	"time"
+
+	"github.com/benhook1013/FireController/internal/coordimport"
 )
 
 // Hiding concrete transaction identity intentionally selects the unchanged path.
@@ -17,14 +17,26 @@ func TestSnapshotReuseValidCorruptAndCancellationParity(t *testing.T) {
 	recipient := f.workerFor(f.project, "Recipient")
 	batch := messageBatch(f.worker, recipient, 0)
 	root := batch.Messages[0]
-	for i := 1; i < 30; i++ {
+	for i := 1; i < 100; i++ {
 		v := root
 		v.SourceKey = fmt.Sprintf("reply-%d", i)
 		v.ReplyToSourceKey = batch.Messages[i-1].SourceKey
 		batch.Messages = append(batch.Messages, v)
 	}
 	batch.Jobs = preparedBatch(f.worker, 0).Jobs
-	checked[coordimport.Receipt](t, f.apply(batch, f.preview(batch), "snapshot-reuse"), 200)
+	// Cross both the snapshot's row pages and the native import revisions.
+	all := batch.Messages
+	for first := 0; first < len(all); first += 20 {
+		batch.Messages = all[first : first+20]
+		revision := int64(first / 20)
+		batch.ExpectedRevision = &revision
+		checked[coordimport.Receipt](t, f.apply(batch, f.preview(batch), fmt.Sprintf("snapshot-reuse-%d", first)), 200)
+		batch.Jobs = nil
+	}
+	var retained int
+	if err := f.store.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM coordination_import_messages").Scan(&retained); err != nil || retained != len(all) {
+		t.Fatal("fixture lost retained message rows", retained, err)
+	}
 	for _, tc := range []struct {
 		name, sql string
 		valid     bool
@@ -37,7 +49,7 @@ func TestSnapshotReuseValidCorruptAndCancellationParity(t *testing.T) {
 		{"job-original", "UPDATE job_history SET state_json='{}' WHERE revision=1", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tx, err := f.store.DB().BeginTx(t.Context(), nil)
+			tx, err := f.store.DB().BeginTx(t.Context(), &sql.TxOptions{ReadOnly: tc.valid})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -64,54 +76,4 @@ func TestSnapshotReuseValidCorruptAndCancellationParity(t *testing.T) {
 	if coordimport.ValidateSnapshot(ctx, tx) == nil || coordimport.ValidateSnapshot(ctx, unpreparedSnapshot{tx}) == nil {
 		t.Fatal("cancelled snapshot accepted")
 	}
-}
-
-func TestSnapshotReuseMatchedTiming(t *testing.T) {
-	f := newImportFixture(t)
-	recipient := f.workerFor(f.project, "Recipient")
-	batch := messageBatch(f.worker, recipient, 0)
-	root := batch.Messages[0]
-	for i := 1; i < 100; i++ {
-		v := root
-		v.SourceKey = fmt.Sprintf("reply-%d", i)
-		v.ReplyToSourceKey = batch.Messages[i-1].SourceKey
-		batch.Messages = append(batch.Messages, v)
-	}
-	// Keep each native setup mutation within its unchanged two-second budget
-	// under race instrumentation; measure the same final 100-message chain.
-	all := batch.Messages
-	for first := 0; first < len(all); first += 20 {
-		batch.Messages = all[first : first+20]
-		revision := int64(first / 20)
-		batch.ExpectedRevision = &revision
-		checked[coordimport.Receipt](t, f.apply(batch, f.preview(batch), fmt.Sprintf("snapshot-timing-%d", first)), 200)
-	}
-	var direct, reused time.Duration
-	// Alternating order, same persisted data, fresh read-only transaction each time.
-	for pass := 0; pass < 6; pass++ {
-		for j := 0; j < 2; j++ {
-			cached := (pass+j)%2 == 0
-			tx, err := f.store.DB().BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			var reader coordimport.SnapshotReader = tx
-			if !cached {
-				reader = unpreparedSnapshot{tx}
-			}
-			start := time.Now()
-			err = coordimport.ValidateSnapshot(t.Context(), reader)
-			elapsed := time.Since(start)
-			tx.Rollback()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if cached {
-				reused += elapsed
-			} else {
-				direct += elapsed
-			}
-		}
-	}
-	t.Logf("matched 6x100-message-chain modernc validation: direct=%s reused=%s (no performance threshold)", direct, reused)
 }

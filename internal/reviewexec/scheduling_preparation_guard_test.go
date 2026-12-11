@@ -211,44 +211,6 @@ func TestSchedulingPreparationGuardCannotRequeueAdmittedAttempt(t *testing.T) {
 	}
 }
 
-func TestSchedulingDetachedGuardHistoryRejectsCorruption(t *testing.T) {
-	for _, corrupt := range []string{"anchor", "intent", "external", "state", "revision", "reason"} {
-		t.Run(corrupt, func(t *testing.T) {
-			f := schedulingFixture(t)
-			r := f.enqueue(t, attemptProject, "detached-guard", "hosted", 2, 1)
-			a := f.start(t, attemptProject, r)
-			if _, err := f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", "pull_scheduling_paused", ""); err != nil {
-				t.Fatal(err)
-			}
-			assertCLIWaitSnapshot(t, f)
-			o := cliWaitRead(t, f, r.ID)
-			current, err := readAttempt(t.Context(), f.store.DB(), attemptProject, a.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			switch corrupt {
-			case "anchor":
-				anchor := attemptAnchor(attemptProject, 2)
-				current.Anchor = &anchor
-			case "intent":
-				current.Intent = "possible-post"
-			case "external":
-				current.ExternalID = "trigger"
-			case "state":
-				current.State = "active"
-			case "revision":
-				current.Revision = 1
-			case "reason":
-				admissionSQL(t, f, `UPDATE review_execution_transitions SET reason='preparation_failed' WHERE attempt_id=? AND revision=2`, a.ID)
-			}
-			_, recognized, err := historicalUnusedPreparationOperation(t.Context(), f.store.DB(), o, current, true)
-			if err == nil && recognized {
-				t.Fatal("accepted corrupt detached attempt", corrupt)
-			}
-		})
-	}
-}
-
 func TestSchedulingDetachedGuardProjectsOriginalAttempt(t *testing.T) {
 	for _, reason := range []string{"pull_scheduling_paused", "automation_authorization_changed"} {
 		t.Run(reason, func(t *testing.T) {

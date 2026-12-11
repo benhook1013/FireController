@@ -249,8 +249,7 @@ func Activate(ctx context.Context, dataDir string, in ActivationRequest) (Activa
 	if status.State == "coordination_active" {
 		return activationSummary(status), nil
 	}
-	// Only a validated, existing restore reaches core.Open. Supported v1 receipt
-	// migration preserves predecessor origins before any activation transaction.
+	// Only an existing restore within the supported schema range reaches core.Open.
 	store, err := core.Open(ctx, dataDir)
 	if err != nil {
 		return zero, unavailable()

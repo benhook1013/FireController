@@ -71,7 +71,3 @@ func TestWorkerPauseCommandsStrictBeforeProfileIO(t *testing.T) {
 		}
 	}
 }
-
-func TestWorkerPauseCommandSharedBudgetAndCancellation(t *testing.T) {
-	testReadCommandSharedBudgetAndCancellation(t, "pause-deadline", "/pause", "workers", "pause-state")
-}

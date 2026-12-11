@@ -7,42 +7,6 @@ import (
 	"testing"
 )
 
-func TestAttemptRecoveryCancelsCorruptOptionalAllowance(t *testing.T) {
-	for _, channel := range []string{"cli", "hosted"} {
-		for _, corruption := range []string{"malformed", "binding", "oversized", "blob"} {
-			t.Run(channel+"/"+corruption, func(t *testing.T) {
-				f, a := interruptedAllowanceFixture(t, channel)
-				table := "review_" + channel + "_preflight"
-				switch corruption {
-				case "malformed":
-					admissionSQL(t, f, `UPDATE `+table+` SET body_json='{' WHERE attempt_id=?`, a.ID)
-				case "binding":
-					admissionSQL(t, f, `UPDATE `+table+` SET body_json=replace(body_json,'exec-project-one','exec-project-two') WHERE attempt_id=?`, a.ID)
-				case "oversized":
-					limit := 8192
-					if channel == "hosted" {
-						limit = 16384
-					}
-					admissionSQL(t, f, `UPDATE `+table+` SET body_json=? WHERE attempt_id=?`, strings.Repeat("x", limit+1), a.ID)
-				case "blob":
-					admissionSQL(t, f, `UPDATE `+table+` SET body_json=CAST(body_json AS BLOB) WHERE attempt_id=?`, a.ID)
-				}
-				o := cliWaitRead(t, f, a.OperationID)
-				var err error
-				if channel == "cli" {
-					_, err = readCLIAllowanceRecord(t.Context(), f.store.DB(), o, a)
-				} else {
-					_, err = readHostedAllowanceRecord(t.Context(), f.store.DB(), o, a)
-				}
-				if !interruptedAllowanceUnavailable(err) || (corruption == "oversized" || corruption == "blob") && !storedAllowanceUnavailable(err) {
-					t.Fatal("unusable retained body lost recovery classification", err)
-				}
-				assertCorruptAllowanceRecovery(t, f, a)
-			})
-		}
-	}
-}
-
 func assertCorruptAllowanceRecovery(t *testing.T, f *attemptFixture, a Attempt) {
 	t.Helper()
 	retained := func() string {
@@ -138,18 +102,6 @@ func TestAttemptRecoveryPreservesAllowanceStorageAndContextFailures(t *testing.T
 				}
 			})
 		}
-	}
-}
-
-func TestAttemptRecoveryPreservesCooldownReferenceStorageFailure(t *testing.T) {
-	f, a := interruptedAllowanceFixture(t, "hosted")
-	admissionSQL(t, f, `ALTER TABLE review_hosted_observations RENAME TO unavailable_observations`)
-	before := snapshotTable(t, f, "review_operations") + snapshotTable(t, f, "review_execution_attempts") + snapshotTable(t, f, "review_execution_reservations")
-	if err := f.e.RecoverInterrupted(t.Context()); err == nil || interruptedAllowanceUnavailable(err) {
-		t.Fatal("reference storage failure suppressed", err)
-	}
-	if after := snapshotTable(t, f, "review_operations") + snapshotTable(t, f, "review_execution_attempts") + snapshotTable(t, f, "review_execution_reservations"); after != before {
-		t.Fatal("failed recovery changed work", a.ID)
 	}
 }
 

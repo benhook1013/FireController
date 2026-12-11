@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -80,48 +79,11 @@ func TestControllerInboxBackupRetainsOriginsPreferencesAndInactiveRestore(t *tes
 	}
 }
 
-func TestControllerInboxBackupStillReadsWorkerOnlyVersionOne(t *testing.T) {
-	f := newRestoreFixture(t)
-	bundle := restoreBundle(t, f)
-	old := inbox.SchemaSQL(1)
-	ddl := strings.Replace(old[1], "CREATE TABLE IF NOT EXISTS inbox_messages", "CREATE TABLE inbox_messages_old", 1)
-	query := removeInboxV4Projection + `PRAGMA defer_foreign_keys=ON;` + ddl + `;INSERT INTO inbox_messages_old(sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at) SELECT sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at FROM inbox_messages;DROP TABLE inbox_messages;ALTER TABLE inbox_messages_old RENAME TO inbox_messages;` + old[3] + `;` + old[4] + `;UPDATE metadata SET value='1' WHERE key='schema:inbox';PRAGMA defer_foreign_keys=OFF`
-	path := restoreModifiedBundle(t, bundle, query)
-	if _, err := Inspect(t.Context(), path); err != nil {
-		t.Fatal("historical inbox1 rejected", err)
-	}
-	if got := restoreRows(t, f.store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "6" {
-		t.Fatal("historical read migrated live source", got)
-	}
-	dest := filepath.Join(t.TempDir(), "old-restored")
-	if _, err := Restore(t.Context(), path, dest); err != nil {
-		t.Fatal(err)
-	}
-	if got := generationRead(t, dest, `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "1" {
-		t.Fatal("historical restore upgraded bundle", got)
-	}
-}
-
 const removeInboxAttentionObservationIndex = `DROP INDEX inbox_attention_observed_snapshot;`
-
-// attentionV1Layout rebuilds the attention projection with its pre-health table.
-var attentionV1Layout = `CREATE TEMP TABLE attention_copy AS SELECT * FROM inbox_attention; DROP TABLE inbox_attention;` + strings.Join(inbox.AttentionSchemaSQL(1), ";") + `; INSERT INTO inbox_attention SELECT * FROM attention_copy; DROP TABLE attention_copy;`
 
 const removeInboxAttentionProjection = removeInboxAttentionObservationIndex + `DROP TABLE inbox_attention; DELETE FROM metadata WHERE key='schema:inbox_attention';`
 
-// Remove the additive v4 and v5 storage in disposable migration fixtures.
-const removeInboxV4Projection = removeInboxAttentionProjection + `
-DROP INDEX inbox_recipient_worker_page;
-DROP INDEX inbox_conversation_roots;
-DROP TRIGGER inbox_outbox_receipt_insert;
-DROP TRIGGER inbox_outbox_receipt_update;
-DROP TRIGGER inbox_outbox_receipt_delete;
-DROP INDEX inbox_sender_unread_page;
-DROP INDEX inbox_sender_unacknowledged_page;
-ALTER TABLE inbox_messages DROP COLUMN outbox_state;
-`
-
-func TestInboxV5BackupPreservesProjectionAndPredecessorsWithoutMigration(t *testing.T) {
+func TestInboxBackupPreservesReceiptProjectionAndOptionalAbsence(t *testing.T) {
 	f := newRestoreFixture(t)
 	message := f.request(t, "POST", "/api/v1/projects/"+f.project+"/messages", map[string]any{"recipient_worker_id": f.worker, "body": "Message retained for acknowledgement"})
 	f.request(t, "POST", "/api/v1/projects/"+f.project+"/messages/"+message["id"].(string)+"/ack", map[string]any{})
@@ -131,21 +93,6 @@ func TestInboxV5BackupPreservesProjectionAndPredecessorsWithoutMigration(t *test
 		t.Fatalf("fixture did not preserve distinct genuine receipt states: %v", expected)
 	}
 	bundle := restoreBundle(t, f)
-	legacy := restoreModifiedBundle(t, bundle, removeInboxV4Projection+`UPDATE metadata SET value='3' WHERE key='schema:inbox'`)
-	legacyBefore := restoreTree(t, legacy)
-	if _, err := Inspect(t.Context(), legacy); err != nil {
-		t.Fatal("inspect populated Inbox v3", err)
-	}
-	oldDst := filepath.Join(t.TempDir(), "inactive-v3")
-	if _, err := Restore(t.Context(), legacy, oldDst); err != nil {
-		t.Fatal("restore populated Inbox v3", err)
-	}
-	if version := generationRead(t, oldDst, `SELECT value FROM metadata WHERE key='schema:inbox'`); !reflect.DeepEqual(version, [][]any{{"3"}}) {
-		t.Fatal("inspection or inactive restore migrated Inbox v3", version)
-	}
-	if !reflect.DeepEqual(restoreTree(t, legacy), legacyBefore) {
-		t.Fatal("legacy bundle was changed")
-	}
 	newDst := filepath.Join(t.TempDir(), "inactive-v6")
 	if _, err := Restore(t.Context(), bundle.Path, newDst); err != nil {
 		t.Fatal("restore populated Inbox v6", err)
@@ -153,65 +100,14 @@ func TestInboxV5BackupPreservesProjectionAndPredecessorsWithoutMigration(t *test
 	if got := generationRead(t, newDst, query); !reflect.DeepEqual(got, expected) {
 		t.Fatal("inactive Inbox v6 changed the retained projection", got)
 	}
-	t.Run("inspect and restore populated v4 without adding root index", func(t *testing.T) {
-		predecessor := restoreModifiedBundle(t, bundle, removeInboxAttentionProjection+`DROP INDEX inbox_recipient_worker_page;
-DROP INDEX inbox_conversation_roots; UPDATE metadata SET value='4' WHERE key='schema:inbox'`)
-		before := restoreTree(t, predecessor)
-		if _, err := Inspect(t.Context(), predecessor); err != nil {
-			t.Fatal("inspect populated Inbox v4", err)
-		}
-		dst := filepath.Join(t.TempDir(), "inactive-v4")
-		if _, err := Restore(t.Context(), predecessor, dst); err != nil {
-			t.Fatal("restore populated Inbox v4", err)
-		}
-		if version := generationRead(t, dst, `SELECT value FROM metadata WHERE key='schema:inbox'`); !reflect.DeepEqual(version, [][]any{{"4"}}) {
-			t.Fatal("inactive restore migrated Inbox v4", version)
-		}
-		if roots := generationRead(t, dst, `SELECT name FROM sqlite_schema WHERE name='inbox_conversation_roots'`); len(roots) != 0 {
-			t.Fatal("inactive restore added v5 root index", roots)
-		}
-		if !reflect.DeepEqual(restoreTree(t, predecessor), before) {
-			t.Fatal("legacy v4 bundle was changed")
-		}
-	})
-	t.Run("restore inbox v5 before attention projection", func(t *testing.T) {
+	t.Run("restore without the optional attention projection", func(t *testing.T) {
 		predecessor := restoreModifiedBundle(t, bundle, removeInboxAttentionProjection)
 		dst := filepath.Join(t.TempDir(), "inactive-before-attention")
 		if _, err := Restore(t.Context(), predecessor, dst); err != nil {
-			t.Fatal("restore inbox v5 without attention projection", err)
+			t.Fatal("restore current inbox without attention projection", err)
 		}
 		if objects := generationRead(t, dst, `SELECT name FROM sqlite_schema WHERE name='inbox_attention'`); len(objects) != 0 {
 			t.Fatal("inactive restore installed attention projection", objects)
-		}
-	})
-	t.Run("restore attention v1 without observation index", func(t *testing.T) {
-		predecessor := restoreModifiedBundle(t, bundle, removeInboxAttentionObservationIndex+attentionV1Layout+`UPDATE metadata SET value='1' WHERE key='schema:inbox_attention';`)
-		dst := filepath.Join(t.TempDir(), "inactive-attention-v1")
-		if _, err := Restore(t.Context(), predecessor, dst); err != nil {
-			t.Fatal("restore attention v1", err)
-		}
-		if objects := generationRead(t, dst, `SELECT name FROM sqlite_schema WHERE name='inbox_attention_observed_snapshot'`); len(objects) != 0 {
-			t.Fatal("inactive restore installed a new observation index", objects)
-		}
-	})
-	t.Run("preserve populated predecessor v5 without adding worker inbox index", func(t *testing.T) {
-		prior := restoreModifiedBundle(t, bundle, `DROP INDEX inbox_recipient_worker_page; UPDATE metadata SET value='5' WHERE key='schema:inbox'`)
-		before := restoreTree(t, prior)
-		dst := filepath.Join(t.TempDir(), "inactive-v5")
-		if _, err := Inspect(t.Context(), prior); err != nil {
-			t.Fatal("inspect populated Inbox v5", err)
-		}
-		if _, err := Restore(t.Context(), prior, dst); err != nil {
-			t.Fatal("restore populated Inbox v5", err)
-		}
-		if version := generationRead(t, dst, `SELECT value FROM metadata WHERE key='schema:inbox'`); !reflect.DeepEqual(version, [][]any{{"5"}}) {
-			t.Fatal("inactive restore migrated Inbox v5", version)
-		}
-		if indexes := generationRead(t, dst, `SELECT name FROM sqlite_schema WHERE name='inbox_recipient_worker_page'`); len(indexes) != 0 {
-			t.Fatal("inactive Inbox v5 restore added worker inbox index", indexes)
-		}
-		if !reflect.DeepEqual(restoreTree(t, prior), before) {
-			t.Fatal("legacy Inbox v5 bundle was changed")
 		}
 	})
 	t.Run("refuse missing or changed v6 worker inbox index", func(t *testing.T) {

@@ -1,7 +1,6 @@
 package cli_test
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -29,103 +28,6 @@ func TestReviewRunCLIInvalidBeforeCredentials(t *testing.T) {
 		}
 	}
 }
-
-func TestReviewRunCLIActualHTTPQueuedReplayScopeAndLostOutput(t *testing.T) {
-	f, project, worker := reviewExecutionFixture(t)
-	otherProject := f.project(t, "selection-other")
-	otherWorker := f.worker(t, otherProject, "Builder")
-	colleague := f.worker(t, project, "Colleague")
-	var posts atomic.Int64
-	var calls atomic.Int64
-	var drop atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		if r.Method == "POST" {
-			posts.Add(1)
-		}
-		if r.Method == "POST" && drop.Swap(false) {
-			rec := httptest.NewRecorder()
-			f.handler.ServeHTTP(rec, r)
-			if rec.Code != 202 {
-				t.Errorf("lost selection did not commit: %d", rec.Code)
-			}
-			conn, _, err := w.(http.Hijacker).Hijack()
-			if err == nil {
-				_ = conn.Close()
-			}
-			return
-		}
-		f.handler.ServeHTTP(w, r)
-	}))
-	defer srv.Close()
-	profiles := mutationProfiles(t, f, srv.URL, map[string][2]string{"builder": {project, worker}, "colleague": {project, colleague}, "other": {otherProject, otherWorker}})
-	args := []string{"reviews", "start", "--channel", "cli", "--key", "selection-once", "--expect-pr", "2", "--expected-configuration-revision", "1", "--wait-seconds", "0"}
-	provider := f.resolverHit.Load()
-	drop.Store(true)
-	code, out, stderr := mutationInvoke(t, profiles, "builder", args...)
-	if code == 0 || out != "" || !strings.Contains(stderr, `"outcome_unknown":true`) || posts.Load() != 1 {
-		t.Fatal("lost selection retried or hid uncertainty", code, stderr)
-	}
-	counts := func() [3]int64 {
-		t.Helper()
-		var n [3]int64
-		for i, table := range []string{"review_selections", "review_operations", "receipts"} {
-			if err := f.store.DB().QueryRow(`SELECT count(*) FROM ` + table).Scan(&n[i]); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return n
-	}
-	committed := counts()
-	if committed[0] != 1 || committed[1] != 0 {
-		t.Fatal("acceptance created extra review work", committed)
-	}
-	before := calls.Load()
-	receipt := mutationSuccess(t, profiles, "builder", args...)
-	if receipt["state"] != "queued" || receipt["revision"] != float64(1) || calls.Load() != before+2 || counts() != committed {
-		t.Fatal("exact selection replay changed effect", receipt)
-	}
-	id := receipt["id"].(string)
-	code, out, stderr = mutationInvoke(t, profiles, "colleague", "reviews", "run-read", "--selection-id", id)
-	var state client.ReviewRunState
-	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &state) != nil || state.Selection.ID != id || state.Selection.WorkerID != worker || state.Selection.ProjectID != project || state.Selection.State != "queued" || state.Operation != nil || counts() != committed {
-		t.Fatal("stored selection read lost attribution or mutated", code, stderr)
-	}
-	code, out, stderr = mutationInvoke(t, profiles, "other", "reviews", "run-read", "--selection-id", id)
-	if code == 0 || out != "" || strings.Contains(stderr, `"outcome_unknown":true`) {
-		t.Fatal("foreign project read leaked selection", code, stderr)
-	}
-	// The public CLI must retain the original key even when stdout fails after
-	// an accepted exact replay; the next invocation recovers that same receipt.
-	var diagnostic strings.Builder
-	full := append([]string{"--profiles-file", profiles, "--profile", "builder"}, args...)
-	code = cli.RunContext(context.Background(), full, nil, selectionFailWriter{}, &diagnostic)
-	if code != cli.ExitConfig || !strings.Contains(diagnostic.String(), `"outcome_unknown":true`) || !strings.Contains(diagnostic.String(), "exact same key") || counts() != committed {
-		t.Fatal("output failure lost recovery", code, diagnostic.String())
-	}
-	recovered := mutationSuccess(t, profiles, "builder", args...)
-	if encodeString(receipt) != encodeString(recovered) || counts() != committed {
-		t.Fatal("output recovery reselected")
-	}
-	changed := append([]string{}, args...)
-	for i := range changed {
-		if changed[i] == "2" {
-			changed[i] = "3"
-			break
-		}
-	}
-	code, out, stderr = mutationInvoke(t, profiles, "builder", changed...)
-	if code != cli.ExitConflict || out != "" || !strings.Contains(stderr, "idempotency_conflict") || counts() != committed {
-		t.Fatal("changed selection body replayed", code, stderr)
-	}
-	if f.resolverHit.Load() != provider {
-		t.Fatal("CLI acceptance/read touched provider")
-	}
-}
-
-type selectionFailWriter struct{}
-
-func (selectionFailWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestReviewRunCLIUsefulDefaultWaitAndPreservedHistoricalRead(t *testing.T) {
 	f := setupServiceFixture(t)

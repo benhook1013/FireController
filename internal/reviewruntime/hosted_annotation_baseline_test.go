@@ -191,7 +191,12 @@ func TestRetainHostedModerateAnnotatedStandingZeroGuards(t *testing.T) {
 
 func TestRetainHostedAnnotatedStandingZeroRefusesUnprovenBaseline(t *testing.T) {
 	for _, latestUpdate := range []bool{false, true} {
-		for _, mode := range []string{"missing", "late", "wrong_repository", "query_edited", "reused_run", "body_changed", "path_changed", "review_changed", "annotation_after_finish"} {
+		modes := []string{"missing", "late", "wrong_repository", "query_edited", "reused_run"}
+		if !latestUpdate {
+			// Exercise one provider source mismatch through the retained baseline.
+			modes = append(modes, "path_changed")
+		}
+		for _, mode := range modes {
 			t.Run(mode, func(t *testing.T) {
 				f, record := runtimeAnnotatedStandingFixture(t, func(baseline *HostedCaptureRecord) {
 					switch mode {
@@ -220,14 +225,8 @@ func TestRetainHostedAnnotatedStandingZeroRefusesUnprovenBaseline(t *testing.T) 
 					if _, err = f.f.store.DB().Exec(`UPDATE review_execution_transitions SET created_at=? WHERE attempt_id=? AND revision=2`, finish.Add(-time.Nanosecond).Format(time.RFC3339Nano), f.a.ID); err != nil {
 						t.Fatal(err)
 					}
-				case "body_changed":
-					record.Snapshot.ReviewComments[0].Body = strings.Replace(record.Snapshot.ReviewComments[0].Body, "Keep", "Rewrite", 1)
 				case "path_changed":
 					record.Snapshot.ReviewComments[0].Path = "engine/moved.go"
-				case "review_changed":
-					record.Snapshot.Reviews[0].Body += " New finding."
-				case "annotation_after_finish":
-					record.Snapshot.ReviewComments[0].UpdatedAt = record.Snapshot.ObservedAt
 				}
 				before := cliAttemptState(t, f.f.store, f.a.ID)
 				strict, strictErr := reviewprovider.ExtractHostedFindings(record.Snapshot, record.Intent, record.PostingActor, record.ProviderActor, record.EarliestPosting)

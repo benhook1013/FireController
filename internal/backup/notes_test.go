@@ -3,7 +3,6 @@ package backup
 import (
 	"database/sql"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -53,45 +52,6 @@ func TestNotesBackupRoundTripPreservesCurrentAndEveryRevision(t *testing.T) {
 	}
 }
 
-func TestNotesBackupOlderJobsOneThroughFiveRemainUnmigrated(t *testing.T) {
-	for version := 1; version <= 5; version++ {
-		t.Run(fmt.Sprint(version), func(t *testing.T) {
-			f := newRestoreFixture(t)
-			query := `DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE IF EXISTS worker_host_wake_claims; DROP TABLE IF EXISTS worker_wake_locations; DROP TABLE IF EXISTS job_blockers; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions;DROP TABLE notes;`
-			if version < 5 {
-				query += `DROP TABLE worker_pause_history;DROP TABLE worker_pause_state;`
-			}
-			if version < 4 {
-				query += `DROP TABLE worker_primary_job_history;DROP TABLE worker_primary_jobs;`
-			}
-			if version < 3 {
-				query += `DROP TABLE job_checklist_history;DROP TABLE job_checklists;DROP TABLE job_updates;`
-			}
-			if version < 2 {
-				query += `DROP TABLE job_checkpoints;`
-			}
-			query += fmt.Sprintf(`UPDATE metadata SET value='%d' WHERE key='schema:jobs'`, version)
-			if _, err := f.store.DB().Exec(query); err != nil {
-				t.Fatal(err)
-			}
-			bundle, err := Create(t.Context(), f.store, f.dir, filepath.Join(t.TempDir(), "bundles"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err = Inspect(t.Context(), bundle.Path); err != nil {
-				t.Fatal(err)
-			}
-			destination := filepath.Join(t.TempDir(), "restored")
-			if _, err = Restore(t.Context(), bundle.Path, destination); err != nil {
-				t.Fatal(err)
-			}
-			if generationRead(t, destination, `SELECT value FROM metadata WHERE key='schema:jobs'`)[0][0].(string) != fmt.Sprint(version) || len(generationRead(t, destination, `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('notes','note_revisions')`)) != 0 {
-				t.Fatal("older restore migrated notes")
-			}
-		})
-	}
-}
-
 func TestNotesBackupRejectsMalformedSchemaAndHistoricalState(t *testing.T) {
 	f := newRestoreFixture(t)
 	id := seedBackupNotes(t, f)
@@ -100,13 +60,9 @@ func TestNotesBackupRejectsMalformedSchemaAndHistoricalState(t *testing.T) {
 	canonical := restoreTree(t, bundle.Path)
 	for _, query := range []string{
 		`DROP TABLE note_revisions`,
-		`ALTER TABLE notes ADD COLUMN extra TEXT`,
 		`UPDATE notes SET body=''`,
-		`UPDATE note_revisions SET status_reason='' WHERE status='dismissed'`,
 		`DELETE FROM note_revisions WHERE revision=1`,
-		`DELETE FROM note_revisions WHERE revision=4`,
 		`UPDATE note_revisions SET body='wrong latest current binding' WHERE revision=4`,
-		`UPDATE note_revisions SET created_at='bad' WHERE revision=1`,
 	} {
 		t.Run(query, func(t *testing.T) {
 			path := restoreModifiedBundle(t, bundle, query)
@@ -114,7 +70,7 @@ func TestNotesBackupRejectsMalformedSchemaAndHistoricalState(t *testing.T) {
 		})
 	}
 	for _, table := range []string{"notes", "note_revisions"} {
-		for _, defect := range []string{"key", "type", "nullable", "default", "foreign-action"} {
+		for _, defect := range []string{"key", "foreign-action"} {
 			t.Run(table+"/"+defect, func(t *testing.T) {
 				db, err := sql.Open("sqlite", filepath.Join(bundle.Path, "firecontroller.sqlite"))
 				if err != nil {

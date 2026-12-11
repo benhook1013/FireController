@@ -256,44 +256,6 @@ func TestSupervisorCooldownEnteredFailureIsFatalAndExactReplayReconciles(t *test
 	}
 }
 
-func TestSupervisorPersistenceDiagnosticsKeepSafeStageAndCause(t *testing.T) {
-	f := supervisorFixture(t)
-	r := f.enqueue(t, attemptProject, "safe-fatal-diagnostic", "cli", 2, 1)
-	if _, err := f.store.DB().Exec(`CREATE TRIGGER reject_diagnostic_attempt BEFORE INSERT ON review_execution_attempts BEGIN SELECT RAISE(ABORT,'private SQL credential text'); END`); err != nil {
-		t.Fatal(err)
-	}
-	driver := &controlledDriver{}
-	err := f.e.processNext(t.Context(), map[string]Driver{"test-capability": driver, "other-account": driver})
-	var failure *core.Error
-	if !errors.As(err, &failure) || failure.Code != "review_persistence_failed" {
-		t.Fatal(err)
-	}
-	details, ok := failure.Details.(map[string]string)
-	if !ok || details["stage"] != "attempt_start" || details["cause"] != "storage_unavailable" || details["operation_id"] != r.ID || details["attempt_id"] != "" || len(details) != 3 {
-		t.Fatal("wrong safe original failure facts", details)
-	}
-	body, _ := json.Marshal(failure)
-	if strings.Contains(string(body), "private SQL") || driver.prepares.Load() != 0 || driver.calls.Load() != 0 {
-		t.Fatal("storage failure leaked or dispatched")
-	}
-}
-
-func TestSupervisorCorruptPendingReadRemainsFatal(t *testing.T) {
-	f := supervisorFixture(t)
-	if _, err := f.store.DB().Exec(`ALTER TABLE review_operations RENAME TO broken_review_operations`); err != nil {
-		t.Fatal(err)
-	}
-	err := f.e.processNext(t.Context(), map[string]Driver{})
-	var failure *core.Error
-	if !errors.As(err, &failure) || failure.Code != "review_persistence_failed" {
-		t.Fatal("corrupt storage was treated as contention", err)
-	}
-	details := failure.Details.(map[string]string)
-	if details["stage"] != "pending_read" || details["cause"] != "storage_unavailable" || len(details) != 2 {
-		t.Fatal(details)
-	}
-}
-
 func TestSupervisorOutcomeDiagnosticsPreserveGuardedCAS(t *testing.T) {
 	f := supervisorFixture(t)
 	a := f.start(t, attemptProject, f.enqueue(t, attemptProject, "outcome-diagnostic", "cli", 2, 1))

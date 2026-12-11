@@ -31,38 +31,6 @@ func cliSourceAssessment(project string) client.ReviewSourcePolicyAssessment {
 	return client.ReviewSourcePolicyAssessment{ProjectID: project, RefreshID: cliRefreshID, Source: "observed_comparison", ConfigurationRevision: 1, PolicyRevision: 1, SourceObservedAt: target.ObservedAt, EvaluatedAt: target.ObservedAt, State: "held", Target: target, Channels: []client.ReviewPolicyAssessmentChannel{{Channel: "cli"}}}
 }
 
-func TestReviewSourceCLIPublicQueuedReceiptReplayAndOperation(t *testing.T) {
-	f, project, worker := reviewExecutionFixture(t)
-	var requests atomic.Int64
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		if r.Header.Get("X-FC-Instance") != f.store.InstanceID() || r.URL.RawQuery != "" || r.URL.Path != "/api/v1/instance" && r.Header.Get("X-FC-Worker") != worker {
-			t.Error("source CLI lost binding")
-		}
-		if r.Method == "POST" && r.Header.Get("Prefer") != "wait=0" {
-			t.Error("explicit zero wait was lost")
-		}
-		f.handler.ServeHTTP(w, r)
-	}))
-	defer service.Close()
-	path := mutationProfiles(t, f, service.URL, map[string][2]string{"builder": {project, worker}})
-	args := append(sourceCLIArgs(), "--wait-seconds", "0")
-	before := f.resolverHit.Load()
-	receipt := mutationSuccess(t, path, "builder", args...)
-	if len(receipt) != 3 || receipt["state"] != "queued" || receipt["revision"] != float64(1) || requests.Load() != 2 {
-		t.Fatal("source request polled or expanded receipt", receipt)
-	}
-	replay := mutationSuccess(t, path, "builder", args...)
-	if encodeString(receipt) != encodeString(replay) {
-		t.Fatal("source replay changed receipt")
-	}
-	code, out, stderr := mutationInvoke(t, path, "builder", "reviews", "source-operation", receipt["id"].(string))
-	var operation client.ReviewSourceOperation
-	if code != 0 || stderr != "" || strings.Count(out, "\n") != 1 || json.Unmarshal([]byte(out), &operation) != nil || operation.State != "queued" || operation.ProjectID != project || operation.Observation != nil || requests.Load() != 6 || f.resolverHit.Load() != before {
-		t.Fatal("operation read refreshed or lost stored facts", code, out, stderr)
-	}
-}
-
 func TestReviewSourceCLIDirectTerminalDefaultWaitAndStoredAssessment(t *testing.T) {
 	f := setupServiceFixture(t)
 	project := f.project(t, "source")

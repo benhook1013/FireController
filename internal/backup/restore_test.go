@@ -223,6 +223,10 @@ func restoreCode(t *testing.T, err error, code string) {
 
 func TestRestoreInactiveRotatesIdentityRevokesAndPreservesRecords(t *testing.T) {
 	f := newRestoreFixture(t)
+	seedTrackingRestore(t, f)
+	seedOperatorVariableRestore(t, f)
+	seedPresentationRestore(t, f)
+	seedUnifiedJobProgress(t, f)
 	bundle := restoreBundle(t, f)
 	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
 		t.Fatal("created bundle inspect", err)
@@ -237,6 +241,15 @@ func TestRestoreInactiveRotatesIdentityRevokesAndPreservesRecords(t *testing.T) 
 	for _, row := range tables {
 		name := row[0].(string)
 		original[name] = restoreRows(t, f.store.DB(), "SELECT * FROM "+name+" ORDER BY rowid")
+	}
+	for table, count := range map[string]int{
+		"tracking_items": 2, "tracking_milestones": 1, "tracking_item_links": 2,
+		"operator_variable_history": 4, "project_presentations": 1,
+		"project_presentation_history": 2, "job_progress": 1, "job_progress_history": 2,
+	} {
+		if got := len(original[table]); got != count {
+			t.Fatalf("restore fixture table %s has %d rows, want %d", table, got, count)
+		}
 	}
 	destination := filepath.Join(t.TempDir(), "restored")
 	summary, err := Restore(t.Context(), bundle.Path, destination)
@@ -288,6 +301,11 @@ func TestRestoreInactiveRotatesIdentityRevokesAndPreservesRecords(t *testing.T) 
 	for name, want := range original {
 		if !reflect.DeepEqual(want, restoreRows(t, s.DB(), "SELECT * FROM "+name+" ORDER BY rowid")) {
 			t.Fatalf("retained table changed: %s", name)
+		}
+	}
+	for table, want := range original {
+		if !reflect.DeepEqual(want, restoreRows(t, f.store.DB(), "SELECT * FROM "+table+" ORDER BY rowid")) {
+			t.Fatalf("source table changed: %s", table)
 		}
 	}
 	for _, dir := range []string{"review-captures", "hosted-review-captures"} {

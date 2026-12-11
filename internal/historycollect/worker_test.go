@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -661,6 +662,10 @@ func TestCollectionWorkerRunRetriesTransientClaimContention(t *testing.T) {
 }
 
 func TestCollectionWorkerRunRetainsCapturedPageBeyondCommitRetryWindow(t *testing.T) {
+	synctest.Test(t, testCollectionWorkerRunRetainsCapturedPageBeyondCommitRetryWindow)
+}
+
+func testCollectionWorkerRunRetainsCapturedPageBeyondCommitRetryWindow(t *testing.T) {
 	f, e, scope, r := collectionWorkerSetup(t, Selection{[]int64{47}})
 	firstProviderEntered, releaseFirstProvider := make(chan struct{}), make(chan struct{})
 	nextProviderEntered, releaseNextProvider := make(chan struct{}), make(chan struct{})
@@ -680,7 +685,7 @@ func TestCollectionWorkerRunRetainsCapturedPageBeyondCommitRetryWindow(t *testin
 		}
 		return nil
 	}
-	secondRetry := observeCollectionWrite(t, e, "commit")
+	commitRetry := observeCollectionWrite(t, e, "commit")
 	ctx, cancel := context.WithCancel(t.Context())
 	done, err := e.Run(ctx)
 	if err != nil {
@@ -712,10 +717,27 @@ func TestCollectionWorkerRunRetainsCapturedPageBeyondCommitRetryWindow(t *testin
 	}
 	firstReleaseOnce.Do(func() { close(releaseFirstProvider) })
 	select {
-	case workerErr := <-done:
-		_ = lock.Rollback()
-		t.Fatalf("worker abandoned a captured page during prolonged writer contention: %v", workerErr)
-	case <-time.After(15500 * time.Millisecond):
+	case <-commitRetry:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first page did not attempt a contended commit")
+	}
+	started := time.Now()
+	hold := time.NewTimer(15500 * time.Millisecond)
+	defer hold.Stop()
+	var lastRetry time.Time
+holdWriter:
+	for {
+		select {
+		case <-commitRetry:
+			lastRetry = time.Now()
+		case workerErr := <-done:
+			t.Fatalf("worker abandoned a captured page during prolonged writer contention: %v", workerErr)
+		case <-hold.C:
+			break holdWriter
+		}
+	}
+	if !lastRetry.After(started.Add(15 * time.Second)) {
+		t.Fatal("no contended commit after the former 15-second retry deadline")
 	}
 	if err := lock.Rollback(); err != nil {
 		t.Fatal(err)
@@ -728,6 +750,10 @@ func TestCollectionWorkerRunRetainsCapturedPageBeyondCommitRetryWindow(t *testin
 	current := collectionWorkerRead(t, e, scope, r.ID)
 	if current.PageCount != 1 || current.State != "running" {
 		t.Fatalf("captured page was not durably committed before the next read: %+v", current)
+	}
+	capturedPages := collectionPageBodies(t, f.store, r.ID)
+	if len(capturedPages) != 1 {
+		t.Fatalf("expected one persisted capture before the next read, got %d", len(capturedPages))
 	}
 	pullCalls := 0
 	for _, call := range f.provider.calls {
@@ -751,14 +777,14 @@ func TestCollectionWorkerRunRetainsCapturedPageBeyondCommitRetryWindow(t *testin
 drain:
 	for {
 		select {
-		case <-secondRetry:
+		case <-commitRetry:
 		default:
 			break drain
 		}
 	}
 	nextReleaseOnce.Do(func() { close(releaseNextProvider) })
 	select {
-	case <-secondRetry:
+	case <-commitRetry:
 	case <-time.After(3 * time.Second):
 		t.Fatal("second page did not attempt a contended commit")
 	}
@@ -777,6 +803,9 @@ drain:
 	current = collectionWorkerRead(t, e, scope, r.ID)
 	if current.PageCount != 1 || current.State != "running" {
 		t.Fatalf("shutdown changed or lost the committed page: %+v", current)
+	}
+	if pages := collectionPageBodies(t, f.store, r.ID); !reflect.DeepEqual(capturedPages, pages) {
+		t.Fatal("shutdown changed the persisted capture")
 	}
 }
 

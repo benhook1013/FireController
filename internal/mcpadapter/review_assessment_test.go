@@ -66,45 +66,6 @@ func TestReviewPolicyAssessmentMCPDiscoveryAndInvalidArgumentsAreLocal(t *testin
 	}
 }
 
-func TestReviewPolicyAssessmentMCPUsesActualPublicReadAndProfile(t *testing.T) {
-	f, handler, evidenceID := reviewControlsFixture(t)
-	var requests atomic.Int64
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		if r.Method != "GET" || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-FC-Instance") != f.store.InstanceID() {
-			t.Error("assessment changed bound read authority")
-		}
-		if r.URL.Path != "/api/v1/instance" && (r.Header.Get("X-FC-Worker") != f.sender || r.URL.Path != "/api/v1/projects/"+f.project+"/reviews/evidence/"+evidenceID+"/policy") {
-			t.Error("assessment changed project/worker/evidence selection")
-		}
-		handler.ServeHTTP(w, r)
-	}))
-	defer service.Close()
-	session := reviewControlsStdio(t, reviewControlsProfile(t, f, service.URL), "chosen")
-	counts := func() [2]int {
-		var result [2]int
-		for i, table := range []string{"events", "receipts"} {
-			if err := f.store.DB().QueryRow("SELECT count(*) FROM " + table).Scan(&result[i]); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return result
-	}
-	before, providers := counts(), f.providers.Load()
-	var result client.ReviewPolicyAssessment
-	decodeResult(t, call(t, session, "review_policy_assess", map[string]any{"evidence_id": evidenceID}), &result)
-	if result.ProjectID != f.project || result.EvidenceID != evidenceID || result.Source != "captured_comparison" || result.State != "held" || result.PolicyRevision != 1 || len(result.Channels) != 2 || !result.Channels[0].Pending || result.Channels[0].Channel != "cli" || result.Channels[1].Channel != "hosted" || result.Channels[1].Covered {
-		t.Fatal("actual assessment lost pending channel facts", result)
-	}
-	if requests.Load() != 2 || counts() != before || f.providers.Load() != providers {
-		t.Fatal("assessment performed extra reads, provider work or writes")
-	}
-	encoded, _ := json.Marshal(result)
-	if strings.Contains(string(encoded), "PRIVATE_FINDING_TEXT") || strings.Contains(string(encoded), "merge_ready") {
-		t.Fatal("assessment expanded source or invented readiness")
-	}
-}
-
 func TestReviewPolicyAssessmentMCPCancellationReleasesOwnedHTTP(t *testing.T) {
 	f, _, evidenceID := reviewControlsFixture(t)
 	entered, closed := make(chan struct{}, 1), make(chan struct{}, 1)

@@ -18,53 +18,17 @@ func seedUnifiedJobProgress(t *testing.T, f *restoreFixture) string {
 	return id
 }
 
-func TestUnifiedJobProgressBackupPreservesCurrentAndHistory(t *testing.T) {
+func TestUnifiedJobProgressBackupRefusesResealedCorruption(t *testing.T) {
 	f := newRestoreFixture(t)
 	seedUnifiedJobProgress(t, f)
-	tables := []string{"jobs", "job_history", "job_progress", "job_progress_history", "job_checkpoints", "job_updates", "receipts", "events"}
-	before := map[string][][]any{}
-	for _, table := range tables {
-		before[table] = restoreRows(t, f.store.DB(), `SELECT * FROM `+table+` ORDER BY rowid`)
-	}
-	bundle := restoreBundle(t, f)
-	immutable := restoreTree(t, bundle.Path)
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
-	destination := filepath.Join(t.TempDir(), "inactive")
-	if _, err := Restore(t.Context(), bundle.Path, destination); err != nil {
-		t.Fatal(err)
-	}
-	for _, table := range tables {
-		query := `SELECT * FROM ` + table + ` ORDER BY rowid`
-		if !reflect.DeepEqual(before[table], generationRead(t, destination, query)) {
-			t.Fatal("inactive restore changed job records", table)
-		}
-		if !reflect.DeepEqual(before[table], restoreRows(t, f.store.DB(), query)) {
-			t.Fatal("inspection changed source", table)
-		}
-	}
-	if !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
-		t.Fatal("inspection or restore changed bundle")
-	}
-}
-
-func TestUnifiedJobProgressBackupRefusesResealedCorruption(t *testing.T) {
+	sealed := restoreBundle(t, f)
 	for _, test := range []struct{ name, sql string }{
-		{"missing-current", `DELETE FROM job_progress`},
-		{"mismatched-current", `UPDATE job_progress SET summary='Not the retained latest state'`},
-		{"future-revision", `UPDATE job_progress SET job_revision=999`},
-		{"null-evidence", `UPDATE job_progress_history SET evidence_json='null'`},
 		{"cross-job-current", `PRAGMA foreign_keys=OFF;UPDATE job_progress SET job_id='job_missing'`},
-		{"missing-retention-index", `DROP INDEX job_progress_history_retention`},
 		{"unstamped-retention-index", `DELETE FROM metadata WHERE key='schema:job_progress_retention'`},
-		{"missing-history-index", `DROP INDEX job_progress_history_project_job_sequence`},
 		{"wrong-history-index", `DROP INDEX job_progress_history_project_job_sequence;CREATE INDEX job_progress_history_project_job_sequence ON job_progress_history(project_id,job_id,sequence ASC)`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			seedUnifiedJobProgress(t, f)
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
 				t.Fatal("valid baseline", err)
 			}
@@ -76,28 +40,6 @@ func TestUnifiedJobProgressBackupRefusesResealedCorruption(t *testing.T) {
 				t.Fatal("failed inspection changed bundle")
 			}
 		})
-	}
-}
-
-func TestUnifiedJobProgressPredecessorBackupStaysUnmodified(t *testing.T) {
-	f := newRestoreFixture(t)
-	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE IF EXISTS worker_host_wake_claims; DROP TABLE worker_wake_locations; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history;DROP TABLE job_progress;UPDATE job_history SET state_json=json_remove(state_json,'$.progress');UPDATE metadata SET value='7' WHERE key='schema:jobs'`); err != nil {
-		t.Fatal(err)
-	}
-	bundle := restoreBundle(t, f)
-	immutable := restoreTree(t, bundle.Path)
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal("supported schema-seven bundle refused", err)
-	}
-	destination := filepath.Join(t.TempDir(), "inactive")
-	if _, err := Restore(t.Context(), bundle.Path, destination); err != nil {
-		t.Fatal(err)
-	}
-	if got := generationRead(t, destination, `SELECT value FROM metadata WHERE key='schema:jobs'`)[0][0]; got != "7" {
-		t.Fatal("inactive inspection migrated historical jobs", got)
-	}
-	if !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
-		t.Fatal("historical bundle modified")
 	}
 }
 

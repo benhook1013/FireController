@@ -31,10 +31,6 @@ func TestCanonicalQueueMembershipBackupPreservesHistory(t *testing.T) {
 	if err := reviews.EnsureQueueMembershipSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
-	transitional := restoreBundle(t, f)
-	if _, err := Inspect(t.Context(), transitional.Path); err != nil {
-		t.Fatal("installed but inactive membership schema rejected", err)
-	}
 	if err := reviews.MigrateQueueMembership(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}

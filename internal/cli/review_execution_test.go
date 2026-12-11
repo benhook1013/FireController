@@ -1,8 +1,6 @@
 package cli_test
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,7 +8,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/cli"
 	"github.com/benhook1013/FireController/internal/client"
@@ -75,89 +72,64 @@ func reviewRequestArgs() []string {
 	return []string{"reviews", "request", "2", "--key", "explicit-review-key", "--expect-config", "1", "--channel", "cli", "--head", strings.Repeat("a", 40), "--wait-seconds", "0"}
 }
 
-func TestReviewExecutionCLIExplicitOrderWireAndRetainedReplay(t *testing.T) {
-	testReviewExecutionCLIBypassWireAndRetainedReplay(t, "--out-of-order", "allow_out_of_order")
+func TestReviewExecutionCLIExplicitOrderWire(t *testing.T) {
+	testReviewExecutionCLIBypassWire(t, "--out-of-order", "allow_out_of_order")
 }
 
-func TestReviewExecutionCLIFileLimitOverrideWireAndRetainedReplay(t *testing.T) {
-	testReviewExecutionCLIBypassWireAndRetainedReplay(t, "--override-file-limit", "override_file_limit")
+func TestReviewExecutionCLIFileLimitOverrideWire(t *testing.T) {
+	testReviewExecutionCLIBypassWire(t, "--override-file-limit", "override_file_limit")
 }
 
-func setReviewBypass(request *client.ReviewRequest, wire string, value bool) {
-	if wire == "override_file_limit" {
-		request.OverrideFileLimit = value
-	} else {
-		request.AllowOutOfOrder = value
-	}
+const (
+	wireInstance = "instance-wire"
+	wireProject  = "project-wire"
+	wireWorker   = "worker-wire"
+	wireToken    = "synthetic-wire-token"
+)
+
+func wireCLIProfile(t *testing.T, service string) string {
+	t.Helper()
+	credential := writeCredential(t, t.TempDir(), "wire", wireToken)
+	return fixture(t, encode(t, map[string]any{"version": 1, "profiles": map[string]any{
+		"chosen": map[string]any{"server_url": service, "instance_id": wireInstance, "project_id": wireProject, "worker_id": wireWorker, "credential_file": credential},
+	}}))
 }
 
-func reviewBypass(operation client.ReviewOperation, wire string) bool {
-	if wire == "override_file_limit" {
-		return operation.OverrideFileLimit
-	}
-	return operation.AllowOutOfOrder
-}
-
-func testReviewExecutionCLIBypassWireAndRetainedReplay(t *testing.T, flag, wire string) {
-	for name, flags := range map[string][]string{
-		"default": nil,
-		"bare":    {flag},
-		"true":    {flag + "=true"},
-		"false":   {flag + "=false"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f, project, worker := reviewExecutionFixture(t)
+func testReviewExecutionCLIBypassWire(t *testing.T, flag, wire string) {
+	for _, choice := range []struct {
+		name, argument string
+		enabled        bool
+	}{{"default", "", false}, {"bare", flag, true}, {"true", flag + "=true", true}, {"false", flag + "=false", false}} {
+		t.Run(choice.name, func(t *testing.T) {
 			var posts atomic.Int64
 			want := `{"expected_configuration_revision":1,"pull_number":2,"channel":"cli","head_sha":"` + strings.Repeat("a", 40) + `"`
-			allow := name == "bare" || name == "true"
-			if allow {
+			if choice.enabled {
 				want += `,"` + wire + `":true`
 			}
 			want += `}`
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/reviews/requests") {
-					index := posts.Add(1)
-					expected := want
-					if index == 3 {
-						changed := client.ReviewRequest{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "cli", HeadSHA: strings.Repeat("a", 40)}
-						setReviewBypass(&changed, wire, !allow)
-						encoded, _ := json.Marshal(changed)
-						expected = string(encoded)
-					}
-					body, err := io.ReadAll(r.Body)
-					if err != nil || string(body) != expected || r.URL.Path != "/api/v1/projects/"+project+"/reviews/requests" || r.Header.Get("X-FC-Worker") != worker || r.Header.Get("X-FC-Instance") != f.store.InstanceID() || r.Header.Get("Authorization") != "Bearer "+f.admin {
-						t.Error("CLI changed exact action or binding", string(body), err)
-					}
-					r.Body = io.NopCloser(strings.NewReader(string(body)))
+			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/api/v1/instance" {
+					_ = json.NewEncoder(w).Encode(map[string]string{"instance_id": wireInstance})
+					return
 				}
-				f.handler.ServeHTTP(w, r)
+				posts.Add(1)
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != want || r.Method != http.MethodPost || r.URL.Path != "/api/v1/projects/"+wireProject+"/reviews/requests" || r.Header.Get("X-FC-Worker") != wireWorker || r.Header.Get("X-FC-Instance") != wireInstance || r.Header.Get("Authorization") != "Bearer "+wireToken || r.Header.Get("Idempotency-Key") != "explicit-review-key" || r.Header.Get("Prefer") != "wait=0" {
+					t.Error("CLI changed exact action or binding", string(body), err)
+				}
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(client.ReviewRequestReceipt{ID: "review_operation_" + strings.Repeat("a", 32), State: "queued", Revision: 1})
 			}))
-			defer srv.Close()
-			path := mutationProfiles(t, f, srv.URL, map[string][2]string{"builder": {project, worker}})
-			// Place the bare boolean immediately before --key: it must not eat it.
-			base := reviewRequestArgs()
-			args := append(append(append([]string{}, base[:3]...), flags...), base[3:]...)
-			before := f.resolverHit.Load()
-			first := mutationSuccess(t, path, "builder", args...)
-			if posts.Load() != 1 {
-				t.Fatal("CLI did not submit exactly once")
+			defer service.Close()
+			args := reviewRequestArgs()
+			if choice.argument != "" {
+				// Place a bare boolean immediately before --key to check that it does not consume the key.
+				args = append(append(append([]string{}, args[:3]...), choice.argument), args[3:]...)
 			}
-			replay := mutationSuccess(t, path, "builder", args...)
-			if encodeString(first) != encodeString(replay) || posts.Load() != 2 {
-				t.Fatal("explicit replay changed its receipt")
-			}
-			code, out, stderr := mutationInvoke(t, path, "builder", "reviews", "operation", first["id"].(string), "--diagnostics")
-			var operation client.ReviewOperation
-			if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &operation) != nil || reviewBypass(operation, wire) != allow {
-				t.Fatal("operation lost requested ordering choice", code, stderr)
-			}
-			changed := append([]string{}, base...)
-			if !allow {
-				changed = append(changed, flag)
-			}
-			code, _, stderr = mutationInvoke(t, path, "builder", changed...)
-			if code == 0 || !strings.Contains(stderr, "idempotency_conflict") || f.resolverHit.Load() != before {
-				t.Fatal("changed intent reused key or contacted provider", code, stderr)
+			receipt := mutationSuccess(t, wireCLIProfile(t, service.URL), "chosen", args...)
+			if receipt["state"] != "queued" || receipt["revision"] != float64(1) || posts.Load() != 1 {
+				t.Fatal("CLI did not return one queued receipt", receipt)
 			}
 		})
 	}
@@ -243,114 +215,5 @@ func TestReviewExecutionCLIInvalidArgumentsPrecedeCredentialAndHTTP(t *testing.T
 	}
 	if requests.Load() != 0 {
 		t.Fatal("invalid args reached HTTP")
-	}
-}
-
-func TestReviewExecutionCLIUnknownReceiptSameKeyOneEffect(t *testing.T) {
-	for _, mode := range []string{"dropped", "malformed"} {
-		t.Run(mode, func(t *testing.T) {
-			f, project, worker := reviewExecutionFixture(t)
-			var posts atomic.Int64
-			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/reviews/requests") && posts.Add(1) == 1 {
-					rec := httptest.NewRecorder()
-					f.handler.ServeHTTP(rec, r)
-					if rec.Code != 202 {
-						t.Error("fixture request did not commit")
-						return
-					}
-					if mode == "dropped" {
-						conn, _, err := w.(http.Hijacker).Hijack()
-						if err != nil {
-							t.Error(err)
-							return
-						}
-						conn.Close()
-						return
-					}
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(202)
-					w.Write([]byte(`{"id":"invalid"}`))
-					return
-				}
-				f.handler.ServeHTTP(w, r)
-			}))
-			defer service.Close()
-			path := mutationProfiles(t, f, service.URL, map[string][2]string{"builder": {project, worker}})
-			code, out, stderr := mutationInvoke(t, path, "builder", reviewRequestArgs()...)
-			if code != cli.ExitService || out != "" || !strings.Contains(stderr, `"outcome_unknown":true`) || !strings.Contains(stderr, "same idempotency key") || posts.Load() != 1 {
-				t.Fatal("lost receipt retry/privacy failure", code, stderr, posts.Load())
-			}
-			mutationSuccess(t, path, "builder", reviewRequestArgs()...)
-			var count int
-			if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_operations`).Scan(&count); err != nil || count != 1 || posts.Load() != 2 {
-				t.Fatal("same-key recovery duplicated request", err)
-			}
-		})
-	}
-}
-
-func TestReviewExecutionCLIAggregateBudgetAndCancellation(t *testing.T) {
-	for _, mode := range []string{"deadline", "caller-deadline", "cancelled"} {
-		t.Run(mode, func(t *testing.T) {
-			f, project, worker := reviewExecutionFixture(t)
-			var posts atomic.Int64
-			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/v1/instance" {
-					select {
-					case <-time.After(func() time.Duration {
-						if mode != "cancelled" {
-							return 1200 * time.Millisecond
-						}
-						return 50 * time.Millisecond
-					}()):
-					case <-r.Context().Done():
-						return
-					}
-					f.handler.ServeHTTP(w, r)
-					return
-				}
-				posts.Add(1)
-				_, _ = io.Copy(io.Discard, r.Body)
-				select {
-				case <-r.Context().Done():
-				case <-time.After(6 * time.Second):
-				}
-			}))
-			defer service.Close()
-			path := mutationProfiles(t, f, service.URL, map[string][2]string{"builder": {project, worker}})
-			var ctx context.Context
-			var cancel context.CancelFunc
-			if mode == "caller-deadline" {
-				ctx, cancel = context.WithTimeout(t.Context(), 5*time.Second)
-			} else {
-				ctx, cancel = context.WithCancel(t.Context())
-			}
-			defer cancel()
-			if mode == "cancelled" {
-				time.AfterFunc(300*time.Millisecond, cancel)
-			}
-			var out, stderr bytes.Buffer
-			start := time.Now()
-			code := cli.RunContext(ctx, append([]string{"--profiles-file", path, "--profile", "builder"}, reviewRequestArgs()...), nil, &out, &stderr)
-			elapsed := time.Since(start)
-			// Both explicit cancellation and the caller deadline cancel the command.
-			want := cli.ExitCancelled
-			if mode == "deadline" {
-				want = cli.ExitService
-			}
-			if code != want || out.Len() != 0 || posts.Load() != 1 || !strings.Contains(stderr.String(), `"outcome_unknown":true`) {
-				t.Fatal("request bound/cancellation failed", code, elapsed, stderr.String())
-			}
-			if mode == "deadline" && (elapsed < 6*time.Second || elapsed > 7*time.Second) {
-				t.Fatal("operation lost its own five-second budget after bootstrap", elapsed)
-			}
-			if mode == "caller-deadline" && (elapsed < 4500*time.Millisecond || elapsed > 5500*time.Millisecond) {
-				t.Fatal("caller deadline was not respected", elapsed)
-			}
-			if mode == "cancelled" && elapsed > time.Second {
-				t.Fatal("cancellation did not release request", elapsed)
-			}
-		})
 	}
 }

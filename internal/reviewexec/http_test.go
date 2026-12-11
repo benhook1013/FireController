@@ -27,9 +27,14 @@ func newHTTPFixture(t *testing.T) *httpFixture { return newHTTPFixtureWithPolicy
 
 func newHTTPFixtureWithPolicy(t *testing.T, configured bool) *httpFixture {
 	t.Helper()
+	return newHTTPFixtureWithOpener(t, configured, openHTTPFixtureStore)
+}
+
+func newHTTPFixtureWithOpener(t *testing.T, configured bool, openStore func(*testing.T, string) *core.Store) *httpFixture {
+	t.Helper()
 	dir := filepath.Join(t.TempDir(), "private")
 	phaseStarted := time.Now()
-	store := openHTTPFixtureStore(t, dir)
+	store := openStore(t, dir)
 	t.Logf("fixture store open completed in %s", time.Since(phaseStarted))
 	phaseStarted = time.Now()
 	adminBytes, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))

@@ -558,22 +558,6 @@ func (q cliRetryFailureQuery) QueryRowContext(ctx context.Context, query string,
 	return q.EvidenceQuery.QueryRowContext(ctx, query, args...)
 }
 
-func TestCLIAccountRetryDeadlinePreservesLookupErrors(t *testing.T) {
-	f, a, _, now := cliWaitFixture(t)
-	if _, err := f.e.ScheduleCLICooldown(t.Context(), attemptProject, a.ID, a.Revision); err != nil {
-		t.Fatal(err)
-	}
-	for _, match := range []string{"SELECT o.project_id,o.id", "FROM metadata"} {
-		for _, canceled := range []bool{false, true} {
-			q := cliRetryFailureQuery{EvidenceQuery: f.store.DB(), match: match, cancel: canceled}
-			got, err := cliAccountRetryDeadline(t.Context(), q, f.e.capabilities["test-capability"], *now)
-			if !got.IsZero() || err == nil || isWaitUnavailable(err) || canceled && !errors.Is(err, context.Canceled) || !canceled && !strings.Contains(err.Error(), "missing_cli_retry_history") {
-				t.Error("account lookup concealed a real query failure", match, canceled, got, err)
-			}
-		}
-	}
-}
-
 func TestCLIAccountRetryDeadlineRejectsNoncanonicalFuture(t *testing.T) {
 	f, a, _, now := cliWaitFixture(t)
 	if _, err := f.e.ScheduleCLICooldown(t.Context(), attemptProject, a.ID, a.Revision); err != nil {

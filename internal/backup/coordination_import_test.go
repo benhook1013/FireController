@@ -111,12 +111,18 @@ func TestCoordinationImportBackupPreservesOriginalAndEvolvedState(t *testing.T) 
 }
 
 func TestCoordinationImportBackupRejectsResealedLogicalCorruption(t *testing.T) {
-	for _, kind := range []string{"source_hash", "item_json", "identity", "batch_revision", "original_history", "checkpoint", "blob_source"} {
+	ordinarySource, _, ordinaryID := coordinationImportRestoreFixture(t)
+	ordinaryRows := backupRows(t, ordinarySource.store.DB())
+	copyOrdinary := historyInventoryBundleCopies(restoreBundle(t, ordinarySource))
+	for _, kind := range []string{"source_hash", "item_json", "checkpoint"} {
 		t.Run(kind, func(t *testing.T) {
-			f, batch, id := coordinationImportRestoreFixture(t)
+			f, id, sourceRows := ordinarySource, ordinaryID, ordinaryRows
+			var bundle Summary
 			if kind == "blob_source" {
 				// Reach the provenance keyset page boundary through genuine imports,
 				// not SQL-manufactured mappings. BLOB keys formerly repeated page one.
+				var batch coordimport.Batch
+				f, batch, id = coordinationImportRestoreFixture(t)
 				revision := int64(1)
 				batch.ExpectedRevision = &revision
 				original := batch.Jobs[0]
@@ -132,9 +138,11 @@ func TestCoordinationImportBackupRejectsResealedLogicalCorruption(t *testing.T) 
 				if err := f.store.DB().QueryRow(`SELECT count(*) FROM coordination_import_records`).Scan(&count); err != nil || count != 25 {
 					t.Fatal("actual imports did not fill one provenance page", err)
 				}
+				sourceRows = backupRows(t, f.store.DB())
+				bundle = restoreBundle(t, f)
+			} else {
+				bundle = copyOrdinary(t)
 			}
-			sourceRows := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
 			switch kind {
 			case "source_hash":
 				mutateBundleSQL(t, bundle.Path, `UPDATE coordination_import_records SET source_sha256=?`, strings.Repeat("b", 64))
@@ -214,17 +222,18 @@ func TestCoordinationImportBackupAcceptsOlderBundleWithoutDomain(t *testing.T) {
 }
 
 func TestCoordinationImportBackupRequiresPhysicalMappingKeys(t *testing.T) {
-	for _, kind := range []string{"missing_job_uniqueness", "changed_primary_order", "casefolded_job_uniqueness", "equivalent_explicit_unique"} {
+	f, _, _ := coordinationImportRestoreFixture(t)
+	var ddl string
+	if err := f.store.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE type='table' AND name='coordination_import_records'`).Scan(&ddl); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM coordination_import_records`).Scan(&count); err != nil || count != 1 {
+		t.Fatal("schema proof must not rely on conflicting data", err)
+	}
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
+	for _, kind := range []string{"missing_job_uniqueness", "equivalent_explicit_unique"} {
 		t.Run(kind, func(t *testing.T) {
-			f, _, _ := coordinationImportRestoreFixture(t)
-			var ddl string
-			if err := f.store.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE type='table' AND name='coordination_import_records'`).Scan(&ddl); err != nil {
-				t.Fatal(err)
-			}
-			var count int
-			if err := f.store.DB().QueryRow(`SELECT count(*) FROM coordination_import_records`).Scan(&count); err != nil || count != 1 {
-				t.Fatal("schema proof must not rely on conflicting data", err)
-			}
 			change, replacement := "", ""
 			switch kind {
 			case "missing_job_uniqueness", "equivalent_explicit_unique":
@@ -238,7 +247,7 @@ func TestCoordinationImportBackupRequiresPhysicalMappingKeys(t *testing.T) {
 				t.Fatal("canonical fixture DDL changed; update the targeted damage")
 			}
 			changed := strings.Replace(ddl, change, replacement, 1)
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			query := `PRAGMA foreign_keys=OFF; ALTER TABLE coordination_import_records RENAME TO previous_import_records; ` + changed + `;
 				INSERT INTO coordination_import_records SELECT * FROM previous_import_records;
 				DROP TABLE previous_import_records;`

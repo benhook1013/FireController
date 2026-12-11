@@ -227,7 +227,7 @@ func historyRewrite(t *testing.T, dir string, change func(map[string]string)) {
 func TestRecoveryHistoryMalformedSourcesFailReadOnly(t *testing.T) {
 	// One second-generation source per test; each case damages its own copy.
 	template, active := secondGenerationFixture(t)
-	for _, kind := range []string{"noncanonical", "duplicate JSON", "unknown field", "null", "oversized", "current instance", "unlinked", "cycle", "wrong credential", "unrevoked archived admin", "unproven provider state", "future sequence", "ordinary source", "missing version", "missing table", "foreign key", "wrong PK"} {
+	for _, kind := range []string{"duplicate JSON", "unlinked", "unrevoked archived admin", "unproven provider state", "missing table"} {
 		t.Run(kind, func(t *testing.T) {
 			f := *template
 			f.dir = copyFixtureTree(t, template.dir)

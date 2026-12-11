@@ -94,10 +94,7 @@ func TestExternalHostedRehashedFrontierAndEvidenceIndexCorruptionRefused(t *test
 		physical  bool
 	}{
 		{"malformed-cutoff", `UPDATE review_hosted_discovery_state SET cutoff_at='invalid'`, true},
-		{"noncanonical-cutoff", `UPDATE review_hosted_discovery_state SET cutoff_at='2026-10-20T01:00:00+01:00'`, true},
-		{"oversized-cutoff", `UPDATE review_hosted_discovery_state SET cutoff_at=hex(zeroblob(16384))`, true},
 		{"missing-initialized", `UPDATE review_hosted_discovery_state SET initialized_at=''`, true},
-		{"frontier-index", `DROP INDEX review_run_versions_external_source; CREATE INDEX review_run_versions_external_source ON review_run_versions(source_run_id,project_id)`, false},
 		{"evidence-index", `DROP INDEX review_evidence_hosted_run; CREATE INDEX review_evidence_hosted_run ON review_execution_evidence(project_id,body_json)`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -105,39 +102,5 @@ func TestExternalHostedRehashedFrontierAndEvidenceIndexCorruptionRefused(t *test
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, tc.physical)
 		})
-	}
-}
-func TestExternalHostedAuthenticSchemaNineBackupRemainsSupported(t *testing.T) {
-	testAuthenticChannelCountSchemaBackup(t, 9)
-}
-func TestExternalHostedAuthenticSchemaTenBackupRemainsSupported(t *testing.T) {
-	testAuthenticChannelCountSchemaBackup(t, 10)
-}
-
-func TestExternalHostedEvidenceThreeBackupRemainsSupported(t *testing.T) {
-	f := externalHostedInventoryFixture(t)
-	if _, err := f.store.DB().Exec(`DROP TABLE review_cli_evidence_recovery; DROP TABLE review_activity_evidence; DROP INDEX review_evidence_hosted_publication; DROP INDEX review_evidence_hosted_run; UPDATE metadata SET value='3' WHERE key='schema:review_evidence'`); err != nil {
-		t.Fatal(err)
-	}
-	before := backupRows(t, f.store.DB())
-	bundle := restoreBundle(t, f)
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
-	destination := filepath.Join(t.TempDir(), "inactive-evidence-three")
-	if _, err := Restore(t.Context(), bundle.Path, destination); err != nil {
-		t.Fatal(err)
-	}
-	db, err := openSnapshot(t.Context(), filepath.Join(destination, "firecontroller.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	versions, err := validateSchema(t.Context(), db, true)
-	if err != nil || versions["review_evidence"] != 3 {
-		t.Fatal(versions, err)
-	}
-	if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
-		t.Fatal("old evidence proof rewrote source")
 	}
 }

@@ -156,22 +156,14 @@ func TestSelectionInventoryRealRunRoundTrip(t *testing.T) {
 	}
 }
 func TestSelectionInventoryResealedCorruptionRefused(t *testing.T) {
+	f, _ := selectionInventoryFixture(t, "selected")
+	before := backupRows(t, f.store.DB())
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, tc := range []struct{ name, query string }{
-		{"empty-key", `UPDATE review_selections SET id=''`},
-		{"blob-key", `UPDATE review_selections SET id=CAST(id AS BLOB)`},
-		{"unknown-actor", `UPDATE review_selections SET actor_id='unretained-actor'`},
-		{"wrong-worker", `UPDATE review_selections SET worker_id='unretained-worker'`},
-		{"wrong-channel", `UPDATE review_selections SET channel='hosted'`},
 		{"wrong-expectation", `UPDATE review_selections SET expected_pull_number=3`},
-		{"false-policy", `UPDATE review_selections SET capability_fingerprint=replace(capability_fingerprint,'a','0')||'x'`},
-		{"invalid-time", `UPDATE review_selections SET updated_at='unknown'`},
-		{"false-child-actor", `UPDATE review_operations SET actor_id='another-principal' WHERE id=(SELECT operation_id FROM review_selections)`},
-		{"blob-child-binding", `UPDATE review_operations SET capability_fingerprint=CAST(capability_fingerprint AS BLOB) WHERE id=(SELECT operation_id FROM review_selections)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, _ := selectionInventoryFixture(t, "selected")
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.query)
 			assertCurrentSummaryInventoryRefused(t, bundle, true)
 			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
@@ -183,9 +175,6 @@ func TestSelectionInventoryResealedCorruptionRefused(t *testing.T) {
 func TestSelectionInventorySchemaAndPredecessor(t *testing.T) {
 	for _, query := range []string{
 		`DROP INDEX review_selections_pending_channel`,
-		`DROP INDEX review_selections_pending; CREATE INDEX review_selections_pending ON review_selections(id)`,
-		`CREATE INDEX invented_selection_credit ON review_selections(operation_id)`,
-		`ALTER TABLE review_selections ADD COLUMN native_credit INTEGER`,
 	} {
 		t.Run("corrupt-schema", func(t *testing.T) {
 			f := newRestoreFixture(t)

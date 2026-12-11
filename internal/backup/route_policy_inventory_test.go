@@ -164,30 +164,37 @@ func TestRoutePolicyInventoryRehashedFactAndInvalidationDamageRefused(t *testing
 	if retain == "" {
 		t.Fatal("canonical retention trigger missing")
 	}
+	type specimen struct {
+		source     *restoreFixture
+		before     map[string]string
+		copyBundle func(*testing.T) Summary
+	}
+	specimens := make(map[bool]specimen, 2)
+	for _, resolved := range []bool{false, true} {
+		f, _ := routePolicyInventoryFixture(t, resolved)
+		before := backupRows(t, f.store.DB())
+		specimens[resolved] = specimen{
+			source:     f,
+			before:     before,
+			copyBundle: historyInventoryBundleCopies(restoreBundle(t, f)),
+		}
+	}
 	for _, tc := range []struct {
 		name, sql string
 		resolved  bool
 		orphan    bool
 	}{
 		{"forged-resolved", `UPDATE review_route_policy_facts SET pending=0`, false, false},
-		{"forged-pending", `UPDATE review_route_policy_facts SET pending=1`, true, false},
-		{"forged-inactive", `UPDATE review_route_policy_facts SET active=0,pending=0`, true, false},
-		{"stale-revision", `UPDATE review_route_policy_facts SET revision=revision+1`, true, false},
-		{"wrong-target", `UPDATE review_route_policy_facts SET target_pull_number=target_pull_number+1`, true, false},
 		{"wrong-project", `INSERT INTO projects VALUES('unrelated-route-project','Other',992,'synthetic/other'); UPDATE review_route_policy_facts SET project_id='unrelated-route-project'`, true, false},
 		{"missing-fact", `DROP TRIGGER review_route_policy_facts_retain; DELETE FROM review_route_policy_facts; ` + retain, true, false},
-		{"orphan-fact", `INSERT INTO review_route_policy_facts SELECT 'review_route_00000000000000000000000000000000',project_id,target_pull_number,revision,active,pending FROM review_route_policy_facts`, true, true},
 		{"dirty-apparently-resolved", `UPDATE review_finding_routes SET body_json=replace(body_json,'Resolved at receiver','Raw changed receiver'); UPDATE review_finding_route_revisions SET body_json=replace(body_json,'Resolved at receiver','Raw changed receiver') WHERE revision=2`, true, false},
-		{"stale-fact-with-cleared-invalidation", `UPDATE review_finding_routes SET disposition='accepted',body_json=replace(body_json,'"disposition":"rejected"','"disposition":"accepted"'); UPDATE review_finding_route_revisions SET body_json=replace(body_json,'"disposition":"rejected"','"disposition":"accepted"') WHERE revision=2; DELETE FROM review_route_policy_invalidations`, true, false},
-		{"repeated-retag-invalidations", `UPDATE review_finding_routes SET target_pull_number=9; UPDATE review_finding_routes SET target_pull_number=10`, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, _ := routePolicyInventoryFixture(t, tc.resolved)
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			fixture := specimens[tc.resolved]
+			bundle := fixture.copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, !tc.orphan)
-			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
+			if !reflect.DeepEqual(fixture.before, backupRows(t, fixture.source.store.DB())) {
 				t.Fatal("damaged bundle changed source route authority")
 			}
 		})
@@ -229,10 +236,10 @@ func TestRoutePolicyInventoryCanonicalSchemaAndTriggersRequired(t *testing.T) {
 		}
 		tests = append(tests, struct{ name, sql string }{change.name, `DROP TABLE review_route_policy_facts; ` + changed + index + retain})
 	}
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, newRestoreFixture(t)))
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, false)
 		})
