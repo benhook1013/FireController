@@ -42,7 +42,7 @@ Stable mismatch candidates retain `merge_base_mismatch` facts: `pr_base_sha` fro
 
 ## Current workflow identity
 
-For GitHub Actions, workflow identity and provider run number select the newest run for the selected commit. A newer pending or failed run prevents an older successful run from supplying credit. A completed run concluded skipped ran no jobs, so it never replaces a run that executed, such as the skipped runs GitHub adds when a PR title or body is edited; a skipped run is selected only when every run for that workflow was skipped. Event type, timestamps and numerical check-run IDs do not establish currentness by themselves.
+For GitHub Actions, workflow identity and provider run number select the newest run for the selected commit. A newer pending or failed run prevents an older successful run from supplying credit. A newer skipped run does too, such as the one GitHub adds per workflow when a PR title or body is edited: GitHub judges required checks from that newest check suite and reports the PR BLOCKED, so FireController reports the missing check rather than crediting the older run. Event type, timestamps and numerical check-run IDs do not establish currentness by themselves.
 
 Optional [CI-wait failure attention](ci-wait.md) separately retains an earlier failed execution across proven same-name skipped jobs. Its explicitly labelled historical rows can also expose an already-read same-head failure whose latest-job coverage or supersession is unproven. Neither form changes this required-gate selection or reuses an older successful result.
 
