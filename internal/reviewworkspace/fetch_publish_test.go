@@ -367,6 +367,10 @@ func TestExistingExactStockPackCanGainIndexAtRetainedLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	cancel()
+	publication, stopPublication := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopPublication()
+	ctx = publication
 	packDestination := filepath.Join(stable, filepath.Base(exactPack))
 	before := readFileIdentity(t, packDestination)
 	const budget = 1 << 20

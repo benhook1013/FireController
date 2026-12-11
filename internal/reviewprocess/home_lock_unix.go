@@ -25,7 +25,7 @@ func acquireSharedLoginLease(parent context.Context, home string) (func(), error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(home, 0700); err != nil {
+	if err := ensurePrivateHomePath(home); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(home, sharedLoginLeaseName)

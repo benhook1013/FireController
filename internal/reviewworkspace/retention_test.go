@@ -226,6 +226,20 @@ func TestPruningWorkerIsSingleOwnedAndStopsOnCancellation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("maintenance did not stop")
 	}
+	restarted, stopRestart := context.WithCancel(t.Context())
+	again, err := f.manager.StartPruning(restarted, eligible, nil)
+	stopRestart()
+	if err != nil {
+		t.Fatal("terminal result did not release worker exclusion", err)
+	}
+	select {
+	case err := <-again:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replacement worker did not stop")
+	}
 	if _, err = os.Stat(filepath.Join(f.root, "workspaces", id)); err != nil {
 		t.Fatal("protected attempt removed", err)
 	}
