@@ -4,7 +4,7 @@
 
 ## What it contains
 
-The plugin carries skills only. The MCP connection stays as configured for each worker (a claude.ai or ChatGPT connector, or a bound `fcmcp` launcher), because its URL and worker binding differ per instance and per chat.
+For Claude Code the plugin carries skills only; the MCP connection stays as configured for each worker (a claude.ai connector or a bound `fcmcp` launcher), because its URL and worker binding differ per instance and per chat. For Codex the skills go into the account plugin that already carries the connector, so one plugin holds both.
 
 `tools/release/package-clients.py build-plugin --source REVISION --output DIR` writes the marketplace for one exact revision. The skills are the same self-contained copies the [client bundle](releases.md#install-local-skills) installs: links to `docs/` point at release-matched copies inside each skill. The tree holds:
 
@@ -29,13 +29,13 @@ claude plugin install firecontroller@firecontroller
 
 Then turn on auto-update for the marketplace (`/plugin`, Marketplaces tab), or set `"autoUpdate": true` on its `extraKnownMarketplaces` entry in `~/.claude/settings.json`. Third-party marketplaces do not auto-update by default. Claude Code refreshes auto-updating marketplaces in the background of an interactive session; `/reload-plugins` or a new session loads the update. `claude plugin update firecontroller@firecontroller` updates at once.
 
-Codex CLI and the Codex app (both read the same `~/.codex` home; on Windows with WSL agents, the WSL home):
+Codex (CLI, app and IDE, on any machine signed in to the account): the skills ride in the operator's account plugin, the App-backed plugin that already carries the FireController connector. With `"codex_account_plugin": "<plugin_id>"` in the deploy settings' `plugin` object, a deploy whose skills or docs changed builds an overlay archive (`package-clients.py account-plugin-archive`: the plugin's name, app and interface kept, version `<major>.<minor>.<commit count>`, the three skills added) and uploads it with one `codex exec` through Plugin Creator's `update_plugin`. That tool must be allowed without a prompt in the deploying machine's `~/.codex/config.toml`:
 
-```sh
-codex plugin marketplace add benhook1013/FireController --ref plugin
-codex plugin add firecontroller@firecontroller
+```toml
+[apps.connector_openai_plugin_creator.tools.update_plugin]
+approval_mode = "approve"
 ```
 
-Codex does not refresh Git marketplaces by itself. `codex plugin marketplace upgrade firecontroller` updates the marketplace and the installed plugin together; a deploy runs it on the deploying machine. On another machine, run it after a deploy or from a timer. A Codex home the deploying machine cannot run `codex` for, such as a Windows Codex reached from WSL, keeps deploy-managed skill copies instead (a `codex-legacy` scope in the deploy settings' `clients.skills`): they update with every deploy and need no timer. New sessions load the update; open Codex app chats need `codex app-server daemon restart`.
+Codex installs sync the account plugin when a session starts and list the skills as `<plugin name>:firecontroller-use` and so on. Open Codex app chats need `codex app-server daemon restart`. The git marketplace above also works for Codex (`codex plugin marketplace add OWNER/REPO --ref plugin`), but Codex never refreshes it on its own, so use it only without an account plugin.
 
 Use your own repository and branch for a self-hosted instance. Remove hand-installed copies of the same skills after installing (for example `~/.claude/skills/firecontroller-*`, `~/.agents/skills/firecontroller-*` or `~/.codex/skills/firecontroller-*`), since hosts list both and do not merge them.
