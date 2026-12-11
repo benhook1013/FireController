@@ -90,6 +90,8 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 		observedAt, gen = target.prepared.observedAt, target.prepared.gen
 	} else {
 		gen = e.syncedPulls.generation(target.repository, target.number)
+		// This PR response may serve the CI candidate's first read below.
+		ctx = reviewprovider.WithSharedPullRead(ctx)
 		readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		pull, repo, err = readLifecyclePull(readCtx, target)
 		cancel()

@@ -112,7 +112,15 @@ func (g *GitHub) pullCICandidate(ctx context.Context, repository string, reposit
 	budget := &actionsBudget{}
 	path := "/repos/" + repository + "/pulls/" + strconv.FormatInt(number, 10)
 	var first githubCIPull
-	_, readErr := g.actionsRead(ctx, path, nil, budget, &first)
+	var readErr error
+	if data, ok := takePullRead(ctx, path); ok {
+		budget.bytes += len(data)
+		if budget.bytes > githubMaxAggregate || decodeProviderJSON(data, &first) != nil {
+			readErr = invalidResponse(false, 200)
+		}
+	} else {
+		_, readErr = g.actionsRead(ctx, path, nil, budget, &first)
+	}
 	p.acceptFirst(first, readErr)
 	if p.phase == ciCandidateBefore {
 		branch, matches, readErr := g.readCICandidateBranch(ctx, repository, p.first.Pull.Base.Ref, budget)

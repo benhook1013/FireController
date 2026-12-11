@@ -168,10 +168,26 @@ func (g *GitHub) pullWithIdentity(ctx context.Context, repository string, number
 	}
 	path := "/repos/" + repository + "/pulls/" + strconv.FormatInt(number, 10)
 	var raw githubPull
-	if err := g.getJSON(ctx, path, nil, &raw); err != nil {
+	if ctx == nil || ctx.Err() != nil {
+		return Pull{}, githubPull{}, providerTransportError(ctx, nil, false)
+	}
+	if g == nil || g.httpClient == nil || !validBaseURL(g.baseURL) {
+		return Pull{}, githubPull{}, providerError("provider_unavailable", "The provider adapter is unavailable.", 0, 0, false)
+	}
+	data, headers, status, err := g.requestBytes(ctx, http.MethodGet, path, nil, nil)
+	if err != nil {
 		return Pull{}, githubPull{}, err
 	}
+	if status != http.StatusOK {
+		return Pull{}, githubPull{}, statusError(&http.Response{StatusCode: status, Header: headers}, false)
+	}
+	if decodeProviderJSON(data, &raw) != nil {
+		return Pull{}, githubPull{}, invalidResponse(false, status)
+	}
 	pull, err := normalizePull(raw, number)
+	if err == nil {
+		rememberPullRead(ctx, path, data)
+	}
 	if err != nil {
 		return Pull{}, githubPull{}, invalidResponse(false, 200)
 	}
