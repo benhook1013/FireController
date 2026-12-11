@@ -853,6 +853,14 @@ func (s *session) pruneOwnedArchive(ctx context.Context, r Receipt, index int, a
 		return failure("offsite_remote_conflict")
 	}
 	receiptMissing := errors.Is(err, notFound)
+	if receiptMissing && !admitted && ctx.Err() == nil && r.ArchiveBytes > s.c.MaxBundleBytes {
+		// A lower cap governs transfers, not read-only proof that a prior
+		// cleanup already removed both exact objects.
+		done, err := s.reconcileAbsentRetirement(ctx, r, index)
+		if err != nil || done {
+			return err
+		}
+	}
 	if err := receiptTransferSize(ctx, r, s.c); err != nil {
 		return err
 	}
