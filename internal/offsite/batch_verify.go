@@ -86,6 +86,10 @@ func archiveExpansionBudget(ctx context.Context, f *os.File, r Receipt, c Config
 		seen[hdr.Name] = true
 		bytes += ((hdr.Size + unit - 1) / unit) * unit
 		for d := path.Dir(hdr.Name); d != "."; d = path.Dir(d) {
+			// A counted directory already contributed all its ancestors.
+			if dirs[d] {
+				break
+			}
 			dirs[d] = true
 			if len(dirs) > 800024 {
 				return 0, failure("offsite_size_limit")

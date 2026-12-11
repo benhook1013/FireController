@@ -123,7 +123,7 @@ func (s *Store) readSplitInboxSuffixExpiry(ctx context.Context, tx *sql.Tx, scop
 			query += ` AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR json_extract(payload_json,'$.origin_kind') IS NULL)`
 		}
 		// The age proof must exclude other workers' inbox-only import barriers.
-		query += " AND (event_type<>? OR json_extract(payload_json,'$.recipient_worker_id')=?)"
+		query += inboxImportExpiryFilter
 		if err := tx.QueryRowContext(ctx, query, scope.ProjectID, start, head, inboxResyncEvent, scope.WorkerID).Scan(&oldest); err != nil {
 			return false, err
 		}

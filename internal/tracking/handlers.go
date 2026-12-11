@@ -556,9 +556,9 @@ func batch(store *core.Store) http.HandlerFunc {
 		}
 		milestones := make([]normalizedMilestone, 0, len(b.Milestones))
 		seen := map[string]bool{}
-		for _, m := range b.Milestones {
+		for index, m := range b.Milestones {
 			if !validKey(m.Key) {
-				core.WriteError(w, invalid("Each batch milestone needs a unique valid key."))
+				core.WriteError(w, invalid(fmt.Sprintf("Milestone declaration %d needs a valid key.", index+1)))
 				return
 			}
 			if seen["m:"+m.Key] {
@@ -574,9 +574,9 @@ func batch(store *core.Store) http.HandlerFunc {
 			milestones = append(milestones, n)
 		}
 		items := make([]normalizedItem, 0, len(b.Items))
-		for _, i := range b.Items {
+		for index, i := range b.Items {
 			if !validKey(i.Key) {
-				core.WriteError(w, invalid("Each batch item needs a unique valid key."))
+				core.WriteError(w, invalid(fmt.Sprintf("Item declaration %d needs a valid key.", index+1)))
 				return
 			}
 			if seen["i:"+i.Key] {
@@ -686,18 +686,18 @@ func scanSummaries(rows *sql.Rows, project string, limit int) ([]ItemSummary, bo
 		var raw sql.NullString
 		var key, status string
 		var milestone, parent sql.NullString
-		var position, revision int64
+		var position, revision sql.NullInt64
 		if err := rows.Scan(&raw, &key, &position, &status, &milestone, &parent, &revision); err != nil {
 			return nil, false, 0, err
 		}
-		if !raw.Valid {
+		if !raw.Valid || !position.Valid || !revision.Valid {
 			return nil, false, 0, unavailable()
 		}
 		item, err := decodeItem(raw.String)
 		if err != nil {
 			return nil, false, 0, err
 		}
-		if item.ProjectID != project || item.Key != key || item.Position != position || item.Revision != revision ||
+		if item.ProjectID != project || item.Key != key || item.Position != position.Int64 || item.Revision != revision.Int64 ||
 			item.Status != status || item.Milestone != milestone.String || item.Parent != parent.String ||
 			milestone.Valid != (item.Milestone != "") || parent.Valid != (item.Parent != "") {
 			return nil, false, 0, unavailable()
@@ -747,7 +747,7 @@ func listItems(store *core.Store) http.HandlerFunc {
 		}
 		result := Page[ItemSummary]{}
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-			query := `SELECT ` + recordColumn + `,key,position,status,milestone_key,parent_key,revision FROM tracking_items WHERE project_id=?`
+			query := `SELECT ` + recordColumn + `,key,` + integerPositionColumn + `,status,milestone_key,parent_key,` + integerRevisionColumn + ` FROM tracking_items WHERE project_id=?`
 			args := []any{scope.ProjectID}
 			if q.milestone != "" {
 				query += ` AND milestone_key=?`
@@ -884,7 +884,10 @@ func listMilestones(store *core.Store) http.HandlerFunc {
 			}
 			for _, k := range keys {
 				m, exists, err := readMilestone(ctx, tx, scope.ProjectID, k)
-				if err != nil || !exists {
+				if err != nil {
+					return err
+				}
+				if !exists {
 					return unavailable()
 				}
 				counts, err := countBy(ctx, tx, `SELECT status,count(*) FROM tracking_items WHERE project_id=? AND milestone_key=? GROUP BY status`, scope.ProjectID, k)
@@ -926,7 +929,7 @@ func getMilestone(store *core.Store) http.HandlerFunc {
 			if view.Counts, err = countBy(ctx, tx, `SELECT status,count(*) FROM tracking_items WHERE project_id=? AND milestone_key=? GROUP BY status`, scope.ProjectID, key); err != nil {
 				return err
 			}
-			rows, err := tx.QueryContext(ctx, `SELECT `+recordColumn+`,key,position,status,milestone_key,parent_key,revision FROM tracking_items WHERE project_id=? AND milestone_key=? AND status IN ('planned','active','blocked','deferred') ORDER BY position,key LIMIT 101`, scope.ProjectID, key)
+			rows, err := tx.QueryContext(ctx, `SELECT `+recordColumn+`,key,`+integerPositionColumn+`,status,milestone_key,parent_key,`+integerRevisionColumn+` FROM tracking_items WHERE project_id=? AND milestone_key=? AND status IN ('planned','active','blocked','deferred') ORDER BY position,key LIMIT 101`, scope.ProjectID, key)
 			if err != nil {
 				return err
 			}
@@ -986,7 +989,7 @@ func history(store *core.Store, table, column, current string) http.HandlerFunc 
 			if n == 0 {
 				return notFound()
 			}
-			query := `SELECT revision,` + historyActorColumn + `,created_at FROM ` + table + ` WHERE project_id=? AND ` + column + `=?`
+			query := `SELECT ` + integerRevisionColumn + `,` + historyActorColumn + `,` + historyCreatedColumn + ` FROM ` + table + ` WHERE project_id=? AND ` + column + `=?`
 			args := []any{scope.ProjectID, key}
 			if before > 0 {
 				query += ` AND revision<?`
@@ -999,14 +1002,15 @@ func history(store *core.Store, table, column, current string) http.HandlerFunc 
 			defer rows.Close()
 			for rows.Next() {
 				var h HistorySummary
-				var actor sql.NullString
-				if err = rows.Scan(&h.Revision, &actor, &h.CreatedAt); err != nil {
+				var actor, created sql.NullString
+				var revision sql.NullInt64
+				if err = rows.Scan(&revision, &actor, &created); err != nil {
 					return err
 				}
-				if !validHistoryActor(actor) {
+				if !revision.Valid || !validHistoryActor(actor) || !created.Valid || !validStamp(created.String) {
 					return unavailable()
 				}
-				h.ActorID = actor.String
+				h.Revision, h.ActorID, h.CreatedAt = revision.Int64, actor.String, created.String
 				if len(result.Items) == limit {
 					result.HasMore = true
 					break
@@ -1033,19 +1037,18 @@ func milestoneHistory(store *core.Store) http.HandlerFunc {
 }
 
 func readHistoryRow(ctx context.Context, tx *sql.Tx, table, column, project, key string, rev int64) (string, string, string, error) {
-	var created string
-	var actor, raw sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT `+historyActorColumn+`,created_at,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? AND revision=?`, project, key, rev).Scan(&actor, &created, &raw)
+	var actor, created, raw sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT `+historyActorColumn+`,`+historyCreatedColumn+`,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? AND revision=?`, project, key, rev).Scan(&actor, &created, &raw)
 	if err == sql.ErrNoRows {
 		return "", "", "", notFound()
 	}
 	if err != nil {
 		return "", "", "", err
 	}
-	if !validHistoryActor(actor) || !raw.Valid {
+	if !validHistoryActor(actor) || !created.Valid || !validStamp(created.String) || !raw.Valid {
 		return "", "", "", unavailable()
 	}
-	return actor.String, created, raw.String, nil
+	return actor.String, created.String, raw.String, nil
 }
 
 func itemRevision(store *core.Store) http.HandlerFunc {

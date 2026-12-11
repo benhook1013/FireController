@@ -3,6 +3,7 @@ package backup
 import (
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -12,8 +13,8 @@ import (
 func TestInboxSenderV3BackupPreservesPopulatedPredecessorPage(t *testing.T) {
 	f := newRestoreFixture(t)
 	f.request(t, "POST", "/api/v1/projects/"+f.project+"/messages", map[string]any{"recipient_worker_id": f.worker, "body": "Second retained worker message"})
-	// Reconstruct the populated canonical v2 schema by undoing the additive
-	// v4 projection and v3 sender index.
+	// Reconstruct the populated canonical v2 schema by undoing later Inbox schema changes,
+	// including the v4 projection and v3 sender index.
 	if _, err := f.store.DB().Exec(removeInboxV4Projection + `DROP INDEX inbox_sender_page; UPDATE metadata SET value='2' WHERE key='schema:inbox'`); err != nil {
 		t.Fatal(err)
 	}
@@ -38,12 +39,12 @@ func TestInboxSenderV3BackupPreservesPopulatedPredecessorPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	immutable := restoreTree(t, newer.Path)
-	newerDestination := filepath.Join(t.TempDir(), "inactive-v6")
+	newerDestination := filepath.Join(t.TempDir(), "inactive-current")
 	if _, err := Restore(t.Context(), newer.Path, newerDestination); err != nil {
 		t.Fatal(err)
 	}
-	if version := generationRead(t, newerDestination, `SELECT value FROM metadata WHERE key='schema:inbox'`); !reflect.DeepEqual(version, [][]any{{"6"}}) {
-		t.Fatal("inactive restore changed the Inbox v6 schema", version)
+	if version := generationRead(t, newerDestination, `SELECT value FROM metadata WHERE key='schema:inbox'`); !reflect.DeepEqual(version, [][]any{{strconv.Itoa(inbox.WorkerCreationSchemaVersion)}}) {
+		t.Fatal("inactive restore changed the current Inbox schema", version)
 	}
 	if after := generationRead(t, newerDestination, query); !reflect.DeepEqual(after, before) {
 		t.Fatal("inbox migration or inactive restore changed the sender page", after)
@@ -57,8 +58,18 @@ func TestInboxSenderV3BackupPreservesPopulatedPredecessorPage(t *testing.T) {
 	}
 }
 
-// Remove the additive v4 and v5 storage in disposable migration fixtures.
-const removeInboxV4Projection = `
+// Rewind newer indexes and cutover proof before removing the v4 projection.
+const removeInboxV7ToV9 = `
+DROP TABLE inbox_worker_creation;
+DELETE FROM metadata WHERE key IN ('inbox:worker_creation_through_message_sequence', 'inbox:native_worker_handling_through_sequence');
+DROP INDEX inbox_recipient_unread_page;
+DROP INDEX inbox_recipient_pending_page;
+DROP INDEX inbox_recipient_worker_unread_page;
+DROP INDEX inbox_recipient_worker_pending_page;
+`
+
+// Leave the canonical v3 layout in a disposable migration fixture.
+const removeInboxV4Projection = removeInboxV7ToV9 + `
 DROP INDEX inbox_recipient_worker_page;
 DROP INDEX inbox_conversation_roots;
 DROP TRIGGER inbox_outbox_receipt_insert;
@@ -94,15 +105,15 @@ func TestInboxV5BackupPreservesProjectionAndPredecessorsWithoutMigration(t *test
 	if !reflect.DeepEqual(restoreTree(t, legacy), legacyBefore) {
 		t.Fatal("legacy bundle was changed")
 	}
-	newDst := filepath.Join(t.TempDir(), "inactive-v6")
+	newDst := filepath.Join(t.TempDir(), "inactive-current")
 	if _, err := Restore(t.Context(), bundle.Path, newDst); err != nil {
-		t.Fatal("restore populated Inbox v6", err)
+		t.Fatal("restore populated current Inbox", err)
 	}
 	if got := generationRead(t, newDst, query); !reflect.DeepEqual(got, expected) {
-		t.Fatal("inactive Inbox v6 changed the retained projection", got)
+		t.Fatal("inactive current Inbox changed the retained projection", got)
 	}
 	t.Run("inspect and restore populated v4 without adding root index", func(t *testing.T) {
-		predecessor := restoreModifiedBundle(t, bundle, `DROP INDEX inbox_recipient_worker_page;
+		predecessor := restoreModifiedBundle(t, bundle, removeInboxV7ToV9+`DROP INDEX inbox_recipient_worker_page;
 DROP INDEX inbox_conversation_roots; UPDATE metadata SET value='4' WHERE key='schema:inbox'`)
 		before := restoreTree(t, predecessor)
 		if _, err := Inspect(t.Context(), predecessor); err != nil {
@@ -123,7 +134,7 @@ DROP INDEX inbox_conversation_roots; UPDATE metadata SET value='4' WHERE key='sc
 		}
 	})
 	t.Run("preserve populated predecessor v5 without adding worker inbox index", func(t *testing.T) {
-		prior := restoreModifiedBundle(t, bundle, `DROP INDEX inbox_recipient_worker_page; UPDATE metadata SET value='5' WHERE key='schema:inbox'`)
+		prior := restoreModifiedBundle(t, bundle, removeInboxV7ToV9+`DROP INDEX inbox_recipient_worker_page; UPDATE metadata SET value='5' WHERE key='schema:inbox'`)
 		before := restoreTree(t, prior)
 		dst := filepath.Join(t.TempDir(), "inactive-v5")
 		if _, err := Inspect(t.Context(), prior); err != nil {

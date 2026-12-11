@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,6 +82,9 @@ type Capture struct {
 	Started  bool
 	// Exited proves the leader was reaped and the owned process group was absent.
 	Exited bool
+	// Interrupted records that a started review did not establish a clean
+	// execution result even if its process later exited.
+	Interrupted bool
 }
 
 type Runner struct {
@@ -116,7 +120,8 @@ type pendingQuotaZero struct {
 type usagePermit struct {
 	workspace workspaceKey
 	issued    time.Time
-	claimed   bool // guarded by Runner.mu; the permit remains quota-fenceable
+	claimed   bool          // guarded by Runner.mu; the permit remains quota-fenceable
+	withdrawn chan struct{} // closed under Runner.mu when this exact permit leaves the map
 }
 
 type workspaceKey struct {
@@ -194,7 +199,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	r.mu.Lock()
 	for other, permit := range r.permits {
 		if r.now().Sub(permit.issued) > permitLifetime {
-			delete(r.permits, other)
+			r.withdrawReviewPermit(other)
 			delete(r.usageGeneration, other)
 		}
 	}
@@ -203,7 +208,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	// match a newly created entry for the same exact workspace.
 	generation := r.nextGeneration.Add(1)
 	r.usageGeneration[key] = usageQuery{generation: generation, organization: expectedOrganization}
-	delete(r.permits, key)
+	r.withdrawReviewPermit(key)
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -244,21 +249,21 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	read := func() (Usage, error) {
 		releaseZero()
 		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, generation, func(stdout []byte, usable bool) {
-			capturedAt = r.now()
 			if !usable {
 				return
 			}
 			// Register the provisional hold at collection, before parsing
 			// bounded output. A nonzero or unproven result releases it.
-			observedZero = r.beginPendingQuotaZero(key, expectedOrganization)
+			observedZero, capturedAt = r.beginPendingQuotaZero(key, expectedOrganization)
 			result, err := parseUsage(stdout, expectedRepository, expectedOrganization)
-			if err != nil || result.Remaining != 0 {
+			if !errors.Is(err, errUsageBillingActive) && (err != nil || result.Remaining != 0) {
 				releaseZero()
 			}
 		})
 	}
 	usage, err := readUsageWithLookupRetry(ctx, commandCtx, read)
-	if err != nil {
+	billingActive := errors.Is(err, errUsageBillingActive)
+	if err != nil && !billingActive {
 		if ctx.Err() != nil {
 			return Usage{}, processError("usage_unavailable", false)
 		}
@@ -273,13 +278,16 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	query := r.usageGeneration[key]
+	// A verified zero or active billing can retire older matching permits
+	// even when a refresh superseded this caller or the caller canceled.
+	if (billingActive || usage.Remaining == 0) && observedZero != 0 {
+		r.fenceOlderQuotaPermits(key, expectedOrganization, generation, observedZero)
+	}
 	if ctx.Err() != nil {
 		return Usage{}, processError("usage_unavailable", false)
 	}
-	// A verified zero can retire older matching permits even when a refresh
-	// superseded this caller. Returning facts still requires its current token.
-	if usage.Remaining == 0 && observedZero != 0 {
-		r.fenceOlderQuotaPermits(key, expectedOrganization, generation, observedZero)
+	if billingActive {
+		return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageResponseUnproven}
 	}
 	if generation != query.generation {
 		return Usage{}, processError("usage_unavailable", false)
@@ -290,12 +298,23 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	if query.positiveFenced {
 		return Usage{}, processError("usage_unavailable", false)
 	}
-	permit := &usagePermit{workspace: key, issued: capturedAt}
+	permit := &usagePermit{workspace: key, issued: capturedAt, withdrawn: make(chan struct{})}
 	if !freshReviewPermit(permit, key, r.now()) {
 		return Usage{}, processError("usage_unavailable", false)
 	}
 	r.permits[key] = permit
 	return usage, nil
+}
+
+// withdrawReviewPermit is called under r.mu. A waiter may already be sleeping
+// on a different quota observation; wake it without affecting that probe.
+func (r *Runner) withdrawReviewPermit(key workspaceKey) {
+	if permit := r.permits[key]; permit != nil {
+		delete(r.permits, key)
+		if permit.withdrawn != nil {
+			close(permit.withdrawn)
+		}
+	}
 }
 
 // Both probes share the original deadline. A completed retry owns its
@@ -332,7 +351,7 @@ func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, z
 			query.launched != 0 && query.launched < observedZero &&
 			other.repositoryCanonical == key.repositoryCanonical && query.organization == organization {
 			if r.permits[other] != nil {
-				delete(r.permits, other)
+				r.withdrawReviewPermit(other)
 				delete(r.usageGeneration, other)
 			} else {
 				// Do not discard the latest in-flight read for this workspace:
@@ -344,7 +363,7 @@ func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, z
 	}
 }
 
-func (r *Runner) beginPendingQuotaZero(key workspaceKey, organization string) uint64 {
+func (r *Runner) beginPendingQuotaZero(key workspaceKey, organization string) (uint64, time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.pendingQuotaZeros == nil {
@@ -352,7 +371,7 @@ func (r *Runner) beginPendingQuotaZero(key workspaceKey, organization string) ui
 	}
 	order := r.nextGeneration.Add(1)
 	r.pendingQuotaZeros[order] = pendingQuotaZero{key.repositoryCanonical, organization, make(chan struct{})}
-	return order
+	return order, r.now()
 }
 
 // pendingQuotaWait is called under r.mu, in the same admission check that
@@ -369,21 +388,37 @@ func (r *Runner) pendingQuotaWait(key workspaceKey) <-chan struct{} {
 }
 
 func (r *Runner) startUsageProbe(ctx context.Context, key workspaceKey, token uint64, verify func(context.Context) error, launch func() error) error {
-	return r.lockVerifiedLaunch(ctx, verify, func() error {
+	var startedOrder uint64
+	if err := r.lockVerifiedLaunch(ctx, verify, func() error {
 		query := r.usageGeneration[key]
 		if query.generation != token {
 			return processError("usage_unavailable", false)
 		}
-		// Order at admission to Start, not after the child can produce output.
-		launched := r.nextGeneration.Add(1)
-		if err := launch(); err != nil {
-			return err
-		}
-		query.launched = launched
+		// Publish the launch reservation before releasing the lock so a
+		// newer observation can fence this probe during OS process creation.
+		startedOrder = r.nextGeneration.Add(1)
+		query.launched = startedOrder
 		query.positiveFenced = false
 		r.usageGeneration[key] = query
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	err := ctx.Err()
+	if err == nil {
+		err = launch()
+	}
+	if err != nil {
+		r.mu.Lock()
+		query := r.usageGeneration[key]
+		if query.generation == token && query.launched == startedOrder {
+			query.launched = 0
+			query.positiveFenced = false
+			r.usageGeneration[key] = query
+		}
+		r.mu.Unlock()
+	}
+	return err
 }
 
 func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, token uint64, markCapture func([]byte, bool)) (Usage, error) {
@@ -413,6 +448,9 @@ func classifyUsageRun(result runResult, repository, organization string) (Usage,
 			return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageLookupFailed}
 		}
 		if result.capture.ExitCode == 0 {
+			if errors.Is(err, errUsageBillingActive) {
+				return Usage{}, err
+			}
 			if err != nil {
 				return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageResponseUnproven}
 			}
@@ -464,7 +502,7 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if r.permits[key] == permit {
-			delete(r.permits, key)
+			r.withdrawReviewPermit(key)
 			delete(r.usageGeneration, key)
 		}
 	}()
@@ -484,6 +522,7 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 		return result.capture, refusal
 	}
 	if err := r.manager.Verify(ctx, workspace); err != nil {
+		result.capture.Interrupted = result.capture.Started
 		if ctx.Err() != nil || reviewworkspace.IsOperationalError(err) {
 			return result.capture, processError("process_failed", result.capture.Started)
 		}
@@ -492,6 +531,7 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 	// A terminal provider response does not prove that the owned group exited.
 	// Preserve the raw capture and leave the dispatch outcome uncertain.
 	if result.err != nil || result.capture.Started && !result.capture.Exited {
+		result.capture.Interrupted = result.capture.Started
 		return result.capture, processError("process_failed", result.capture.Started)
 	}
 	return result.capture, nil
@@ -506,7 +546,7 @@ func (r *Runner) claimReviewPermit(key workspaceKey) *usagePermit {
 	permit := r.permits[key]
 	if !freshReviewPermit(permit, key, r.now()) {
 		if permit != nil {
-			delete(r.permits, key)
+			r.withdrawReviewPermit(key)
 			delete(r.usageGeneration, key)
 		}
 		return nil
@@ -557,6 +597,13 @@ var errQuotaObservationPending = errors.New("same-quota observation pending veri
 
 func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, expected *usagePermit, verify func(context.Context) error, launch func() error) error {
 	for {
+		select {
+		case <-expected.withdrawn:
+			if ctx.Err() == nil {
+				return processError("permit_required", false)
+			}
+		default:
+		}
 		var wait <-chan struct{}
 		err := r.lockVerifiedLaunch(ctx, func(ctx context.Context) error {
 			if err := verify(ctx); err != nil {
@@ -581,9 +628,11 @@ func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, ex
 			if wait = r.pendingQuotaWait(key); wait != nil {
 				return errQuotaObservationPending
 			}
-			delete(r.permits, key)
+			// Consuming the permit commits this one launch reservation.
+			// No process creation or callback runs under the runner lock.
+			r.withdrawReviewPermit(key)
 			delete(r.usageGeneration, key)
-			return launch()
+			return nil
 		})
 		if err == errQuotaObservationPending {
 			// Never keep the runner mutex or reuse an earlier source
@@ -597,6 +646,11 @@ func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, ex
 			case <-wait:
 				timer.Stop()
 				continue
+			case <-expected.withdrawn:
+				timer.Stop()
+				// This channel belongs only to the retired permit. A
+				// replacement requires an entirely new claim.
+				return processError("permit_required", false)
 			case <-timer.C:
 				return processError("permit_required", false)
 			case <-ctx.Done():
@@ -604,8 +658,11 @@ func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, ex
 				return processError("process_failed", false)
 			}
 		}
-		if err != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return processError("process_failed", false)
+		}
+		if err == nil {
+			return launch()
 		}
 		return err
 	}
@@ -653,8 +710,21 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	}
 	out := &limitedBuffer{limit: stdoutLimit, cancel: cancel}
 	stderr := &limitedBuffer{limit: stderrLimit, cancel: cancel}
-	command.Stdout = out
-	command.Stderr = stderr
+	// Use explicit pipes so an exit status cannot hide failure to collect
+	// both streams to EOF. os/exec otherwise preserves ExitError over WaitDelay.
+	outRead, outWrite, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		return runResult{capture: Capture{ExitCode: -1}, err: pipeErr}
+	}
+	defer outRead.Close()
+	defer outWrite.Close()
+	errRead, errWrite, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		return runResult{capture: Capture{ExitCode: -1}, err: pipeErr}
+	}
+	defer errRead.Close()
+	defer errWrite.Close()
+	command.Stdout, command.Stderr = outWrite, errWrite
 	launch := command.Start
 	if startGuard != nil {
 		launch = func() error { return startGuard(commandCtx, command.Start) }
@@ -662,6 +732,12 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	if err := launch(); err != nil {
 		return runResult{capture: Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: -1}, err: err}
 	}
+	// Acknowledged Start transferred the writing handles to the child.
+	_ = outWrite.Close()
+	_ = errWrite.Close()
+	drained := make(chan error, 2)
+	go func() { _, err := io.Copy(out, outRead); drained <- err }()
+	go func() { _, err := io.Copy(stderr, errRead); drained <- err }()
 	removable = false
 	waited := false
 	defer func() {
@@ -681,12 +757,13 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 		onStart(startedAt)
 	}
 	err = command.Wait()
+	outputComplete := boundedOutputCollection(commandCtx, command.WaitDelay, drained, outRead, errRead)
 	collectedErr = commandCtx.Err()
 	collected = true
 	// Observe normally collected output before process cleanup or HOME
 	// writeback; only a later verified result can issue or revoke permits.
 	if onCollected != nil {
-		onCollected(out.Bytes(), err == nil && collectedErr == nil && !out.overflow && !stderr.overflow)
+		onCollected(out.Bytes(), outputComplete && err == nil && collectedErr == nil && !out.overflow && !stderr.overflow)
 	}
 	waited = true
 	groupAbsent, cleanupErr := cleanup()
@@ -706,11 +783,36 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	}
 	capture := Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: code, Started: started, Exited: command.ProcessState != nil && groupAbsent}
 	removable = capture.Exited
-	if cleanupErr != nil && !errors.Is(cleanupErr, os.ErrProcessDone) || out.overflow || stderr.overflow || collectedErr != nil || errors.Is(err, exec.ErrWaitDelay) || err != nil && code < 0 {
+	if cleanupErr != nil && !errors.Is(cleanupErr, os.ErrProcessDone) || !outputComplete || out.overflow || stderr.overflow || collectedErr != nil || errors.Is(err, exec.ErrWaitDelay) || err != nil && code < 0 {
 		return runResult{capture: capture, err: errOutputOrProcess}
 	}
 	clean = capture.Exited && code == 0
 	return runResult{capture: capture}
+}
+
+// On interruption, close only our read handles and join both copy workers
+// before anyone can read their buffers. A closed reader is not EOF proof.
+func boundedOutputCollection(ctx context.Context, delay time.Duration, drained <-chan error, pipes ...*os.File) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	complete := true
+	for n := 0; n < len(pipes); n++ {
+		select {
+		case err := <-drained:
+			complete = complete && err == nil
+			continue
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		for _, pipe := range pipes {
+			_ = pipe.Close()
+		}
+		for i := n; i < len(pipes); i++ {
+			<-drained
+		}
+		return false
+	}
+	return complete
 }
 
 var errOutputOrProcess = errors.New("bounded child process failed")
@@ -769,6 +871,8 @@ func validRepository(s string) bool {
 
 var errUsageLookupFailed = errors.New("provider reported an unavailable usage lookup")
 
+var errUsageBillingActive = errors.New("verified usage report has active billing")
+
 func parseUsage(data []byte, expectedRepository, expectedOrganization string) (Usage, error) {
 	var zero Usage
 	trimmed := bytes.TrimSpace(data)
@@ -811,10 +915,19 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 	}
 	if event.Status == "unavailable" || event.Status == "partial" {
 		var quota map[string]json.RawMessage
+		quotaDecoded := json.Unmarshal(root["includedReviews"], &quota) == nil
+		if hasAliases(quota, "repository") {
+			return zero, processError("usage_unavailable", false)
+		}
+		if _, supplied := quota["repository"]; supplied {
+			var repository string
+			if decodeExact(quota, "repository", &repository) != nil || repository != expectedRepository {
+				return zero, processError("usage_unavailable", false)
+			}
+		}
 		// An explicit billing lookup failure can be reported without quota facts.
 		// Neither failure is allowance; it can only trigger the bounded recheck.
-		if usageLookupFailed(billing) ||
-			json.Unmarshal(root["includedReviews"], &quota) == nil && usageLookupFailed(quota) {
+		if usageLookupFailed(billing) || quotaDecoded && usageLookupFailed(quota) {
 			return zero, errUsageLookupFailed
 		}
 	}
@@ -822,7 +935,7 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 		return zero, processError("usage_unavailable", false)
 	}
 	var billingState, billingStatus string
-	if decodeExact(billing, "state", &billingState) != nil || decodeExact(billing, "usageBillingStatus", &billingStatus) != nil || billingState != "available" || billingStatus != "inactive" {
+	if decodeExact(billing, "state", &billingState) != nil || decodeExact(billing, "usageBillingStatus", &billingStatus) != nil || billingState != "available" || (billingStatus != "inactive" && billingStatus != "active") {
 		return zero, processError("usage_unavailable", false)
 	}
 	var raw json.RawMessage
@@ -837,6 +950,11 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 	var u Usage
 	if decodeExact(included, "state", &state) != nil || decodeExact(included, "repository", &repo) != nil || decodeExact(included, "remaining", &u.Remaining) != nil || decodeExact(included, "limit", &u.Limit) != nil || decodeExact(included, "fullCapacityInMs", &u.FullCapacityInMS) != nil || decodeExact(included, "rollingWindowMs", &u.RollingWindowMS) != nil || state != "available" || repo != expectedRepository || u.Remaining < 0 || u.Limit < 1 || u.Limit > 10000 || u.Remaining > u.Limit || u.FullCapacityInMS < 0 || u.FullCapacityInMS > 86400000 || u.RollingWindowMS < 1 || u.RollingWindowMS > 86400000 {
 		return zero, processError("usage_unavailable", false)
+	}
+	if billingStatus == "active" {
+		// This is a refusal, never usable allowance. Only the fully validated
+		// repository and organization witness can fence older permits.
+		return zero, errors.Join(processError("usage_unavailable", false), errUsageBillingActive)
 	}
 	return u, nil
 }

@@ -24,7 +24,17 @@ func (s retentionDeadlineSignal) Err() error {
 }
 
 func TestRetentionDeadlineAfterSettledDeleteIsDeferred(t *testing.T) {
-	m, b, _ := retentionCancellationFixture(t)
+	_, m := newManagedFixture(t, 3)
+	if reports := runManaged(t, m, 3); len(reports) != 0 {
+		t.Fatal(reports)
+	}
+	bundles := retainedIntegrityBundles(t, m)
+	if len(bundles) != 3 {
+		t.Fatal("expected a keeper and two excess backups", bundles)
+	}
+	keeper, first, remaining := bundles[0], bundles[1], bundles[2]
+	m.config.Keep = 1
+	originalRemove := m.remove
 	base, cancel := context.WithCancelCause(t.Context())
 	defer cancel(context.Canceled)
 	ctx := retentionDeadlineSignal{base}
@@ -38,11 +48,18 @@ func TestRetentionDeadlineAfterSettledDeleteIsDeferred(t *testing.T) {
 	if e := m.retain(ctx); !errors.Is(e, errManagedRetentionDeferred) {
 		t.Fatal(e)
 	}
-	if retentionBundleState(t, m, b) != "deleted" {
+	if retentionBundleState(t, m, first) != "deleted" {
 		t.Fatal("settled deletion lost")
 	}
+	if retentionBundleState(t, m, remaining) != "retained" {
+		t.Fatal("interrupted pass did not leave an excess backup for retry")
+	}
+	m.remove = originalRemove
 	if e := m.retain(t.Context()); e != nil {
 		t.Fatal("fresh revalidation failed", e)
+	}
+	if retentionBundleState(t, m, remaining) != "deleted" || retentionBundleState(t, m, keeper) != "retained" {
+		t.Fatal("retry did not prune the remaining excess backup and preserve the keeper")
 	}
 }
 
@@ -59,9 +76,9 @@ func deferredFixture(t *testing.T) (*restoreFixture, *Manager) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	e = m.update(t.Context(), func(r *managedRecord, _ *sql.Tx) error {
+	e = m.update(t.Context(), func(r *managedRecord, tx *sql.Tx) error {
 		r.Status.Retention = &RetentionStatus{AttemptedAt: managedStamp(m.now()), State: "failed", Reason: "backup_retention_failed"}
-		return nil
+		return m.storeRetentionScope(t.Context(), tx, true)
 	})
 	if e != nil {
 		t.Fatal(e)
@@ -71,6 +88,18 @@ func deferredFixture(t *testing.T) (*restoreFixture, *Manager) {
 
 func TestDeferredMaintenanceCompletesBeforeNewSnapshot(t *testing.T) {
 	f, m := deferredFixture(t)
+	originalRemove := m.remove
+	resumeObserved := false
+	m.remove = func(ctx context.Context, path string, manifest Manifest) error {
+		if !resumeObserved {
+			resumeObserved = true
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) <= m.config.Timeout || time.Until(deadline) > resumedRetentionBudget(m.config.Timeout) {
+				t.Fatalf("resumed maintenance lacks its bounded extra time: deadline=%v", deadline)
+			}
+		}
+		return originalRemove(ctx, path, manifest)
+	}
 	calls := 0
 	original := m.create
 	m.create = func(c context.Context, s *core.Store, d, p string) (createdBundle, error) {
@@ -84,8 +113,8 @@ func TestDeferredMaintenanceCompletesBeforeNewSnapshot(t *testing.T) {
 	if e := m.attempt(t.Context()); e != nil {
 		t.Fatal(e)
 	}
-	if calls != 1 {
-		t.Fatal(calls)
+	if calls != 1 || !resumeObserved {
+		t.Fatal("expected resumed maintenance before a single creation", calls, resumeObserved)
 	}
 	status, e := ReadStatus(t.Context(), f.dir)
 	if e != nil || status.Retention.State != "complete" || status.LastAttempt.State != "complete" {
@@ -167,10 +196,11 @@ func TestIncompleteMaintenanceLegacyWithoutCreationHistory(t *testing.T) {
 					t.Fatal(r)
 				}
 			}
-			if e := m.update(t.Context(), func(r *managedRecord, _ *sql.Tx) error {
+			if e := m.update(t.Context(), func(r *managedRecord, tx *sql.Tx) error {
 				r.Status.LastAttempt = nil
 				r.Status.Retention = &RetentionStatus{AttemptedAt: managedStamp(m.now()), State: "failed", Reason: "backup_retention_failed"}
-				return nil
+				_, err := tx.ExecContext(t.Context(), "DELETE FROM managed_backup_retention_scopes WHERE source_instance_id=? AND destination=?", m.store.InstanceID(), m.config.Destination)
+				return err
 			}); e != nil {
 				t.Fatal(e)
 			}
@@ -218,6 +248,28 @@ func TestIncompleteMaintenanceDestinationChangePreservesOldFiles(t *testing.T) {
 	if e = f.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_bundles WHERE destination=? AND state='retained'`, cfg.Destination).Scan(&n); e != nil || n != 1 {
 		t.Fatal(n, e)
 	}
+	// Returning through a new manager must resume A before creation,
+	// even though B's maintenance was newer and completed.
+	returning, e := NewManager(f.store, f.dir, m.config)
+	if e != nil {
+		t.Fatal(e)
+	}
+	originalCreate := returning.create
+	checked := false
+	returning.create = func(ctx context.Context, store *core.Store, source, destination string) (createdBundle, error) {
+		checked = true
+		if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM managed_backup_bundles WHERE destination=? AND state='retained'`, oldDestination).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("return created before settling A debt: retained=%d err=%v", n, err)
+		}
+		return originalCreate(ctx, store, source, destination)
+	}
+	if err := returning.attempt(t.Context()); err != nil || !checked {
+		t.Fatal("could not resume original destination", err, checked)
+	}
+	if err := f.store.DB().QueryRow(`SELECT pending FROM managed_backup_retention_scopes WHERE source_instance_id=? AND destination=?`, m.store.InstanceID(), cfg.Destination).Scan(&n); err != nil || n != 0 {
+		t.Fatal("settling A changed B's state", n, err)
+	}
+
 }
 
 func TestManagedResumesNilMaintenanceAfterSchedulerSettlesStartFailure(t *testing.T) {
@@ -294,5 +346,18 @@ func TestManagedResumesNilMaintenanceAfterSchedulerSettlesStartFailure(t *testin
 	}
 	if reports := runManaged(t, m, 1); len(reports) != 0 {
 		t.Fatal(reports)
+	}
+	if !observedResume {
+		t.Fatal("scheduler skipped pending maintenance")
+	}
+	postRetry, err := ReadStatus(t.Context(), f.dir)
+	if err != nil || postRetry.LastSuccess == nil || postRetry.LastSuccess.ID == status.LastSuccess.ID {
+		t.Fatal("scheduler did not persist a new snapshot after maintenance", postRetry, err)
+	}
+}
+
+func TestResumedRetentionBudgetCannotExceedDailyBound(t *testing.T) {
+	if got := resumedRetentionBudget(23 * time.Hour); got != 24*time.Hour {
+		t.Fatal(got)
 	}
 }

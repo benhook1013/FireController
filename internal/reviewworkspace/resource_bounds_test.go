@@ -77,7 +77,7 @@ func TestWorkspaceOutputLimitBeforeParsing(t *testing.T) {
 	for _, test := range []struct {
 		size int64
 		want error
-	}{{changedFilesOutputLimit, nil}, {changedFilesOutputLimit + 1, errVerification}} {
+	}{{changedFilesOutputLimit, nil}, {changedFilesOutputLimit + 1, errWorkspaceOutputLimit}} {
 		if err := os.WriteFile(script, []byte(fmt.Sprintf("#!/bin/sh\nexec %s -c %d /dev/zero\n", workspaceFixtureShellQuote(head), test.size)), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -85,5 +85,103 @@ func TestWorkspaceOutputLimitBeforeParsing(t *testing.T) {
 		if err := m.run(t.Context(), dir, io.Discard, changedFilesOutputLimit); !errors.Is(err, test.want) {
 			t.Fatalf("runner output length %d: got %v, want %v", test.size, err, test.want)
 		}
+	}
+}
+
+func TestPruneBoundsProtectedScanAndMaintainsProgress(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	var cursor pruneCursor
+	defer cursor.close()
+	protected := make(map[string]bool)
+	const candidates = 2*checkoutPruneScanLimit + 10
+	for i := range candidates {
+		id := fmt.Sprintf("review_attempt_%032x", i)
+		if err := root.Mkdir(id, 0700); err != nil {
+			t.Fatal(err)
+		}
+		protected[id] = i != candidates-1
+	}
+	seen := make(map[string]bool)
+	removed := 0
+	for i := 0; i < 8 && (len(seen) < candidates || removed == 0); i++ {
+		examined := 0
+		n, err := pruneCheckouts(t.Context(), root, &cursor, func(_ context.Context, id string) (bool, error) {
+			examined++
+			seen[id] = true
+			return !protected[id], nil
+		})
+		if err != nil || examined > checkoutPruneScanLimit {
+			t.Fatalf("pass %d examined %d entries: %v", i, examined, err)
+		}
+		if i == 0 && (examined != 0 || n != 0 || cursor.scans[0].atEnd || cursor.scans[1].dir != nil) {
+			t.Fatal("the first pass must spend its entire budget scanning ordinary names in the retired phase")
+		}
+		removed += n
+	}
+	if len(seen) != candidates || removed != 1 {
+		t.Fatalf("bounded continuation saw %d of %d, removed %d", len(seen), candidates, removed)
+	}
+}
+
+func TestPruneReportsExpiredPassBeforeScratch(t *testing.T) {
+	for _, expireEarly := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(t.Context())
+		maintenanceCalled := false
+		if expireEarly {
+			cancel()
+		}
+		err := completePruneMaintenance(ctx, nil, func(context.Context) error {
+			maintenanceCalled = true
+			cancel()
+			return nil
+		}, func(context.Context) error {
+			t.Fatal("scratch ran after pass expired")
+			return nil
+		})
+		cancel()
+		if !errors.Is(err, context.Canceled) || maintenanceCalled == expireEarly {
+			t.Fatalf("deadline gate lost its cancellation: early=%t, maintenance=%t, err=%v", expireEarly, maintenanceCalled, err)
+		}
+	}
+}
+
+type checkoutFixtureRecordError struct{ error }
+
+func (checkoutFixtureRecordError) CheckoutEligibilityRecordError() {}
+func (e checkoutFixtureRecordError) Unwrap() error                 { return e.error }
+
+func TestPruneContinuesPastIndependentEligibilityFailure(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	first := "review_attempt_" + fmt.Sprintf("%032x", 1)
+	second := "review_attempt_" + fmt.Sprintf("%032x", 2)
+	for _, id := range []string{first, second} {
+		if err := root.Mkdir(id, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	localFailure := errors.New("fixture checkout eligibility unavailable")
+	var cursor pruneCursor
+	defer cursor.close()
+	var protected string
+	n, err := pruneCheckouts(t.Context(), root, &cursor, func(_ context.Context, id string) (bool, error) {
+		if protected == "" {
+			protected = id // Check that a candidate after the failure advances.
+			return false, checkoutFixtureRecordError{localFailure}
+		}
+		return true, nil
+	})
+	if n != 1 || !errors.Is(err, localFailure) {
+		t.Fatalf("independent error lost or stopped progress: removed %d, error %v", n, err)
+	}
+	if _, err := root.Stat(protected); err != nil {
+		t.Fatal("a checkout with unproven eligibility was not protected", err)
 	}
 }

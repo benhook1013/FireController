@@ -72,9 +72,14 @@ func (m *memoryTransport) get(_ context.Context, name, dest string, limits ...in
 	if !ok {
 		return notFound
 	}
-	if len(limits) > 0 && int64(len(v)) > limits[0] {
-		// Model the same hard download cutoff as rclone.
-		return failure("offsite_size_limit")
+	if len(limits) > 0 {
+		// A bounded receipt download requires exactly the registered size.
+		if int64(len(v)) > limits[0] {
+			return failure("offsite_size_limit")
+		}
+		if int64(len(v)) < limits[0] {
+			return failure("offsite_archive_invalid")
+		}
 	}
 	v = bytes.Clone(v)
 	if m.corruptDownload && len(v) > 0 {
@@ -318,11 +323,12 @@ func TestOffsiteUnknownOrChangedRemoteObjectsNeverPruned(t *testing.T) {
 	}
 	m.files[f.c.Remote+"/unrelated-important-object"] = []byte("preserve")
 	old := f.c.Remote + "/" + f.c.InstanceID + "/" + first.ID + "/archive.tar.gz"
-	m.files[old] = []byte("changed foreign data")
+	foreign := bytes.Repeat([]byte("Z"), len(m.files[old]))
+	m.files[old] = foreign
 	f.bundle(t)
 	_, err := push(t.Context(), f.c, m)
 	wantCode(t, err, "offsite_remote_conflict")
-	if m.deletes != 0 || string(m.files[old]) != "changed foreign data" || string(m.files[f.c.Remote+"/unrelated-important-object"]) != "preserve" {
+	if m.deletes != 0 || !bytes.Equal(m.files[old], foreign) || string(m.files[f.c.Remote+"/unrelated-important-object"]) != "preserve" {
 		t.Fatal("deleted unproven objects")
 	}
 }
@@ -488,24 +494,28 @@ func TestOffsiteDownloadCutoffReportsSizeLimit(t *testing.T) {
 	box := t.TempDir()
 	name := "remote:fixture/archive.tar.gz"
 	wantCode(t, m.get(t.Context(), name, filepath.Join(box, "too-small"), 6), "offsite_size_limit")
+	short := filepath.Join(box, "short")
+	wantCode(t, m.get(t.Context(), name, short, 8), "offsite_archive_invalid")
+	if _, err := os.Lstat(short); !os.IsNotExist(err) {
+		t.Fatal("short download left a file", err)
+	}
+	if err := m.get(t.Context(), name, filepath.Join(box, "unbounded")); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.get(t.Context(), name, filepath.Join(box, "exact"), 7); err != nil {
 		t.Fatal(err)
 	}
 	f := newFixture(t)
 	script := `#!/bin/sh
-cap=
 while [ "$#" -gt 0 ]; do
 case "$1" in
---max-transfer) cap="$2"; shift;;
-copyto)
+cat)
   printf 'PRIVATE_PROVIDER_TOKEN_SENTINEL' >&2
-  case "$cap:$2" in
-  6B:remote:fixture/archive.tar.gz) exit 8;;
-  7B:remote:fixture/archive.tar.gz) printf archive > "$3"; exit 0;;
-  5B:remote:fixture/archive.tar.gz) exit 1;;
-  *B:*) exit 8;;
-  esac
-  exit 1;;
+  case "$2" in
+    remote:fixture/archive.tar.gz) printf archive; exit 0;;
+    *) exit 1;;
+  esac;;
+copyto) printf 'PRIVATE_PROVIDER_TOKEN_SENTINEL' >&2; exit 8;;
 esac
 shift
 done
@@ -529,7 +539,11 @@ exit 1
 	if err := tr.get(t.Context(), name, filepath.Join(box, "provider-exact"), 7); err != nil {
 		t.Fatal("exact byte budget refused", err)
 	}
-	generic := tr.get(t.Context(), name, filepath.Join(box, "provider-generic"), 5)
+	if _, err := os.Stat(filepath.Join(box, "provider-cutoff")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("over-cap stream retained a partial download", err)
+	}
+	wantCode(t, tr.get(t.Context(), name, filepath.Join(box, "provider-short"), 8), "offsite_archive_invalid")
+	generic := tr.get(t.Context(), "remote:fixture/generic.tar.gz", filepath.Join(box, "provider-generic"), 5)
 	wantCode(t, generic, "offsite_transport_failed")
 	upload := tr.put(t.Context(), filepath.Join(box, "exact"), name)
 	wantCode(t, upload, "offsite_transport_failed")

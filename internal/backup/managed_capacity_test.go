@@ -132,6 +132,8 @@ func TestManagedByteBudgetDoesNotPruneWithDamagedNewestKeeper(t *testing.T) {
 	if reports := runManaged(t, m, 2); len(reports) != 0 {
 		t.Fatal(reports)
 	}
+	older := retainedIntegrityBundles(t, m)[1]
+	olderPath := filepath.Join(older.destination, older.id)
 	status, err := ReadStatus(t.Context(), f.dir)
 	if err != nil {
 		t.Fatal(err)
@@ -155,6 +157,9 @@ func TestManagedByteBudgetDoesNotPruneWithDamagedNewestKeeper(t *testing.T) {
 	var deleted int
 	if err = f.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_bundles WHERE state='deleted'`).Scan(&deleted); err != nil || deleted != 0 {
 		t.Fatal(deleted, err)
+	}
+	if _, err := Inspect(t.Context(), olderPath); err != nil {
+		t.Fatal("older bundle is no longer restorable", err)
 	}
 }
 
@@ -312,15 +317,18 @@ func TestManagedHeldGrowthCountsAllRetainedBytesNotKeep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backupCode(t, m.admitSnapshotGrowth(t.Context()), "backup_retention_failed")
+	if reached, err := m.retainedByteBudgetReached(t.Context()); err != nil || reached {
+		t.Fatalf("byte budget above all retained copies: reached=%v err=%v", reached, err)
+	}
 	cfg.MaxBytes = total
 	m, err = NewManager(f.store, f.dir, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.admitSnapshotGrowth(t.Context()); err == nil {
-		t.Fatal("over-count retained bytes must still exhaust the exact byte budget")
+	if reached, err := m.retainedByteBudgetReached(t.Context()); err != nil || !reached {
+		t.Fatalf("exact byte budget across all retained copies: reached=%v err=%v", reached, err)
 	}
+	backupCode(t, m.admitSnapshotGrowth(t.Context()), "backup_retention_failed")
 }
 
 func TestManagedBundleCapacityCountsAcrossDirectoryBatches(t *testing.T) {
@@ -381,5 +389,42 @@ func TestManagedMissingSoleCopyDoesNotPreventReplacement(t *testing.T) {
 	var oldState string
 	if err := f.store.DB().QueryRow(`SELECT state FROM managed_backup_bundles WHERE id=?`, prior.LastSuccess.ID).Scan(&oldState); err != nil || oldState == "deleted" {
 		t.Fatal(oldState, err)
+	}
+}
+
+func TestManagedOlderStraySymlinkDoesNotStopGrowthBelowBothLimits(t *testing.T) {
+	f, m := newManagedFixture(t, 24)
+	if reports := runManaged(t, m, 2); len(reports) != 0 {
+		t.Fatal(reports)
+	}
+	bundles := retainedIntegrityBundles(t, m)
+	old := filepath.Join(bundles[1].destination, bundles[1].id)
+	target := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(target, []byte("leave this outside file intact"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(old, "stray")); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+	if reports := runManaged(t, m, 1); len(reports) != 0 {
+		t.Fatal("under-budget schedule stopped", reports)
+	}
+	if got := len(retainedIntegrityBundles(t, m)); got != 3 {
+		t.Fatal("verified next snapshot not registered", got)
+	}
+	cfg := m.config
+	cfg.Keep = 2
+	m, err := NewManager(f.store, f.dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.retain(t.Context()); err == nil {
+		t.Fatal("size accounting authorized deleting a changed bundle")
+	}
+	if _, err := os.Lstat(filepath.Join(old, "stray")); err != nil {
+		t.Fatal("unsafe old bundle contents changed", err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "leave this outside file intact" {
+		t.Fatal("capacity or verification followed the link", err)
 	}
 }

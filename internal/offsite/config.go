@@ -119,7 +119,7 @@ func loadConfig(path string) (Config, error) {
 		return c, failure("offsite_configuration_invalid")
 	}
 	// Resolve existing parent aliases, including macOS's /var -> /private/var.
-	if pathsOverlap(c.SourceRoot, c.StateDir) {
+	if sourcePathOverlaps(c.SourceRoot, c.StateDir) {
 		return c, failure("offsite_configuration_invalid")
 	}
 	return c, nil
