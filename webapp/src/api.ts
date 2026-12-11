@@ -746,6 +746,17 @@ export interface HealthIssueList {
   operations_home_project_id?: string;
   operators_configured: boolean;
   issues: HealthIssue[];
+  // Agent work waits blocking the front of a queue, past several owner
+  // reminders. Not health issues; never critical.
+  stuck_work?: StuckWork[];
+}
+export interface StuckWork {
+  project_id: string;
+  project_name: string;
+  pull_number: number;
+  detail: string;
+  since: string;
+  reminders: number;
 }
 function validHealthIssueList(value: unknown): value is HealthIssueList {
   if (!value || typeof value !== 'object') return false;
@@ -754,6 +765,20 @@ function validHealthIssueList(value: unknown): value is HealthIssueList {
     typeof list.visible === 'boolean' &&
     typeof list.operators_configured === 'boolean' &&
     (list.operations_home_project_id === undefined || typeof list.operations_home_project_id === 'string') &&
+    (list.stuck_work === undefined ||
+      (Array.isArray(list.stuck_work) &&
+        list.stuck_work.every((item) => {
+          const work = item as Record<string, unknown>;
+          return (
+            Boolean(item) &&
+            typeof work.project_id === 'string' &&
+            typeof work.project_name === 'string' &&
+            typeof work.pull_number === 'number' &&
+            typeof work.detail === 'string' &&
+            typeof work.since === 'string' &&
+            typeof work.reminders === 'number'
+          );
+        }))) &&
     Array.isArray(list.issues) &&
     list.issues.every((item) => {
       const issue = item as Record<string, unknown>;
@@ -1848,7 +1873,12 @@ export class Api {
   }
 
   async healthIssues(signal?: AbortSignal): Promise<HealthIssueList> {
-    const value = await this.finiteGet(this.projectRoute('health/issues'), signal, undefined, 262144);
+    const value = await this.finiteGet(
+      this.projectRoute('health/issues') + '?stuck_work=true',
+      signal,
+      undefined,
+      262144,
+    );
     if (!validHealthIssueList(value)) throw new ApiError('invalid_response', 'Instance health is unavailable.');
     return value;
   }

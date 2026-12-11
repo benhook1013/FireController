@@ -397,7 +397,7 @@ func TestFaultStopAlertsOnlyForRealFaults(t *testing.T) {
 // is told at once, reminded after an hour and then every four hours with the
 // time blocked, and the operators hear of it only after a day. A new head
 // clears the old condition and opens a fresh one; an idle lane clears it.
-func TestBlockedReviewRemindsOwnerThenEscalates(t *testing.T) {
+func TestBlockedReviewRemindsOnlyTheOwner(t *testing.T) {
 	f := setup(t)
 	if w := f.do(http.MethodPut, "/api/v1/projects/"+f.home+"/health/settings", f.admin, "", map[string]any{"operations_home_project_id": f.home, "operators": []string{f.operator}}); w.Code != http.StatusOK {
 		t.Fatal(w.Code, w.Body.String())
@@ -458,17 +458,17 @@ func TestBlockedReviewRemindsOwnerThenEscalates(t *testing.T) {
 	if count(owner, "reminder") != 2 || len(pending(t, f.store, owner)) != 1 {
 		t.Fatal("four-hourly reminder missing or older notices still pending", pending(t, f.store, owner))
 	}
-	step(23 * time.Hour)
-	if count(f.operator, "review_blocked") != 0 {
-		t.Fatal("escalated before a day")
-	}
+	// An agent work wait never escalates: no operator notice, no critical
+	// row, and it is not in the health issue list at any age.
 	step(24*time.Hour + time.Minute)
-	if count(f.operator, "escalation: blocked for") != 1 {
-		t.Fatal("no escalation to the operators", pending(t, f.store, f.operator))
-	}
 	step(25 * time.Hour)
-	if count(f.operator, "escalation") != 1 {
-		t.Fatal("escalation repeated")
+	var severity string
+	if err := f.store.DB().QueryRow(`SELECT severity FROM instance_health_issues WHERE kind='review_blocked' AND state='open'`).Scan(&severity); err != nil || severity != "warning" ||
+		count(f.operator, "review_blocked") != 0 || count(f.operator, "escalation") != 0 {
+		t.Fatal("owned wait escalated", severity, err, pending(t, f.store, f.operator))
+	}
+	if w := f.do(http.MethodGet, "/api/v1/projects/"+f.home+"/health/issues?state=all", f.admin, "", nil); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "review_blocked") {
+		t.Fatal("agent work wait listed as a health issue", w.Code, w.Body.String())
 	}
 	// A new push: the old head's condition clears and the new head opens.
 	decide(headB)
@@ -595,12 +595,24 @@ WHERE project_id=? AND number=7 ORDER BY version_revision DESC LIMIT 1`, f.other
 	for _, h := range []int{2, 6, 10, 14, 18, 22} {
 		step(time.Duration(h)*time.Hour + 2*time.Minute)
 	}
-	if got := count(owner, "reminder: still blocked"); got != 6 || count(f.operator, "escalation: blocked for") != 0 {
-		t.Fatalf("owned four-hour schedule or early escalation: %d reminders", got)
+	if got := count(owner, "reminder: still blocked"); got != 6 || count(f.operator, "escalation") != 0 {
+		t.Fatalf("owned four-hour schedule or escalation: %d reminders", got)
 	}
 	step(25*time.Hour + time.Minute)
-	if count(f.operator, "escalation: blocked for") != 1 {
-		t.Fatal("owner episode did not escalate exactly once after 24 hours")
+	if count(f.operator, "escalation") != 0 || count(f.operator, "still needs attention") != 0 {
+		t.Fatal("owner episode reached the operators")
+	}
+	// PR #7 targets main, so it is at the front of its queue, and its owner
+	// ignored several reminders: one stuck work line, still not an issue.
+	var list instancehealth.IssueList
+	if w := f.do(http.MethodGet, "/api/v1/projects/"+f.home+"/health/issues?stuck_work=true", f.admin, "", nil); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if len(list.Issues) != 0 || len(list.StuckWork) != 1 || list.StuckWork[0].PullNumber != 7 || list.StuckWork[0].ProjectID != f.other {
+		t.Fatalf("stuck work: %+v", list)
+	}
+	if w := f.do(http.MethodGet, "/api/v1/projects/"+f.home+"/health/issues", f.admin, "", nil); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "stuck_work") {
+		t.Fatal("stuck_work must be opt-in for strict clients", w.Body.String())
 	}
 	before := count(owner, "PR #7 at aaaaaaaaaaaa still needs attention")
 	publish("success", false, false)
@@ -642,5 +654,42 @@ VALUES(?,7,'fixture-route')`, f.other); err != nil {
 	var state string
 	if err := f.store.DB().QueryRow(`SELECT state FROM instance_health_issues WHERE kind='review_blocked' AND subject LIKE 'owner-idle PR #7 %'`).Scan(&state); err != nil || state != "resolved" {
 		t.Fatalf("cleared CI episode: state=%q err=%v", state, err)
+	}
+}
+
+func TestRetiredOwnedEscalationsMigrate(t *testing.T) {
+	f := setup(t)
+	if w := f.do(http.MethodPut, "/api/v1/projects/"+f.home+"/health/settings", f.admin, "", map[string]any{"operations_home_project_id": f.home, "operators": []string{f.operator}}); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	owner := f.create("/api/v1/projects/"+f.other+"/workers", map[string]any{"name": "Owner"})
+	at := time.Now().UTC().Format(time.RFC3339Nano)
+	insert := func(id, subject, severity, project, recipient, escalated string) {
+		t.Helper()
+		if _, err := f.store.DB().Exec(`INSERT INTO instance_health_issues(id,kind,subject,severity,state,first_seen_at,last_seen_at,occurrences,detail,resolved_at,resolution_note,notified_at,reminders,last_reminder_at,last_push_at,clear_pushed_at,project_id,recipient,escalated_at)
+VALUES(?,'review_blocked',?,?,'open',?,?,1,'wait','','',?,3,?,?,'',?,?,?)`, id, subject, severity, at, at, at, at, at, project, recipient, escalated); err != nil {
+			t.Fatal(err)
+		}
+	}
+	escalated, ownerless := "health_issue_"+strings.Repeat("1", 32), "health_issue_"+strings.Repeat("2", 32)
+	insert(escalated, "owner-idle PR #9 x", "critical", f.other, owner, at)
+	insert(ownerless, f.other+" #8 aaaaaaaaaaaa parent_moved", "warning", "", "", "")
+	m := instancehealth.New(f.store, instancehealth.Config{DataDir: f.dir, LocalBackup: func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error) {
+		return backuphealth.LocalRecord{}, nil
+	}})
+	if err := m.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var severity, escalatedAt, state, ownerlessState string
+	if err := f.store.DB().QueryRow(`SELECT severity,escalated_at,state FROM instance_health_issues WHERE id=?`, escalated).Scan(&severity, &escalatedAt, &state); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.DB().QueryRow(`SELECT state FROM instance_health_issues WHERE id=?`, ownerless).Scan(&ownerlessState); err != nil {
+		t.Fatal(err)
+	}
+	// The owner-idle row may clear (its PR is not in any queue); either way
+	// it is no longer escalated. The ownerless wait is resolved.
+	if severity != "warning" || escalatedAt != "" || ownerlessState != "resolved" {
+		t.Fatal("migration", severity, escalatedAt, state, ownerlessState)
 	}
 }

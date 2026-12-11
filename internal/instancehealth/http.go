@@ -27,6 +27,9 @@ type IssueList struct {
 	OperationsHomeProjectID string  `json:"operations_home_project_id,omitempty"`
 	OperatorsConfigured     bool    `json:"operators_configured"`
 	Issues                  []Issue `json:"issues"`
+	// StuckWork is opt-in (stuck_work=true) so strict older clients keep
+	// their exact shape. Agent work waits are never in Issues.
+	StuckWork []StuckWork `json:"stuck_work,omitempty"`
 }
 
 type Operator struct {
@@ -231,7 +234,7 @@ func visible(ctx context.Context, tx *sql.Tx, scope core.Scope) (string, error) 
 
 func listIssues(store *core.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		query, err := core.QueryKeys(r, "validation_failed", "state", "limit")
+		query, err := core.QueryKeys(r, "validation_failed", "state", "limit", "stuck_work")
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -251,6 +254,14 @@ func listIssues(store *core.Store) http.HandlerFunc {
 				return
 			}
 			limit = n
+		}
+		withStuck := false
+		if values, ok := query["stuck_work"]; ok {
+			if len(values) != 1 || values[0] != "true" {
+				core.WriteError(w, core.Fail("validation_failed", "Use stuck_work=true.", 400))
+				return
+			}
+			withStuck = true
 		}
 		scope, err := store.Scope(r, "read")
 		if err != nil {
@@ -275,9 +286,15 @@ func listIssues(store *core.Store) http.HandlerFunc {
 					return err
 				}
 			}
-			filter := `WHERE state='open'`
+			// Agent work waits (owned conditions) are not health issues.
+			filter := `WHERE state='open' AND ` + operatorIssue
 			if state == "all" {
-				filter = ``
+				filter = `WHERE ` + operatorIssue
+			}
+			if withStuck {
+				if result.StuckWork, err = readStuckWork(ctx, tx); err != nil {
+					return err
+				}
 			}
 			rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues `+filter+` ORDER BY state DESC,last_seen_at DESC LIMIT ?`, limit)
 			if err != nil {

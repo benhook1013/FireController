@@ -2286,6 +2286,11 @@ select {
 .health-banner-meta {
   opacity: 0.8;
 }
+.stuck-work {
+  border-color: #8a94a6;
+  background: #eef1f6;
+  color: #26303f;
+}
 .backup-health {
   position: relative;
   max-width: 100%;

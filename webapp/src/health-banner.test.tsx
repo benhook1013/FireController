@@ -34,6 +34,33 @@ describe('health banner', () => {
     expect(text).toContain('3h 0m ago');
   });
 
+  it('shows front-of-queue stuck work as its own non-critical line, without health issues', () => {
+    const since = new Date(Date.now() - 10 * 3600000).toISOString();
+    const list = {
+      visible: true,
+      operations_home_project_id: 'project_home',
+      operators_configured: true,
+      issues: [],
+      stuck_work: [
+        {
+          project_id: 'project_x',
+          project_name: 'FireMUD',
+          pull_number: 7,
+          detail: 'FireMUD PR #7 at aaaaaaaaaaaa still needs attention: decide findings.',
+          since,
+          reminders: 3,
+        },
+      ],
+    } as unknown as HealthIssueList;
+    const html = renderToStaticMarkup(<HealthBannerView list={list} projectID="project_home" />);
+    const text = html.replace(/<[^>]+>/g, '');
+    expect(html).toContain('stuck-work');
+    expect(html).not.toContain('health-banner-critical');
+    expect(text).toContain('1 PR at the front of a queue is stuck on its owner');
+    expect(text).not.toContain('instance health issue');
+    expect(text).toContain('10h 0m ago');
+  });
+
   it('keeps only an offsite backup label as subject', () => {
     expect(healthIssueLabel({ kind: 'backup_offsite', subject: 'b2' })).toBe('Offsite backup (b2)');
     expect(healthIssueLabel({ kind: 'wake_failed', subject: 'project_x/worker_y' })).toBe('Worker wake failed');

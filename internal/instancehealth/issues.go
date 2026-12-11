@@ -44,8 +44,10 @@ type Issue struct {
 	Reminders      int    `json:"reminders"`
 	LastReminderAt string `json:"last_reminder_at,omitempty"`
 	LastPushAt     string `json:"last_push_at,omitempty"`
-	// An owned condition notifies Recipient in ProjectID first; it reaches
-	// the operators only at EscalatedAt. Kept off the wire for strict clients.
+	// An owned condition is an agent work wait: it notifies only Recipient in
+	// ProjectID and is never an operator issue. EscalatedAt is a retired
+	// column (the 24-hour escalation was removed 11 Dec 2026) that the
+	// migration in reconcile clears. Kept off the wire for strict clients.
 	ProjectID   string `json:"-"`
 	Recipient   string `json:"-"`
 	EscalatedAt string `json:"-"`
@@ -66,8 +68,8 @@ type observation struct {
 	escalate time.Duration
 	// repeat counts a new discrete occurrence (an unclean start) immediately.
 	repeat bool
-	// project and recipient make this an owned condition: the recipient
-	// worker is told first, and operators only when it escalates.
+	// project and recipient make this an owned condition: only the
+	// recipient worker is told, and it never reaches the operators.
 	project, recipient string
 }
 
@@ -181,6 +183,9 @@ func reconcile(ctx context.Context, tx *sql.Tx, now time.Time, findings []findin
 		return err
 	}
 	at := stamp(now)
+	if err = retireOwnedEscalations(ctx, tx, ops, at); err != nil {
+		return err
+	}
 	var verifiedIdle []string
 	for _, f := range findings {
 		if !f.ok {
@@ -264,9 +269,6 @@ func observe(ctx context.Context, tx *sql.Tx, ops operators, now time.Time, o ob
 	if severity == "warning" && o.escalate > 0 && now.Sub(parse(issue.FirstSeenAt)) > o.escalate {
 		severity = "critical"
 	}
-	if issue.EscalatedAt != "" {
-		severity = "critical"
-	}
 	// A changed owner takes over from the next reminder; no extra notice.
 	changed := severity != issue.Severity || o.detail != issue.Detail || o.project != issue.ProjectID || o.recipient != issue.Recipient
 	if !o.repeat && !changed && now.Sub(parse(issue.LastSeenAt)) < seenWriteInterval {
@@ -293,14 +295,53 @@ func resolve(ctx context.Context, tx *sql.Tx, ops operators, issue Issue, at, no
 
 // Owned conditions follow one schedule: a notice to the owner when opened, a
 // reminder an hour later, then one every four hours while the condition stays
-// open, and one escalation to the operators a day after it opened. Operator
-// issues (and escalated conditions) keep the daily schedule of at most three
-// reminders. See docs/instance-health.md#owned-conditions.
+// open. They are agent work waits, not faults, so they never escalate to the
+// operators, the banner or the push topic; a front-of-queue wait whose owner
+// ignored several reminders shows as stuck work instead (stuck_work.go).
+// Operator issues keep the daily schedule of at most three reminders. See
+// docs/instance-health.md#owned-conditions.
 const (
 	ownerFirstReminder = time.Hour
 	ownerReminderEvery = 4 * time.Hour
-	ownerEscalateAfter = 24 * time.Hour
 )
+
+// operatorIssue excludes agent work waits from every operator surface: the
+// issue list and banner, operator notices and pushes. review_blocked is the
+// owned-condition kind; an owned row of any kind is excluded as well.
+const operatorIssue = `kind<>'review_blocked' AND recipient=''`
+
+// retireOwnedEscalations migrates rows from the removed 24-hour escalation
+// (9c903ab6): an escalated owned condition drops back to a warning and its
+// operator notice is withdrawn, and an ownerless review_blocked row (once an
+// operator issue) resolves. Owner reminders are untouched. Idempotent; after
+// the first pass it matches nothing.
+func retireOwnedEscalations(ctx context.Context, tx *sql.Tx, ops operators, at string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE state='open' AND (escalated_at<>'' OR kind='review_blocked' AND recipient='') LIMIT 200`)
+	if err != nil {
+		return err
+	}
+	stale, err := scanIssues(rows)
+	if err != nil {
+		return err
+	}
+	for _, issue := range stale {
+		if issue.Recipient == "" {
+			if err = resolve(ctx, tx, ops, issue, at, "agent work waits are not health issues"); err != nil {
+				return err
+			}
+			continue
+		}
+		if ops.home != "" && ops.home != issue.ProjectID {
+			if err = inbox.SupersedeHealthAttention(ctx, tx, ops.home, issue.ID); err != nil {
+				return err
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET escalated_at='',severity='warning' WHERE id=?`, issue.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // notifyIssue sends an issue's open or reminder notice to whoever it is
 // currently for: its owner, or the operators.
@@ -321,7 +362,7 @@ func ownerNoticeBody(issue Issue, key string, now time.Time) string {
 	if key != "open" {
 		lead = fmt.Sprintf("FireController reminder: still blocked after %s.", duration(now.Sub(parse(issue.FirstSeenAt))))
 	}
-	return short(fmt.Sprintf("%s %s This notice repeats an hour after it opens and then every four hours until the condition clears; after a day it is escalated to the instance operators. Condition %s.", lead, issue.Detail, issue.ID), 2000)
+	return short(fmt.Sprintf("%s %s This notice repeats an hour after it opens and then every four hours until the condition clears. It is your work, not an instance fault: it never goes to the operators' health alerts, but if it holds up the front of a queue for many hours the operators see it as stuck work. Condition %s.", lead, issue.Detail, issue.ID), 2000)
 }
 
 // remind sends due first notices, reminders and escalations.
@@ -333,7 +374,7 @@ func remind(ctx context.Context, tx *sql.Tx, ops operators, now time.Time, verif
 		return nil
 	}
 	cutoff := stamp(now.Add(-reminderInterval))
-	rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE state='open' AND recipient='' AND (notified_at='' OR reminders<? AND max(notified_at,last_reminder_at)<=?) LIMIT 50`, maxReminders, cutoff)
+	rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE state='open' AND `+operatorIssue+` AND (notified_at='' OR reminders<? AND max(notified_at,last_reminder_at)<=?) LIMIT 50`, maxReminders, cutoff)
 	if err != nil {
 		return err
 	}
@@ -370,17 +411,17 @@ func remind(ctx context.Context, tx *sql.Tx, ops operators, now time.Time, verif
 // grows while its condition stays open, so each notice key is used once.
 func remindOwners(ctx context.Context, tx *sql.Tx, ops operators, now time.Time, verifiedIdle []string) error {
 	// A bounded/uncertain monitor pass retains the row silently. Repeated
-	// notices and escalation require affirmative debt and owner proof from
-	// this very reconciliation, not merely an old open row.
+	// notices require affirmative debt and owner proof from this very
+	// reconciliation, not merely an old open row.
 	idleKeys, err := json.Marshal(verifiedIdle)
 	if err != nil {
 		return err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE state='open' AND recipient<>'' AND (notified_at=''
- OR reminders=0 AND max(notified_at,last_reminder_at)<=? OR reminders>0 AND max(notified_at,last_reminder_at)<=? OR ? AND escalated_at='' AND first_seen_at<=?)
+ OR reminders=0 AND max(notified_at,last_reminder_at)<=? OR reminders>0 AND max(notified_at,last_reminder_at)<=?)
  AND (kind<>'review_blocked' OR subject NOT LIKE 'owner-idle PR #%'
  OR subject IN (SELECT value FROM json_each(?))) ORDER BY first_seen_at LIMIT 50`,
-		stamp(now.Add(-ownerFirstReminder)), stamp(now.Add(-ownerReminderEvery)), len(ops.workers) > 0, stamp(now.Add(-ownerEscalateAfter)), string(idleKeys))
+		stamp(now.Add(-ownerFirstReminder)), stamp(now.Add(-ownerReminderEvery)), string(idleKeys))
 	if err != nil {
 		return err
 	}
@@ -390,18 +431,6 @@ func remindOwners(ctx context.Context, tx *sql.Tx, ops operators, now time.Time,
 	}
 	at := stamp(now)
 	for _, issue := range due {
-		if issue.EscalatedAt == "" && !now.Before(parse(issue.FirstSeenAt).Add(ownerEscalateAfter)) && len(ops.workers) > 0 {
-			delivery := "owner notice not confirmed"
-			if issue.NotifiedAt != "" {
-				delivery = "owner already notified"
-			}
-			if _, err := notify(ctx, tx, ops, issue, "escalated", noticeBody(issue, fmt.Sprintf("escalation: blocked for %s, %s (%s)", duration(now.Sub(parse(issue.FirstSeenAt))), delivery, issue.Recipient))); err != nil {
-				return err
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET escalated_at=?,severity='critical' WHERE id=?`, at, issue.ID); err != nil {
-				return err
-			}
-		}
 		if issue.NotifiedAt == "" {
 			if sent, err := notifyIssue(ctx, tx, ops, issue, "open", now); err != nil {
 				return err
