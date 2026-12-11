@@ -112,13 +112,12 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		if err := operationCtx.Err(); err != nil {
 			return err
 		}
+		removeScratch := func(path string) error { return removeFetchScratch(operationCtx, path) }
 		if len(dirs) >= maxQuarantinedFetches {
 			// Free only the slot provisioning needs. Retrying the rest now
 			// could exhaust the operation budget after space is available.
 			var err error
-			_, err = freeFetchScratchSlot(operationCtx, quarantine, dirs, func(path string) error {
-				return removeFetchScratch(operationCtx, path)
-			})
+			dirs, err = freeFetchScratchSlot(operationCtx, quarantine, dirs, removeScratch)
 			if err != nil {
 				return err
 			}
@@ -155,9 +154,18 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 			packDir: filepath.Join(cache, "objects", "pack"), repository: canonicalRepository,
 			candidateSHA: candidateSHA, baseSHA: baseSHA, maxPackBytes: math.MaxInt64,
 		}
+		// A filesystem pressure failure can recur below the slot cap. Reclaim
+		// older residue under the same lease and deadline, without retrying
+		// the provider or adding cleanup to a successful fetch.
+		reclaimAfterDiskPressure := func() {
+			_ = cleanFetchScratchDirs(operationCtx, quarantine, dirs, removeScratch)
+		}
 		// Qualify the actual publication destination before downloading.
 		// Scratch and pack destination must share a hard-link-capable filesystem.
 		if err := qualifyFetchLinks(root, plan.packDir); err != nil {
+			if errors.Is(err, errFetchProbeDiskFull) {
+				reclaimAfterDiskPressure()
+			}
 			return err
 		}
 		if !m.setProvenFetchNegotiation(operationCtx, cache, &plan) {
@@ -177,6 +185,7 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 				return errors.Join(errMaterialize, errRetainedUnindexedPackLimit)
 			}
 			if operationCtx.Err() == nil && errors.Is(err, errFetchSealDiskFull) {
+				reclaimAfterDiskPressure()
 				return errors.Join(errMaterialize, errFetchSealDiskFull)
 			}
 			return errors.Join(errMaterialize, operationCtx.Err())

@@ -37,18 +37,24 @@ func (m *Manager) ChangedFiles(ctx context.Context, w Workspace) ([]string, erro
 	if err := m.verify(ctx, w); err != nil {
 		return nil, err
 	}
+	paths, err := m.collectChangedPaths(ctx, w)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.verify(ctx, w); err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
+// collectChangedPaths reads only the pinned comparison. The caller must
+// verify the workspace before collecting and after its last comparison read.
+func (m *Manager) collectChangedPaths(ctx context.Context, w Workspace) ([]string, error) {
 	var output bytes.Buffer
 	if err := m.run(ctx, w.Directory, &output, changedFilesOutputLimit, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", w.MergeBaseSHA, w.CandidateSHA, "--"); err != nil {
 		return nil, err
 	}
-	paths, err := parseChangedPaths(output.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	if err = m.verify(ctx, w); err != nil {
-		return nil, err
-	}
-	return paths, nil
+	return parseChangedPaths(output.Bytes())
 }
 
 // ReviewFileCount counts a Git-detected rename once for the review budget,
@@ -61,13 +67,19 @@ func (m *Manager) ReviewFileCount(ctx context.Context, w Workspace) (int64, erro
 	}
 	ctx, cancel := context.WithTimeout(ctx, materializationBudget)
 	defer cancel()
-	raw, err := m.ChangedFiles(ctx, w)
+	if err := m.verify(ctx, w); err != nil {
+		return 0, err
+	}
+	raw, err := m.collectChangedPaths(ctx, w)
 	if err != nil {
 		return 0, err
 	}
-	// A rename requires distinct old and new paths. ChangedFiles already
-	// verified the pinned workspace after collecting this raw set.
+	// With fewer than two distinct paths the raw read is the last one.
+	// Otherwise reviewPaths verifies after the rename-aware read.
 	if len(raw) < 2 {
+		if err := m.verify(ctx, w); err != nil {
+			return 0, err
+		}
 		if err := ctx.Err(); err != nil {
 			return 0, &operationalError{err}
 		}

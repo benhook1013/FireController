@@ -120,6 +120,43 @@ func TestReviewFileCountSkipsRenamePassForOnePath(t *testing.T) {
 	}
 }
 
+func TestComparisonReadsVerifyOnlyAtTheirBoundaries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("controlled Git wrapper requires a Unix shell")
+	}
+	f := newFixture(t)
+	w := prepare(t, f, "comparison_read_boundaries")
+	dir := t.TempDir()
+	log := filepath.Join(dir, "steps")
+	wrapper := filepath.Join(dir, "comparison-git")
+	script := "#!/bin/sh\nfor arg do\ncase \"$arg\" in\n" +
+		"--porcelain=v1) printf 'verify\\n';;\n" +
+		"--name-only) printf 'raw\\n';;\n" +
+		"--name-status) printf 'rename\\n';;\n" +
+		"esac\ndone >> " + reviewCountShellQuote(log) + "\nexec " + reviewCountShellQuote(f.git) + " \"$@\"\n"
+	write(t, wrapper, script, 0700)
+	m, err := reviewworkspace.New(f.root, wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSteps := func(want string) {
+		t.Helper()
+		steps, err := os.ReadFile(log)
+		if err != nil || string(steps) != want {
+			t.Fatalf("comparison read steps = %q, %v; want %q", steps, err, want)
+		}
+	}
+	if count, err := m.ReviewFileCount(t.Context(), w); err != nil || count != 2 {
+		t.Fatalf("two-path review count = %d, %v", count, err)
+	}
+	assertSteps("verify\nraw\nrename\nverify\n")
+	write(t, log, "", 0600)
+	if paths, err := m.ChangedFiles(t.Context(), w); err != nil || len(paths) != 2 {
+		t.Fatalf("two-path raw comparison = %v, %v", paths, err)
+	}
+	assertSteps("verify\nraw\nverify\n")
+}
+
 func TestReviewRenameCoverageUsesBoundedLimitIndependentOfGitConfig(t *testing.T) {
 	f := newFixture(t)
 	git(t, f.git, f.source, "switch", "candidate")

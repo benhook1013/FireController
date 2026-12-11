@@ -639,6 +639,19 @@ func TestFetchCancellationBoundsAndCooperativeSerialization(t *testing.T) {
 		case <-ticker.C:
 		}
 	}
+	// The earlier transfer remains held inside the local fixture until
+	// canceled. A caller waiting on the same cache cannot report it ready.
+	waiting, stopWaiting := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	waitErr := f.fetch(waiting, 51, "owner/repo", f.candidate, f.base, "")
+	stopWaiting()
+	if !errors.Is(waitErr, context.DeadlineExceeded) || !errors.Is(waitErr, errMaterialize) {
+		t.Fatalf("waiting fetch returned before the cache was usable: %v", waitErr)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("first fetch stopped before its explicit cancellation: %v", err)
+	default:
+	}
 	cancel()
 	select {
 	case err := <-done:

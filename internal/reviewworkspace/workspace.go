@@ -159,6 +159,11 @@ func (m *Manager) Prepare(ctx context.Context, repositoryID int64, attemptID, ca
 		}
 		return Workspace{}, errMaterialize
 	}
+	// Git resolves its working directory by path. Refuse a moved root before
+	// invoking it, and do not admit the result if the path changed meanwhile.
+	if !m.checkoutRootStillCurrent() {
+		return Workspace{}, errMaterialize
+	}
 	if _, err := m.output(ctx, m.root, "clone", "--shared", "--no-checkout", "--template=", "--", cache, directory); err != nil {
 		return Workspace{}, errMaterialize
 	}
@@ -174,10 +179,15 @@ func (m *Manager) Prepare(ctx context.Context, repositoryID int64, attemptID, ca
 		return Workspace{}, errMaterialize
 	}
 	w.PatchSHA256, err = m.patch(ctx, w)
-	if err != nil || m.verify(ctx, w) != nil {
+	if err != nil || m.verify(ctx, w) != nil || !m.checkoutRootStillCurrent() {
 		return Workspace{}, errMaterialize
 	}
 	return w, nil
+}
+
+func (m *Manager) checkoutRootStillCurrent() bool {
+	info, err := captureCheckoutRootIdentity(m.root)
+	return err == nil && m.checkoutRootIdentity != nil && os.SameFile(m.checkoutRootIdentity, info)
 }
 
 // Verify rejects changed source, comparison, patch, tracked or untracked content.

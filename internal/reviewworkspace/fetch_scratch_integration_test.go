@@ -33,6 +33,8 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Keep every fixture Git subprocess offline, even if dispatch changes.
+			m.env = append(m.env, "GIT_ALLOW_PROTOCOL=file")
 			local := func(input string, args ...string) string {
 				t.Helper()
 				cmd := exec.CommandContext(ctx, executable, args...)
@@ -112,7 +114,25 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 			var enteredSealed, attemptedSealed, sawStableCheck, updated bool
 			var writerPackDir string
 			run := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
-				if len(args) > 1 && args[1] == "fetch" {
+				command := args
+				for len(command) > 0 {
+					if strings.HasPrefix(command[0], "--git-dir=") {
+						command = command[1:]
+					} else if len(command) > 1 && (command[0] == "--git-dir" || command[0] == "-c") {
+						command = command[2:]
+					} else {
+						break
+					}
+				}
+				if len(command) == 0 {
+					t.Fatal("synthetic fixture received no Git subcommand")
+				}
+				switch command[0] {
+				case "fetch":
+					want := []string{"--", "https://github.com/synthetic/repository.git", candidate, base}
+					if len(command) <= len(want) || !slices.Equal(command[len(command)-len(want):], want) {
+						t.Fatal("synthetic fixture received unexpected fetch arguments")
+					}
 					if mode == "frozen-only" {
 						return "", scratchFetchCompleted, nil
 					}
@@ -153,6 +173,10 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 						}
 					}
 					return "", scratchFetchCompleted, nil
+				case "init", "update-ref", "rev-parse", "rev-list", "index-pack":
+					// These commands only operate on the local fixture.
+				default:
+					t.Fatalf("synthetic fixture received unexpected Git subcommand %q", command[0])
 				}
 				if token != "" {
 					t.Fatal("local verification received a token")
@@ -162,12 +186,12 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 					if !reflect.DeepEqual(stableNames(), stableBefore) {
 						t.Fatal("stable objects changed before sealed preflight completed")
 					}
-					if args[1] == "rev-list" {
+					if command[0] == "rev-list" {
 						attemptedSealed = true
 					}
 				}
 				out, completion, err := m.scratchFetchOutput(ctx, directory, "", args...)
-				if directory == stable && args[1] == "rev-list" {
+				if directory == stable && command[0] == "rev-list" {
 					want := []string{"--git-dir=" + stable, "rev-list", "--objects", "--missing=error", "--quiet", candidate, base}
 					if !reflect.DeepEqual(args, want) {
 						t.Fatalf("stable verification did not check the exact comparison: %q", args)
