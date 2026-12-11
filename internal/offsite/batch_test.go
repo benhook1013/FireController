@@ -645,10 +645,11 @@ func TestBatchWorkspaceOwnerSurvivesProviderReorder(t *testing.T) {
 			}
 			if old == "legacy_changed_destination" {
 				cs[1].Remote = "cloud:replacement"
+			} else {
+				b.Configs[0], b.Configs[1] = b.Configs[1], b.Configs[0]
+				cs[0], cs[1] = cs[1], cs[0]
+				ts[0], ts[1] = ts[1], ts[0]
 			}
-			b.Configs[0], b.Configs[1] = b.Configs[1], b.Configs[0]
-			cs[0], cs[1] = cs[1], cs[0]
-			ts[0], ts[1] = ts[1], ts[0]
 			out, err := pushBatch(t.Context(), b, cs, ts)
 			if old != "stable" {
 				wantCode(t, err, "offsite_state_invalid")
