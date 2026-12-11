@@ -659,6 +659,18 @@ class InstanceHealthMode(unittest.TestCase):
                 h.instance_health_mode(requested, args, False)
 
 
+class MergeGateMode(unittest.TestCase):
+    def test_gate_is_explicit_kept_and_refuses_missing_files(self):
+        on = ["--data-dir", "/data", "--merge-gate-config", "/operator/merge-gate.json"]
+        self.assertIsNone(h.merge_gate_mode(None, ["--data-dir", "/data"], True))
+        self.assertIsNone(h.merge_gate_mode(None, on, True))
+        self.assertEqual(h.merge_gate_mode("enable", [], True), "enable")
+        self.assertEqual(h.merge_gate_mode("disable", on, False), "disable")
+        for requested, args in ((None, on), ("enable", [])):
+            with self.assertRaises(h.DeployError):
+                h.merge_gate_mode(requested, args, False)
+
+
 class Snapshots(unittest.TestCase):
     def test_snapshot_copies_live_rows_and_keeps_two(self):
         with tempfile.TemporaryDirectory() as d:

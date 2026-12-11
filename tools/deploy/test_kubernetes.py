@@ -76,6 +76,20 @@ class InstanceHealthArgumentTests(unittest.TestCase):
             deployment.instance_health_args(["--health-push-url-file"], "enable")
 
 
+class MergeGateArgumentTests(unittest.TestCase):
+    def test_enable_replaces_existing_spellings_and_disable_removes(self):
+        unrelated = ["--data-dir", "/data", "--review-catalog", "/operator/catalog.json"]
+        enabled = unrelated + ["--merge-gate-config", "/operator/merge-gate.json"]
+        for existing in ([], ["--merge-gate-config", "/old"], ["-merge-gate-config=/old"]):
+            now = unrelated[:2] + existing + unrelated[2:]
+            with self.subTest(existing=existing):
+                self.assertIs(deployment.merge_gate_args(now, None), now)
+                self.assertEqual(deployment.merge_gate_args(now, "enable"), enabled)
+                self.assertEqual(deployment.merge_gate_args(now, "disable"), unrelated)
+        with self.assertRaises(ValueError):
+            deployment.merge_gate_args(["--merge-gate-config"], "enable")
+
+
 class RemoteMCPArgumentTests(unittest.TestCase):
     ORIGIN = "https://controller.example"
     UNRELATED = ["--data-dir", "/data", "--remote-mcp-allowed-origin=https://client.example",

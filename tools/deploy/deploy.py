@@ -102,6 +102,7 @@ def main(argv=None):
     p.add_argument("--retention-mode", choices=["dry-run", "enabled"], help="explicitly set database retention mode on the live Controller; omit to preserve current mode")
     p.add_argument("--remote-mcp-mode", choices=["enable", "disable"], help="explicit MCP opt-in; enable only after staging the exact proxy location; omit to preserve current args")
     p.add_argument("--instance-health-mode", choices=["enable", "disable"], help="set or remove the instance health file flags; stage the host files first; omit to preserve current args")
+    p.add_argument("--merge-gate-mode", choices=["enable", "disable"], help="set or remove the GitHub merge gate config flag; stage merge-gate.json and merge-gate.pem first; omit to preserve current args")
     a = p.parse_args(argv)
     if a.backup_lock_wait is not None and not 0 <= a.backup_lock_wait <= 86400:
         p.error("--backup-lock-wait must be between 0 and 86400 seconds")
@@ -267,6 +268,8 @@ def deploy(a, source):
             host_cmd.extend(["--remote-mcp-mode", a.remote_mcp_mode])
         if a.instance_health_mode is not None:
             host_cmd.extend(["--instance-health-mode", a.instance_health_mode])
+        if a.merge_gate_mode is not None:
+            host_cmd.extend(["--merge-gate-mode", a.merge_gate_mode])
         if a.recover_crashloop:
             host_cmd.append("--recover-crashloop")
         if a.confirm_prior_outcome:

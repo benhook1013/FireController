@@ -489,6 +489,8 @@ def _reconcile_pending_helpers_locked(selector, releases, observed_source, obser
 
 HEALTH_HOST_FILES = (Path("/var/lib/firecontroller/operator-hosted-v1/health-push.url"),
                      Path("/var/lib/firecontroller/operator-health/restore-proof.json"))
+MERGE_GATE_HOST_FILES = (Path("/var/lib/firecontroller/operator-hosted-v1/merge-gate.json"),
+                         Path("/var/lib/firecontroller/operator-hosted-v1/merge-gate.pem"))
 
 # Host settings deploy.py may send (see tools/deploy/README.md "Settings").
 # Anything left out keeps the value above, which is the reference setup.
@@ -499,7 +501,7 @@ def apply_settings(values):
     """Point this run at another host layout. Unknown keys are refused."""
     global DATA_DB, SNAPSHOTS, WORK, HELPER_RELEASES, PHASE_LOCK, HELPER_ROOT, HELPER_LAUNCHER, HELPER_SELECTOR
     global DEPLOY_LOCK, INSTANCE_FILE, CREDENTIAL, URL, KUBECTL_COMMAND, NAMESPACE, DEPLOYMENT, KUBECTL
-    global KEEP_SNAPSHOTS, HEALTH_HOST_FILES
+    global KEEP_SNAPSHOTS, HEALTH_HOST_FILES, MERGE_GATE_HOST_FILES
     unknown = set(values) - set(HOST_SETTINGS)
     if unknown:
         raise DeployError("unknown host settings: " + ", ".join(sorted(unknown)))
@@ -515,6 +517,7 @@ def apply_settings(values):
         HELPER_ROOT = HELPER_RELEASES.parent
         HELPER_LAUNCHER, HELPER_SELECTOR = HELPER_ROOT / "helper_generation.py", HELPER_ROOT / "helper-generation.json"
         HEALTH_HOST_FILES = (root / "operator-hosted-v1" / "health-push.url", root / "operator-health" / "restore-proof.json")
+        MERGE_GATE_HOST_FILES = (root / "operator-hosted-v1" / "merge-gate.json", root / "operator-hosted-v1" / "merge-gate.pem")
     if "deploy_root" in values:
         DEPLOY_LOCK = Path(values["deploy_root"]) / "deploy.lock"
     if "instance_file" in values:
@@ -548,6 +551,17 @@ def instance_health_mode(requested, current_args, present):
         raise DeployError("instance health is enabled but a staged host file is missing: "
                           + ", ".join(str(path) for path in HEALTH_HOST_FILES))
     return mode
+
+
+def merge_gate_mode(requested, current_args, present):
+    """The merge gate is only turned on explicitly. A plain deploy keeps it as
+    it is, and refuses when it is on and a staged file is missing (the daemon
+    would refuse to start)."""
+    enabled_now = any(value.split("=", 1)[0].lstrip("-") == "merge-gate-config" for value in current_args)
+    if (requested == "enable" or (requested is None and enabled_now)) and not present:
+        raise DeployError("the merge gate is enabled but a staged host file is missing: "
+                          + ", ".join(str(path) for path in MERGE_GATE_HOST_FILES))
+    return requested
 
 
 def kubectl_json(*args):
@@ -680,6 +694,7 @@ def main(argv=None):
     p.add_argument("--backup-max-bytes", type=int)
     p.add_argument("--remote-mcp-mode", choices=["enable", "disable"], help="explicit MCP opt-in; enable only after staging the exact proxy location; omit to preserve current args")
     p.add_argument("--instance-health-mode", choices=["enable", "disable"], help="set or remove the instance health file flags; stage the host files first; omit to preserve current args")
+    p.add_argument("--merge-gate-mode", choices=["enable", "disable"], help="set or remove the GitHub merge gate config flag; stage merge-gate.json and merge-gate.pem first; omit to preserve current args")
     p.add_argument("--confirm-prior-outcome", action="store_true",
                    help="confirm the pending replacement ended and the recorded prior image is authoritative")
     a = p.parse_args(argv)
@@ -709,6 +724,8 @@ def main(argv=None):
         controller = [c for c in before["spec"]["template"]["spec"]["containers"] if c.get("name") == "controller"]
         health_mode = instance_health_mode(a.instance_health_mode, controller[0].get("args", []) if controller else [],
                                            all(path.is_file() for path in HEALTH_HOST_FILES))
+        gate_mode = merge_gate_mode(a.merge_gate_mode, controller[0].get("args", []) if controller else [],
+                                    all(path.is_file() for path in MERGE_GATE_HOST_FILES))
         log("locked", previous_source=old_source, previous_image=old_image)
         if _reconcile_pending_helpers_locked(HELPER_SELECTOR, HELPER_RELEASES, old_source, old_image, a):
             return 0
@@ -736,6 +753,8 @@ def main(argv=None):
             rollout_cmd.extend(["--remote-mcp-mode", a.remote_mcp_mode])
         if health_mode is not None:
             rollout_cmd.extend(["--instance-health-mode", health_mode])
+        if gate_mode is not None:
+            rollout_cmd.extend(["--merge-gate-mode", gate_mode])
         if a.recover_crashloop:
             rollout_cmd.append("--recover-crashloop")
         rollout_cmd.extend(["--namespace", NAMESPACE, "--deployment", DEPLOYMENT, "--kubectl", *KUBECTL_COMMAND])

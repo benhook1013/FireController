@@ -37,6 +37,8 @@ Install a dedicated GitHub App on the selected repositories with **Commit status
 
 Use the actual GitHub repository ID and canonical name, FireController project ID, default branch, and exact required native CI contexts. Use their expected GitHub App IDs. An explicit zero permits an unrestricted source. Keep the list nonempty and omit FireController's own status. Review changes to this list alongside the CI workflow. This version only uses the actual default branch as the stack root.
 
+On the reference Kubernetes host, stage both files owner-private for the controller user (UID 65532) in `operator-hosted-v1/` as `merge-gate.json` and `merge-gate.pem`. The JSON names the key at its pod path, `/operator/merge-gate.pem`. Turn the gate on with `python3 tools/deploy/deploy.py --merge-gate-mode enable`, which adds `--merge-gate-config /operator/merge-gate.json`. Later plain deploys keep it as it is and refuse when it is on and a staged file is missing. `--merge-gate-mode disable` removes the flag. Publishing the status changes nothing on GitHub until a branch rule requires it, so an enabled gate without a rule is report-only.
+
 ## Rollout and rollback
 
 1. Qualify an isolated repository and an equivalent GitHub rule first. Confirm the App source, blocked head fallback, exact synthetic SHA precedence in GitHub's merge box, and failure → success → failure on the same comparison. Test force push, base advance, same head on two PRs, stack-top movement without lower SHA movement, unresolved findings, queue removal and daemon restart. Check native CI on the top with a deliberately failing intermediate check. Keep the status advisory until qualification passes.

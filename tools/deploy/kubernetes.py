@@ -181,6 +181,35 @@ HEALTH_FLAGS = {"--health-push-url-file": "/operator/health-push.url",
                 "--restore-proof-health-file": "/operator-health/restore-proof.json"}
 
 
+MERGE_GATE_FLAG, MERGE_GATE_PATH = "--merge-gate-config", "/operator/merge-gate.json"
+
+
+def merge_gate_args(current, mode):
+    """Set or remove only the GitHub merge gate config flag at its fixed pod path."""
+    if mode is None:
+        return current
+    if not isinstance(current, list) or not all(isinstance(value, str) for value in current):
+        raise ValueError("invalid existing controller arguments")
+    if mode not in ("enable", "disable"):
+        raise ValueError("invalid merge gate mode")
+    names = {MERGE_GATE_FLAG, MERGE_GATE_FLAG[1:]}
+    result, index = [], 0
+    while index < len(current):
+        flag, equals, _ = current[index].partition("=")
+        index += 1
+        if flag not in names:
+            result.append(current[index - 1])
+        elif not equals:
+            if index == len(current):
+                raise ValueError("missing existing merge gate value")
+            index += 1
+    if mode == "enable":
+        if "--" in result:
+            raise ValueError("cannot enable the merge gate after an argument terminator")
+        result.extend([MERGE_GATE_FLAG, MERGE_GATE_PATH])
+    return result
+
+
 MAX_BACKUP_BUDGET = 1 << 40
 
 
@@ -255,6 +284,7 @@ def main():
     p.add_argument("--backup-max-bytes", type=int, help="managed local backup byte budget; omit to preserve current args")
     p.add_argument("--remote-mcp-mode", choices=["enable", "disable"], help="explicit MCP opt-in; enable only after staging the exact proxy location; omit to preserve current args")
     p.add_argument("--instance-health-mode", choices=["enable", "disable"], help="set the health push URL and restore-proof file flags; stage both host files first; omit to preserve current args")
+    p.add_argument("--merge-gate-mode", choices=["enable", "disable"], help="set or remove the GitHub merge gate config flag; stage the host files first; omit to preserve current args")
     args = p.parse_args()
     if args.recover_crashloop and not custody_fds:
         p.error("crash recovery requires the guarded host deployment path")
@@ -308,7 +338,9 @@ def main():
     desired_args = retention_args(desired_args, args.retention_mode)
     desired_args = instance_health_args(desired_args, args.instance_health_mode)
     desired_args = backup_max_bytes_args(desired_args, args.backup_max_bytes)
-    change_args = args.backup_max_bytes is not None or args.retention_mode is not None or args.remote_mcp_mode is not None or args.instance_health_mode is not None
+    desired_args = merge_gate_args(desired_args, args.merge_gate_mode)
+    change_args = (args.backup_max_bytes is not None or args.retention_mode is not None or args.remote_mcp_mode is not None
+                   or args.instance_health_mode is not None or args.merge_gate_mode is not None)
     if not args.recover_crashloop:
         if api("GET", "/api/v1/instance").get("instance_id") != args.instance_id:
             p.error("unexpected service instance")
