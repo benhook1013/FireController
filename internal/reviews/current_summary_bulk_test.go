@@ -8,11 +8,20 @@ import (
 	"time"
 )
 
-// Exercise the actual observation handler and its ordinary write deadline at
-// the admitted aggregate bounds, spread over every allowed queue position.
+// Exercise replacement under race instrumentation with two PRs on each side
+// of the omission boundary and distinct first, middle and last summary samples.
 func TestCurrentSummaryBulkObservationReplacement(t *testing.T) {
-	f := newAPIFixture(t)
-	queue := make([]PullInput, 100)
+	checkCurrentSummaryObservationReplacement(t, 4)
+}
+
+// Use the ordinary write deadline at the aggregate run and attempt limits
+// spread across 100 PRs.
+func TestCurrentSummaryBulkObservationReplacementUsesOrdinaryWriteBudget(t *testing.T) {
+	checkCurrentSummaryObservationReplacement(t, 100)
+}
+
+func bulkSummaryObservationQueue(pullCount int) []PullInput {
+	queue := make([]PullInput, pullCount)
 	for i := range queue {
 		queue[i] = nativePull(int64(i + 1))
 		for j := 0; j < 2; j++ {
@@ -21,10 +30,40 @@ func TestCurrentSummaryBulkObservationReplacement(t *testing.T) {
 			queue[i].Attempts = append(queue[i].Attempts, nativeAttempt(id, "active"))
 		}
 	}
+	return queue
+}
+
+func TestObservationAggregateRunAndAttemptBounds(t *testing.T) {
+	maximum := reviewRequest(0, bulkSummaryObservationQueue(100))
+	if err := validateObservation(&maximum); err != nil {
+		t.Fatalf("200 runs and 200 attempts should be admitted: %v", err)
+	}
+	t.Run("201 runs", func(t *testing.T) {
+		queue := bulkSummaryObservationQueue(100)
+		queue[0].Runs = append(queue[0].Runs, nativeRun("one-extra-run"))
+		req := reviewRequest(0, queue)
+		if err := validateObservation(&req); err == nil {
+			t.Fatal("201 runs were admitted")
+		}
+	})
+	t.Run("201 attempts", func(t *testing.T) {
+		queue := bulkSummaryObservationQueue(100)
+		queue[0].Attempts = append(queue[0].Attempts, nativeAttempt("one-extra-attempt", "active"))
+		req := reviewRequest(0, queue)
+		if err := validateObservation(&req); err == nil {
+			t.Fatal("201 attempts were admitted")
+		}
+	})
+}
+
+func checkCurrentSummaryObservationReplacement(t *testing.T, pullCount int) {
+	t.Helper()
+	f := newAPIFixture(t)
+	queue := bulkSummaryObservationQueue(pullCount)
 	initial := reviewRequest(0, queue)
 	started := time.Now()
 	first := historyObservationPost(t, f, initial, "bulk-original")
-	t.Logf("200 runs/200 attempts/100 PRs initial actual observation: %s", time.Since(started))
+	t.Logf("%d runs/%d attempts/%d PRs initial actual observation: %s", 2*pullCount, 2*pullCount, pullCount, time.Since(started))
 	var pinned RunDetailResponse
 	path := "/runs/" + runOpaqueID(f.project, initial.Source, queue[0].Runs[0].SourceRunID) + "?snapshot=" + first.ID
 	original := nativeRead(t, f, path, &pinned)
@@ -42,8 +81,9 @@ func TestCurrentSummaryBulkObservationReplacement(t *testing.T) {
 	}
 	started = time.Now()
 	historyObservationPost(t, f, reviewRequest(1, updated), "bulk-update")
-	t.Logf("200-record update actual observation: %s", time.Since(started))
-	for _, number := range []int64{1, 50, 100} {
+	t.Logf("%d-record update actual observation: %s", 2*pullCount, time.Since(started))
+	half := pullCount / 2
+	for _, number := range []int64{1, int64(half), int64(pullCount)} {
 		assertCurrentSummaryReduction(t, f, number)
 	}
 
@@ -53,8 +93,8 @@ func TestCurrentSummaryBulkObservationReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := historyMigrationDatabaseDigest(t, f)
-	reduced := reviewRequest(2, updated[:50])
-	for _, pull := range updated[50:] {
+	reduced := reviewRequest(2, updated[:half])
+	for _, pull := range updated[half:] {
 		reduced.Retired = append(reduced.Retired, RetiredPull{Number: pull.Number, Reason: "defunct"})
 	}
 	response := f.call(http.MethodPost, "/api/v1/projects/"+f.project+"/reviews/observations", f.admin, "bulk-rejected", reduced)
@@ -66,12 +106,12 @@ func TestCurrentSummaryBulkObservationReplacement(t *testing.T) {
 	}
 	historyObservationPost(t, f, reduced, "bulk-omitted")
 	var totals, orders int
-	if err := f.store.DB().QueryRow(`SELECT (SELECT count(*) FROM review_current_totals WHERE project_id=?),(SELECT count(*) FROM review_current_attempt_order WHERE project_id=?)`, f.project, f.project).Scan(&totals, &orders); err != nil || totals != 50 || orders != 100 {
+	if err := f.store.DB().QueryRow(`SELECT (SELECT count(*) FROM review_current_totals WHERE project_id=?),(SELECT count(*) FROM review_current_attempt_order WHERE project_id=?)`, f.project, f.project).Scan(&totals, &orders); err != nil || totals != half || orders != 2*half {
 		t.Fatal("omitted membership retained derived rows", totals, orders, err)
 	}
 	started = time.Now()
 	historyObservationPost(t, f, reviewRequest(3, updated), "bulk-return")
-	t.Logf("100-PR reappearance actual observation: %s", time.Since(started))
+	t.Logf("%d-PR reappearance actual observation: %s", pullCount, time.Since(started))
 	if err := ValidateCurrentSummaries(t.Context(), f.store.DB()); err != nil {
 		t.Fatal(err)
 	}

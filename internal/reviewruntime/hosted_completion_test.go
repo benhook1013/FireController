@@ -9,7 +9,18 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
+func TestHostedCompletionUnchangedPollingAndRestart(t *testing.T) {
+	checkHostedCompletionUnchangedPollingAndRestart(t, 3)
+}
+
+// Preserve the full poll count in ordinary qualification to cross the journal
+// capacity if identical observations were incorrectly retained on every poll.
 func TestHostedCompletionUnchangedPollingSurvivesJournalLimitAndRestart(t *testing.T) {
+	checkHostedCompletionUnchangedPollingAndRestart(t, 205)
+}
+
+func checkHostedCompletionUnchangedPollingAndRestart(t *testing.T, polls int) {
+	t.Helper()
 	f, a, p := schedulerUncertainFixture(t)
 	f.provider.partial = true
 	var providerTime time.Time
@@ -35,7 +46,7 @@ func TestHostedCompletionUnchangedPollingSurvivesJournalLimitAndRestart(t *testi
 	}
 	files := hostedCapacityArtifacts(t, f.hostedCaptures)
 	backoff := hostedRecoveryBackoffMinimum
-	for range 205 {
+	for range polls {
 		gate.resume(t)
 		backoff = min(backoff*2, hostedRecoveryBackoffMaximum)
 		gate.interval(t, backoff)

@@ -2,9 +2,17 @@ GO ?= go
 GOFMT ?= gofmt
 GO_TEST_PACKAGES ?= ./...
 GO_TEST_RUN ?= .
+REVIEW_TRANSFER_BUDGET_TEST := TestReviewTransferMaximumBatchUsesOrdinaryWriteBudget
+REVIEW_OBSERVATION_BUDGET_TEST := TestCurrentSummaryBulkObservationReplacementUsesOrdinaryWriteBudget
+COORDINATION_IMPORT_BUDGET_TEST := TestPreparedMessagesMaximumMixedBatchUsesOrdinaryWriteBudget
+ROUND_OCCUPANCY_HISTORY_TEST := TestRoundOccupancyFilterRetainedHistory
+ROUND_OCCUPANCY_PAGES_TEST := TestRoundOccupancyFilterPagesCompleteResults
+PUBLICATION_SIZE_TEST := TestPublishEvidenceOversizedDetailRollsBackInitialProjection
+HOSTED_POLLING_SCALE_TEST := TestHostedCompletionUnchangedPollingSurvivesJournalLimitAndRestart
+ORDINARY_BUDGET_TESTS := $(REVIEW_OBSERVATION_BUDGET_TEST)|$(COORDINATION_IMPORT_BUDGET_TEST)|$(ROUND_OCCUPANCY_HISTORY_TEST)|$(ROUND_OCCUPANCY_PAGES_TEST)|$(PUBLICATION_SIZE_TEST)|$(HOSTED_POLLING_SCALE_TEST)
 ACTIONLINT ?= $(GO) run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
-.PHONY: check workflow-check ci-selection-check fmt-check test test-race vet build docs-check browser-check browser-build smoke browser-smoke
+.PHONY: check workflow-check ci-selection-check fmt-check test test-race test-budgets vet build docs-check browser-check browser-build smoke browser-smoke
 
 check: workflow-check ci-selection-check browser-check fmt-check test docs-check
 
@@ -21,9 +29,27 @@ fmt-check:
 
 test: test-race
 	$(MAKE) vet
+	$(MAKE) test-budgets
 
 test-race:
-	$(GO) test -race -p=2 -timeout=20m -run '$(GO_TEST_RUN)' $(GO_TEST_PACKAGES)
+	$(GO) test -race -p=2 -timeout=20m -run '$(GO_TEST_RUN)' $(GO_TEST_PACKAGES) -skip '^($(ORDINARY_BUDGET_TESTS))$$'
+
+test-budgets:
+	@packages="$$( $(GO) list $(GO_TEST_PACKAGES) )" || exit $$?; \
+	for package in $$packages; do \
+		case "$$package" in \
+			github.com/benhook1013/FireController/internal/coordimport) budget_tests='$(COORDINATION_IMPORT_BUDGET_TEST)' ;; \
+			github.com/benhook1013/FireController/internal/reviews) budget_tests='$(REVIEW_TRANSFER_BUDGET_TEST) $(REVIEW_OBSERVATION_BUDGET_TEST)' ;; \
+			github.com/benhook1013/FireController/internal/reviewexec) budget_tests='$(ROUND_OCCUPANCY_HISTORY_TEST) $(ROUND_OCCUPANCY_PAGES_TEST) $(PUBLICATION_SIZE_TEST)' ;; \
+			github.com/benhook1013/FireController/internal/reviewruntime) budget_tests='$(HOSTED_POLLING_SCALE_TEST)' ;; \
+			*) continue ;; \
+		esac; \
+		for budget_test in $$budget_tests; do \
+			names="$$( $(GO) test -race=false -list "^$$budget_test$$" "$$package" )" || exit $$?; \
+			printf '%s\n' "$$names" | grep -Fx -- "$$budget_test" >/dev/null || { printf 'Ordinary runtime budget test was not discovered: %s / %s\n' "$$package" "$$budget_test" >&2; exit 1; }; \
+			$(GO) test -race=false -v -count=1 -timeout=20m -run "^$$budget_test$$" "$$package" || exit $$?; \
+		done; \
+	done
 
 vet:
 	$(GO) vet $(GO_TEST_PACKAGES)

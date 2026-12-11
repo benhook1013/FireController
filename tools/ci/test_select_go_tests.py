@@ -159,7 +159,17 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("test -race -p=2 -timeout=20m -run '$(GO_TEST_RUN)' $(GO_TEST_PACKAGES)", makefile)
         self.assertIn("GO_TEST_PACKAGES ?= ./...", makefile)
         self.assertIn("GO_TEST_RUN ?= .", makefile)
-        self.assertNotIn("-skip", makefile)
+        self.assertEqual(makefile.count("-skip "), 1)
+        self.assertIn(" -skip '^($(ORDINARY_BUDGET_TESTS))$$'", makefile)
+        ordinary = re.search(r"(?m)^ORDINARY_BUDGET_TESTS := (.+)$", makefile)
+        self.assertIsNotNone(ordinary)
+        budget_target = makefile.split("\ntest-budgets:\n", 1)[1].split("\nvet:\n", 1)[0]
+        for test in ordinary[1].split("|"):
+            self.assertRegex(test, r"^\$\([A-Z_]+\)$")
+            self.assertIn(test, budget_target)
+        self.assertIn("$(REVIEW_TRANSFER_BUDGET_TEST)", budget_target)
+        qualification = workflow.split("\n  qualification:\n", 1)[1].split("\n  native-smoke:\n", 1)[0]
+        self.assertRegex(qualification, r"(?m)^        run: make test-budgets$")
         self.assertNotIn("cache: true", workflow)
         # Only the selector reads earlier Actions runs, and only that.
         body = workflow.split("\njobs:\n", 1)[1]
