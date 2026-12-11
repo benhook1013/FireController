@@ -108,6 +108,8 @@ type runReads struct {
 	// recent live reads; fromSync records which members it answered.
 	synced   func(repository, number int64) (reviewprovider.Pull, bool)
 	fromSync map[int64]bool
+	// parentsShared, when set, shares recent live parent lookups across passes.
+	parentsShared *recentParents
 	// live counts member reads sent to the provider in this pass.
 	live               atomic.Int64
 	repos              map[int64]reviewprovider.Repository
@@ -268,6 +270,16 @@ func (r *runReads) ParentPull(ctx context.Context, repository, branch string) (r
 	if value, ok := r.parents[key]; ok {
 		return value, nil
 	}
+	if r.parentsShared != nil {
+		if value, ok := r.parentsShared.get(key, time.Now()); ok {
+			r.cacheParent(key, repository, value)
+			if value.Number > 0 {
+				// Not read in this pass: verified live if it becomes the choice.
+				r.fromSync[value.Number] = true
+			}
+			return value, nil
+		}
+	}
 	reader, ok := r.reader.(ParentReader)
 	if !ok {
 		return reviewprovider.Pull{}, sourceHold("parent_unavailable")
@@ -311,18 +323,25 @@ func (r *runReads) ParentPull(ctx context.Context, repository, branch string) (r
 	}
 
 	if err == nil {
-		if r.parents == nil {
-			r.parents = map[string]reviewprovider.Pull{}
-		}
-		r.parents[key] = value
-		if value.Number > 0 {
-			if r.pulls[repository] == nil {
-				r.pulls[repository] = map[int64]reviewprovider.Pull{}
-			}
-			r.pulls[repository][value.Number] = value
+		r.cacheParent(key, repository, value)
+		if r.parentsShared != nil && ctx.Err() == nil {
+			r.parentsShared.store(key, value, time.Now())
 		}
 	}
 	return value, err
+}
+
+func (r *runReads) cacheParent(key, repository string, value reviewprovider.Pull) {
+	if r.parents == nil {
+		r.parents = map[string]reviewprovider.Pull{}
+	}
+	r.parents[key] = value
+	if value.Number > 0 {
+		if r.pulls[repository] == nil {
+			r.pulls[repository] = map[int64]reviewprovider.Pull{}
+		}
+		r.pulls[repository][value.Number] = value
+	}
 }
 
 type runChoice struct {
@@ -456,6 +475,7 @@ func (e *Engine) scanRun(ctx context.Context, r Run, repo int64, c Configuration
 		reads.synced = func(repository, number int64) (reviewprovider.Pull, bool) {
 			return e.syncedPulls.get(repository, number, time.Now())
 		}
+		reads.parentsShared = &e.recentParents
 	}
 	defer func() {
 		slog.Info("review selection pull reads", "repository_id", repo, "synced", len(reads.fromSync), "live", reads.live.Load(),

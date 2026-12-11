@@ -80,3 +80,35 @@ func TestSyncedPullsRefuseStaleAndRacedEntries(t *testing.T) {
 		t.Fatal("dropped merged entry was served")
 	}
 }
+
+// A parent found live by one pass serves the next pass for a few seconds and
+// counts as not read by that pass; refusals are never shared.
+func TestRecentParentLookupsServeTheNextPassOnly(t *testing.T) {
+	parent := reviewprovider.Pull{RepositoryID: 801, Number: 3, HeadRef: "feature", State: "open"}
+	reader := &refreshTestReader{parents: map[string]reviewprovider.Pull{"feature": parent}}
+	var shared recentParents
+	pass := func() *runReads {
+		return &runReads{reader: reader, pulls: map[string]map[int64]reviewprovider.Pull{}, fromSync: map[int64]bool{}, parentsShared: &shared}
+	}
+	first := pass()
+	if _, err := first.ParentPull(t.Context(), "owner/repo", "feature"); err != nil {
+		t.Fatal(err)
+	}
+	second := pass()
+	if got, err := second.ParentPull(t.Context(), "owner/repo", "feature"); err != nil || got.Number != 3 {
+		t.Fatal(got, err)
+	}
+	if reader.calls.Load() != 1 || !second.fromSync[3] || first.fromSync[3] {
+		t.Fatal("parent not shared, or a shared parent would skip the choice's live re-read", reader.calls.Load(), second.fromSync, first.fromSync)
+	}
+	if _, err := pass().ParentPull(t.Context(), "owner/repo", "missing"); err == nil {
+		t.Fatal("missing parent resolved")
+	}
+	if _, err := pass().ParentPull(t.Context(), "owner/repo", "missing"); err == nil || reader.calls.Load() != 3 {
+		t.Fatal("refusal was shared", reader.calls.Load())
+	}
+	shared.entries["owner/repo\x00feature"] = recentParent{parent, time.Now().Add(-recentParentAge - time.Second)}
+	if _, err := pass().ParentPull(t.Context(), "owner/repo", "feature"); err != nil || reader.calls.Load() != 4 {
+		t.Fatal("expired parent was shared", reader.calls.Load(), err)
+	}
+}

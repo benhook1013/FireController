@@ -92,3 +92,38 @@ func syncedPullsAllowed(ctx context.Context) bool {
 	off, _ := ctx.Value(noSyncedPullsKey{}).(bool)
 	return !off
 }
+
+// Selection passes of a project's channels often run in the same second and
+// repeat each other's parent lookups (an open-PR list plus a PR read each;
+// fresh-eyes audit 11 Dec 2026). A parent found live in the last
+// recentParentAge serves the next pass too; refusals and errors never do.
+const recentParentAge = 5 * time.Second
+
+type recentParent struct {
+	pull reviewprovider.Pull
+	at   time.Time
+}
+
+type recentParents struct {
+	mu      sync.Mutex
+	entries map[string]recentParent
+}
+
+func (p *recentParents) get(key string, now time.Time) (reviewprovider.Pull, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry, ok := p.entries[key]
+	if !ok || entry.at.After(now) || now.Sub(entry.at) > recentParentAge {
+		return reviewprovider.Pull{}, false
+	}
+	return entry.pull, true
+}
+
+func (p *recentParents) store(key string, pull reviewprovider.Pull, at time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.entries == nil || len(p.entries) >= 256 {
+		p.entries = map[string]recentParent{}
+	}
+	p.entries[key] = recentParent{pull, at}
+}

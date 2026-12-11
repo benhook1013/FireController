@@ -200,6 +200,7 @@ type Engine struct {
 	lifecycleMu                sync.RWMutex
 	syncedPulls                syncedPulls
 	webhookHints               webhookHintQueue
+	recentParents              recentParents
 	lifecycleSchedule          *lifecycleSchedule
 	sourceMu                   sync.Mutex
 	sourceWaiters              map[string]map[*sourceRefreshWaiter]struct{}
