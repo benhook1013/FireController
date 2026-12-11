@@ -223,7 +223,7 @@ func reclaimWorkspace(state, owner, legacyPending string, legacyComplete func(st
 			if err != nil || string(b) != owner && (legacyComplete == nil || !legacyComplete(string(b))) {
 				return failure("offsite_state_invalid")
 			}
-			if os.RemoveAll(dir) != nil {
+			if removeWorkspace(dir) != nil {
 				return failure("offsite_storage_unavailable")
 			}
 		}
@@ -255,6 +255,32 @@ func createWork(c Config) (string, error) {
 		return "", failure("offsite_storage_unavailable")
 	}
 	return dir, nil
+}
+
+// removeWorkspace empties an owned workspace before removing its ownership
+// marker. os.RemoveAll can delete the marker and then fail on contents it
+// cannot remove, leaving a nonempty unowned directory that no later run may
+// reclaim; removing the marker last keeps such a failure reclaimable.
+func removeWorkspace(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	for _, entry := range entries {
+		if entry.Name() != ".owner" && os.RemoveAll(filepath.Join(dir, entry.Name())) != nil {
+			return failure("offsite_storage_unavailable")
+		}
+	}
+	if err = os.Remove(filepath.Join(dir, ".owner")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return failure("offsite_storage_unavailable")
+	}
+	if os.Remove(dir) != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	return nil
 }
 
 func removeUnpublishedMarkerWork(dir, owner string, legacy ...string) error {
@@ -294,7 +320,7 @@ func removeUnpublishedMarkerWork(dir, owner string, legacy ...string) error {
 
 func (s *session) close() {
 	if s.work != "" {
-		os.RemoveAll(s.work)
+		_ = removeWorkspace(s.work)
 	}
 	if s.lockFile != nil {
 		s.lockFile.Close()

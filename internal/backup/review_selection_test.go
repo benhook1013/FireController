@@ -120,6 +120,9 @@ func selectionInventoryFixture(t *testing.T, state string) (*restoreFixture, str
 	if err = reviewexec.ValidateSelectionSnapshot(t.Context(), f.store.DB()); err != nil {
 		t.Fatal("genuine selection failed validation", err)
 	}
+	// Decision history is written in the background (ae91fa5b); let it land
+	// before callers compare table hashes against a restored copy.
+	e.WaitDecisionHistory()
 	return f, receipt.ID
 }
 func TestSelectionInventoryRealRunRoundTrip(t *testing.T) {

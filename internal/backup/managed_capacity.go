@@ -173,11 +173,11 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 	diagnostics := beginCreateDiagnostics(ctx, "growth_admission")
 	defer func() { diagnostics.finish(result) }()
-	var held int
-	if err := m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state IN ('deleting','cleanup_failed'))`, m.config.Destination, m.store.InstanceID()).Scan(&held); err != nil {
-		return unavailable()
+	held, err := m.deletionCustodyHeld(ctx)
+	if err != nil {
+		return err
 	}
-	if held == 0 {
+	if !held {
 		return nil
 	}
 	exhausted, err := m.retainedByteBudgetReached(ctx)
@@ -188,4 +188,48 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 		return core.Fail("backup_retention_failed", "Snapshot deferred: unresolved retention custody and exhausted backup budget; existing backups are preserved.", 503)
 	}
 	return nil
+}
+
+// deletionCustodyHeld reports unsettled deletion custody for this destination,
+// including rows recorded under another spelling of the same directory: the
+// daemon accepts aliases in higher path components and stores the configured
+// spelling, so a reconfigured alias must not reopen a held destination. A
+// stored destination that is gone or is a different directory stays
+// independent; one that cannot be checked counts as held.
+func (m *Manager) deletionCustodyHeld(ctx context.Context) (bool, error) {
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT DISTINCT destination FROM managed_backup_bundles WHERE source_instance_id=? AND state IN ('deleting','cleanup_failed')`, m.store.InstanceID())
+	if err != nil {
+		return false, unavailable()
+	}
+	defer rows.Close()
+	var stored []string
+	for rows.Next() {
+		var destination string
+		if err = rows.Scan(&destination); err != nil {
+			return false, unavailable()
+		}
+		stored = append(stored, destination)
+	}
+	if rows.Err() != nil {
+		return false, unavailable()
+	}
+	var current os.FileInfo
+	for _, destination := range stored {
+		if destination == m.config.Destination {
+			return true, nil
+		}
+		if current == nil {
+			if current, err = os.Stat(m.config.Destination); err != nil {
+				return true, nil
+			}
+		}
+		other, err := os.Stat(destination)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || os.SameFile(current, other) {
+			return true, nil
+		}
+	}
+	return false, nil
 }

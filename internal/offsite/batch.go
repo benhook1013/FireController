@@ -346,8 +346,7 @@ func pushBatch(ctx context.Context, b BatchConfig, configs []Config, transports 
 	return pushBatchWithSpace(ctx, b, configs, transports, availableBytes)
 }
 
-func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, transports []transport, space func(string) (uint64, error)) (BatchResult, error) {
-	var result BatchResult
+func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, transports []transport, space func(string) (uint64, error)) (result BatchResult, err error) {
 	if space == nil {
 		space = availableBytes
 	}
@@ -417,7 +416,13 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 	if err != nil {
 		return result, err
 	}
-	defer os.RemoveAll(work)
+	// Keep the destination results; a workspace that could not be emptied
+	// keeps its ownership marker so the next run can reclaim it.
+	defer func() {
+		if cleanup := removeWorkspace(work); cleanup != nil && err == nil {
+			err = cleanup
+		}
+	}()
 	shared := &batchPreparation{work: work, floor: b.MinFreeBytes, space: space}
 	failed := false
 	for i, c := range configs {
