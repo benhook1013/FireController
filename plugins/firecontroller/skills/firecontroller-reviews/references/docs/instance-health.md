@@ -59,6 +59,19 @@ To tell who holds the operator role, read `health settings` / `health_settings_r
 
 `PUT /api/v1/projects/{project_id}/workers/{worker_id}/health-issues/{kind}` with an `Idempotency-Key` header and body `{"state":"open"|"resolved","detail":"<short text>"}` lets any write credential of that project report a problem with one of its workers. Only `wake_failed`, `wake_stuck` and `controller_fault` are accepted. `controller_fault` is the one route for an agent in any project to tell whoever runs this FireController that FireController itself misbehaved (a wrong or missing import, a refused recovery the facts say should work, an internal error) or that it needs access it lacks (a connector grant or credential), without knowing which worker that is; the notice goes to the operator workers above. It takes an optional `reference`, one FireController ID such as the operation, which becomes part of the subject so separate faults stay separate issues. It maps onto the one open issue for that kind and `<project_id>/<worker_id>[/<reference>]`: a repeated open only bumps `last_seen_at` and `occurrences` and sends no second notice, and resolving an issue that is not open changes nothing. Detail is bounded to 300 bytes with URLs and token-like strings redacted; FireController IDs and lowercase 40 or 64 character hex digests (commits, captures) are kept. CLI: `fc health report KIND --state open|resolved [--detail TEXT] [--reference ID] [--worker WORKER_ID]`; MCP: `health_issue_report`.
 
+### Controller fault triage
+
+Every `controller_fault` comes with a triage bundle, gathered by plain lookups (no AI, no provider call) when its alert is sent and each time the issue is read with `triage=true` (`GET .../health/issues/{issue_id}?triage=true`; `fc health read` and `health_issue_read` ask for it; older clients that do not ask get the original shape). When the reference names a review operation or attempt, the bundle covers that PR and lane:
+
+- GitHub's last answers for that PR: time, HTTP status or "no answer", request path and requests left, from the controller's in-memory record of its last 2048 GitHub answers.
+- CodeRabbit's last answers as the controller read them: the PR's latest review transitions with their reasons.
+- Daemon starts (deploys and restarts) in the 24 hours before the report, and whether the previous run stopped cleanly.
+- Other `controller_fault` reports in the 7 days before it with the same fault class: the operation's reason, else the first snake_case code in the detail.
+- Matching log lines: up to 12 lines from the last 24 hours that name the reference, its operation or attempt, or the PR, from the last 4096 lines the daemon wrote.
+- A one-line likely cause from fixed rules, first match wins: GitHub 5xx, GitHub rate limit, a CodeRabbit limit, a deploy or restart in the 30 minutes before, an unreadable Hosted review, a recurring fault class, else "Unknown".
+
+GitHub answers and log lines are process memory, so after a restart they cover only the new process. The browser shows the bundle under **Triage** on each reported fault in the health banner; the operators' alert carries it as text.
+
 ## Access
 
 API routes live under `/api/v1/projects/{project_id}/health/`: `issues`, `issues/{issue_id}`, `issues/{issue_id}/resolve`, `settings` (GET and PUT) and `test-push`; reported worker issues use the route above. Instance administrators may use them from any project. In the operations home project its configured operator workers and its project managers may read and resolve. Only an instance administrator changes settings. CLI: `fc health list|read|resolve|settings|settings-set|test-push`. MCP: `health_issue_report`, `health_issues_list`, `health_issue_read`, `health_issue_resolve`, `health_settings_read`, `health_settings_replace`, `health_test_push`.
