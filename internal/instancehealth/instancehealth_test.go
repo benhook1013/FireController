@@ -361,6 +361,7 @@ func TestFaultStopAlertsOnlyForRealFaults(t *testing.T) {
 	}
 	insert("op-fault", 1, "held", "hosted_allowance_unproven", at(20*time.Minute))
 	insert("op-normal", 2, "held", "hosted_allowance_cooldown", at(20*time.Minute))
+	insert("op-fixes", 7, "held", "review_evidence_pending", at(20*time.Minute)) // accepted findings await the owner's fixes.
 	insert("op-fresh", 3, "held", "workspace_unavailable", at(5*time.Minute))
 	insert("op-old", 4, "held", "workspace_unavailable", at(30*time.Minute))
 	insert("op-newer", 4, "queued", "", at(25*time.Minute))

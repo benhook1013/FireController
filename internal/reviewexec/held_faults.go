@@ -15,7 +15,7 @@ var normalStopReasons = []string{
 	"allowance_exhausted", "hosted_allowance_cooldown", "hosted_chat_cooldown", HostedReplyWaitReason, hostedCaptureAttentionHold,
 	"provider_rate_limited", "provider_activity_rate_limited", "source_rate_limited",
 	"preparation_source_refresh_provider_rate_limited", "preparation_source_resolution_provider_rate_limited",
-	"routed_findings_pending", "source_obligations_pending", "source_not_finalized",
+	"routed_findings_pending", "review_evidence_pending", "source_obligations_pending", "source_not_finalized",
 	"predecessor_unfinished", "predecessor_parent_moved", "predecessor_identity_changed", "predecessor_unavailable",
 	"parent_moved", "parent_unavailable", "parent_identity_changed", "parent_ambiguous",
 	"target_changed", "source_changed", "comparison_changed", "repository_changed", "default_base_changed",
