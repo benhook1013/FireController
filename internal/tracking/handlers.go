@@ -686,18 +686,19 @@ func scanSummaries(rows *sql.Rows, project string, limit int) ([]ItemSummary, bo
 		var raw sql.NullString
 		var key, status string
 		var milestone, parent sql.NullString
-		var position, revision int64
+		var position sql.NullInt64
+		var revision int64
 		if err := rows.Scan(&raw, &key, &position, &status, &milestone, &parent, &revision); err != nil {
 			return nil, false, 0, err
 		}
-		if !raw.Valid {
+		if !raw.Valid || !position.Valid {
 			return nil, false, 0, unavailable()
 		}
 		item, err := decodeItem(raw.String)
 		if err != nil {
 			return nil, false, 0, err
 		}
-		if item.ProjectID != project || item.Key != key || item.Position != position || item.Revision != revision ||
+		if item.ProjectID != project || item.Key != key || item.Position != position.Int64 || item.Revision != revision ||
 			item.Status != status || item.Milestone != milestone.String || item.Parent != parent.String ||
 			milestone.Valid != (item.Milestone != "") || parent.Valid != (item.Parent != "") {
 			return nil, false, 0, unavailable()
@@ -747,7 +748,7 @@ func listItems(store *core.Store) http.HandlerFunc {
 		}
 		result := Page[ItemSummary]{}
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-			query := `SELECT ` + recordColumn + `,key,position,status,milestone_key,parent_key,revision FROM tracking_items WHERE project_id=?`
+			query := `SELECT ` + recordColumn + `,key,` + integerPositionColumn + `,status,milestone_key,parent_key,revision FROM tracking_items WHERE project_id=?`
 			args := []any{scope.ProjectID}
 			if q.milestone != "" {
 				query += ` AND milestone_key=?`
@@ -929,7 +930,7 @@ func getMilestone(store *core.Store) http.HandlerFunc {
 			if view.Counts, err = countBy(ctx, tx, `SELECT status,count(*) FROM tracking_items WHERE project_id=? AND milestone_key=? GROUP BY status`, scope.ProjectID, key); err != nil {
 				return err
 			}
-			rows, err := tx.QueryContext(ctx, `SELECT `+recordColumn+`,key,position,status,milestone_key,parent_key,revision FROM tracking_items WHERE project_id=? AND milestone_key=? AND status IN ('planned','active','blocked','deferred') ORDER BY position,key LIMIT 101`, scope.ProjectID, key)
+			rows, err := tx.QueryContext(ctx, `SELECT `+recordColumn+`,key,`+integerPositionColumn+`,status,milestone_key,parent_key,revision FROM tracking_items WHERE project_id=? AND milestone_key=? AND status IN ('planned','active','blocked','deferred') ORDER BY position,key LIMIT 101`, scope.ProjectID, key)
 			if err != nil {
 				return err
 			}
