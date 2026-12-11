@@ -141,6 +141,13 @@ func TestNormalizedEvents(t *testing.T) {
 			hint              *Hint
 		}{event, event, body, &Hint{RepositoryID: 42, CI: true, PullNumbers: []int64{7, 9}, HeadSHA: testSHA}})
 	}
+	for _, status := range []string{"queued", "completed"} {
+		body := `{"repository":{"id":42},"action":"created","check_run":{"status":"` + status + `","head_sha":"` + testSHA + `","pull_requests":[{"number":7}]}}`
+		cases = append(cases, struct {
+			name, event, body string
+			hint              *Hint
+		}{"check_run created " + status, "check_run", body, &Hint{RepositoryID: 42, CI: true, PullNumbers: []int64{7}, HeadSHA: testSHA, Started: status != "completed"}})
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var got []Hint

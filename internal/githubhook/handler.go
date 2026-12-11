@@ -35,6 +35,10 @@ type Hint struct {
 	HeadSHA      string
 	BaseRef      string
 	BranchRef    string
+	// Started marks a check run that was created but has not finished. It
+	// cannot move a verdict that is already pending, so receivers may skip
+	// PRs whose current CI verdict is pending.
+	Started bool
 }
 type Callback func(context.Context, Hint) error
 

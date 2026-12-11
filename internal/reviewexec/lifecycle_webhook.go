@@ -111,18 +111,21 @@ func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 					return err
 				}
 				sameHead := hint.HeadSHA != "" && hint.HeadSHA == head
-				knownCI := false
+				knownCI, pending := false, false
 				if watchSchedule != nil && hint.HeadSHA != "" {
 					watchSchedule.mu.Lock()
 					due := watchSchedule.due[lifecycleKey{p.id, number}]
-					knownCI = due.ciHead == head && due.ciBaseSHA == baseSHA && due.ciBaseRef == base && due.ciCommit == hint.HeadSHA
+					sameComparison := due.ciHead == head && due.ciBaseSHA == baseSHA && due.ciBaseRef == base
+					knownCI = sameComparison && due.ciCommit == hint.HeadSHA
+					pending = sameComparison && due.ciGateState == "pending"
 					watchSchedule.mu.Unlock()
 				}
 				basePush := hint.BranchRef != "" && hint.BranchRef == base
 				metadata := hint.Metadata && (slices.Contains(hint.PullNumbers, number) || sameHead || basePush)
 				// A CI-only event cannot use its explicit PR number to refresh
 				// a different head. A base push concerns that PR's current merge.
-				ci := hint.CI && (sameHead || knownCI || basePush)
+				// A newly started check cannot move an already pending verdict.
+				ci := hint.CI && (sameHead || knownCI || basePush) && !(hint.Started && pending)
 				if metadata || ci {
 					matches = append(matches, match{lifecycleKey{p.id, number}, metadata, ci, head, p.c.CapabilityID})
 				}

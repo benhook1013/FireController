@@ -111,6 +111,11 @@ func normalize(event string, body []byte) (Hint, bool, error) {
 		if err != nil {
 			return hint, false, err
 		}
+		if event == "check_run" {
+			action, _ := text(top, "action")
+			status, statusErr := text(check, "status")
+			hint.Started = action == "created" && (statusErr != nil || status != "completed")
+		}
 		raw, err = field(check, "pull_requests")
 		if err != nil {
 			return hint, false, err
