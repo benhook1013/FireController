@@ -417,27 +417,58 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 	if rowErr != nil {
 		t.Fatal("upgrade metadata interrupted")
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND (name NOT LIKE 'sqlite_%' OR name='sqlite_sequence') ORDER BY name`)
+	rows, err = tx.QueryContext(ctx, `SELECT s.name,p.wr FROM sqlite_schema s
+ LEFT JOIN pragma_table_list p ON p.schema='main' AND p.name=s.name
+ WHERE s.type='table' AND (s.name NOT LIKE 'sqlite_%' OR s.name='sqlite_sequence') ORDER BY s.name`)
 	if err != nil {
 		t.Fatal("upgrade table inventory unavailable")
 	}
-	var names []string
+	type retainedTable struct {
+		name         string
+		withoutRowID bool
+	}
+	var tables []retainedTable
 	for rows.Next() {
-		var name string
-		if rows.Scan(&name) != nil {
+		var table retainedTable
+		if rows.Scan(&table.name, &table.withoutRowID) != nil {
 			t.Fatal("upgrade inventory unreadable")
 		}
-		names = append(names, name)
+		tables = append(tables, table)
 	}
 	rowErr = rows.Err()
 	rows.Close()
 	if rowErr != nil {
 		t.Fatal("upgrade inventory interrupted")
 	}
-	for _, name := range names {
-		rows, err = tx.QueryContext(ctx, `SELECT * FROM "`+strings.ReplaceAll(name, `"`, `""`)+`" ORDER BY rowid`)
+	quoteIdentifier := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+	for _, table := range tables {
+		name, order := table.name, "rowid"
+		if table.withoutRowID {
+			// Preserve the entire table in the comparison, ordered by its
+			// declared key rather than the nonexistent hidden rowid.
+			keys, keyErr := tx.QueryContext(ctx, `SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk`, name)
+			if keyErr != nil {
+				t.Fatalf("upgrade retained key unavailable: %s: %v", name, keyErr)
+			}
+			var keyColumns []string
+			for keys.Next() {
+				var key string
+				if err := keys.Scan(&key); err != nil {
+					keys.Close()
+					t.Fatalf("upgrade retained key unreadable: %s: %v", name, err)
+				}
+				keyColumns = append(keyColumns, quoteIdentifier(key))
+			}
+			keyErr = keys.Err()
+			keys.Close()
+			if keyErr != nil || len(keyColumns) == 0 {
+				t.Fatalf("upgrade retained key incomplete: %s: %v", name, keyErr)
+			}
+			order = strings.Join(keyColumns, ", ")
+		}
+		rows, err = tx.QueryContext(ctx, `SELECT * FROM `+quoteIdentifier(name)+` ORDER BY `+order)
 		if err != nil {
-			t.Fatal("upgrade retained table unavailable")
+			t.Fatalf("upgrade retained table unavailable: %s: %v", name, err)
 		}
 		cols, err := rows.Columns()
 		if err != nil {

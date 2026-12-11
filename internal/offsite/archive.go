@@ -64,7 +64,7 @@ func packVerified(ctx context.Context, s backup.Summary, destination string, c C
 			os.Remove(destination)
 		}
 	}()
-	gz := gzip.NewWriter(f)
+	gz := gzip.NewWriter(&tarSizeWriter{w: f, remaining: c.MaxBundleBytes})
 	tw := tar.NewWriter(&tarSizeWriter{w: gz, remaining: c.MaxBundleBytes})
 	count := 0
 	err = filepath.WalkDir(source, func(file string, d fs.DirEntry, walkErr error) error {
@@ -122,7 +122,10 @@ func packVerified(ctx context.Context, s backup.Summary, destination string, c C
 		}
 		return Receipt{}, failure("offsite_storage_unavailable")
 	}
-	if gz.Close() != nil {
+	if err = gz.Close(); err != nil {
+		if errors.Is(err, errTarSizeLimit) {
+			return Receipt{}, failure("offsite_size_limit")
+		}
 		return Receipt{}, failure("offsite_storage_unavailable")
 	}
 	h, n, err := finishPackedArchive(ctx, f, c.MaxBundleBytes)

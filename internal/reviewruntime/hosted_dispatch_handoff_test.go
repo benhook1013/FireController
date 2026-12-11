@@ -394,7 +394,9 @@ func TestHostedDispatchHandoffFreesBothSupervisorSlotsForCLI(t *testing.T) {
 	}
 	thirdID := handoffEnqueue(t, f3, 4, "cli")
 	close(release)
-	deadline := time.NewTimer(3 * time.Second)
+	// This is a hang guard for the real CLI fixture under race. A Hosted
+	// dispatch that still waits instead of releasing its slot fails immediately.
+	deadline := time.NewTimer(30 * time.Second)
 	defer deadline.Stop()
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()

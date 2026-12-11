@@ -247,35 +247,50 @@ func checkTargets(ctx context.Context, tx *sql.Tx, project, key string, f *ItemF
 // checkParent refuses cycles and keeps the whole tree within maxParentDepth:
 // the new parent's ancestors plus the moved item's own subtree height.
 func checkParent(ctx context.Context, tx *sql.Tx, project, key, parent string) error {
+	depth, err := parentChainDepth(ctx, tx, project, key, parent)
+	if err != nil {
+		return err
+	}
 	var height int
 	if err := tx.QueryRowContext(ctx, `WITH RECURSIVE sub(key,depth) AS (SELECT ?,0 UNION ALL SELECT i.key,sub.depth+1 FROM tracking_items i JOIN sub ON i.project_id=? AND i.parent_key=sub.key WHERE sub.depth<=?) SELECT max(depth) FROM sub`, key, project, maxParentDepth).Scan(&height); err != nil {
 		return err
 	}
-	return checkParentChain(ctx, tx, project, key, parent, height)
+	if depth+height > maxParentDepth {
+		return invalid("Item nesting is limited to 32 levels.")
+	}
+	return nil
 }
 
 func checkParentChain(ctx context.Context, tx *sql.Tx, project, key, parent string, height int) error {
+	depth, err := parentChainDepth(ctx, tx, project, key, parent)
+	if err == nil && depth+height > maxParentDepth {
+		return invalid("Item nesting is limited to 32 levels.")
+	}
+	return err
+}
+
+func parentChainDepth(ctx context.Context, tx *sql.Tx, project, key, parent string) (int, error) {
 	current := parent
-	for depth := height; ; depth++ {
+	for depth := 0; ; depth++ {
 		if current == key {
-			return invalid("An item cannot be its own ancestor.")
+			return 0, invalid("An item cannot be its own ancestor.")
 		}
 		if depth >= maxParentDepth {
-			return invalid("Item nesting is limited to 32 levels.")
+			return 0, invalid("Item nesting is limited to 32 levels.")
 		}
 		var next sql.NullString
 		err := tx.QueryRowContext(ctx, `SELECT parent_key FROM tracking_items WHERE project_id=? AND key=?`, project, current).Scan(&next)
 		if errors.Is(err, sql.ErrNoRows) {
 			if current == parent {
-				return invalid("Parent " + parent + " does not exist in this project; create it first.")
+				return 0, invalid("Parent " + parent + " does not exist in this project; create it first.")
 			}
-			return unavailable()
+			return 0, unavailable()
 		}
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if !next.Valid {
-			return nil
+			return depth + 1, nil
 		}
 		current = next.String
 	}

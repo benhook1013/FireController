@@ -75,12 +75,20 @@ func TestManagedByteBudgetKeepsLatestWhenOneCopyExceedsBudget(t *testing.T) {
 	if err = f.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_bundles WHERE state='retained'`).Scan(&retained); err != nil || retained != 1 {
 		t.Fatal(retained, err)
 	}
-	// Start with retained maintenance debt, as an upgraded installation can.
-	if err = m.update(t.Context(), func(r *managedRecord, _ *sql.Tx) error {
+	// Start with pending scoped maintenance, not just failed status text.
+	if err = m.update(t.Context(), func(r *managedRecord, tx *sql.Tx) error {
 		r.Status.Retention = &RetentionStatus{AttemptedAt: managedStamp(m.now()), State: "failed", Reason: "backup_retention_failed"}
-		return nil
+		return m.storeRetentionScope(t.Context(), tx, true)
 	}); err != nil {
 		t.Fatal(err)
+	}
+	create := m.create
+	m.create = func(ctx context.Context, store *core.Store, source, dest string) (createdBundle, error) {
+		pending, err := m.pendingRetention(ctx, store.DB())
+		if err != nil || pending {
+			t.Fatalf("creator ran before scoped maintenance settled: pending=%v, err=%v", pending, err)
+		}
+		return create(ctx, store, source, dest)
 	}
 	previous := status.LastSuccess.ID
 	for range 2 {
@@ -113,10 +121,13 @@ func TestManagedMissingOlderCopyAllowsRepeatedSnapshotsWithoutPruning(t *testing
 	if err := os.Rename(filepath.Join(older.destination, older.id), filepath.Join(t.TempDir(), "old-volume-copy")); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := m.attempt(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+	backupCode(t, m.attempt(t.Context()), "backup_retention_failed")
+	if err := m.attempt(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var reason string
+	if err := f.store.DB().QueryRow(`SELECT reason FROM managed_backup_unusable WHERE bundle_id=?`, older.id).Scan(&reason); err != nil || reason != "missing" {
+		t.Fatal("missing copy not recorded", reason, err)
 	}
 	if got := retentionBundleState(t, m, older); got != "retained" {
 		t.Fatal(got)
