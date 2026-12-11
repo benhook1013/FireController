@@ -88,6 +88,9 @@ func schedulingBackupFixture(t *testing.T) (*restoreFixture, *reviewexec.Engine,
 	}
 	run, terminal, err := e.WaitRun(t.Context(), scope, selection, 3)
 	stop()
+	// The pass's decision history is written in the background; direct
+	// database edits below must not race it.
+	e.WaitDecisionHistory()
 	if t.Failed() {
 		t.FailNow()
 	}

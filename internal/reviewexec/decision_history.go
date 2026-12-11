@@ -108,6 +108,10 @@ func (e *Engine) decisionHistoryOmitted(project, channel string) {
 // waitDecisionHistory waits until every queued entry is written or omitted.
 func (e *Engine) waitDecisionHistory() { e.decisionHistory.idle.Wait() }
 
+// WaitDecisionHistory is waitDecisionHistory for tests outside this package
+// that edit the database directly after a scheduler pass.
+func (e *Engine) WaitDecisionHistory() { e.waitDecisionHistory() }
+
 const decisionCandidatesLimit = 100
 
 type SelectionCandidateDecision struct {
