@@ -29,6 +29,7 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 	"github.com/benhook1013/FireController/internal/strictjson"
 	"github.com/benhook1013/FireController/internal/tracking"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const maxCLIExhaustionArtifactBytes int64 = reviewruntime.MaxCLIExhaustionArtifactBytes
@@ -1637,7 +1638,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	}
 	if versions["coordination_import"] > 0 {
 		if err := coordimport.ValidateSnapshot(ctx, tx); err != nil {
-			return schemaInventoryError(ctx)
+			return coordinationImportInventoryError(ctx, err)
 		}
 	}
 	var identity, key string
@@ -2952,6 +2953,18 @@ func validateHostedRequestTimes(ctx context.Context, db sqlReader, checkRun bool
 		return unavailable()
 	}
 	return nil
+}
+
+// A failed physical read does not establish that the snapshot is invalid.
+func coordinationImportInventoryError(ctx context.Context, err error) error {
+	if stop := checkContext(ctx); stop != nil {
+		return stop
+	}
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) && coded.Code()&255 == sqlite3.SQLITE_IOERR {
+		return unavailable()
+	}
+	return invalid()
 }
 
 func schemaInventoryError(ctx context.Context) error {

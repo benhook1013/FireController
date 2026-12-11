@@ -936,3 +936,29 @@ func TestPreparedMessageImportExtendsTenThousandRetainedMessages(t *testing.T) {
 		}
 	}
 }
+
+func TestPreparedMessagesDamagedOriginalIsMappingConflict(t *testing.T) {
+	for _, selectAncestor := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ancestor=%t", selectAncestor), func(t *testing.T) {
+			f := newImportFixture(t)
+			recipient := f.workerFor(f.project, "Recipient")
+			root := messageBatch(f.worker, recipient, 0)
+			receipt := checked[coordimport.Receipt](t, f.apply(root, f.preview(root), "original"), 200)
+			wanted := messageBatch(f.worker, recipient, 1)
+			if selectAncestor {
+				wanted.Messages[0].SourceKey = "child"
+				wanted.Messages[0].ReplyToSourceKey = "root"
+				checked[coordimport.Receipt](t, f.apply(wanted, f.preview(wanted), "child"), 200)
+				wanted = messageBatch(f.worker, recipient, 2)
+				wanted.Messages[0].SourceKey = "grandchild"
+				wanted.Messages[0].ReplyToSourceKey = "child"
+			}
+			preview := f.preview(wanted)
+			if _, err := f.store.DB().Exec("UPDATE inbox_messages SET body=? WHERE project_id=? AND id=?", "Retained fixture mismatch", f.project, receipt.MessageMappings[0].MessageID); err != nil {
+				t.Fatal(err)
+			}
+			errorIs(t, f.call("POST", f.base()+"/preview", f.admin, f.worker, "", wanted), 409, "coordination_import_conflict")
+			errorIs(t, f.apply(wanted, preview, "after-damage"), 409, "coordination_import_conflict")
+		})
+	}
+}
