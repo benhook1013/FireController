@@ -232,7 +232,13 @@ func messageEventReplayQuery(ctx context.Context, workerID string, boundary Assi
 	recipient := `json_extract(e.payload_json,'$.recipient_worker_id')=?`
 	recipientArgs := []any{workerID}
 	if boundary.Installed {
-		columns += assignmentProofColumns
+		// Keep oversized native payloads visible as a proof error, without
+		// materializing their bytes in Go or advancing past the event. SQL
+		// byte length is encoding-specific; proof.project checks UTF-8.
+		columns = assignmentEventIdentityColumns + "CASE WHEN e.event_type NOT IN (" + assignmentEventKinds +
+			") OR e.sequence<=" + strconv.FormatInt(boundary.LegacyThrough, 10) +
+			" OR octet_length(e.payload_json)<=" + strconv.Itoa(MaxEventPayloadBytes) +
+			"*octet_length('a') THEN e.payload_json END,e.created_at" + assignmentProofColumns
 		join = boundary.proofJoin()
 		// An authoritative recipient must not disappear because a retained
 		// payload differs. Missing post-cutover attribution must still
@@ -349,7 +355,7 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 					break
 				}
 				var event Event
-				var payload string
+				var payload sql.NullString
 				var proof assignmentProof
 				targets := assignmentEventTargets(&event, &payload)
 				if boundary.Installed {
@@ -373,9 +379,12 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 					return Fail("resync_required", "Pending inbox history was imported; obtain a new scoped snapshot.", 409)
 				}
 				if isAssignmentEvent(event.Type) && boundary.PostCutover(event.Sequence) {
-					event.Payload, err = proof.project(event, payload)
+					if !payload.Valid {
+						return assignmentEventUnavailable()
+					}
+					event.Payload, err = proof.project(event, payload.String)
 				} else {
-					event.Payload, err = messageFeedPayload(event.Type, payload, IncludesControllerInbox(ctx))
+					event.Payload, err = messageFeedPayload(event.Type, payload.String, IncludesControllerInbox(ctx))
 				}
 				if err != nil {
 					return err
