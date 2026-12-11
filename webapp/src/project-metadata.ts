@@ -114,7 +114,8 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
       // Assigned-job note lists depend on the job's current worker.
       add('notes');
     } else if (type === 'coordination.imported') {
-      add('jobs');
+      // Acknowledged imports do not emit recipient inbox resync events.
+      add('jobs'); add('thread');
     } else if (type === 'job.workstream_changed') {
       add('job-workstream', id); add('job-workstream-history', id);
     } else if (type === 'job.checkpointed') {

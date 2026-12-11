@@ -53,16 +53,24 @@ describe('live private project views', () => {
     } finally { f.close(); }
   });
 
-  it('refreshes only the scoped Jobs list after a coordination import', async () => {
+  it('refreshes scoped Jobs and open threads after a coordination import', async () => {
     const f = fixture();
     const jobs = f.add(['jobs', '', false, '']);
+    const thread = f.add(['thread', 'conversation_open', '']);
+    const inactive = f.add(['thread', 'conversation_closed', ''], false);
     const inbox = f.add(['inbox', '']);
-    const other = f.add(['jobs', '', false, ''], true, ['fc', 'session', 'instance', 'other', 'worker']);
+    const other = f.add(['thread', 'conversation_open', ''], true, ['fc', 'session', 'instance', 'other', 'worker']);
     try {
       await refreshProjectMetadata(f.client, key, page([{ event_type: 'coordination.imported', resource_id: 'project' }]), new AbortController().signal);
       expect(jobs.reads()).toBe(1);
-      expect(inbox.reads()).toBe(0);
-      expect(other.reads()).toBe(0);
+      expect(thread.reads()).toBe(1);
+      expect(thread.state()?.data).toBe('committed');
+      expect(inactive.reads()).toBe(0);
+      expect(inactive.state()?.isInvalidated).toBe(true);
+      for (const query of [inbox, other]) {
+        expect(query.reads()).toBe(0);
+        expect(query.state()?.isInvalidated).toBe(false);
+      }
     } finally { f.close(); }
   });
 
