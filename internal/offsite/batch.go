@@ -50,6 +50,9 @@ type batchPreparation struct {
 }
 
 func (p *batchPreparation) selectSource(ctx context.Context, c Config) (backup.Summary, error) {
+	if ctx.Err() != nil {
+		return backup.Summary{}, failure("offsite_cancelled")
+	}
 	if p.selected != nil {
 		return *p.selected, nil
 	}
