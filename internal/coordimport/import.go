@@ -58,8 +58,13 @@ func validHash(s string) bool { return len(s) == 64 && strings.Trim(s, "01234567
 
 // Normalize checks the eventual apply wrapper as well as individual records,
 // so a valid preview cannot produce an oversized follow-up request.
+func validSource(source string) bool {
+	return source != "" && len(source) <= 200 && utf8.ValidString(source) &&
+		strings.TrimSpace(source) == source && strings.IndexFunc(source, unicode.IsControl) < 0
+}
+
 func Normalize(batch Batch) (Batch, []byte, error) {
-	if batch.Version != 1 || batch.RepositoryID <= 0 || batch.ExpectedRevision == nil || *batch.ExpectedRevision < 0 || *batch.ExpectedRevision == int64(^uint64(0)>>1) || batch.Source == "" || strings.TrimSpace(batch.Source) != batch.Source || len(batch.Source) > 200 || !utf8.ValidString(batch.Source) || strings.IndexFunc(batch.Source, unicode.IsControl) >= 0 || !validHash(batch.SourceSHA256) || len(batch.Jobs)+len(batch.Messages) < 1 || len(batch.Jobs) > 25 || len(batch.Messages) > 100 {
+	if batch.Version != 1 || batch.RepositoryID <= 0 || batch.ExpectedRevision == nil || *batch.ExpectedRevision < 0 || *batch.ExpectedRevision == int64(^uint64(0)>>1) || !validSource(batch.Source) || !validHash(batch.SourceSHA256) || len(batch.Jobs)+len(batch.Messages) < 1 || len(batch.Jobs) > 25 || len(batch.Messages) > 100 {
 		return Batch{}, nil, invalid("Provide a version-one prepared batch, repository identity, expected revision, source and digest, and up to twenty-five jobs and one hundred selected messages.")
 	}
 	batch.Jobs = append([]jobs.PreparedJob{}, batch.Jobs...)
@@ -355,7 +360,7 @@ func apply(store *core.Store) http.HandlerFunc {
 				if counts.NewMessages > 0 {
 					eventCounts["messages"] = counts.NewMessages
 				}
-				if err := core.AppendEvent(ctx, tx, scope, "coordination.imported", scope.ProjectID, receipt.Revision, eventCounts); err != nil {
+				if err := core.AppendEvent(ctx, tx, scope, core.CoordinationImportedEvent, scope.ProjectID, receipt.Revision, eventCounts); err != nil {
 					return nil, err
 				}
 				// A pending item changes a recipient's snapshot, not their history

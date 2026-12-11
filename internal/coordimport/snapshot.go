@@ -200,7 +200,7 @@ func ValidateSnapshot(ctx context.Context, db SnapshotReader) error {
 			break
 		}
 		parsed, e := time.Parse(time.RFC3339Nano, at)
-		if len(project) > 128 || state[project] < revision || revision < 1 || source == "" || len(source) > 200 || strings.TrimSpace(source) != source || !validHash(sourceHash) || !validHash(payloadHash) || actor == "" || len(actor) > 128 || worker == "" || len(worker) > 128 || len(at) > 64 || e != nil || parsed.IsZero() {
+		if len(project) > 128 || state[project] < revision || revision < 1 || !validSource(source) || !validHash(sourceHash) || !validHash(payloadHash) || actor == "" || len(actor) > 128 || worker == "" || len(worker) > 128 || len(at) > 64 || e != nil || parsed.IsZero() {
 			err = conflict()
 			break
 		}
