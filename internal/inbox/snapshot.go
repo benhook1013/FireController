@@ -47,16 +47,26 @@ func inboxDefinition(sql string) string {
 }
 
 // ErrSnapshotReadUnavailable identifies a current snapshot whose schema or
-// content read could not complete because SQLite reported an I/O error. It
+// content read could not complete because SQLite reported an operational error. It
 // carries no driver diagnostics or snapshot data.
 var ErrSnapshotReadUnavailable = errors.New("Inbox snapshot read could not complete.")
 
 // IsSnapshotReadUnavailable recognizes both the sanitized snapshot marker and
-// a driver I/O error from a direct SQLite read.
+// an operational driver error from a direct SQLite read.
 func IsSnapshotReadUnavailable(err error) bool {
+	if errors.Is(err, ErrSnapshotReadUnavailable) {
+		return true
+	}
 	var coded interface{ Code() int }
-	return errors.Is(err, ErrSnapshotReadUnavailable) ||
-		(errors.As(err, &coded) && coded.Code()&0xff == sqlite3.SQLITE_IOERR)
+	if errors.As(err, &coded) {
+		// Match the operational errors retained by the shared assignment proof reader.
+		switch coded.Code() & 0xff {
+		case sqlite3.SQLITE_IOERR, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+			sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_NOMEM, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_FULL:
+			return true
+		}
+	}
+	return false
 }
 
 type inboxSchemaReadUnavailable struct{ error }
@@ -65,7 +75,7 @@ func (e inboxSchemaReadUnavailable) Unwrap() []error {
 	return []error{e.error, ErrSnapshotReadUnavailable}
 }
 
-// Retain the physical I/O classification without exposing the driver error or
+// Retain the operational-read classification without exposing the driver error or
 // replacing the normalized storage error to which startup callers already map.
 func normalizeInboxSchemaReadError(err error) error {
 	normalized := core.NormalizeStorageError(err)

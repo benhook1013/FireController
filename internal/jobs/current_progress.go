@@ -164,15 +164,25 @@ type progressPage struct {
 	HasMore bool            `json:"has_more"`
 }
 
-const progressHistoryColumns = `id,project_id,job_id,job_revision,sequence,actor_id,worker_id,CASE WHEN typeof(summary)='text' AND octet_length(summary)<=8192*octet_length('a') THEN summary END,CASE WHEN typeof(next)='text' AND octet_length(next)<=8192*octet_length('a') THEN next END,CASE WHEN typeof(blocker)='text' AND octet_length(blocker)<=4096*octet_length('a') THEN blocker END,CASE WHEN typeof(evidence_json)='text' AND octet_length(evidence_json)<=65536*octet_length('a') THEN evidence_json END,created_at`
+const progressHistoryColumns = `CASE WHEN typeof(id)='text' AND octet_length(id)<=128*octet_length('a') THEN id END,
+	project_id,CASE WHEN typeof(job_id)='text' AND octet_length(job_id)<=128*octet_length('a') THEN job_id END,job_revision,sequence,
+	CASE WHEN typeof(actor_id)='text' AND octet_length(actor_id)<=128*octet_length('a') THEN actor_id END,
+	CASE WHEN typeof(worker_id)='text' AND octet_length(worker_id)<=4096*octet_length('a') THEN worker_id END,
+	CASE WHEN typeof(summary)='text' AND octet_length(summary)<=8192*octet_length('a') THEN summary END,CASE WHEN typeof(next)='text' AND octet_length(next)<=8192*octet_length('a') THEN next END,CASE WHEN typeof(blocker)='text' AND octet_length(blocker)<=4096*octet_length('a') THEN blocker END,CASE WHEN typeof(evidence_json)='text' AND octet_length(evidence_json)<=65536*octet_length('a') THEN evidence_json END,
+	CASE WHEN typeof(created_at)='text' AND octet_length(created_at)<=64*octet_length('a') THEN created_at END`
 
 func scanProgressEntry(row checkpointScanner, jobRevision int64) (progressEntry, error) {
 	var v progressEntry
+	var id, jobID, actor, worker, createdAt sql.NullString
 	var summary, next, blocker, refs sql.NullString
-	err := row.Scan(&v.ID, &v.ProjectID, &v.JobID, &v.JobRevision, &v.Sequence, &v.ActorID, &v.WorkerID, &summary, &next, &blocker, &refs, &v.CreatedAt)
+	err := row.Scan(&id, &v.ProjectID, &jobID, &v.JobRevision, &v.Sequence, &actor, &worker, &summary, &next, &blocker, &refs, &createdAt)
 	if err != nil {
 		return v, err
 	}
+	if !id.Valid || !jobID.Valid || !actor.Valid || !worker.Valid || !createdAt.Valid {
+		return v, progressUnavailable()
+	}
+	v.ID, v.JobID, v.ActorID, v.WorkerID, v.CreatedAt = id.String, jobID.String, actor.String, worker.String, createdAt.String
 	if !validPrimaryID(v.ID) || !validStoredJobProjectID(v.ProjectID) || !validPrimaryID(v.JobID) || !validPrimaryID(v.ActorID) || !validRetainedJobOwner(v.WorkerID) || v.JobRevision < 1 || v.JobRevision > jobRevision || v.Sequence < 1 || !contextTime(v.CreatedAt) || !summary.Valid || !next.Valid || !blocker.Valid || !refs.Valid {
 		return v, progressUnavailable()
 	}
@@ -196,8 +206,16 @@ func currentProgressHistory(store *core.Store) http.HandlerFunc {
 			return
 		}
 		id := r.PathValue("job_id")
-		filter := "job-progress:" + scope.ProjectID + ":" + id + ":sequence-desc"
-		before, err := progressCursor(store, scope, filter, r)
+		legacy := "job-progress:" + scope.ProjectID + ":" + id + ":sequence-desc"
+		cursorScope := boundedJobsCursorScope(scope)
+		filter := legacy
+		if cursorScope.ProjectID != scope.ProjectID {
+			filter = "job-progress-compact:" + id + ":sequence-desc"
+		}
+		before, err := progressCursor(store, cursorScope, filter, r)
+		if err != nil && cursorScope.ProjectID != scope.ProjectID {
+			before, err = progressCursor(store, scope, legacy, r)
+		}
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -236,7 +254,7 @@ func currentProgressHistory(store *core.Store) http.HandlerFunc {
 				if err != nil {
 					return progressUnavailable()
 				}
-				cursor := store.Cursor(scope, filter, strconv.FormatInt(v.Sequence, 10))
+				cursor := store.Cursor(cursorScope, filter, strconv.FormatInt(v.Sequence, 10))
 				// Reserve the exact continuation envelope, array separators,
 				// and trailing newline. A terminal page omits the cursor.
 				envelope, err := json.Marshal(progressPage{Items: []progressEntry{}, HasMore: true, Cursor: cursor})
@@ -413,6 +431,16 @@ type currentJob struct {
 	BlockedBy []string           `json:"blocked_by"`
 }
 
+func currentJobResponseLimit(projectID string) int {
+	if len(projectID) <= 128 {
+		return maxJobContext
+	}
+	// Allow just the exact JSON expansion of the authoritative top-level ID.
+	// The typed HTTP transport still caps the full reply at four MiB.
+	encoded, _ := json.Marshal(projectID)
+	return min(maxJobContext+len(encoded)-2, maxProgressHistory)
+}
+
 func readCurrentJob(ctx context.Context, tx *sql.Tx, store *core.Store, scope core.Scope, id string) (currentJob, error) {
 	var result currentJob
 	var err error
@@ -442,6 +470,12 @@ func readCurrentJob(ctx context.Context, tx *sql.Tx, store *core.Store, scope co
 			result.Checklist.Remaining = append(result.Checklist.Remaining, item)
 		}
 	}
-	result.Notes, err = readNotePage(ctx, tx, store, scope, noteListFilter{Route: "notes-current", JobID: id, Status: "pending"}, 5, nil)
+	result.Notes = notePage{Items: []noteSummary{}}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return result, err
+	}
+	budget := min(maxNotePageResponse, currentJobResponseLimit(scope.ProjectID)-len(encoded)-1)
+	result.Notes, err = readNotePage(ctx, tx, store, scope, noteListFilter{Route: "notes-current", JobID: id, Status: "pending"}, 5, nil, budget)
 	return result, err
 }

@@ -96,6 +96,12 @@ func TestUnifiedProgressPartialClearNoopReplayAndSingleJobRevision(t *testing.T)
 	}
 	progressOK(t, a.call("PATCH", base, token, "stale", map[string]any{"expected_revision": 2, "progress": map[string]any{"summary": "stale"}}), 409)
 	progressOK(t, a.call("PATCH", base, token, "metadata", map[string]any{"expected_revision": 3, "title": "New title"}), 200)
+	postEdit := contextState(t, a)
+	replayNoop := a.call("PATCH", base, token, "noop", map[string]any{"expected_revision": 3, "progress": map[string]any{"next": ""}})
+	progressOK(t, replayNoop, 200)
+	if replayNoop.Body.String() != noop.Body.String() || !reflect.DeepEqual(postEdit, contextState(t, a)) {
+		t.Fatal("original no-op receipt was not replayed after the job revision changed")
+	}
 	var count int
 	if err := a.store.DB().QueryRow(`SELECT count(*) FROM job_progress_history WHERE project_id=?`, p).Scan(&count); err != nil || count != 2 {
 		t.Fatal("metadata edit duplicated progress history", count, err)

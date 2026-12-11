@@ -6,13 +6,29 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+// captureHomeLogs redirects both package loggers until the test restores them.
+func captureHomeLogs(logs *bytes.Buffer) func() {
+	previous, writer, flags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	return func() {
+		// SetDefault can overwrite the standard logger, so restore its settings last.
+		slog.SetDefault(previous)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	}
+}
 
 func newIsolatedHomeFixture(t *testing.T) processFixture {
 	t.Helper()
@@ -20,6 +36,99 @@ func newIsolatedHomeFixture(t *testing.T) processFixture {
 		t.Skip("isolated HOME requires a supported shared lease platform")
 	}
 	return newProcessFixture(t)
+}
+
+func TestReviewRechecksPreparedAdmissionAfterHomeLease(t *testing.T) {
+	for _, reason := range []string{"source_changed", "expired", "fenced"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newIsolatedHomeFixture(t)
+				shared, homes := filepath.Join(f.dir, "shared"), filepath.Join(f.dir, "homes")
+				count := filepath.Join(f.dir, "synthetic-runs")
+				script := fmt.Sprintf(`if [ "$1" = usage ]; then printf '%%s' %q; else : > %s; fi`,
+					usageJSON("owner/repo", "owner", 1, 3, 1000, 3600000), shellPath(count))
+				r, err := New(f.manager, f.executable(t, script), map[string]string{"HOME": shared}, WithIsolatedHomes(homes))
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := atomic.Int64{}
+				now.Store(time.Now().UnixNano())
+				r.now = func() time.Time { return time.Unix(0, now.Load()) }
+				if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil {
+					t.Fatal(err)
+				}
+				unlock, err := acquireSharedLoginLease(t.Context(), shared)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if unlock != nil {
+						unlock()
+					}
+				}()
+				type outcome struct {
+					Capture
+					err error
+				}
+				done := make(chan outcome, 1)
+				go func() {
+					capture, err := r.Review(t.Context(), f.workspace)
+					done <- outcome{capture, err}
+				}()
+				// The real lease retry is parked, but its clock cannot advance
+				// while this test performs the change and releases the lease.
+				synctest.Wait()
+				select {
+				case early := <-done:
+					t.Fatalf("review returned before waiting for HOME: %v", early.err)
+				default:
+				}
+				want := "permit_required"
+				switch reason {
+				case "source_changed":
+					want = reason
+					if err := exec.Command("git", "-C", f.workspace.Directory, "update-ref", "--no-deref", "HEAD", f.base).Run(); err != nil {
+						t.Fatal(err)
+					}
+				case "expired":
+					now.Add(int64(permitLifetime + time.Millisecond))
+				case "fenced":
+					key := keyFor(f.workspace)
+					other := key
+					other.directory += "-second"
+					r.mu.Lock()
+					r.fenceOlderQuotaPermits(other, "owner", r.usageGeneration[key].launched+1)
+					r.mu.Unlock()
+				}
+				unlock()
+				unlock = nil
+				select {
+				case got := <-done:
+					if got.Started || !errorCode(got.err, want) {
+						t.Fatalf("prepared admission: %+v", got)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("review did not release prepared HOME")
+				}
+				if reason == "source_changed" {
+					// Restore the exact authorized HEAD. The first failed review
+					// still consumed its admission, so a retry needs fresh usage.
+					if err := exec.Command("git", "-C", f.workspace.Directory, "update-ref", "--no-deref", "HEAD", f.candidate).Run(); err != nil {
+						t.Fatal(err)
+					}
+					if retry, err := r.Review(t.Context(), f.workspace); retry.Started || !errorCode(err, "permit_required") {
+						t.Fatalf("terminal pre-start refusal left a reusable permit: %+v, %v", retry, err)
+					}
+				}
+				if _, err := os.Stat(count); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("synthetic review process ran: %v", err)
+				}
+				if left, err := os.ReadDir(homes); err != nil || len(left) != 0 {
+					t.Fatalf("unused HOME retained: %v, %v", left, err)
+				}
+			})
+		})
+	}
 }
 
 func TestIsolatedHomesKeepRunsApartAndKeepLogin(t *testing.T) {
@@ -50,7 +159,7 @@ test -f "$HOME/.coderabbit/machine-id" || exit 9
 test ! -e "$HOME/.coderabbit/stats.json" || exit 9
 case "$XDG_CACHE_HOME" in "$HOME"/*) ;; *) exit 9;; esac
 printf '%%s' "$HOME" > %s/$$
-printf '{"run":true}' > "$HOME/.coderabbit/stats.json"
+printf '{"run":true}' > "$HOME/.coderabbit/stats.json" || exit 9
 printf '{"token":"new"}' > "$HOME/.coderabbit/auth.json"
 printf '%%s' %s`, shLiteral(expectedLogin), shLiteral(seen), shLiteral(usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000)))
 	homeRoot := filepath.Join(f.dir, "homes")
@@ -189,7 +298,7 @@ func TestIsolatedHomeRetainsNewMachineIDWithoutReplacingNewerFile(t *testing.T) 
 
 func TestIsolatedHomeWritebackDiagnosticDoesNotChangeReviewCapture(t *testing.T) {
 	f := newIsolatedHomeFixture(t)
-	shared := filepath.Join(f.dir, "private-shared-home")
+	shared := filepath.Join(f.dir, "private-$fixture'home")
 	if err := os.Mkdir(shared, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -200,10 +309,10 @@ if [ "$1" = usage ]; then printf '%%s' %q; exit 0; fi
 mkdir "$HOME/.coderabbit"
 printf '{"token":"private-refreshed-token"}' > "$HOME/.coderabbit/auth.json"
 printf 'private-machine-id' > "$HOME/.coderabbit/machine-id"
-printf 'occupied' > %q
+printf 'occupied' > %s
 printf 'retained stdout'
 printf 'retained stderr' >&2
-exit 0`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), filepath.Join(shared, ".coderabbit"))
+exit 0`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), shellPath(filepath.Join(shared, ".coderabbit")))
 	root := filepath.Join(f.dir, "homes")
 	r, err := New(f.manager, f.executable(t, script), map[string]string{"HOME": shared}, WithIsolatedHomes(root))
 	if err != nil {
@@ -211,9 +320,7 @@ exit 0`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), filepath.Join(s
 	}
 
 	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
+	defer captureHomeLogs(&logs)()
 
 	if _, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner"); err != nil {
 		t.Fatal("usage fixture did not establish a review permit", err)
@@ -285,9 +392,7 @@ exit 0`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000))
 	}
 
 	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
+	defer captureHomeLogs(&logs)()
 
 	if _, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner"); err != nil {
 		t.Fatal("usage fixture did not establish a review permit", err)
@@ -380,8 +485,8 @@ func TestIsolatedHomePeerStartupLeavesRunningChildHome(t *testing.T) {
 	}
 	release := filepath.Join(f.dir, "release-child")
 	executable := f.executable(t, fmt.Sprintf(`set -e
-while [ ! -f %q ]; do sleep 0.01; done
-cat "$HOME/.coderabbit/machine-id"`, release))
+while [ ! -f %s ]; do sleep 0.01; done
+cat "$HOME/.coderabbit/machine-id"`, shellPath(release)))
 	newRunner := func() (*Runner, error) {
 		return New(f.manager, executable, map[string]string{"HOME": shared}, WithIsolatedHomes(root))
 	}
@@ -495,9 +600,7 @@ func TestIsolatedHomeTreatsObservedSharedLoginLinksAsReadOnly(t *testing.T) {
 			}
 
 			var logs bytes.Buffer
-			prior := slog.Default()
-			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-			defer slog.SetDefault(prior)
+			defer captureHomeLogs(&logs)()
 			done(true, true)
 			if !test.removed {
 				if current, err := os.Readlink(link); err != nil || current != bound {

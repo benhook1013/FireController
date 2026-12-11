@@ -24,24 +24,20 @@ func TestPruneContinuationAdvancesAcrossCancelledPasses(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Choose the final entry in this ordinary directory's observed order,
-	// rather than assuming host-specific ReadDir ordering.
-	order, err := root.Open(".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries, err := order.ReadDir(-1)
-	_ = order.Close()
-	if err != nil || len(entries) != 5 {
-		t.Fatalf("read scan order: %d %v", len(entries), err)
-	}
-	last := entries[len(entries)-1].Name()
+	// Observe the directory stream actually owned by the prune cursor.
+	seen := map[string]bool{}
+	var last string
 	var cursor pruneCursor
 	defer cursor.close()
 	for i := range 5 {
 		ctx, cancel := context.WithCancel(t.Context())
 		n, err := pruneCheckouts(ctx, root, &cursor, func(_ context.Context, id string) (bool, error) {
-			if id == last {
+			if seen[id] {
+				t.Fatalf("prune cursor revisited %s before reaching the fifth candidate", id)
+			}
+			seen[id] = true
+			if len(seen) == 5 {
+				last = id
 				return true, nil
 			}
 			// Model the remaining pass budget being consumed by a normal
@@ -57,10 +53,13 @@ func TestPruneContinuationAdvancesAcrossCancelledPasses(t *testing.T) {
 			t.Fatalf("terminal checkout was never reached: %d, %v", n, err)
 		}
 	}
-	for _, entry := range entries {
-		_, err := root.Stat(entry.Name())
-		if entry.Name() == last && !os.IsNotExist(err) || entry.Name() != last && err != nil {
-			t.Fatalf("incorrect cleanup decision for %s: %v", entry.Name(), err)
+	if len(seen) != 5 || last == "" {
+		t.Fatal("cursor did not visit all five candidates")
+	}
+	for id := range seen {
+		_, err := root.Stat(id)
+		if id == last && !errors.Is(err, os.ErrNotExist) || id != last && err != nil {
+			t.Fatalf("incorrect cleanup decision for %s: %v", id, err)
 		}
 	}
 }

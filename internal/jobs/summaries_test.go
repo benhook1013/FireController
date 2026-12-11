@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/jobs"
 )
 
@@ -33,6 +34,11 @@ func TestSummaryIndependentHistoryReplayAndDelivery(t *testing.T) {
 	}
 	initialNoop := a.callWorker("PUT", base+"/summary", token, worker, "empty", summaryBody(1, 0, "", ""))
 	progressOK(t, initialNoop, 200)
+	var noopReceipt client.ChecklistReceipt
+	decodeResponse(t, initialNoop, &noopReceipt)
+	if noopReceipt != (client.ChecklistReceipt{ID: initial.JobID, JobRevision: initial.JobRevision, Revision: initial.Revision, Outcome: "unchanged"}) {
+		t.Fatal("summary no-op receipt misreported the unchanged job", noopReceipt)
+	}
 	request := summaryBody(1, 0, "Deliberate public title 雪", "A concise **Markdown** account.\nNo private excerpt.")
 	first := a.callWorker("PUT", base+"/summary", token, worker, "set-1", request)
 	progressOK(t, first, 200)
@@ -107,6 +113,17 @@ func TestSummaryIndependentHistoryReplayAndDelivery(t *testing.T) {
 		t.Fatal(page)
 	}
 	progressOK(t, a.call("GET", base+"/summary/history/3", token, "", nil), 404)
+	if _, err := a.store.DB().ExecContext(t.Context(), `UPDATE job_summary_history SET job_revision=3 WHERE job_id=? AND revision=2`, initial.JobID); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/summary/history", "/summary/history/2"} {
+		r := a.call("GET", base+path, token, "", nil)
+		progressOK(t, r, 500)
+		if !strings.Contains(r.Body.String(), "storage_unavailable") {
+			t.Fatal(r.Body.String())
+		}
+	}
+	progressOK(t, a.call("GET", base+"/summary/history/1", token, "", nil), 200)
 	if a.lookups != lookups {
 		t.Fatal("summary contacted repository provider")
 	}
@@ -177,7 +194,7 @@ func TestSummarySchemaUpgradeConservesPrivateRows(t *testing.T) {
 	a, _, token, _, base := progressFixture(t)
 	before := a.call("GET", base, token, "", nil).Body.String()
 	history := a.call("GET", base+"/history", token, "", nil).Body.String()
-	if _, err := a.store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history;DROP TABLE job_summaries;UPDATE metadata SET value='6' WHERE key='schema:jobs'`); err != nil {
+	if _, err := a.store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history;DROP TABLE job_summaries; DELETE FROM metadata WHERE key='schema:job_progress_retention'; UPDATE metadata SET value='6' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := jobs.EnsureSchema(context.Background(), a.store); err != nil {
@@ -192,5 +209,9 @@ func TestSummarySchemaUpgradeConservesPrivateRows(t *testing.T) {
 	var version string
 	if err := a.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil || version != "10" {
 		t.Fatal(version, err)
+	}
+	var retentionDDL string
+	if err := a.store.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name='job_progress_history_retention'`).Scan(&retentionDDL); err != nil || retentionDDL != jobs.ProgressRetentionIndexSQL {
+		t.Fatal("progress retention index missing after v6 upgrade", retentionDDL, err)
 	}
 }

@@ -66,14 +66,25 @@ func TestJobProgressClientNoOpEditReturnsCurrentRevisionAndReplays(t *testing.T)
 	events := f.eventCount(t)
 	request := client.EditJobRequest{ExpectedRevision: job.Revision, Title: &title}
 	want := client.JobReceipt{ID: job.ID, Revision: job.Revision, Outcome: "unchanged"}
-	for range 2 {
-		got, err := c.EditJob(t.Context(), "no-op-edit", job.ID, request)
-		if err != nil || got != want {
-			t.Fatalf("got %+v, %v; want %+v", got, err, want)
-		}
+	got, err := c.EditJob(t.Context(), "no-op-edit", job.ID, request)
+	if err != nil || got != want {
+		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}
 	if got := f.eventCount(t); got != events {
 		t.Fatalf("unchanged edit appended events: got %d, want %d", got, events)
+	}
+	newTitle := "Changed by another key"
+	updated, err := c.EditJob(t.Context(), "advance-revision", job.ID, client.EditJobRequest{ExpectedRevision: job.Revision, Title: &newTitle})
+	if err != nil || updated.Revision != job.Revision+1 || updated.Outcome != "updated" {
+		t.Fatalf("could not advance the job revision: %+v, %v", updated, err)
+	}
+	eventsAfterUpdate := f.eventCount(t)
+	replayed, err := c.EditJob(t.Context(), "no-op-edit", job.ID, request)
+	if err != nil || replayed != want {
+		t.Fatalf("replay got %+v, %v; want original receipt %+v", replayed, err, want)
+	}
+	if got := f.eventCount(t); got != eventsAfterUpdate {
+		t.Fatalf("unchanged replay appended events: got %d, want %d", got, eventsAfterUpdate)
 	}
 }
 

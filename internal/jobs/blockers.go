@@ -223,8 +223,8 @@ func appendJobUpdatedEvent(ctx context.Context, tx *sql.Tx, scope core.Scope, it
 // snapshot. A project-local topological pass visits each edge once.
 func ValidateBlockersSnapshot(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT b.project_id,b.job_id,b.blocker_job_id,
-		EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=b.project_id AND j.id=b.job_id),
-		EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=b.project_id AND j.id=b.blocker_job_id)
+		(SELECT j.status FROM jobs j WHERE j.project_id=b.project_id AND j.id=b.job_id),
+		(SELECT j.status FROM jobs j WHERE j.project_id=b.project_id AND j.id=b.blocker_job_id)
 		FROM job_blockers b ORDER BY b.project_id,b.job_id,b.blocker_job_id`)
 	if err != nil {
 		return err
@@ -259,19 +259,22 @@ func ValidateBlockersSnapshot(ctx context.Context, tx *sql.Tx) error {
 	}
 	for rows.Next() {
 		var project, job, blocker string
-		var jobExists, blockerExists bool
-		if err := rows.Scan(&project, &job, &blocker, &jobExists, &blockerExists); err != nil {
+		var jobStatus, blockerStatus sql.NullString
+		if err := rows.Scan(&project, &job, &blocker, &jobStatus, &blockerStatus); err != nil {
 			return err
 		}
-		if !jobExists || !blockerExists || job == blocker {
+		if !jobStatus.Valid || !blockerStatus.Valid || job == blocker ||
+			jobStatus.String == "active" && blockerStatus.String != "completed" {
 			return invalid()
 		}
 		if project != currentProject {
 			if err := check(); err != nil {
 				return err
 			}
-			clear(degree)
-			clear(dependents)
+			// Drop the previous project's map storage so checking a small
+			// project does not scan capacity retained from a larger one.
+			degree = make(map[string]int)
+			dependents = make(map[string][]string)
 			currentProject = project
 		}
 		degree[job]++

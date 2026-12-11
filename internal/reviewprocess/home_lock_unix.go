@@ -29,15 +29,11 @@ func acquireSharedLoginLease(parent context.Context, home string) (func(), error
 		return nil, err
 	}
 	path := filepath.Join(home, sharedLoginLeaseName)
-	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
+	f, err := openSharedLoginLease(path)
 	if err != nil {
 		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), path)
-	if f == nil {
-		_ = unix.Close(fd)
-		return nil, os.ErrInvalid
-	}
+	fd := int(f.Fd())
 	valid := func() bool {
 		opened, err := f.Stat()
 		if err != nil || !opened.Mode().IsRegular() || opened.Mode().Perm()&0077 != 0 {
@@ -83,7 +79,53 @@ func acquireSharedLoginLease(parent context.Context, home string) (func(), error
 	return nil, err
 }
 
+// Publish only a fully initialized inode. A failed or interrupted publisher
+// can leave a private temporary file, but cannot leave an unusable lock name.
+func openSharedLoginLease(path string) (*os.File, error) {
+	const openFlags = unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	openExisting := func() (*os.File, error) {
+		fd, err := unix.Open(path, openFlags, 0)
+		if err != nil {
+			return nil, err
+		}
+		f := os.NewFile(uintptr(fd), path)
+		if f == nil {
+			_ = unix.Close(fd)
+			return nil, os.ErrInvalid
+		}
+		return f, nil
+	}
+	if f, err := openExisting(); !errors.Is(err, unix.ENOENT) {
+		return f, err
+	}
+	pending, err := os.CreateTemp(filepath.Dir(path), sharedLoginLeaseName+".pending-")
+	if err != nil {
+		return nil, err
+	}
+	if err = publishSharedLoginLease(pending, path); err == nil {
+		return pending, nil
+	}
+	_ = pending.Close()
+	_ = os.Remove(pending.Name())
+	if errors.Is(err, unix.EEXIST) {
+		return openExisting()
+	}
+	return nil, err
+}
+
+func publishSharedLoginLease(pending *os.File, path string) error {
+	if err := pending.Chmod(0600); err != nil {
+		return err
+	}
+	return publishHomeLeaseNoReplace(pending.Name(), path)
+}
+
 const supportsIsolatedHomes = true
+
+func ownedRunHomeRoot(info os.FileInfo) bool {
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	return ok && owner.Uid == uint32(os.Geteuid())
+}
 
 func openHomeFile(path string, followLinks bool) (*os.File, error) {
 	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK

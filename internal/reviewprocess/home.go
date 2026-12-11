@@ -28,7 +28,10 @@ const maxHomeFile = 1 << 20
 // Use managed regular login files for unattended refresh writeback, or refresh
 // linked input explicitly through its owner. Managed snapshots and writeback
 // require space for the private lease file; snapshots with only linked inputs
-// do not need it. A runner releases its own home
+// do not need it. First-time writeback of a new login file also requires
+// hard-link support within the configured HOME to publish without replacing a
+// concurrently created file. Use a compatible HOME for managed writeback.
+// A runner releases its own home
 // only if no child started or owned-process cleanup succeeded. Startup does
 // not sweep leftover names: neither a name nor an absent creator proves its
 // provider group has stopped. An authorized operator may inspect and remove
@@ -37,6 +40,13 @@ func WithIsolatedHomes(root string) Option {
 	return func(r *Runner) error {
 		if !supportsIsolatedHomes || !filepath.IsAbs(root) || r.home == "" {
 			return processError("configuration_invalid", false)
+		}
+		// Reject parent traversal before lexical cleaning: a symlinked
+		// component could give the configured path different OS semantics.
+		for _, part := range strings.Split(root, string(filepath.Separator)) {
+			if part == ".." {
+				return processError("configuration_invalid", false)
+			}
 		}
 		// Lstat must inspect the directory entry, including when the
 		// configured spelling has a trailing separator.
@@ -47,7 +57,7 @@ func WithIsolatedHomes(root string) Option {
 				info, err = os.Lstat(cleanRoot)
 			}
 		}
-		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 || !ownedRunHomeRoot(info) {
 			return processError("configuration_invalid", false)
 		}
 
@@ -191,7 +201,10 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 			// Protect the check-and-publish together across cooperating
 			// processes, including runners using separate isolated roots.
 			if releaseLease == nil {
-				releaseLease, err = acquireSharedLoginLease(ctx, h.shared)
+				// Cleanup owns a separate short lease wait after a clean
+				// exit. A command deadline after completion must not
+				// discard its only refreshed login copy.
+				releaseLease, err = acquireSharedLoginLease(context.WithoutCancel(ctx), h.shared)
 				if err != nil {
 					persistenceFailed = true
 					return

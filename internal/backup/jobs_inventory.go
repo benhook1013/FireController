@@ -53,23 +53,29 @@ func validateUnifiedJobProgressPhysicalSchema(ctx context.Context, db sqlReader,
 	}
 	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name END,CASE WHEN length(CAST(sql AS BLOB))<=8192 THEN sql END FROM sqlite_schema WHERE tbl_name IN ('job_progress','job_progress_history') AND (type='table' OR (type='index' AND sql IS NOT NULL)) LIMIT ?`, len(expected)+1)
 	if err != nil {
-		return mismatch()
+		return jobsInventoryReadError(ctx, err)
 	}
 	defer rows.Close()
 	seen := map[string]bool{}
 	for rows.Next() {
-		var kind, name string
-		var definition sql.NullString
-		if rows.Scan(&kind, &name, &definition) != nil || !definition.Valid || seen[name] {
+		var kind string
+		var name, definition sql.NullString
+		if err := rows.Scan(&kind, &name, &definition); err != nil {
+			return jobsInventoryReadError(ctx, err)
+		}
+		if !name.Valid || !definition.Valid || seen[name.String] {
 			return mismatch()
 		}
-		wanted, ok := expected[name]
+		wanted, ok := expected[name.String]
 		if !ok || kind != wanted.kind || historyDefinitionSQL(definition.String) != wanted.definition {
 			return mismatch()
 		}
-		seen[name] = true
+		seen[name.String] = true
 	}
-	if rows.Err() != nil || len(seen) != len(expected) {
+	if err := rows.Err(); err != nil {
+		return jobsInventoryReadError(ctx, err)
+	}
+	if len(seen) != len(expected) {
 		return mismatch()
 	}
 	return nil
@@ -84,10 +90,16 @@ func validateJobsWorkerStatusIndex(ctx context.Context, db sqlReader, version in
 	if ctx.Err() != nil {
 		return unavailable()
 	}
-	if version < 10 && errors.Is(err, sql.ErrNoRows) {
-		return nil
+	if errors.Is(err, sql.ErrNoRows) {
+		if version < 10 {
+			return nil
+		}
+		return invalid()
 	}
-	if err != nil || version < 10 || table != "jobs" || kind != "index" || !definition.Valid || historyDefinitionSQL(definition.String) != historyDefinitionSQL(jobs.WorkerStatusIndexSQL) {
+	if err != nil {
+		return jobsInventoryReadError(ctx, err)
+	}
+	if version < 10 || table != "jobs" || kind != "index" || !definition.Valid || historyDefinitionSQL(definition.String) != historyDefinitionSQL(jobs.WorkerStatusIndexSQL) {
 		return invalid()
 	}
 	return nil
@@ -139,24 +151,41 @@ func validateJobSummaryRows(ctx context.Context, db sqlReader) error {
 	// Current rows must equal every retained field of their latest revision.
 	var bad int
 	err := db.QueryRowContext(ctx, `SELECT 1 FROM job_summaries c WHERE NOT EXISTS(SELECT 1 FROM job_summary_history h WHERE h.project_id=c.project_id AND h.job_id=c.job_id AND h.revision=c.revision AND h.job_revision=c.job_revision AND h.title=c.title AND h.body=c.body AND h.actor_id=c.actor_id AND h.worker_id=c.worker_id AND h.created_at=c.created_at) OR EXISTS(SELECT 1 FROM job_summary_history h WHERE h.project_id=c.project_id AND h.job_id=c.job_id AND h.revision>c.revision) LIMIT 1`).Scan(&bad)
-	if !errors.Is(err, sql.ErrNoRows) {
+	if err == nil {
 		return invalid()
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
 	// A historical source revision may have aged out of the job archive. Its
 	// owning job and valid source revision range must still hold.
 	err = db.QueryRowContext(ctx, `SELECT 1 FROM job_summary_history h WHERE NOT EXISTS(SELECT 1 FROM job_summaries c WHERE c.project_id=h.project_id AND c.job_id=h.job_id) OR NOT EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=h.project_id AND j.id=h.job_id AND j.revision>=h.job_revision) LIMIT 1`).Scan(&bad)
-	if !errors.Is(err, sql.ErrNoRows) {
+	if err == nil {
 		return invalid()
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
 	for _, table := range []string{"job_summaries", "job_summary_history"} {
 		rows, err := db.QueryContext(ctx, `SELECT `+boundedSummaryColumns+` FROM `+table+` s ORDER BY s.project_id,s.job_id,s.revision`)
 		if err != nil {
-			return invalid()
+			return err
 		}
 		var previous retainedSummary
 		for rows.Next() {
-			var row retainedSummary
-			if rows.Scan(&row.project, &row.job, &row.revision, &row.jobRevision, &row.title, &row.body, &row.actor, &row.worker, &row.created) != nil || !summaryIdentity(row.job) || row.revision < 1 || row.jobRevision < 1 || !validRetainedSummary(row.title, row.body) || !summaryIdentity(row.actor) || !jobs.ValidSummaryWorkerID(row.worker) {
+			var project, revision, jobRevision sql.NullInt64
+			var job, title, body, actor, worker, created sql.NullString
+			if err := rows.Scan(&project, &job, &revision, &jobRevision, &title, &body, &actor, &worker, &created); err != nil {
+				rows.Close()
+				return err
+			}
+			if !project.Valid || !job.Valid || !revision.Valid || !jobRevision.Valid || !title.Valid || !body.Valid || !actor.Valid || !worker.Valid || !created.Valid {
+				rows.Close()
+				return invalid()
+			}
+			row := retainedSummary{project: project.Int64, revision: revision.Int64, jobRevision: jobRevision.Int64, job: job.String,
+				title: title.String, body: body.String, actor: actor.String, worker: worker.String, created: created.String}
+			if !summaryIdentity(row.job) || row.revision < 1 || row.jobRevision < 1 || !validRetainedSummary(row.title, row.body) || !summaryIdentity(row.actor) || !jobs.ValidSummaryWorkerID(row.worker) {
 				rows.Close()
 				return invalid()
 			}
@@ -181,7 +210,7 @@ func validateJobSummaryRows(ctx context.Context, db sqlReader) error {
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
-			return invalid()
+			return err
 		}
 	}
 	return nil
@@ -194,9 +223,36 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 	if retention > 0 && version < 8 || assignment > 0 && (version < 10 || retention != 1) {
 		return invalid()
 	}
-	if version >= 7 {
-		if err := validateDomainPhysicalSchema(ctx, db, jobs.BackupOwnedMigrationSQL(7), "job_summaries", "job_summary_history"); err != nil {
+	if retention == 0 {
+		// An unstamped retention domain needs its index name free at startup.
+		if err := validateDomainPhysicalSchemaMode(ctx, db, false, []string{jobs.ProgressRetentionIndexSQL}, false, jobsInventoryReadError); err != nil {
 			return err
+		}
+	}
+	if version >= 7 {
+		if err := validateDomainPhysicalSchemaMode(ctx, db, true, jobs.BackupOwnedMigrationSQL(7), false, jobsInventoryReadError, "job_summaries", "job_summary_history"); err != nil {
+			return err
+		}
+	}
+	// A predecessor's table inventory cannot see an index or view using
+	// a table name required by the next Jobs migrations.
+	var reserved []any
+	if version < 7 {
+		reserved = append(reserved, "job_summaries", "job_summary_history")
+	}
+	if version < 8 {
+		reserved = append(reserved, "job_progress", "job_progress_history")
+	}
+	if len(reserved) != 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(reserved)), ",")
+		var exists bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
+			WHERE type IN ('table','view','index') AND name COLLATE NOCASE IN (`+placeholders+`))`, reserved...).Scan(&exists)
+		if err != nil {
+			return jobsInventoryReadError(ctx, err)
+		}
+		if exists {
+			return invalid()
 		}
 	}
 	if version >= 8 {
@@ -204,40 +260,62 @@ func validateJobsOwnedSchema(ctx context.Context, db sqlReader, versions map[str
 			return err
 		}
 	}
-	if version >= 9 {
-		if err := validateDomainPhysicalSchema(ctx, db, jobs.BackupOwnedMigrationSQL(9), "job_blockers"); err != nil {
-			return err
-		}
+	// Before v9, reserve every table and index name from the exact migration DDL.
+	if err := validateDomainPhysicalSchemaMode(ctx, db, version >= 9, jobs.BackupOwnedMigrationSQL(9), false, jobsInventoryReadError, "job_blockers"); err != nil {
+		return err
 	}
 	if assignment > 0 {
-		if err := validateDomainPhysicalSchema(ctx, db, jobs.AssignmentProvenanceSchemaSQL(), "job_assignment_cutover", "job_assignment_provenance"); err != nil {
+		if err := validateJobAssignmentPhysicalSchema(ctx, db); err != nil {
 			return err
 		}
-		if err := jobs.ValidateAssignmentProvenanceLayoutForBackup(ctx, db); err != nil {
-			return schemaInventoryError(ctx)
-		}
+	} else if err := validateDomainPhysicalSchemaMode(ctx, db, false, jobs.AssignmentProvenanceSchemaSQL(), false, jobsInventoryReadError, "job_assignment_cutover", "job_assignment_provenance"); err != nil {
+		return err
 	}
 	return validateJobsWorkerStatusIndex(ctx, db, version)
+}
+
+func validateJobAssignmentPhysicalSchema(ctx context.Context, db sqlReader) error {
+	if err := validateDomainPhysicalSchemaMode(ctx, db, true, jobs.AssignmentProvenanceSchemaSQL(), false, jobsInventoryReadError, "job_assignment_cutover", "job_assignment_provenance"); err != nil {
+		return err
+	}
+	if err := jobs.ValidateAssignmentProvenanceLayoutForBackup(ctx, db); err != nil {
+		return jobsInventoryReadError(ctx, err)
+	}
+	return nil
+}
+
+// The jobs validators report proven data mismatches with typed errors; raw
+// errors mean SQLite did not complete the verification. Do not tell an
+// operator the backup is invalid when that read never finished.
+func jobsInventoryReadError(ctx context.Context, err error) error {
+	if contextErr := checkContext(ctx); contextErr != nil {
+		return contextErr
+	}
+	var failure *core.Error
+	if errors.As(err, &failure) && (failure.Code == "backup_invalid" || failure.Code == "schema_invalid" || failure.Code == "storage_unavailable") {
+		return invalid()
+	}
+	return unavailable()
 }
 
 func validateJobsOwnedRows(ctx context.Context, tx *sql.Tx, versions map[string]int) error {
 	version := versions["jobs"]
 	if version >= 7 {
 		if err := jobs.ValidateHistorySnapshot(ctx, tx); err != nil {
-			return schemaInventoryError(ctx)
+			return jobsInventoryReadError(ctx, err)
 		}
 		if err := validateJobSummaryRows(ctx, tx); err != nil {
-			return schemaInventoryError(ctx)
+			return jobsInventoryReadError(ctx, err)
 		}
 	}
 	if version >= 8 {
 		if err := jobs.ValidateProgressSnapshot(ctx, tx); err != nil {
-			return schemaInventoryError(ctx)
+			return jobsInventoryReadError(ctx, err)
 		}
 	}
 	if version >= 9 {
 		if err := jobs.ValidateBlockersSnapshot(ctx, tx); err != nil {
-			return schemaInventoryError(ctx)
+			return jobsInventoryReadError(ctx, err)
 		}
 	}
 	if versions[jobs.AssignmentProvenanceDomain] > 0 {
@@ -246,7 +324,7 @@ func validateJobsOwnedRows(ctx context.Context, tx *sql.Tx, versions map[string]
 			err = boundary.ValidatePostCutoverAssignmentEvents(ctx, tx)
 		}
 		if err != nil {
-			return schemaInventoryError(ctx)
+			return jobsInventoryReadError(ctx, err)
 		}
 	}
 	return nil

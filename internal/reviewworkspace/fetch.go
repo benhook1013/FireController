@@ -104,43 +104,59 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 	if verifyErr != nil || bare != "true" {
 		return errMaterialize
 	}
+	if err := validateFetchCachePackPath(cache); err != nil {
+		return err
+	}
 
 	if !m.completeFetchObjects(operationCtx, cache, gitDir, candidateSHA, baseSHA) {
-		cleanRetained := func() error {
-			return cleanFetchScratchDirs(operationCtx, quarantine, dirs, func(path string) error {
-				return removeFetchScratch(operationCtx, path)
-			})
+		if err := operationCtx.Err(); err != nil {
+			return err
 		}
+		removeScratch := func(path string) error { return removeFetchScratch(operationCtx, path) }
 		if len(dirs) >= maxQuarantinedFetches {
 			// Free only the slot provisioning needs. Retrying the rest now
 			// could exhaust the operation budget after space is available.
 			var err error
-			dirs, err = freeFetchScratchSlot(operationCtx, quarantine, dirs, func(path string) error {
-				return removeFetchScratch(operationCtx, path)
-			})
+			dirs, err = freeFetchScratchSlot(operationCtx, quarantine, dirs, removeScratch)
 			if err != nil {
 				return err
 			}
 		}
-		if len(dirs) != 0 {
-			// Existing residue does not compete with a new fetch for its
-			// deadline when a slot is available. Use only time left over
-			// after provisioning, still inside the same ownership lease.
-			defer func() {
-				if operationCtx.Err() == nil {
-					_ = cleanRetained()
-				}
-			}()
+		if err := operationCtx.Err(); err != nil {
+			return err
+		}
+		// A filesystem pressure failure can recur below the slot cap. Reclaim
+		// older residue under the same lease and deadline, without retrying
+		// the provider or adding cleanup to a successful fetch.
+		reclaimAfterDiskPressure := func() {
+			_ = cleanFetchScratchDirs(operationCtx, quarantine, dirs, removeScratch)
 		}
 		root, err := os.MkdirTemp(quarantine, "fetch-")
 		if err != nil {
+			if fetchDiskFull(err) {
+				reclaimAfterDiskPressure()
+				return errors.Join(errMaterialize, errFetchScratchDiskFull)
+			}
 			return errMaterialize
 		}
 		// Failed removal leaves this exact unique path in quarantine; another
 		// invocation retries deletion, never using it as a Git alternate.
+		startedScratch := false
 		defer func() {
+			// A verified fetch must return before scratch cleanup can use
+			// the caller's remaining workspace preparation budget. Retained
+			// residue stays under the same lease and foreground slot limit.
+			if verified {
+				return
+			}
 			if operationCtx.Err() == nil {
 				_ = removeFetchScratch(operationCtx, root)
+			} else if !startedScratch {
+				// Only the manager's small setup tree can exist before
+				// the first Git writer. No child owns it to quarantine.
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(operationCtx), time.Second)
+				defer cancel()
+				_ = removeFetchScratch(cleanupCtx, root)
 			}
 		}()
 		plan := scratchFetchPlan{
@@ -149,8 +165,11 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 			candidateSHA: candidateSHA, baseSHA: baseSHA, maxPackBytes: math.MaxInt64,
 		}
 		// Qualify the actual publication destination before downloading.
-		// The cache can be on a mount separate from the layout roots.
+		// Scratch and pack destination must share a hard-link-capable filesystem.
 		if err := qualifyFetchLinks(root, plan.packDir); err != nil {
+			if errors.Is(err, errFetchProbeDiskFull) {
+				reclaimAfterDiskPressure()
+			}
 			return err
 		}
 		if !m.setProvenFetchNegotiation(operationCtx, cache, &plan) {
@@ -158,9 +177,20 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 			// still let Git discover history through the alternate.
 			plan.frozenObjects = ""
 		}
-		if err := provisionVerifiedFetchScratch(operationCtx, plan, token, m.scratchFetchOutput, m.pinFetchObjects(cache)); err != nil {
+		if err := operationCtx.Err(); err != nil {
+			return err
+		}
+		runScratch := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
+			startedScratch = true
+			return m.scratchFetchOutput(ctx, directory, token, args...)
+		}
+		if err := provisionVerifiedFetchScratch(operationCtx, plan, token, runScratch, m.pinFetchObjects(cache)); err != nil {
 			if operationCtx.Err() == nil && errors.Is(err, errRetainedUnindexedPackLimit) {
 				return errors.Join(errMaterialize, errRetainedUnindexedPackLimit)
+			}
+			if operationCtx.Err() == nil && errors.Is(err, errFetchSealDiskFull) {
+				reclaimAfterDiskPressure()
+				return errors.Join(errMaterialize, errFetchSealDiskFull)
 			}
 			return errors.Join(errMaterialize, operationCtx.Err())
 		}
@@ -267,6 +297,9 @@ func cleanFetchScratchDirs(ctx context.Context, quarantine string, dirs []string
 	}
 	if left >= maxQuarantinedFetches {
 		return fmt.Errorf("%w: all %d fetch scratch quarantine slots are occupied", errMaterialize, maxQuarantinedFetches)
+	}
+	if left > 0 {
+		return fmt.Errorf("%w: %d fetch scratch quarantine directories could not be removed", errMaterialize, left)
 	}
 	return nil
 }
@@ -521,7 +554,7 @@ func provisionFetchScratch(ctx context.Context, p scratchFetchPlan, token string
 	}
 	sealed, err := os.MkdirTemp(p.scratchRoot, ".sealed-fetch-")
 	if err != nil {
-		return err
+		return sealedFetchSetupError(ctx, err)
 	}
 	pairs, err := steps.seal(ctx, packRoot, sealed)
 	if ctx.Err() != nil || err != nil {
@@ -561,36 +594,62 @@ func validFetchAlternatePath(path string) bool {
 	return filepath.IsAbs(path) && !strings.ContainsAny(path, "\r\n\x00")
 }
 
+var errFetchScratchDiskFull = errors.New("review fetch volume lacks space for the scratch directory")
+var errFetchProbeDiskFull = errors.New("review fetch volume lacks space for the hard-link probe")
+
+func fetchLinkProbeError(err error) error {
+	if fetchDiskFull(err) {
+		return errors.Join(errMaterialize, errFetchProbeDiskFull)
+	}
+	return errConfiguration
+}
+
+// Check each component before object inspection or the link probe.
+// Git creates these children itself; they need not have the private root's mode.
+func validateFetchCachePackPath(cache string) error {
+	objects := filepath.Join(cache, "objects")
+	for _, path := range []string{objects, filepath.Join(objects, "pack")} {
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errConfiguration
+		}
+	}
+	return nil
+}
+
 // qualifyFetchLinks checks the actual primitive required for publication.
 // The probe uses unique private names, never a Git-discoverable pack name.
 func qualifyFetchLinks(sourceDir, destinationDir string) error {
+	return qualifyFetchLinksWithCreate(sourceDir, destinationDir, os.CreateTemp)
+}
+
+func qualifyFetchLinksWithCreate(sourceDir, destinationDir string, createTemp func(string, string) (*os.File, error)) error {
 	for _, dir := range []string{sourceDir, destinationDir} {
 		info, err := os.Lstat(dir)
 		if err != nil || !info.IsDir() {
 			return errConfiguration
 		}
 	}
-	probe, err := os.CreateTemp(sourceDir, ".link-probe-")
-	if err != nil {
-		return errConfiguration
-	}
-	name := probe.Name()
-	closeErr := probe.Close()
-	if closeErr != nil {
-		_ = os.Remove(name)
-		return errConfiguration
-	}
 	// This exact private destination name is reserved for the probe under
 	// the owning fetch lease. Recover it after an interrupted invocation;
 	// never sweep directory prefixes or remove unknown contents.
 	destination := filepath.Join(destinationDir, ".firecontroller-link-probe")
 	if err := recoverFetchLinkProbe(destination); err != nil {
-		_ = os.Remove(name)
 		return err
+	}
+	probe, err := createTemp(sourceDir, ".link-probe-")
+	if err != nil {
+		return fetchLinkProbeError(err)
+	}
+	name := probe.Name()
+	closeErr := probe.Close()
+	if closeErr != nil {
+		_ = os.Remove(name)
+		return fetchLinkProbeError(closeErr)
 	}
 	if err := os.Mkdir(destination, 0o700); err != nil {
 		_ = os.Remove(name)
-		return errConfiguration
+		return fetchLinkProbeError(err)
 	}
 	target := filepath.Join(destination, "probe")
 	linkErr := os.Link(name, target)
@@ -600,7 +659,13 @@ func qualifyFetchLinks(sourceDir, destinationDir string) error {
 	}
 	destErr := os.Remove(destination)
 	sourceErr := os.Remove(name)
-	if errors.Join(linkErr, unlinkErr, destErr, sourceErr) != nil {
+	if probeErr := errors.Join(linkErr, unlinkErr, destErr, sourceErr); fetchDiskFull(probeErr) {
+		return fetchLinkProbeError(probeErr)
+	}
+	if linkErr != nil {
+		return fmt.Errorf("%w: review fetch scratch and cache packs must support hard links between them", errConfiguration)
+	}
+	if errors.Join(unlinkErr, destErr, sourceErr) != nil {
 		return errConfiguration
 	}
 	return nil

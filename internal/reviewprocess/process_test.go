@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/reviewworkspace"
@@ -281,6 +282,9 @@ func TestUsageParserBindsExplicitBillingScopeToOwner(t *testing.T) {
 func TestUsageRetriesOnlyReportedProviderLookupFailure(t *testing.T) {
 	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
 	valid := usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)
+	partial := strings.Replace(unavailable, `"status":"unavailable"`, `"status":"partial"`, 1)
+	matchingScope := strings.Replace(partial, `"usageBillingStatus":null`, `"usageBillingStatus":null,"scope":"user","user":"owner"`, 1)
+	wrongScope := strings.Replace(matchingScope, `"user":"owner"`, `"user":"other"`, 1)
 	for _, test := range []struct {
 		name, first, second string
 		code, calls         int
@@ -289,6 +293,8 @@ func TestUsageRetriesOnlyReportedProviderLookupFailure(t *testing.T) {
 		{"recovered", unavailable, valid, 1, 2, ""},
 		{"verified exhaustion after retry", unavailable, usageJSON("owner/repo", "owner", 0, 3, 1000, 3600000), 1, 2, "rate_limited"},
 		{"persistent", unavailable, unavailable, 0, 2, FailureStageLookupFailed},
+		{"matching personal billing scope", matchingScope, valid, 0, 2, ""},
+		{"wrong billing scope", wrongScope, valid, 0, 1, FailureStageResponseUnproven},
 		{"wrong organization", strings.ReplaceAll(unavailable, `"owner"`, `"other"`), valid, 0, 1, FailureStageResponseUnproven},
 		{"other provider refusal", strings.ReplaceAll(unavailable, "lookup_failed", "forbidden"), valid, 0, 1, FailureStageResponseUnproven},
 		{"valid payload with failed command", valid, valid, 1, 1, FailureStageCommandFailed},
@@ -332,19 +338,25 @@ printf '%%s\n' "$*" >> %s; printf '%%s' %q; exit %d`, shellPath(log), shellPath(
 }
 
 func TestUsageDeadlineDuringLookupRetryWaitIsTimeout(t *testing.T) {
-	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
-	f := newProcessFixture(t)
-	log := filepath.Join(f.dir, "usage-invocations")
-	r := f.runner(t, fmt.Sprintf("printf '%%s\\n' \"$*\" >> %s; printf '%%s' %q; exit 1", shellPath(log), unavailable))
-	r.usageTimeout = 600 * time.Millisecond
-	got, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
-	var failure *Error
-	if !errors.As(err, &failure) || failure.FailureStage != FailureStageTimeout || got != (Usage{}) {
-		t.Fatal("retry wait did not retain deadline classification", got, err)
-	}
-	if raw, err := os.ReadFile(log); err != nil || string(raw) != "usage --agent\n" {
-		t.Fatal("deadline during backoff should not start a second command", string(raw), err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 600*time.Millisecond)
+		defer cancel()
+		calls := 0
+		got, err := readUsageWithLookupRetry(t.Context(), ctx, func() (Usage, error) {
+			calls++
+			if ctx.Err() != nil {
+				t.Fatal("lookup did not return before its deadline")
+			}
+			return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageLookupFailed}
+		})
+		var failure *Error
+		if !errors.As(err, &failure) || failure.FailureStage != FailureStageTimeout || got != (Usage{}) {
+			t.Fatal("retry wait did not retain deadline classification", got, err)
+		}
+		if calls != 1 {
+			t.Fatal("deadline during backoff should not start a second probe", calls)
+		}
+	})
 }
 
 func TestUsageParserRequiresAvailableInactiveBilling(t *testing.T) {
@@ -499,6 +511,33 @@ func TestUsagePermitExpiresAndInvalidConstructorFieldsAreRejected(t *testing.T) 
 	}
 	if _, err := New(f.manager, f.executable(t, "exit 0"), map[string]string{"HOME": "relative/home"}); !errorCode(err, "configuration_invalid") {
 		t.Fatalf("relative auth path accepted: %v", err)
+	}
+}
+
+func TestReviewCannotRetireAnotherAttemptPreparingToStart(t *testing.T) {
+	f := newProcessFixture(t)
+	r := f.runner(t, "exit 0")
+	key := keyFor(f.workspace)
+	permit := &usagePermit{workspace: key, issued: r.now()}
+	r.permits[key] = permit
+	owner := r.claimReviewPermit(key)
+	if owner != permit {
+		t.Fatal("first attempt did not claim the permit")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if capture, err := r.Review(ctx, f.workspace); !errorCode(err, "permit_required") || capture.Started {
+		t.Fatalf("competing attempt entered preparation: %+v %v", capture, err)
+	}
+	cancel()
+	starts := 0
+	verify := func(context.Context) error { return nil }
+	launch := func() error { starts++; return nil }
+	if err := r.startWithReviewPermit(t.Context(), key, owner, verify, launch); err != nil {
+		t.Fatal("competing attempt revoked owner's admission", err)
+	}
+	if err := r.startWithReviewPermit(t.Context(), key, owner, verify, launch); !errorCode(err, "permit_required") || starts != 1 {
+		t.Fatalf("claimed permit did not remain one-use: starts=%d err=%v", starts, err)
 	}
 }
 
@@ -674,11 +713,24 @@ func outcomeUnknown(err error) bool {
 	return errors.As(err, &typed) && typed.OutcomeUnknown
 }
 
-func ownedDescendantRunning(pid int) bool {
+func ownedDescendantRunning(pid int) (bool, error) {
 	// A zombie has exited; only its system parent can reap it. Do not mistake
 	// a defunct adopted worker for execution that survived cancellation.
 	output, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
-	return err == nil && strings.TrimSpace(string(output)) != "" && !strings.HasPrefix(strings.TrimSpace(string(output)), "Z")
+	state := strings.TrimSpace(string(output))
+	if err != nil {
+		var exit *exec.ExitError
+		// ps uses exit 1 without a diagnostic when the selected process is
+		// absent. An executable failure or diagnostic is not exit evidence.
+		if errors.As(err, &exit) && exit.ExitCode() == 1 && state == "" && len(exit.Stderr) == 0 {
+			return false, nil
+		}
+		return false, fmt.Errorf("observe owned descendant %d: %w", pid, err)
+	}
+	if state == "" {
+		return false, fmt.Errorf("observe owned descendant %d: missing process state", pid)
+	}
+	return !strings.HasPrefix(state, "Z"), nil
 }
 
 func readOwnedDescendantPID(t *testing.T, path string) int {
@@ -689,7 +741,10 @@ func readOwnedDescendantPID(t *testing.T, path string) int {
 		pid, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
 		if err == nil && parseErr == nil && pid > 1 && pid != os.Getpid() {
 			t.Cleanup(func() {
-				if ownedDescendantRunning(pid) {
+				running, err := ownedDescendantRunning(pid)
+				if err != nil {
+					t.Error(err)
+				} else if running {
 					// Safety cleanup on failure only, never the success condition.
 					if process, err := os.FindProcess(pid); err == nil {
 						_ = process.Kill()
@@ -709,7 +764,11 @@ func assertOwnedDescendantExited(t *testing.T, pid int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if !ownedDescendantRunning(pid) {
+		running, err := ownedDescendantRunning(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !running {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -795,8 +854,15 @@ fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), body))
 			} else if !outcomeUnknown(result.err) {
 				t.Fatal("interrupted review was falsely completed", result.err)
 			}
+			if mode == "timeout" && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Fatalf("descendant fixture did not reach the deadline: %v", ctx.Err())
+			}
 			assertOwnedDescendantExited(t, pid)
-			if !ownedDescendantRunning(unrelated.Process.Pid) {
+			running, err := ownedDescendantRunning(unrelated.Process.Pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !running {
 				t.Fatal("review cleanup killed an unrelated sibling process")
 			}
 			if _, err := r.Review(t.Context(), f.workspace); !errorCode(err, "permit_required") {
@@ -1081,24 +1147,110 @@ printf '%%s' %q`, shellPath(started), shellPath(release), usageJSON("owner/repo"
 	}
 }
 
+func TestUsageClassifiesInitialVerificationBeforeLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+	}{
+		{"local Git unavailable", "usage_unavailable"},
+		{"workspace contents changed", "source_changed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProcessFixture(t)
+			launched := filepath.Join(f.dir, "unexpected-usage-launch")
+			r := f.runner(t, fmt.Sprintf(": > %s", shellPath(launched)))
+			if tc.code == "usage_unavailable" {
+				wrapper := filepath.Join(f.dir, "temporary-git")
+				if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				r.manager, err = reviewworkspace.New(filepath.Join(f.dir, "private-data"), wrapper)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(wrapper); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(filepath.Join(f.workspace.Directory, "source.txt"), []byte("local edit\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); !errorCode(err, tc.code) {
+				t.Fatalf("initial verification: want %s, got %v", tc.code, err)
+			}
+			if _, err := os.Stat(launched); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("usage launched without initial verification", err)
+			}
+		})
+	}
+}
+
+func TestFirstUsageVerifiesAfterHomePreparation(t *testing.T) {
+	f := newIsolatedHomeFixture(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	homes := filepath.Join(f.dir, "homes")
+	marker := filepath.Join(f.dir, "verified-in-home-preparation")
+	wrapper := filepath.Join(f.dir, "git-availability-wrapper")
+	if err := os.WriteFile(wrapper, []byte(fmt.Sprintf(`#!/bin/sh
+for home in %s/run-*; do
+  if [ -d "$home" ]; then : > %s; exit 73; fi
+done
+exec %s "$@"
+`, shellPath(homes), shellPath(marker), shellPath(git))), 0700); err != nil {
+		t.Fatal(err)
+	}
+	launched := filepath.Join(f.dir, "unexpected-usage-launch")
+	r, err := New(f.manager, f.executable(t, fmt.Sprintf(": > %s", shellPath(launched))),
+		map[string]string{"HOME": filepath.Join(f.dir, "shared")}, WithIsolatedHomes(homes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.manager, err = reviewworkspace.New(filepath.Join(f.dir, "private-data"), wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); !errorCode(err, "usage_unavailable") {
+		t.Fatal("local verification outage was not reported", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("first probe did not verify after home preparation", err)
+	}
+	if _, err := os.Stat(launched); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("usage launched after a local verification outage", err)
+	}
+}
+
 func TestUsageRetryReportsLocalVerificationUnavailable(t *testing.T) {
 	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
-	f := newProcessFixture(t)
+	f := newIsolatedHomeFixture(t)
 	git, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
 	}
 	invocations := filepath.Join(f.dir, "usage-invocations")
 	gitWrapper := filepath.Join(f.dir, "git-wrapper")
+	homes := filepath.Join(f.dir, "homes")
+	guardObservedHome := filepath.Join(f.dir, "guard-observed-home")
 	if err := os.WriteFile(gitWrapper, []byte(fmt.Sprintf(`#!/bin/sh
-if [ -f %s ]; then exit 73; fi
+if [ -f %s ]; then
+  for home in %s/run-*; do
+    if [ -d "$home" ]; then : > %s; break; fi
+  done
+  exit 73
+fi
 exec %s "$@"
-`, shellPath(invocations), shellPath(git))), 0700); err != nil {
+`, shellPath(invocations), shellPath(homes), shellPath(guardObservedHome), shellPath(git))), 0700); err != nil {
 		t.Fatal(err)
 	}
-	r := f.runner(t, fmt.Sprintf(`printf '%%s\n' "$*" >> %s
+	r, err := New(f.manager, f.executable(t, fmt.Sprintf(`printf '%%s\n' "$*" >> %s
 printf '%%s' %q
-exit 1`, shellPath(invocations), unavailable))
+exit 1`, shellPath(invocations), unavailable)),
+		map[string]string{"HOME": filepath.Join(f.dir, "shared")}, WithIsolatedHomes(homes))
+	if err != nil {
+		t.Fatal(err)
+	}
 	r.manager, err = reviewworkspace.New(filepath.Join(f.dir, "private-data"), gitWrapper)
 	if err != nil {
 		t.Fatal(err)
@@ -1113,6 +1265,9 @@ exit 1`, shellPath(invocations), unavailable))
 	}
 	if raw, err := os.ReadFile(invocations); err != nil || string(raw) != "usage --agent\n" {
 		t.Fatalf("provider command should not retry without verification: %q %v", raw, err)
+	}
+	if _, err := os.Stat(guardObservedHome); err != nil {
+		t.Fatal("retry verification did not run after HOME preparation", err)
 	}
 	if err := os.Remove(invocations); err != nil {
 		t.Fatal(err)
@@ -1146,9 +1301,9 @@ func TestVerifiedExhaustionFencesOnlyOlderMatchingAdmissions(t *testing.T) {
 	otherRepo, otherOrg := key("other-repo", "owner/other"), key("other-org", "owner/repo")
 	r := &Runner{permits: map[workspaceKey]*usagePermit{issued: {workspace: issued}, newer: {workspace: newer}, otherRepo: {workspace: otherRepo}, otherOrg: {workspace: otherOrg}},
 		usageGeneration: map[workspaceKey]usageQuery{
-			issued: {generation: 1, organization: "owner"}, pending: {generation: 2, organization: "owner"},
-			newer: {generation: 6, organization: "owner"}, reading: {generation: 5, organization: "owner"},
-			otherRepo: {generation: 3, organization: "owner"}, otherOrg: {generation: 4, organization: "another"},
+			issued: {generation: 1, launched: 1, organization: "owner"}, pending: {generation: 2, launched: 2, organization: "owner"},
+			newer: {generation: 6, launched: 6, organization: "owner"}, reading: {generation: 5, launched: 5, organization: "owner"},
+			otherRepo: {generation: 3, launched: 3, organization: "owner"}, otherOrg: {generation: 4, launched: 4, organization: "another"},
 		}}
 	r.fenceOlderQuotaPermits(reading, "owner", 5)
 	if r.usageGeneration[issued] != (usageQuery{}) || r.permits[issued] != nil {
@@ -1161,6 +1316,92 @@ func TestVerifiedExhaustionFencesOnlyOlderMatchingAdmissions(t *testing.T) {
 		if r.usageGeneration[live] == (usageQuery{}) || r.permits[live] == nil {
 			t.Fatal("exhaustion disturbed an unrelated or newer admission")
 		}
+	}
+}
+
+func TestReviewPreStartVerificationOutageDoesNotReportSourceChanged(t *testing.T) {
+	f := newProcessFixture(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	localGit := filepath.Join(f.dir, "verification-git")
+	if err := os.Symlink(git, localGit); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := reviewworkspace.New(filepath.Join(f.dir, "private-data"), localGit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Verify(t.Context(), f.workspace); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(localGit); err != nil {
+		t.Fatal(err)
+	}
+	key := keyFor(f.workspace)
+	now := time.Now()
+	permit := &usagePermit{workspace: key, issued: now}
+	r := &Runner{manager: manager, now: func() time.Time { return now }, permits: map[workspaceKey]*usagePermit{key: permit}}
+	capture, err := r.ReviewWithStart(t.Context(), f.workspace, func(time.Time) {
+		t.Fatal("command started without initial verification")
+	})
+	if capture.Started || !errorCode(err, "process_failed") || outcomeUnknown(err) {
+		t.Fatalf("initial verification outage was not a known process failure: %+v %v", capture, err)
+	}
+	err = r.startWithReviewPermit(t.Context(), key, permit, func(ctx context.Context) error {
+		return manager.Verify(ctx, f.workspace)
+	}, func() error {
+		t.Fatal("command started without verified source")
+		return nil
+	})
+	if !errorCode(err, "process_failed") || outcomeUnknown(err) {
+		t.Fatalf("pre-start verification outage was not a known process failure: %v", err)
+	}
+}
+
+func TestUsageProbeBecomesFenceableOnlyAtLaunch(t *testing.T) {
+	key := workspaceKey{directory: "prepared", repositoryCanonical: "owner/repo"}
+	newer := workspaceKey{directory: "newer", repositoryCanonical: key.repositoryCanonical}
+	zero := workspaceKey{directory: "zero", repositoryCanonical: key.repositoryCanonical}
+	r := &Runner{usageGeneration: map[workspaceKey]usageQuery{
+		key:   {generation: 1, organization: "owner"},
+		newer: {generation: 2, organization: "owner"},
+	}}
+	r.nextGeneration.Store(4)
+	r.fenceOlderQuotaPermits(zero, "owner", 4)
+	if r.usageGeneration[key].positiveFenced {
+		t.Fatal("unlaunched first probe was fenced")
+	}
+	verify := func(context.Context) error { return nil }
+	launch := func() error { return nil }
+	if err := r.startUsageProbe(t.Context(), key, 1, verify, launch); err != nil {
+		t.Fatal(err)
+	}
+	collected := r.nextGeneration.Add(1)
+	// Another probe can start while the captured observation is being
+	// cleaned up and verified, before the fence is applied.
+	if err := r.startUsageProbe(t.Context(), newer, 2, verify, launch); err != nil {
+		t.Fatal(err)
+	}
+	r.fenceOlderQuotaPermits(zero, "owner", collected)
+	if q := r.usageGeneration[newer]; q.positiveFenced || q.launched <= collected {
+		t.Fatalf("probe launched after output collection was fenced: %+v", q)
+	}
+	if !r.usageGeneration[key].positiveFenced {
+		t.Fatal("probe launched before the zero was not fenced")
+	}
+	if err := r.startUsageProbe(t.Context(), key, 1, verify, launch); err != nil {
+		t.Fatal(err)
+	}
+	if q := r.usageGeneration[key]; q.positiveFenced || q.launched != 8 || q.generation != 1 {
+		t.Fatalf("retry did not get fresh launch order under the original token: %+v", q)
+	}
+	if err := r.startUsageProbe(t.Context(), key, 2, verify, func() error {
+		t.Fatal("invalid token launched")
+		return nil
+	}); err == nil {
+		t.Fatal("invalid token passed")
 	}
 }
 

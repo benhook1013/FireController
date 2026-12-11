@@ -72,6 +72,15 @@ func TestReviewFileCountRenameThresholdAtOneHundredAndCanonicalPatchUnchanged(t 
 			if err != nil || qualified != wantCoverage {
 				t.Fatal("rename-aware coverage qualification disagrees with materialized threshold", qualified, err)
 			}
+			if tc.name == "exact" {
+				oldOnly := slices.DeleteFunc(slices.Clone(raw), func(path string) bool { return path == "renamed.ignore" })
+				if len(oldOnly) != int(count) {
+					t.Fatal("fixture did not preserve the logical claim count")
+				}
+				if qualified, err := f.manager.QualifyChangedFileCoverage(t.Context(), w, oldOnly); err != nil || qualified != reviewworkspace.ChangedFileCoveragePartial {
+					t.Fatal("coverage accepted the old path in place of the rename destination", qualified, err)
+				}
+			}
 			if covered, err := f.manager.CoversChangedFiles(t.Context(), w, raw); err != nil || !covered {
 				t.Fatal("complete raw coverage was lost", covered, err)
 			}
@@ -109,6 +118,43 @@ func TestReviewFileCountSkipsRenamePassForOnePath(t *testing.T) {
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("one-path comparison ran an unnecessary rename pass", err)
 	}
+}
+
+func TestComparisonReadsVerifyOnlyAtTheirBoundaries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("controlled Git wrapper requires a Unix shell")
+	}
+	f := newFixture(t)
+	w := prepare(t, f, "comparison_read_boundaries")
+	dir := t.TempDir()
+	log := filepath.Join(dir, "steps")
+	wrapper := filepath.Join(dir, "comparison-git")
+	script := "#!/bin/sh\nfor arg do\ncase \"$arg\" in\n" +
+		"--porcelain=v1) printf 'verify\\n';;\n" +
+		"--name-only) printf 'raw\\n';;\n" +
+		"--name-status) printf 'rename\\n';;\n" +
+		"esac\ndone >> " + reviewCountShellQuote(log) + "\nexec " + reviewCountShellQuote(f.git) + " \"$@\"\n"
+	write(t, wrapper, script, 0700)
+	m, err := reviewworkspace.New(f.root, wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSteps := func(want string) {
+		t.Helper()
+		steps, err := os.ReadFile(log)
+		if err != nil || string(steps) != want {
+			t.Fatalf("comparison read steps = %q, %v; want %q", steps, err, want)
+		}
+	}
+	if count, err := m.ReviewFileCount(t.Context(), w); err != nil || count != 2 {
+		t.Fatalf("two-path review count = %d, %v", count, err)
+	}
+	assertSteps("verify\nraw\nrename\nverify\n")
+	write(t, log, "", 0600)
+	if paths, err := m.ChangedFiles(t.Context(), w); err != nil || len(paths) != 2 {
+		t.Fatalf("two-path raw comparison = %v, %v", paths, err)
+	}
+	assertSteps("verify\nraw\nverify\n")
 }
 
 func TestReviewRenameCoverageUsesBoundedLimitIndependentOfGitConfig(t *testing.T) {
@@ -191,6 +237,7 @@ func TestReviewFileCountValidatesBothSidesBeforeCollapsingExactRename(t *testing
 
 func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(t *testing.T) {
 	f := newFixture(t)
+	const privatePath = "not-in-raw-list"
 	for _, tc := range []struct {
 		name, output string
 		mutate       bool
@@ -199,7 +246,7 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 		{"missing_all", "", false},
 		{"empty_path", "\x00", false},
 		{"nonportable", "bad\\name\x00", false},
-		{"foreign", "M\x00not-in-raw-list\x00", false},
+		{"foreign", "M\x00" + privatePath + "\x00", false},
 		{"too_many_logical", "source.txt\x00base-only.txt\x00.gitignore\x00", false},
 		{"count_bound", "M\x00source.txt\x00" + strings.Repeat("M\x00base-only.txt\x00", 10000), false},
 		{"output_bound", strings.Repeat("a", (8<<20)+6), false},
@@ -209,28 +256,51 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 			w := prepare(t, f, "count_"+tc.name)
 			output := filepath.Join(t.TempDir(), "paths")
 			write(t, output, tc.output, 0600)
-			script := ""
+			script := "exec /bin/cat " + reviewCountShellQuote(output)
 			if tc.mutate {
-				script = "printf changed > source.txt\n"
+				control := reviewCountGit(t, f, script)
+				if count, err := control.ReviewFileCount(t.Context(), w); err != nil || count != 2 {
+					t.Fatalf("unchanged control did not accept the count: %d, %v", count, err)
+				}
+				if covered, err := control.CoversChangedFiles(t.Context(), w, []string{"source.txt"}); err != nil || covered {
+					t.Fatalf("unchanged control did not report partial coverage: %v, %v", covered, err)
+				}
+				script = "printf changed > source.txt || exit 73\n" + script
 			}
-			script += "exec /bin/cat " + reviewCountShellQuote(output)
 			if tc.name == "output_bound" {
 				script = "/bin/cat " + reviewCountShellQuote(output) + "\nexit 73"
 			}
 			m := reviewCountGit(t, f, script)
 			count, err := m.ReviewFileCount(t.Context(), w)
-			if err == nil || count != 0 || strings.Contains(err.Error(), f.root) || tc.output != "" && strings.Contains(err.Error(), tc.output) {
+			if err == nil || count != 0 || strings.Contains(err.Error(), f.root) || strings.Contains(err.Error(), privatePath) || tc.output != "" && strings.Contains(err.Error(), tc.output) {
 				t.Fatal("invalid comparison count accepted or disclosed private details")
 			}
 			if tc.name == "output_bound" && err.Error() != "review workspace verification failed" {
 				t.Fatal("runner reached the wrapper exit instead of refusing oversized output")
 			}
+			assertFinalVerification := func(w reviewworkspace.Workspace, err error) {
+				t.Helper()
+				if err.Error() != "review workspace verification failed" {
+					t.Fatalf("workspace change did not reach final verification: %v", err)
+				}
+				data, readErr := os.ReadFile(filepath.Join(w.Directory, "source.txt"))
+				if readErr != nil || string(data) != "changed" {
+					t.Fatalf("workspace fixture mutation did not succeed: %v", readErr)
+				}
+			}
+			if tc.mutate {
+				assertFinalVerification(w, err)
+			}
 			coverageWorkspace := w
 			if tc.mutate {
 				coverageWorkspace = prepare(t, f, "coverage_"+tc.name)
 			}
-			if covered, err := m.CoversChangedFiles(t.Context(), coverageWorkspace, []string{"source.txt"}); err == nil || covered {
-				t.Fatal("invalid rename scope granted coverage", covered, err)
+			covered, coverageErr := m.CoversChangedFiles(t.Context(), coverageWorkspace, []string{"source.txt"})
+			if coverageErr == nil || covered || strings.Contains(coverageErr.Error(), privatePath) {
+				t.Fatal("invalid rename scope granted coverage or disclosed private details")
+			}
+			if tc.mutate {
+				assertFinalVerification(coverageWorkspace, coverageErr)
 			}
 		})
 	}
@@ -269,23 +339,37 @@ func TestReviewFileCountEmptyAndCancelledReads(t *testing.T) {
 	commitChangedFiles(t, &f)
 	w = prepare(t, f, "cancel_rename_count")
 	marker := filepath.Join(t.TempDir(), "entered")
-	m := reviewCountGit(t, f, "printf entered > "+reviewCountShellQuote(marker)+"\nexec /bin/sleep 5")
-	ctx, cancel = context.WithTimeout(t.Context(), 3*time.Second)
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("cancellation fixture requires sleep")
+	}
+	m := reviewCountGit(t, f, "printf entered > "+reviewCountShellQuote(marker)+" || exit 73\nexec "+reviewCountShellQuote(sleep)+" 10")
+	ctx, cancel = context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { _, err := m.ReviewFileCount(ctx, w); done <- err }()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	// Give setup its own watchdog; measure cancellation only after the
+	// wrapper has reached the rename pass.
+	startup := time.NewTimer(8 * time.Second)
+	defer startup.Stop()
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for {
 		if _, err := os.Stat(marker); err == nil {
 			break
 		}
-		time.Sleep(5 * time.Millisecond)
+		select {
+		case err := <-done:
+			t.Fatalf("rename-count pass returned before starting: %v", err)
+		case <-startup.C:
+			t.Fatal("rename-count pass did not start")
+		case <-poll.C:
+		}
 	}
-	_, entered := os.Stat(marker)
 	cancel()
 	select {
 	case err := <-done:
-		if entered != nil || err == nil || strings.Contains(err.Error(), f.root) {
+		if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), f.root) {
 			t.Fatal("rename-count pass did not cancel safely")
 		}
 	case <-time.After(time.Second):

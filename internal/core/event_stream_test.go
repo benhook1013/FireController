@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func streamFixture(t *testing.T) (*Store, Scope, string) {
@@ -996,5 +998,38 @@ func TestSplitInboxSuffixProofHandlesNewEventsAndAging(t *testing.T) {
 	}
 	if expired, _ := observe(now.Add(time.Hour)); !expired {
 		t.Fatal("an earlier proof must not suppress natural age expiry")
+	}
+}
+
+type assignmentBoundaryTestSQLiteError int
+
+func (e assignmentBoundaryTestSQLiteError) Code() int     { return int(e) }
+func (e assignmentBoundaryTestSQLiteError) Error() string { return "fixture SQLite read failure" }
+
+func TestAssignmentBoundaryReadErrorPreservesOperationalFaults(t *testing.T) {
+	invalid := assignmentEventUnavailable()
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantRaw bool
+	}{
+		{"memory pressure", assignmentBoundaryTestSQLiteError(sqlite3.SQLITE_NOMEM), true},
+		{"extended IO error", assignmentBoundaryTestSQLiteError(sqlite3.SQLITE_IOERR_READ), true},
+		{"extended busy", assignmentBoundaryTestSQLiteError(sqlite3.SQLITE_BUSY_SNAPSHOT), true},
+		{"cancelled", context.Canceled, true},
+		{"wrong schema", assignmentBoundaryTestSQLiteError(sqlite3.SQLITE_ERROR), false},
+		{"corrupt", assignmentBoundaryTestSQLiteError(sqlite3.SQLITE_CORRUPT), false},
+		{"missing cutover", sql.ErrNoRows, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fmt.Errorf("fixture cutover read: %w", tc.err)
+			want := invalid
+			if tc.wantRaw {
+				want = err
+			}
+			if got := assignmentBoundaryReadError(err, invalid); got != want {
+				t.Fatalf("boundary classified %v as %v, want %v", tc.err, got, want)
+			}
+		})
 	}
 }

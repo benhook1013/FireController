@@ -75,7 +75,11 @@ func (c *Client) WorkersWithRetired(ctx context.Context, options PageOptions, in
 }
 func (c *Client) Jobs(ctx context.Context, options PageOptions, filter JobFilter) (Page[JobSummary], error) {
 	q, err := pageQuery(options)
-	if err != nil || filter.WorkerID != "" && !validID(filter.WorkerID) || filter.Status != "" && filter.Status != "open" && !validStatus(filter.Status) {
+	validWorkerFilter := validID(filter.WorkerID)
+	if filter.Status == "open" {
+		validWorkerFilter = validJobOwner(filter.WorkerID)
+	}
+	if err != nil || filter.WorkerID != "" && !validWorkerFilter || filter.Status != "" && filter.Status != "open" && !validStatus(filter.Status) {
 		return Page[JobSummary]{}, validation()
 	}
 	if filter.WorkerID != "" {
@@ -120,7 +124,7 @@ func (c *Client) validJob(value Job) bool {
 	return validID(value.ID) && value.ProjectID == c.identity.ProjectID && cleanText(value.Title, 240) && len(value.Brief) <= 32<<10 && validJobOwner(value.WorkerID) && validStatus(value.Status) && value.Revision >= 1 && cleanText(value.CreatedAt, 64) && cleanText(value.UpdatedAt, 64) && (value.Progress == nil || validJobProgress(*value.Progress))
 }
 
-// A returned owner is retained data, not a route or filter selector. Match
+// An opaque owner is response data or an exact open-list filter, not a route ID. Match
 // the server's bound on the original assignment recipient envelope.
 func validJobOwner(value string) bool {
 	if value == "" || validID(value) {
@@ -172,8 +176,9 @@ func (c *Client) validJobReadSections(value Job) bool {
 		return false
 	}
 	seen = make(map[string]bool, len(value.Notes.Items))
-	for _, note := range value.Notes.Items {
-		if !c.validNoteSummary(note) || note.JobID != value.ID || note.Status != "pending" || seen[note.ID] {
+	for i, note := range value.Notes.Items {
+		if !c.validNoteSummary(note) || note.JobID != value.ID || note.Status != "pending" || seen[note.ID] ||
+			i > 0 && !notePrecedes(value.Notes.Items[i-1], note) {
 			return false
 		}
 		seen[note.ID] = true

@@ -86,6 +86,14 @@ func TestVerifySealedSHA1PackRealPairWithoutRepository(t *testing.T) {
 	if err := f.manager.verifySealedSHA1Pack(ctx, f.pack, f.index, f.size); err != nil {
 		t.Fatalf("verified local pair refused: %v", err)
 	}
+	rawDotPath := func(path string) string {
+		return filepath.Dir(path) + string(os.PathSeparator) + "." + string(os.PathSeparator) + filepath.Base(path)
+	}
+	for _, pair := range [][2]string{{rawDotPath(f.pack), f.index}, {f.pack, rawDotPath(f.index)}} {
+		if err := f.manager.verifySealedSHA1Pack(ctx, pair[0], pair[1], f.size); !errors.Is(err, errInput) {
+			t.Fatalf("non-canonical input was not refused before verification: %v", err)
+		}
+	}
 	entries, err := os.ReadDir(filepath.Dir(f.pack))
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("verification created extra files: %v, %v", entries, err)

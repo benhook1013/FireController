@@ -14,6 +14,18 @@ type scratchFetchRunner func(ctx context.Context, directory, token string, args 
 
 const maxSealedFetchPackEntries = 512
 
+var errFetchSealDiskFull = errors.New("review fetch volume lacks space for the independent sealed pack copy")
+
+func sealedFetchSetupError(ctx context.Context, err error) error {
+	if stopped := ctx.Err(); stopped != nil {
+		return stopped
+	}
+	if fetchDiskFull(err) {
+		return errFetchSealDiskFull
+	}
+	return errMaterialize
+}
+
 // provisionVerifiedFetchScratch combines the production scratch sequencer
 // with its verifier and publisher.
 // The caller must own the fetch gate and a frozen, private stable destination.
@@ -93,19 +105,19 @@ func sealScratchFetchView(ctx context.Context, packRoot *os.Root, sealed, frozen
 	viewPackDir := filepath.Join(view, "objects", "pack")
 	for _, path := range []string{viewPackDir, filepath.Join(view, "objects", "info"), filepath.Join(view, "refs")} {
 		if err := os.MkdirAll(path, 0o700); err != nil {
-			return nil, "", errMaterialize
+			return nil, "", sealedFetchSetupError(ctx, err)
 		}
 	}
 	// Lay out a neutral bare view without starting any initializer with
 	// access to the copied data. No scratch config, refs, or metadata crosses.
 	for name, value := range map[string]string{"HEAD": "ref: refs/heads/sealed\n", "config": "[core]\n\tbare = true\n\trepositoryformatversion = 0\n"} {
 		if err := os.WriteFile(filepath.Join(view, name), []byte(value), 0o600); err != nil {
-			return nil, "", errMaterialize
+			return nil, "", sealedFetchSetupError(ctx, err)
 		}
 	}
 	if frozenObjects != "" {
 		if err := writeFetchScratchAlternate(view, frozenObjects); err != nil {
-			return nil, "", err
+			return nil, "", sealedFetchSetupError(ctx, err)
 		}
 	}
 	var pairs []scratchPackPair
@@ -130,7 +142,7 @@ func sealScratchFetchView(ctx context.Context, packRoot *os.Root, sealed, frozen
 				return nil, "", err
 			}
 			if err := os.Link(target, filepath.Join(viewPackDir, filepath.Base(target))); err != nil {
-				return nil, "", errMaterialize
+				return nil, "", sealedFetchSetupError(ctx, err)
 			}
 		}
 		pairs = append(pairs, pair)
@@ -210,18 +222,40 @@ func copyScratchFetchPack(ctx context.Context, root *os.Root, path, target strin
 	}
 	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return 0, errMaterialize
+		return 0, sealedFetchSetupError(ctx, err)
 	}
 	reader := sealedPackReader{ctx, in}
-	n, copyErr := io.CopyBuffer(out, io.LimitReader(reader, stat.Size()), buf)
+	writer := sealedPackDestination{Writer: out}
+	n, copyErr := io.CopyBuffer(&writer, io.LimitReader(reader, stat.Size()), buf)
 	var extra [1]byte
 	_, tailErr := reader.Read(extra[:])
 	closeErr := out.Close()
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if copyErr != nil || !errors.Is(tailErr, io.EOF) || closeErr != nil || n != stat.Size() {
+	if fetchDiskFull(writer.err) || fetchDiskFull(closeErr) {
+		return 0, errFetchSealDiskFull
+	}
+	if writer.err != nil || closeErr != nil {
+		return 0, errMaterialize
+	}
+	if copyErr != nil || !errors.Is(tailErr, io.EOF) || n != stat.Size() {
 		return 0, errVerification
 	}
 	return n, nil
+}
+
+// Keep write errors distinct from source errors returned by io.CopyBuffer.
+type sealedPackDestination struct {
+	io.Writer
+	err error
+}
+
+func (w *sealedPackDestination) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	w.err = err
+	return n, err
 }

@@ -176,6 +176,10 @@ const compactPreviewKeys = ['progress_summary', 'blocker', 'progress_truncated',
 function validSummary(value: unknown): value is JobSummary {
   return record(value) && keys(value, ['id', 'title', 'worker_id', 'status', 'revision'], compactPreviewKeys) && (!compactPreviewKeys.some(key => Object.hasOwn(value, key)) || checkpointText(value.progress_summary, 240, false) && checkpointText(value.blocker, 240, false) && typeof value.progress_truncated === 'boolean' && typeof value.blocker_truncated === 'boolean') && id(value.id) && contentText(value.title, 240) && jobOwner(value.worker_id) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0;
 }
+// Blocker IDs describe retained rows, not browser navigation selectors.
+function retainedBlockerID(value: unknown): value is string {
+  return contentText(value, 128) && value !== '.' && value !== '..' && !/[\/\\%?#\p{White_Space}\p{Cc}]/u.test(value);
+}
 const jobContextKeys = ['progress', 'checklist', 'notes', 'blocked_by'];
 function validJobContext(value: Record<string, unknown>, projectId: string): boolean {
   if (!jobContextKeys.some(key => Object.hasOwn(value, key))) return true;
@@ -187,10 +191,11 @@ function validJobContext(value: Record<string, unknown>, projectId: string): boo
     [progress.summary, progress.next, progress.blocker, ...progress.evidence].reduce((size, field) => size + new TextEncoder().encode(field).length, 0) <= 16 << 10 &&
     record(checklist) && keys(checklist, ['revision', 'remaining', 'completed', 'total']) &&
     nonnegative(checklist.revision) && nonnegative(checklist.completed) && nonnegative(checklist.total) &&
+    Number(checklist.total) <= 100 && (checklist.revision !== 0 || checklist.total === 0) &&
     validChecklistItems(checklist.remaining) && checklist.remaining.every(item => !item.done) &&
     Number(checklist.completed) + checklist.remaining.length === Number(checklist.total) &&
     typeof value.id === 'string' && validNotePage(notes, 5, projectId, {job_id: value.id}) &&
-    Array.isArray(blockers) && blockers.length <= 20 && blockers.every(id) && new Set(blockers).size === blockers.length;
+    Array.isArray(blockers) && blockers.length <= 20 && blockers.every(retainedBlockerID) && new Set(blockers).size === blockers.length;
 }
 function validJob(value: unknown, projectId: string): value is Job {
   return record(value) && keys(value, ['id', 'project_id', 'title', 'brief', 'worker_id', 'status', 'revision', 'created_at', 'updated_at'], jobContextKeys) && validJobContext(value, projectId) && value.project_id === projectId && id(value.id) && contentText(value.title, 240) && contentText(value.brief, 32768, true) && jobOwner(value.worker_id) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0 && timestamp(value.created_at) && timestamp(value.updated_at);
@@ -220,7 +225,10 @@ function coordinationText(value: unknown, max: number, required = false, multili
 function coordinationTime(value: unknown): value is string {
   return assessmentTime(value) && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/u.test(value);
 }
-function coordinationTimeKey(value: string): string { const [seconds, fraction = ''] = value.slice(0, -1).split('.'); return `${seconds}.${fraction.padEnd(9, '0')}`; }
+// The server orders note pages and signs cursors using the stored timestamp text.
+function followsNote(previous: NoteSummary, item: NoteSummary): boolean {
+  return item.created_at < previous.created_at || item.created_at === previous.created_at && item.id < previous.id;
+}
 function coordinationPage(value: unknown, limit: number): value is Record<string, unknown> & {items: unknown[]; has_more: boolean; cursor?: string} {
   return validPage(value, limit) && (!value.cursor || cursor(value.cursor) && coordinationText(value.cursor, 4096) && !/\s/u.test(value.cursor)) && (value.has_more || !value.cursor);
 }
@@ -241,10 +249,10 @@ function validWorkerPause(value: unknown, worker: string): value is WorkerPause 
 const noteFields = ['id', 'project_id', 'revision', 'worker_id', 'job_id', 'phase', 'kind', 'status', 'created_at', 'updated_at'];
 const noteActors = ['actor_id', 'actor_worker_id', 'recorded_at'];
 function validNoteFields(value: Record<string, unknown>, project: string): boolean {
-  return id(value.id) && value.project_id === project && positive(value.revision) && (value.worker_id === '' || id(value.worker_id)) && (value.job_id === '' || id(value.job_id)) && coordinationText(value.phase, 200, value.phase !== '') && (value.worker_id !== '' || value.job_id !== '' || value.phase !== '') && (value.kind === 'reminder' || value.kind === 'source') && typeof value.status === 'string' && ['pending', 'consumed', 'dismissed'].includes(value.status) && (value.revision !== 1 || value.status === 'pending') && coordinationTime(value.created_at) && coordinationTime(value.updated_at);
+  return id(value.id) && value.project_id === project && positive(value.revision) && (value.worker_id === '' || id(value.worker_id)) && (value.job_id === '' || id(value.job_id)) && coordinationText(value.phase, 200, value.phase !== '') && (value.worker_id !== '' || value.job_id !== '' || value.phase !== '') && (value.kind === 'reminder' || value.kind === 'source') && typeof value.status === 'string' && ['pending', 'consumed', 'dismissed'].includes(value.status) && (value.revision !== 1 || value.status === 'pending') && assessmentTime(value.created_at) && assessmentTime(value.updated_at);
 }
 function validNoteActor(value: Record<string, unknown>): boolean {
-  return id(value.actor_id) && (value.actor_worker_id === '' || id(value.actor_worker_id)) && coordinationTime(value.recorded_at) && value.recorded_at === value.updated_at;
+  return id(value.actor_id) && (value.actor_worker_id === '' || id(value.actor_worker_id)) && assessmentTime(value.recorded_at) && value.recorded_at === value.updated_at;
 }
 function validNoteSummary(value: unknown, project: string, history = false): value is NoteSummary | NoteHistorySummary {
   if (!record(value) || !keys(value, [...noteFields, 'body_preview', 'body_truncated', ...(history ? noteActors : [])]) || !validNoteFields(value, project) || !coordinationText(value.body_preview, 240, false, true) || value.body_preview === '' || typeof value.body_truncated !== 'boolean' || history && !validNoteActor(value)) return false;
@@ -262,9 +270,7 @@ function validNotePage(value: unknown, limit: number, project: string, options: 
         options.kind !== undefined && item.kind !== options.kind ||
         options.status !== 'all' && item.status !== (options.status ?? 'pending') ||
         options.job_id === undefined && options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) return false;
-    const time = coordinationTimeKey(item.created_at);
-    const previousTime = previous && coordinationTimeKey(previous.created_at);
-    if (previous && previousTime && (time > previousTime || time === previousTime && item.id >= previous.id)) return false;
+    if (previous && !followsNote(previous, item)) return false;
     seen.add(item.id);
     previous = item;
   }
@@ -724,8 +730,8 @@ export class Api {
     if (!coordinationPage(value, defaultLimit(options))) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
     const seen = new Set<string>(); let previous: NoteSummary | undefined;
     for (const item of value.items) {
-      if (!validNoteSummary(item, this.projectId) || seen.has(item.id) || options.job_id !== undefined && item.job_id !== options.job_id || options.phase !== undefined && item.phase !== options.phase || options.kind !== undefined && item.kind !== options.kind || options.status !== 'all' && item.status !== (options.status ?? 'pending') || options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
-      if (previous && (coordinationTimeKey(item.created_at) > coordinationTimeKey(previous.created_at) || coordinationTimeKey(item.created_at) === coordinationTimeKey(previous.created_at) && item.id >= previous.id)) throw new ApiError('invalid_response', 'The service returned an unordered note page.');
+      if (!validNoteSummary(item, this.projectId) || seen.has(item.id) || options.job_id !== undefined && item.job_id !== options.job_id || options.phase !== undefined && item.phase !== options.phase || options.kind !== undefined && item.kind !== options.kind || options.status !== 'all' && item.status !== (options.status ?? 'pending') || options.job_id === undefined && options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
+      if (previous && !followsNote(previous, item)) throw new ApiError('invalid_response', 'The service returned an unordered note page.');
       seen.add(item.id); previous = item;
     }
     return value as Page<NoteSummary>;

@@ -101,6 +101,12 @@ func TestJobProgressCommandsUseExplicitIndependentState(t *testing.T) {
 	if json.Unmarshal([]byte(invoke(edit...)), &edited) != nil || edited.Revision != 3 || edited.Outcome != "updated" || json.Unmarshal([]byte(invoke(edit...)), &editReplay) != nil || edited != editReplay {
 		t.Fatal("normal edit did not write and replay progress")
 	}
+	var populated client.Job
+	if json.Unmarshal([]byte(invoke("jobs", "read", job)), &populated) != nil || populated.Revision != 3 ||
+		populated.Progress == nil || populated.Progress.Blocker != "Waiting" ||
+		len(populated.Progress.Evidence) != 1 || populated.Progress.Evidence[0] != "proof:three" {
+		t.Fatal("ordinary progress edit did not store the values about to be cleared", populated)
+	}
 	invoke("jobs", "edit", job, "--key", "clear-progress", "--expect-revision", "3", "--progress", `{"blocker":"","evidence":[]}`)
 	if json.Unmarshal([]byte(invoke("jobs", "read", job)), &current) != nil || current.Revision != 4 || current.Progress == nil || current.Progress.Summary != "Completed" || current.Progress.Blocker != "" || current.Progress.Evidence == nil || len(current.Progress.Evidence) != 0 {
 		t.Fatal("normal edit did not preserve omitted progress and clear explicit empty fields")
@@ -129,10 +135,18 @@ func TestJobProgressRejectsInvalidRequestsBeforeProfiles(t *testing.T) {
 		append(append([]string{}, base...), "--items", `[{"id":"a","text":"x","done":false,"done":true}]`),
 		append(append([]string{}, base...), "--items", `[{"id":"a","text":"x","done":false},{"id":"a","text":"y","done":true}]`),
 	}
+	edit := []string{"jobs", "edit", "job-one", "--key", "explicit", "--expect-revision", "1"}
+	for _, input := range []string{`{"summary":`, `null`, `{}`, `{"unknown":"value"}`, `{"summary":"first","summary":"second"}`, `{"summary":"first"} {}`} {
+		cases = append(cases, append(append([]string{}, edit...), "--progress", input))
+	}
+	cases = append(cases,
+		append(append([]string{}, edit...), "--progress", `{"summary":"first"}`, "--progress", `{"summary":"second"}`),
+		append(append([]string{}, edit...), "--title", "Renamed", "--progress", `{}`),
+	)
 	for _, args := range cases {
 		code, out, err := run(append([]string{"--profile", "absent", "--profiles-file", "/unavailable/profiles.json"}, args...), nil)
 		if code != cli.ExitUsage || out != "" || !strings.Contains(err, "invalid_arguments") {
-			t.Fatalf("validation precedence for %q: %d %s %s", args[:2], code, out, err)
+			t.Fatalf("validation precedence for %q: %d %s %s", args, code, out, err)
 		}
 	}
 }

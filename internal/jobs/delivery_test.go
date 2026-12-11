@@ -265,6 +265,63 @@ func TestDeliveryCardsSelectorsCursorsAndScope(t *testing.T) {
 	}
 }
 
+func TestDeliveryDoesNotDecodeJobOutsideSelectedPage(t *testing.T) {
+	a, project, token, _, path := progressFixture(t)
+	base := "/api/v1/projects/" + project
+	second := a.call(http.MethodPost, base+"/jobs", token, "create-lookahead", map[string]any{"title": "Retained lookahead", "status": "blocked"})
+	progressOK(t, second, http.StatusCreated)
+	var lookahead jobValue
+	decodeResponse(t, second, &lookahead)
+	if _, err := a.store.DB().ExecContext(t.Context(), `UPDATE jobs SET revision='unreadable' WHERE project_id=? AND id=?`, project, lookahead.ID); err != nil {
+		t.Fatal(err)
+	}
+	route := base + "/delivery?collection=jobs&job_limit=1"
+	r := a.call(http.MethodGet, route, token, "", nil)
+	progressOK(t, r, http.StatusOK)
+	var page deliveryValue
+	decodeResponse(t, r, &page)
+	if len(page.Jobs.Items) != 1 || !strings.HasSuffix(path, "/"+page.Jobs.Items[0].ID) || !page.Jobs.HasMore || page.Jobs.Cursor == "" {
+		t.Fatal("healthy page did not preserve its continuation", page)
+	}
+	r = a.call(http.MethodGet, route+"&job_cursor="+url.QueryEscape(page.Jobs.Cursor), token, "", nil)
+	progressOK(t, r, http.StatusInternalServerError)
+}
+
+func TestDeliveryDoesNotDecodeWorkerOutsideSelectedPage(t *testing.T) {
+	a := setupAPI(t)
+	project := a.createProject("delivery-workers", "synthetic/delivery-workers")
+	first := a.createWorker(project, "First")
+	second := a.createWorker(project, "Second")
+	// Use a private fixture transaction to emulate a previously unreadable
+	// stored pause value; the live schema and its constraints stay intact.
+	tx, err := a.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(t.Context(), `PRAGMA ignore_check_constraints=ON`); err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := tx.ExecContext(t.Context(), `INSERT INTO worker_pause_state
+		(project_id,worker_id,revision,paused,reason) VALUES(?,?,1,'unreadable','')`, project, second)
+	if _, err = tx.ExecContext(t.Context(), `PRAGMA ignore_check_constraints=OFF`); err != nil || writeErr != nil {
+		t.Fatal(err, writeErr)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	route := "/api/v1/projects/" + project + "/delivery?collection=workers&worker_limit=1"
+	r := a.call(http.MethodGet, route, a.admin, "", nil)
+	progressOK(t, r, http.StatusOK)
+	var page deliveryValue
+	decodeResponse(t, r, &page)
+	if len(page.Workers.Items) != 1 || page.Workers.Items[0].ID != first || !page.Workers.HasMore || page.Workers.Cursor == "" {
+		t.Fatal("healthy worker page lost its continuation", page)
+	}
+	r = a.call(http.MethodGet, route+"&worker_cursor="+url.QueryEscape(page.Workers.Cursor), a.admin, "", nil)
+	progressOK(t, r, http.StatusInternalServerError)
+}
+
 func TestDeliveryQueryCursorFilterBinding(t *testing.T) {
 	a := setupAPI(t)
 	project := a.createProject("delivery-cursor", "synthetic/delivery-cursor")
@@ -678,5 +735,32 @@ func TestDeliveryRetainedOpaqueWorkerCanEndAPageAndOwnAJob(t *testing.T) {
 	decodeResponse(t, r, &page)
 	if len(page.Workers.Items) != 1 || page.Workers.Items[0].ID == worker {
 		t.Fatal("delivery did not resume after the exact retained worker")
+	}
+}
+
+func TestDeliveryListsRetainedWorkerAtPresenceLimitWithoutAssignment(t *testing.T) {
+	a, project, token, _, _ := progressFixture(t)
+	worker := "team&" + strings.Repeat("w", 4091)
+	if _, err := a.store.DB().ExecContext(t.Context(), `INSERT INTO workers(project_id,id,name) VALUES(?,?,?)`, project, worker, "A retained worker"); err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/projects/" + project + "/delivery?worker_limit=1"
+	for _, collection := range []string{"", "&collection=workers"} {
+		read := func(cursor string) deliveryValue {
+			t.Helper()
+			r := a.call(http.MethodGet, base+collection+cursor, token, "", nil)
+			progressOK(t, r, http.StatusOK)
+			var page deliveryValue
+			decodeResponse(t, r, &page)
+			return page
+		}
+		first := read("")
+		if len(first.Workers.Items) != 1 || first.Workers.Items[0].ID != worker || !first.Workers.HasMore || first.Workers.Cursor == "" {
+			t.Fatal("retained worker did not finish the first page")
+		}
+		next := read("&worker_cursor=" + url.QueryEscape(first.Workers.Cursor))
+		if len(next.Workers.Items) != 1 || next.Workers.Items[0].ID == worker {
+			t.Fatal("worker continuation did not resume at the exact retained ID")
+		}
 	}
 }

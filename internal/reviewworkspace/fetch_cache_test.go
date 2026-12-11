@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -55,12 +56,7 @@ func realFetch(t *testing.T, rejectNetwork bool, provisionLocal bool) realFetchF
 	if err != nil {
 		t.Skip("Python unavailable")
 	}
-	// The manager rejects a symlinked root; a platform temp alias is not
-	// part of the private fixture's intended ownership boundary.
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := canonicalFetchTempDir(t)
 	source := filepath.Join(dir, "source")
 	fetchFixtureGit(t, dir, "init", "--quiet", "--template=", source)
 	path := filepath.Join(source, "source.txt")
@@ -183,6 +179,160 @@ func TestFetchCachedCompleteClosureSkipsNetworkAndPinsExactObjects(t *testing.T)
 	}
 }
 
+func TestFetchLeavesRetainedResidueToLeaseProtectedMaintenance(t *testing.T) {
+	f := realFetch(t, false, false)
+	quarantine := filepath.Join(f.manager.root, "fetch-scratch")
+	residue := filepath.Join(quarantine, "fetch-retained")
+	if err := os.MkdirAll(residue, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.manager.Fetch(t.Context(), 77, "owner/repo", f.candidate, f.base, ""); err != nil {
+		t.Fatal(err)
+	}
+	dirs, err := fetchScratchDirs(quarantine)
+	if err != nil || len(dirs) != 2 {
+		t.Fatalf("foreground fetch did not leave exactly one new scratch tree: %v, %v", dirs, err)
+	}
+	var created string
+	for _, name := range dirs {
+		if name != filepath.Base(residue) {
+			created = filepath.Join(quarantine, name)
+		}
+	}
+	lease, err := lockFetchScratch(t.Context(), quarantine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.manager.pruneRetainedFetchScratch(t.Context())
+	closeErr := lease.Close()
+	if err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+	for _, path := range []string{residue, created} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("foreground fetch or busy maintenance removed %s: %v", filepath.Base(path), err)
+		}
+	}
+	if err := f.manager.pruneRetainedFetchScratch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{residue, created} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("idle maintenance did not remove %s: %v", filepath.Base(path), err)
+		}
+	}
+}
+
+// expiresAfterLeaseAdmission gives the open/try-lock path a deterministic
+// deadline boundary without sleeping or depending on filesystem latency.
+type expiresAfterLeaseAdmission struct {
+	context.Context
+	admitted bool
+}
+
+func (c *expiresAfterLeaseAdmission) Err() error {
+	if c.admitted {
+		return context.DeadlineExceeded
+	}
+	c.admitted = true
+	return nil
+}
+
+func TestBusyFetchScratchLeasePreservesDeadlineClassification(t *testing.T) {
+	quarantine := canonicalFetchTempDir(t)
+	owner, err := lockFetchScratch(t.Context(), quarantine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	ctx := &expiresAfterLeaseAdmission{Context: t.Context()}
+	if lease, err := lockFetchScratch(ctx, quarantine); lease != nil ||
+		!errors.Is(err, errMaterialize) || !errors.Is(err, errFetchScratchLeaseBusy) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lease did not retain both deadline and contention: %v, %v", lease, err)
+	}
+}
+
+func canonicalFetchTempDir(t *testing.T) string {
+	t.Helper()
+	// The manager rejects a symlinked root; a platform temp alias is not
+	// part of the private fixture's intended ownership boundary.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestPruneRetainedFetchScratchPreservesBusyDeadline(t *testing.T) {
+	manager := &Manager{root: canonicalFetchTempDir(t)}
+	quarantine := filepath.Join(manager.root, "fetch-scratch")
+	if err := os.Mkdir(quarantine, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := lockFetchScratch(t.Context(), quarantine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	ctx := &expiresAfterLeaseAdmission{Context: t.Context()}
+	if err := manager.pruneRetainedFetchScratch(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cleanup lost the lease admission deadline: %v", err)
+	}
+}
+
+// waitFetchScratch consults Done after the first lock attempt reports busy.
+type observesFetchScratchWait struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c observesFetchScratchWait) Done() <-chan struct{} {
+	select {
+	case <-c.waiting:
+	default:
+		close(c.waiting)
+	}
+	return c.Context.Done()
+}
+
+func TestFetchScratchWaitRetriesInFlight(t *testing.T) {
+	quarantine := canonicalFetchTempDir(t)
+	owner, err := lockFetchScratch(t.Context(), quarantine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if owner != nil {
+			_ = owner.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	waiting := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		lease, err := waitFetchScratch(observesFetchScratchWait{Context: ctx, waiting: waiting}, quarantine)
+		if lease != nil {
+			err = errors.Join(err, lease.Close())
+		}
+		result <- err
+	}()
+	select {
+	case <-waiting:
+	case err := <-result:
+		t.Fatalf("lease wait exited without contending: %v", err)
+	case <-ctx.Done():
+		t.Fatal("lease wait did not observe contention")
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	owner = nil
+	if err := <-result; err != nil {
+		t.Fatalf("in-flight wait did not take the released lease: %v", err)
+	}
+}
+
 func TestFetchCachedClosureRetriesAfterSharedLeaseRelease(t *testing.T) {
 	f := realFetch(t, true, true)
 	quarantine := filepath.Join(f.manager.root, "fetch-scratch")
@@ -282,6 +432,20 @@ func TestQuietClosureDetectsMissingReachableBlobAndFetchFailsClosed(t *testing.T
 	if got := fetchFixtureGit(t, f.source, "--git-dir="+f.cache, "rev-parse", f.candidate+"^{commit}"); got != f.candidate {
 		t.Fatal("fixture lost commit rather than blob")
 	}
+	// Both commits and trees are still valid. The exact closure helper
+	// must propagate the object traversal error after those checks succeed.
+	for _, pin := range []string{f.candidate, f.base} {
+		if got := fetchFixtureGit(t, f.source, "--git-dir="+f.cache, "cat-file", "-t", pin+"^{tree}"); got != "tree" {
+			t.Fatal("fixture lost a tree rather than a blob")
+		}
+	}
+	walked := false
+	if err := checkFetchObjectClosure(func(args ...string) (string, error) {
+		walked = walked || args[1] == "rev-list"
+		return f.manager.fetchOutput(t.Context(), f.cache, "", args...)
+	}, f.cache, f.candidate, f.base); !walked || !errors.Is(err, errMaterialize) {
+		t.Fatalf("exact closure did not reject missing reachability after resolving both pins: %t %v", walked, err)
+	}
 	if f.manager.completeFetchObjects(context.Background(), f.cache, "--git-dir="+f.cache, f.candidate, f.base) {
 		t.Fatal("quiet traversal missed absent blob")
 	}
@@ -346,6 +510,38 @@ func TestFetchNewTipNegotiatesExistingPrivatePinsWithoutDuplicatingHistory(t *te
 	}
 }
 
+func TestFetchCanceledDuringCachedClosureDoesNotAllocateScratch(t *testing.T) {
+	f := realFetch(t, true, true)
+	wrapper := filepath.Join(t.TempDir(), "git")
+	marker := filepath.Join(filepath.Dir(wrapper), "entered")
+	script := "#!/bin/sh\nfor arg do\n if [ \"$arg\" = rev-list ]; then\n  : > " + workspaceFixtureShellQuote(marker) +
+		"\n  exec " + workspaceFixtureShellQuote(f.python) + " -c 'import time; time.sleep(10)'\n fi\ndone\nexec " + workspaceFixtureShellQuote(f.manager.git) + " \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.manager.git = wrapper
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- f.manager.Fetch(ctx, 77, "owner/repo", f.candidate, f.base, "") }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_, entered := os.Stat(marker)
+	cancel()
+	if err := <-result; entered != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("did not cancel in cached object closure: %v, %v", entered, err)
+	}
+	dirs, err := fetchScratchDirs(filepath.Join(f.manager.root, "fetch-scratch"))
+	if err != nil || len(dirs) != 0 {
+		t.Fatalf("cancellation before a writer allocated a quarantine slot: %v %v", dirs, err)
+	}
+}
+
 func TestFetchScratchQuarantineRetriesAndBoundsRetention(t *testing.T) {
 	root := t.TempDir()
 	for i := range maxQuarantinedFetches {
@@ -361,6 +557,17 @@ func TestFetchScratchQuarantineRetriesAndBoundsRetention(t *testing.T) {
 	if err := cleanFetchScratchFixture(t, root, stillOpen); !errors.Is(err, errMaterialize) ||
 		tries != maxQuarantinedFetches || !strings.Contains(err.Error(), "quarantine slots are occupied") {
 		t.Fatalf("no capacity after %d cleanup attempts: %v", tries, err)
+	}
+	if err := cleanFetchScratchFixture(t, root, func(path string) error {
+		if filepath.Base(path) == "fetch-0" {
+			return errors.New("private fixture path")
+		}
+		return os.RemoveAll(path)
+	}); !errors.Is(err, errMaterialize) || !strings.Contains(err.Error(), "1 fetch scratch") || strings.Contains(err.Error(), "private fixture") {
+		t.Fatalf("partial cleanup did not report a safe diagnostic: %v", err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 || entries[0].Name() != "fetch-0" {
+		t.Fatalf("partial cleanup did not attempt every slot: %v %v", entries, err)
 	}
 	if err := cleanFetchScratchFixture(t, root, os.RemoveAll); err != nil {
 		t.Fatal(err)
@@ -395,7 +602,7 @@ func TestFetchScratchMakesOneSlotBeforeProvisioning(t *testing.T) {
 }
 
 func TestFetchLinkProbeRecoversReservedDestination(t *testing.T) {
-	source, destination := t.TempDir(), t.TempDir()
+	source, destination := canonicalFetchTempDir(t), canonicalFetchTempDir(t)
 	reserved := filepath.Join(destination, ".firecontroller-link-probe")
 	if err := os.Mkdir(reserved, 0o700); err != nil {
 		t.Fatal(err)
@@ -403,10 +610,69 @@ func TestFetchLinkProbeRecoversReservedDestination(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(reserved, "probe"), []byte(""), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := qualifyFetchLinks(source, destination); err != nil {
+	if err := qualifyFetchLinksWithCreate(source, destination, func(dir, pattern string) (*os.File, error) {
+		if _, err := os.Lstat(reserved); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("known residue still occupied the reserved probe name before new allocation", err)
+		}
+		return os.CreateTemp(dir, pattern)
+	}); err != nil {
 		t.Fatal("interrupted probe did not recover", err)
 	}
 	if _, err := os.Lstat(reserved); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("reserved probe still present: %v", err)
+	}
+}
+
+func TestFetchLinkProbeReportsDiskFullWithoutPrivatePath(t *testing.T) {
+	source, destination := canonicalFetchTempDir(t), canonicalFetchTempDir(t)
+	err := qualifyFetchLinksWithCreate(source, destination, func(dir, pattern string) (*os.File, error) {
+		return nil, &os.PathError{Op: "open", Path: filepath.Join(dir, pattern), Err: syscall.ENOSPC}
+	})
+	if !errors.Is(err, errMaterialize) || !errors.Is(err, errFetchProbeDiskFull) ||
+		errors.Is(err, errConfiguration) || strings.Contains(err.Error(), source) {
+		t.Fatalf("probe lost disk-full classification or leaked its private path: %v", err)
+	}
+}
+
+func TestFetchCachePackPathRejectsDirectoryAliases(t *testing.T) {
+	for _, component := range []string{"objects", "pack"} {
+		t.Run(component, func(t *testing.T) {
+			cache := canonicalFetchTempDir(t)
+			if err := os.MkdirAll(filepath.Join(cache, "objects", "pack"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := validateFetchCachePackPath(cache); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(cache, "objects")
+			if component == "pack" {
+				path = filepath.Join(path, "pack")
+			}
+			renamed := path + "-fixture"
+			if err := os.Rename(path, renamed); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(renamed, path); err != nil {
+				t.Skip("local symlink fixture unavailable")
+			}
+			if err := validateFetchCachePackPath(cache); !errors.Is(err, errConfiguration) {
+				t.Fatal("alias was not rejected", err)
+			}
+		})
+	}
+}
+
+func TestSealedFetchSetupDistinguishesDiskFullAndCancellation(t *testing.T) {
+	private := &os.PathError{Op: "create", Path: "/private-fixture", Err: syscall.ENOSPC}
+	if err := sealedFetchSetupError(t.Context(), private); !errors.Is(err, errFetchSealDiskFull) || strings.Contains(err.Error(), private.Path) {
+		t.Fatal("disk-full classification did not remain private")
+	}
+	if err := sealedFetchSetupError(t.Context(), os.ErrPermission); !errors.Is(err, errMaterialize) {
+		t.Fatal("unrelated setup failure changed classification")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := sealedFetchSetupError(ctx, private); !errors.Is(err, context.Canceled) {
+		t.Fatal("cancellation did not take priority over disk full")
 	}
 }
