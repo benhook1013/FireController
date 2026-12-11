@@ -72,9 +72,14 @@ func (m *memoryTransport) get(_ context.Context, name, dest string, limits ...in
 	if !ok {
 		return notFound
 	}
-	if len(limits) > 0 && int64(len(v)) > limits[0] {
-		// Model the same hard download cutoff as rclone.
-		return failure("offsite_size_limit")
+	if len(limits) > 0 {
+		// A bounded receipt download requires exactly the registered size.
+		if int64(len(v)) > limits[0] {
+			return failure("offsite_size_limit")
+		}
+		if int64(len(v)) < limits[0] {
+			return failure("offsite_archive_invalid")
+		}
 	}
 	v = bytes.Clone(v)
 	if m.corruptDownload && len(v) > 0 {
@@ -488,6 +493,14 @@ func TestOffsiteDownloadCutoffReportsSizeLimit(t *testing.T) {
 	box := t.TempDir()
 	name := "remote:fixture/archive.tar.gz"
 	wantCode(t, m.get(t.Context(), name, filepath.Join(box, "too-small"), 6), "offsite_size_limit")
+	short := filepath.Join(box, "short")
+	wantCode(t, m.get(t.Context(), name, short, 8), "offsite_archive_invalid")
+	if _, err := os.Lstat(short); !os.IsNotExist(err) {
+		t.Fatal("short download left a file", err)
+	}
+	if err := m.get(t.Context(), name, filepath.Join(box, "unbounded")); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.get(t.Context(), name, filepath.Join(box, "exact"), 7); err != nil {
 		t.Fatal(err)
 	}
