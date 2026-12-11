@@ -44,9 +44,11 @@ func WithIsolatedHomes(root string) Option {
 		}
 		// Reject parent traversal before lexical cleaning: a symlinked
 		// component could give the configured path different OS semantics.
-		for _, part := range strings.Split(root, string(filepath.Separator)) {
-			if part == ".." {
-				return processError("configuration_invalid", false)
+		for _, path := range []string{root, r.home} {
+			for _, part := range strings.Split(path, string(filepath.Separator)) {
+				if part == ".." {
+					return processError("configuration_invalid", false)
+				}
 			}
 		}
 		// Lstat must inspect the directory entry, including when the
