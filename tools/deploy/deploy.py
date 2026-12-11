@@ -30,7 +30,7 @@ DATA_ROOT = "/var/lib/firecontroller"
 # required; other missing keys keep the defaults above. Host keys go to
 # deploy_host.py --settings.
 SETTINGS_FILE = Path(os.environ.get("FIRECONTROLLER_DEPLOY_SETTINGS", str(Path.home() / ".config/firecontroller/deploy.json")))
-LOCAL_SETTINGS = ("host", "go", "wake_unit", "clients")
+LOCAL_SETTINGS = ("host", "go", "wake_unit", "clients", "plugin")
 REQUIRED_HOST_SETTINGS = ("url", "instance_file")
 HOST_ONLY_SETTINGS = ("data_root", "deploy_root", "instance_file", "url", "kubectl", "namespace", "deployment", "keep_snapshots")
 
@@ -278,6 +278,7 @@ def deploy(a, source):
         if code == 0:
             install_restore_proof(git, source, tmp, ssh, a.host, remote, a.data_root, settings_url(a))
             refresh_local_clients(source, a.settings_values)
+            publish_plugin(source, a.settings_values)
             refresh_wake_helper(source, a.settings_values)
         return code
 
@@ -436,6 +437,81 @@ def _refresh_local_clients(source, clients, root, current, go):
         print("pruned %d old client releases" % removed, flush=True)
     print("open chats keep their running fcmcp and loaded skills: restart the Codex app-server "
           "(codex app-server daemon restart) and start new Claude Code sessions to use", source[:8], flush=True)
+
+
+def publish_plugin(source, settings=None):
+    """Publish the skills plugin for the deployed source, then update this machine's installs.
+
+    Opt-in with settings "plugin": {"branch": ..., "remote": ...}. The branch holds
+    only the generated marketplace (docs/plugin.md), one
+    commit per deployed revision, so plugin skills always match the live server.
+    Claude Code and Codex installs of that marketplace on this machine are
+    updated straight away; other machines pick it up through their own
+    marketplace updates. A failure is reported and does not undo the deploy.
+    """
+    plugin = (settings or {}).get("plugin")
+    if not plugin:
+        return
+    branch, remote = plugin.get("branch", "plugin"), plugin.get("remote", "origin")
+    try:
+        commit = _publish_plugin(source, branch, remote)
+        print("plugin published: %s %s" % (branch, commit[:12]) if commit else "plugin unchanged on " + branch, flush=True)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        print("plugin NOT published: %s" % error, flush=True)
+        return
+    refresh_local_plugins()
+
+
+def _publish_plugin(source, branch, remote):
+    git = ["git", "-C", str(REPO)]
+    ref = "refs/remotes/%s/%s" % (remote, branch)
+    fetched = subprocess.run(git + ["fetch", "-q", remote, "+refs/heads/%s:%s" % (branch, ref)], capture_output=True, text=True)
+    parent = None
+    if fetched.returncode == 0:
+        parent = subprocess.check_output(git + ["rev-parse", ref], text=True).strip()
+    elif "couldn't find remote ref" not in fetched.stderr:
+        raise ValueError(fetched.stderr.strip()[-300:])
+    with tempfile.TemporaryDirectory(prefix="fc-plugin-") as work:
+        tree_dir, index = Path(work) / "tree", Path(work) / "index"
+        subprocess.run([sys.executable, str(REPO / "tools/release/package-clients.py"), "build-plugin",
+                        "--source", source, "--output", str(tree_dir)], cwd=REPO, check=True, stdout=subprocess.DEVNULL)
+        git_dir = subprocess.check_output(git + ["rev-parse", "--absolute-git-dir"], text=True).strip()
+        env = {**os.environ, "GIT_DIR": git_dir, "GIT_INDEX_FILE": str(index), "GIT_WORK_TREE": str(tree_dir)}
+        subprocess.run(["git", "add", "-A", "."], env=env, check=True, cwd=tree_dir)
+        tree = subprocess.check_output(["git", "write-tree"], env=env, cwd=tree_dir, text=True).strip()
+    if parent and subprocess.check_output(git + ["rev-parse", parent + "^{tree}"], text=True).strip() == tree:
+        return None
+    command = git + ["commit-tree", tree, "-m", "Plugin for FireController %s" % source]
+    if parent:
+        command[4:4] = ["-p", parent]
+    commit = subprocess.check_output(command, text=True).strip()
+    subprocess.run(git + ["push", "-q", remote, "%s:refs/heads/%s" % (commit, branch)], check=True)
+    return commit
+
+
+def refresh_local_plugins():
+    """Update this machine's Claude Code and Codex installs of the firecontroller marketplace."""
+    claude = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
+    if Path(claude).is_file():
+        listed = subprocess.run([claude, "plugin", "marketplace", "list"], capture_output=True, text=True)
+        if listed.returncode == 0 and "firecontroller" in listed.stdout:
+            for command in (["plugin", "marketplace", "update", "firecontroller"],
+                            ["plugin", "update", "firecontroller@firecontroller"]):
+                result = subprocess.run([claude] + command, capture_output=True, text=True)
+                if result.returncode != 0:
+                    print("Claude Code plugin NOT updated: " + (result.stderr or result.stdout).strip()[-300:], flush=True)
+                    break
+            else:
+                print("Claude Code plugin updated (new sessions, or /reload-plugins, load it)", flush=True)
+    codex = shutil.which("codex")
+    if codex:
+        listed = subprocess.run([codex, "plugin", "marketplace", "list"], capture_output=True, text=True)
+        if listed.returncode == 0 and re.search(r"(?m)^firecontroller\s", listed.stdout):
+            result = subprocess.run([codex, "plugin", "marketplace", "upgrade", "firecontroller"], capture_output=True, text=True)
+            if result.returncode != 0:
+                print("Codex plugin NOT updated: " + (result.stderr or result.stdout).strip()[-300:], flush=True)
+            else:
+                print("Codex plugin updated (restart the app-server daemon for open chats)", flush=True)
 
 
 def skill_scopes(clients, current):

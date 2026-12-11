@@ -350,6 +350,102 @@ def install_skills(archive, checksum, revision, client, scope_root, *, managed_c
     print(f"{'installed' if apply else 'planned'} {len(actions)} changes for {revision} in {destination}")
 
 
+PLUGIN = "firecontroller"
+PLUGIN_SKILLS = OPERATIONAL_SKILLS + ("firecontroller-onboard",)
+
+
+def plugin_files(revision, *, root=None):
+    """Build the Claude Code / Codex plugin marketplace tree for one exact revision.
+
+    Returns {relative path: bytes}. The skills are the same release-matched,
+    self-contained copies the client bundle installs, so their doc links work
+    without the repository. The version counts commits so every new revision
+    is a newer version for hosts that compare versions.
+    """
+    root = Path(root or Path(__file__).resolve().parents[2])
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("revision must be a full Git commit")
+    public = subprocess.check_output(["git", "archive", revision, "LICENSE", "docs", "skills"], cwd=root, **artifact_lease_options())
+    count = subprocess.check_output(["git", "rev-list", "--count", revision], cwd=root, text=True, **artifact_lease_options()).strip()
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(public)) as source:
+        for info in source:
+            if info.isfile():
+                files[info.name] = source.extractfile(info).read()
+    generated = installed_skill_guidance(files, revision)
+    plugin = "plugins/" + PLUGIN + "/"
+    result = {}
+    for name, body in generated.items():
+        parts = name.split("/")
+        if len(parts) > 2 and parts[0] == "skills" and parts[1] in PLUGIN_SKILLS:
+            result[plugin + name] = body
+    for skill in PLUGIN_SKILLS:
+        if plugin + "skills/" + skill + "/SKILL.md" not in result:
+            raise ValueError("plugin skill is missing: " + skill)
+    result[plugin + "LICENSE"] = files["LICENSE"]
+    version = "0.1." + count
+    description = "Skills for working with a FireController instance: jobs, messages, notes and PR reviews."
+    author = {"name": "FireController", "url": REPOSITORY}
+    manifest = {"name": PLUGIN, "version": version, "description": description, "author": author,
+                "homepage": REPOSITORY, "repository": REPOSITORY, "license": "Apache-2.0",
+                "keywords": ["firecontroller", "agents", "jobs", "code-review"]}
+    codex = dict(manifest, skills="./skills/", interface={
+        "displayName": "FireController", "shortDescription": "Jobs, messages and PR reviews",
+        "longDescription": description, "developerName": "FireController", "category": "Developer Tools",
+        "capabilities": ["Interactive", "Write"], "websiteURL": REPOSITORY})
+    entry = {"name": PLUGIN, "description": description, "version": version}
+    def dump(value):
+        return (json.dumps(value, indent=2) + "\n").encode()
+    result[plugin + ".claude-plugin/plugin.json"] = dump(manifest)
+    result[plugin + ".codex-plugin/plugin.json"] = dump(codex)
+    result[".claude-plugin/marketplace.json"] = dump({
+        "name": PLUGIN, "owner": author, "plugins": [dict(entry, source="./plugins/" + PLUGIN)]})
+    result[".agents/plugins/marketplace.json"] = dump({
+        "name": PLUGIN, "interface": {"displayName": "FireController"}, "plugins": [{
+            "name": PLUGIN, "source": {"source": "local", "path": "./plugins/" + PLUGIN},
+            "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+            "category": "Developer Tools"}]})
+    result["source.json"] = dump({"source_revision": revision, "version": version})
+    result["README.md"] = ("# FireController plugin\n\nGenerated from FireController " + revision +
+                           " by tools/release/package-clients.py build-plugin. Do not edit; see "
+                           "[installing the plugin](" + REPOSITORY + "/blob/develop/docs/plugin.md).\n").encode()
+    return result
+
+
+def build_plugin(revision, output):
+    """Write the plugin tree into an empty or previously generated directory."""
+    files = plugin_files(revision)
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    for path in sorted(output.rglob("*"), reverse=True):
+        relative = path.relative_to(output)
+        if relative.parts[0] == ".git":
+            continue
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+    for name, body in files.items():
+        path = output / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+    print(f"plugin {json.loads(files['source.json'])['version']} for {revision} in {output}")
+
+
+def build_plugin_command(arguments):
+    parser = argparse.ArgumentParser(
+        prog="package-clients.py build-plugin",
+        description="Write the Claude Code / Codex plugin marketplace for one revision (replaces the directory's files, keeps .git).",
+    )
+    parser.add_argument("--source", required=True, help="full source revision")
+    parser.add_argument("--output", type=Path, required=True)
+    parsed = parser.parse_args(arguments)
+    try:
+        build_plugin(parsed.source, parsed.output)
+    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
+        parser.exit(1, f"build-plugin: {error}\n")
+
+
 def install_skill_command(arguments):
     parser = argparse.ArgumentParser(
         prog="package-clients.py install-skills",
@@ -373,6 +469,8 @@ def install_skill_command(arguments):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["install-skills"]:
         install_skill_command(sys.argv[2:])
+    elif sys.argv[1:2] == ["build-plugin"]:
+        build_plugin_command(sys.argv[2:])
     elif len(sys.argv) == 5:
         package(*sys.argv[1:])
     else:

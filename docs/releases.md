@@ -63,6 +63,8 @@ Bundle generation routes skill links to private `references/docs/` copies of tha
 
 ### Install local skills
 
+Prefer the [skills plugin](plugin.md), which installs and updates these skills for Claude Code and Codex. Install them by hand only for a host without plugin support.
+
 Install `firecontroller-use` and `firecontroller-reviews` as sibling directories from one verified bundle. The bundle also ships `firecontroller-onboard` for installation and connection setup. Use the intended client's scope and environment.
 
 | Client | User scope | Repository scope |

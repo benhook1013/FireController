@@ -289,7 +289,7 @@ class ArtifactLeaseTests(unittest.TestCase):
         import ast
         tree=ast.parse(Path(clients.__file__).read_text())
         calls=[node for node in ast.walk(tree) if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and isinstance(node.func.value,ast.Name) and node.func.value.id=="subprocess"]
-        self.assertEqual(len(calls),3)
+        self.assertEqual(len(calls),5)
         for call in calls:
             self.assertTrue(any(keyword.arg is None and isinstance(keyword.value,ast.Call) and isinstance(keyword.value.func,ast.Name) and keyword.value.func.id=="artifact_lease_options" for keyword in call.keywords))
 
