@@ -63,7 +63,21 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		}
 		return err
 	}
-	lease, err := waitFetchScratch(operationCtx, quarantine)
+	lease, err := lockFetchScratch(operationCtx, quarantine)
+	if errors.Is(err, errFetchScratchLeaseBusy) {
+		// The lease protects writers. Existing published objects are
+		// immutable, and the index only becomes visible after publication
+		// completes. A verified warm hit needs neither scratch nor advisory
+		// negotiation pins. Any incomplete read returns to the writer path.
+		if m.completeWarmFetchObjects(operationCtx, cache, candidateSHA, baseSHA) && operationCtx.Err() == nil {
+			verified = true
+			return nil
+		}
+		if stop := operationCtx.Err(); stop != nil {
+			return errors.Join(err, stop)
+		}
+		lease, err = waitFetchScratch(operationCtx, quarantine)
+	}
 	if err != nil {
 		return err
 	}
@@ -425,6 +439,15 @@ func (m *Manager) pinFetchObjects(cache string) func(context.Context, string, st
 		}
 		return nil
 	}
+}
+
+func (m *Manager) completeWarmFetchObjects(ctx context.Context, cache, candidateSHA, baseSHA string) bool {
+	if privateDirectory(cache, false) != nil || validateFetchCachePackPath(cache) != nil {
+		return false
+	}
+	gitDir := "--git-dir=" + cache
+	bare, err := m.fetchOutput(ctx, cache, "", gitDir, "rev-parse", "--is-bare-repository")
+	return err == nil && bare == "true" && m.completeFetchObjects(ctx, cache, gitDir, candidateSHA, baseSHA)
 }
 
 func (m *Manager) completeFetchObjects(ctx context.Context, cache, gitDir, candidateSHA, baseSHA string) bool {
