@@ -62,7 +62,7 @@ func messageBackupApply(t *testing.T, f *restoreFixture, batch coordimport.Batch
 	return receipt, raw
 }
 func messageBackupBatch(f *restoreFixture, recipient string, revision int64) coordimport.Batch {
-	return coordimport.Batch{Version: 1, RepositoryID: 991, ExpectedRevision: &revision, Source: "selected-message-export", SourceSHA256: strings.Repeat("a", 64), Jobs: []jobs.PreparedJob{}, Messages: []coordimportmodel.PreparedMessage{{SourceKey: "root", SenderWorkerID: f.worker, RecipientWorkerID: recipient, Body: "  Historical <literal body>\noriginal spacing  ", CreatedAt: "2024-01-02T03:04:05.123456789+13:00"}}}
+	return coordimport.Batch{Version: 1, RepositoryID: 991, ExpectedRevision: &revision, Source: "selected-message-export", SourceSHA256: strings.Repeat("a", 64), Jobs: []jobs.PreparedJob{}, Messages: []coordimportmodel.PreparedMessage{{SourceKey: "root", SenderWorkerID: f.worker, RecipientWorkerID: recipient, Body: "  PrvA77-z Historical <literal body>\nPrvB86-y original spacing  ", CreatedAt: "2024-01-02T03:04:05.123456789+13:00"}}}
 }
 func messageBackupJob(f *restoreFixture) jobs.PreparedJob {
 	return jobs.PreparedJob{SourceKey: "selected-job", SourceRevision: 19, Title: "Original selected job", Brief: "Original current snapshot", WorkerID: f.worker, Status: "parked", CreatedAt: "2024-01-01T00:00:00Z", UpdatedAt: "2024-02-01T00:00:00Z", Checkpoints: []jobs.PreparedCheckpoint{}}
@@ -316,12 +316,27 @@ func TestCoordinationMessagesBackupRetainedBatchCardinalityRefused(t *testing.T)
 
 func receiptContainsString(t *testing.T, raw []byte, body string) bool {
 	t.Helper()
-	// The first line of each fixture body is a distinctive content marker.
-	// Ignore its padding so even a trimmed body would fail the privacy check.
-	line, _, _ := strings.Cut(body, "\n")
-	marker := strings.TrimSpace(line)
-	if marker == "" {
-		t.Fatal("fixture message body is missing its privacy marker")
+	// Each nonblank fixture line is a distinctive marker. Check individual
+	// lines as well as the full text so trimmed excerpts cannot evade proof.
+	var markers []string
+	for _, line := range strings.Split(body, "\n") {
+		if marker := strings.TrimSpace(line); marker != "" {
+			markers = append(markers, marker)
+			if prefix, _, ok := strings.Cut(marker, " "); ok && strings.HasPrefix(prefix, "Prv") {
+				markers = append(markers, prefix)
+			}
+		}
+	}
+	if len(markers) == 0 {
+		t.Fatal("fixture message body is missing privacy markers")
+	}
+	match := func(s string) bool {
+		for _, marker := range markers {
+			if strings.Contains(s, marker) {
+				return true
+			}
+		}
+		return false
 	}
 	var value any
 	if err := json.Unmarshal(raw, &value); err != nil {
@@ -331,7 +346,7 @@ func receiptContainsString(t *testing.T, raw []byte, body string) bool {
 	contains = func(v any) bool {
 		switch x := v.(type) {
 		case string:
-			return strings.Contains(x, marker)
+			return match(x)
 		case []any:
 			for _, child := range x {
 				if contains(child) {
@@ -340,7 +355,7 @@ func receiptContainsString(t *testing.T, raw []byte, body string) bool {
 			}
 		case map[string]any:
 			for key, child := range x {
-				if strings.Contains(key, marker) || contains(child) {
+				if match(key) || contains(child) {
 					return true
 				}
 			}

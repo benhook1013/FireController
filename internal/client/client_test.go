@@ -638,3 +638,55 @@ func TestNonJSONServerErrorsRetainStatusAndSafeReadRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestJobEmbeddedNotesFollowRetainedCursorOrder(t *testing.T) {
+	const firstTime = "2026-10-15T13:00:00+02:00"
+	const secondTime = "2026-10-15T12:00:00Z"
+	note := func(id, at string) client.NoteSummary {
+		return client.NoteSummary{ID: id, ProjectID: "project-one", JobID: "job-one", Kind: "reminder", Status: "pending", Revision: 1, CreatedAt: at, UpdatedAt: at, BodyPreview: "pending"}
+	}
+	first, second := note("note-first", firstTime), note("note-second", secondTime)
+	for _, tc := range []struct {
+		name   string
+		items  []client.NoteSummary
+		reject bool
+	}{
+		{"retained text not parsed time", []client.NoteSummary{first, second}, false},
+		{"ascending retained text", []client.NoteSummary{second, first}, true},
+		{"descending tie IDs", []client.NoteSummary{note("note-z", firstTime), note("note-a", firstTime)}, false},
+		{"ascending tie IDs", []client.NoteSummary{note("note-a", firstTime), note("note-z", firstTime)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blockers := []string{}
+			job := client.Job{
+				ID: "job-one", ProjectID: "project-one", Title: "Read note page", Status: "active", Revision: 1,
+				CreatedAt: secondTime, UpdatedAt: secondTime,
+				Progress:  &client.JobProgress{Evidence: []string{}},
+				Checklist: &client.JobReadChecklist{Remaining: []client.ChecklistItem{}},
+				Notes:     &client.Page[client.NoteSummary]{Items: tc.items, HasMore: true, Cursor: "notes-next"},
+				BlockedBy: &blockers,
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/instance":
+					handshake(w)
+				case "/api/v1/projects/project-one/jobs/job-one":
+					write(w, http.StatusOK, job)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			got, err := newClient(t, server).Job(t.Context(), job.ID)
+			if tc.reject {
+				checkError(t, err, "invalid_response")
+				return
+			}
+			if err != nil || got.Notes == nil || len(got.Notes.Items) != 2 || got.Notes.Cursor != "notes-next" ||
+				got.Notes.Items[0] != tc.items[0] || got.Notes.Items[1] != tc.items[1] {
+				t.Fatalf("embedded page did not preserve the retained order and cursor: %+v, %v", got.Notes, err)
+			}
+		})
+	}
+}

@@ -117,7 +117,15 @@ func pathsOverlap(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	a, b = resolvePrefix(a), resolvePrefix(b)
+	if pathWithin(a, b) || pathWithin(b, a) {
+		return true
+	}
+	a, okA := resolveBatchPrefix(a)
+	b, okB := resolveBatchPrefix(b)
+	if !okA || !okB {
+		// An unresolved alias is not proof that scratch and operator data are disjoint.
+		return true
+	}
 	if pathWithin(a, b) || pathWithin(b, a) {
 		return true
 	}
@@ -141,6 +149,31 @@ func pathsOverlap(a, b string) bool {
 		}
 	}
 	return false
+}
+
+func resolveBatchPrefix(path string) (string, bool) {
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, true
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+			return "", false
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return "", false
+		}
+		tail = append(tail, filepath.Base(path))
+		path = parent
+	}
 }
 
 func pathWithin(path, root string) bool {
@@ -334,7 +367,9 @@ func validateBatchConfiguration(b BatchConfig, configs []Config) error {
 // A credential-file alias must not create a second ownership ledger for the
 // same selector. Keep the persisted binding keyed by its original path.
 func sameRemoteCredential(a, b Config) bool {
-	if a.Remote != b.Remote {
+	an, ap, aok := strings.Cut(a.Remote, ":")
+	bn, bp, bok := strings.Cut(b.Remote, ":")
+	if !aok || !bok || an != bn || !strings.EqualFold(ap, bp) {
 		return false
 	}
 	ai, ae := os.Stat(a.RcloneConfig)
@@ -372,6 +407,9 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 		return result, failure("offsite_storage_unavailable")
 	}
 	defer f.Close()
+	if err := validateBatchLeaseIdentity(b.PhaseLease, f, configs); err != nil {
+		return result, err
+	}
 	if lock(f) != nil {
 		return result, failure("offsite_busy")
 	}
@@ -393,6 +431,9 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 	if err := reclaimWorkspace(marker.StateDir, binding(marker), legacy, func(owner string) bool {
 		return ownsLegacyBatchWorkspace(ctx, b.Configs, configs, owner)
 	}); err != nil {
+		if ctx.Err() != nil {
+			return result, failure("offsite_cancelled")
+		}
 		return result, err
 	}
 	if err := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0); err != nil {
@@ -408,6 +449,9 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 				return result, failure("offsite_cancelled")
 			}
 			_ = reclaimInterruptedDestination(ctx, c)
+		}
+		if ctx.Err() != nil {
+			return result, failure("offsite_cancelled")
 		}
 		if err := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0); err != nil {
 			return result, err
@@ -450,6 +494,37 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 		return result, failure("offsite_batch_failed")
 	}
 	return result, nil
+}
+
+// The optional phase lease must be independent of the mutation locks.
+func validateBatchLeaseIdentity(phase string, batch *os.File, configs []Config) error {
+	if phase == "" {
+		return nil
+	}
+	lease, err := os.Lstat(phase)
+	if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	batchInfo, err := batch.Stat()
+	if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	if os.SameFile(lease, batchInfo) {
+		return failure("offsite_configuration_invalid")
+	}
+	for _, c := range configs {
+		destination, err := os.Lstat(filepath.Join(c.StateDir, "transfer.lock"))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return failure("offsite_storage_unavailable")
+		}
+		if os.SameFile(lease, destination) {
+			return failure("offsite_configuration_invalid")
+		}
+	}
+	return nil
 }
 
 // Prospective phase admission, not an atomic reservation against unrelated

@@ -188,7 +188,10 @@ func unpack(ctx context.Context, archive, destination string, r Receipt, c Confi
 	}
 	f, err := openReceiptArchive(ctx, archive, r, c)
 	if err != nil {
-		return backup.Summary{}, cancelOrFailure(ctx, "offsite_archive_invalid")
+		if ctx.Err() != nil {
+			return backup.Summary{}, failure("offsite_cancelled")
+		}
+		return backup.Summary{}, err
 	}
 	defer f.Close()
 	return unpackVerifiedArchive(ctx, f, destination, r, c)

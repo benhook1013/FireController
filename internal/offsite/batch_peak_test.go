@@ -2,6 +2,7 @@ package offsite
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,12 +45,17 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	sample := func() error {
-		cmd := exec.Command("du", "-sk", root)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "du", "-sk", root)
 		cmd.Env = append(os.Environ(), "LC_ALL=C")
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		out, err := cmd.Output()
 		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("du sample: %w", ctx.Err())
+			}
 			if transientDUSample(err, stderr.String()) {
 				return nil
 			}
@@ -94,7 +101,7 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 			}
 		}
 	}()
-	defer func() {
+	join := sync.OnceFunc(func() {
 		close(stop)
 		<-done
 		select {
@@ -102,7 +109,8 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 			t.Error(err)
 		default:
 		}
-	}()
+	})
+	defer join()
 	p := &batchPreparation{work: work}
 	archive := filepath.Join(root, "pending.tar.gz")
 	r, e := p.linkArchive(t.Context(), summary, archive, f.c)
@@ -126,6 +134,7 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 	if err := sample(); err != nil {
 		t.Fatal(err)
 	}
+	join()
 	if samples.Load() == 0 {
 		t.Fatal("no successful staging sample")
 	}

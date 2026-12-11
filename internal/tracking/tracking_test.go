@@ -34,9 +34,28 @@ type fixture struct {
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
+	return setupEncoding(t, "")
+}
+
+func setupEncoding(t *testing.T, encoding string) *fixture {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
+	}
+	if encoding != "" {
+		path := filepath.Join(dir, "firecontroller.sqlite")
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, initErr := db.ExecContext(t.Context(), "PRAGMA encoding='"+encoding+"'; CREATE TABLE fixture_encoding(x); DROP TABLE fixture_encoding")
+		if err := db.Close(); initErr != nil || err != nil {
+			t.Fatal(initErr, err)
+		}
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	store, err := core.Open(t.Context(), dir)
 	if err != nil {
@@ -650,5 +669,28 @@ func TestSnapshotRejectsExtraLinkIndexRow(t *testing.T) {
 	defer tx.Rollback()
 	if err := tracking.ValidateSnapshot(t.Context(), tx); err == nil {
 		t.Fatal("snapshot accepted one additional index row for an item with no links")
+	}
+}
+
+func TestTrackingWideRecordsInUTF16(t *testing.T) {
+	for _, encoding := range []string{"UTF-16le", "UTF-16be"} {
+		t.Run(encoding, func(t *testing.T) {
+			f := setupEncoding(t, encoding)
+			links := make([]tracking.Link, 10)
+			for i := range links {
+				links[i] = tracking.Link{Type: "url", Ref: fmt.Sprintf("https://example.test/%d/%s", i, strings.Repeat("x", 1750)), Role: "related"}
+			}
+			links[0].Ref = "https://example.test/a" + strings.Repeat("x", 1750)
+			links[1].Ref = "https://example.test/\u0100" + strings.Repeat("x", 1750)
+			f.receipt(f.call("PUT", f.base()+"/items/WIDE", f.writer, map[string]any{"item": map[string]any{"title": "Wide item", "links": links}}), 1, "created")
+			var length int
+			if err := f.store.DB().QueryRow("SELECT length(CAST(record_json AS BLOB)) FROM tracking_items WHERE key='WIDE'").Scan(&length); err != nil || length <= 32768 {
+				t.Fatalf("fixture did not cross UTF-16 SQL bound: %d %v", length, err)
+			}
+			f.item("WIDE")
+			f.decode(f.call("GET", f.base()+"/items", f.reader, nil), 200, nil)
+			f.decode(f.call("GET", f.base()+"/items/WIDE/history/1", f.reader, nil), 200, nil)
+			f.snapshot()
+		})
 	}
 }

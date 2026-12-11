@@ -27,8 +27,12 @@ const maxHomeFile = 1 << 20
 // a refresh in a private run is not carried to the next run through that link.
 // Use managed regular login files for unattended refresh writeback, or refresh
 // linked input explicitly through its owner. Managed snapshots and writeback
-// require space for the private lease file; snapshots with only linked inputs
-// do not need it. A runner releases its own home
+// require space and exclusive-rename support to publish the private lease
+// file. Snapshots with only linked inputs do not need that lease. First-time
+// writeback of a new login file also requires
+// hard-link support within the configured HOME to publish without replacing a
+// concurrently created file. Use a compatible HOME for managed writeback.
+// A runner releases its own home
 // only if no child started or owned-process cleanup succeeded. Startup does
 // not sweep leftover names: neither a name nor an absent creator proves its
 // provider group has stopped. An authorized operator may inspect and remove
@@ -38,20 +42,29 @@ func WithIsolatedHomes(root string) Option {
 		if !supportsIsolatedHomes || !filepath.IsAbs(root) || r.home == "" {
 			return processError("configuration_invalid", false)
 		}
+		// Reject parent traversal before lexical cleaning: a symlinked
+		// component could give the configured path different OS semantics.
+		for _, path := range []string{root, r.home} {
+			for _, part := range strings.Split(path, string(filepath.Separator)) {
+				if part == ".." {
+					return processError("configuration_invalid", false)
+				}
+			}
+		}
 		// Lstat must inspect the directory entry, including when the
 		// configured spelling has a trailing separator.
 		cleanRoot := filepath.Clean(root)
 		info, err := os.Lstat(cleanRoot)
 		if errors.Is(err, fs.ErrNotExist) {
-			if err = os.MkdirAll(cleanRoot, 0o700); err == nil {
+			if err = ensurePrivateHomePath(cleanRoot); err == nil {
 				info, err = os.Lstat(cleanRoot)
 			}
 		}
-		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 || !ownedRunHomeRoot(info) {
 			return processError("configuration_invalid", false)
 		}
 
-		r.homeRoot = cleanRoot
+		r.homeRoot, r.homeRootIdentity = cleanRoot, info
 		return nil
 	}
 }
@@ -79,12 +92,21 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 	if r.homeRoot == "" {
 		return env, func(bool, bool) {}, nil
 	}
+	currentRoot, err := os.Lstat(r.homeRoot)
+	if err != nil || !currentRoot.IsDir() || currentRoot.Mode().Perm() != 0o700 ||
+		r.homeRootIdentity == nil || !os.SameFile(r.homeRootIdentity, currentRoot) {
+		return nil, nil, processError("configuration_invalid", false)
+	}
 	suffix := make([]byte, 12)
 	if _, err := rand.Read(suffix); err != nil {
 		return nil, nil, err
 	}
 	h := runHome{dir: filepath.Join(r.homeRoot, "run-"+hex.EncodeToString(suffix)), shared: r.home, copied: map[string]homeLoginSnapshot{}, absent: map[string]bool{}, linked: map[string]bool{}}
-	if err := os.Mkdir(h.dir, 0o700); err != nil {
+	if err := makePrivateRunDirectory(h.dir); err != nil {
+		return nil, nil, err
+	}
+	runIdentity, err := os.Lstat(h.dir)
+	if err != nil {
 		return nil, nil, err
 	}
 	closeSnapshots := func() {
@@ -95,7 +117,7 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 		}
 	}
 	cleanup := func() {
-		if err := os.RemoveAll(h.dir); err != nil {
+		if err := removePrivateRunHome(h.dir, runIdentity); err != nil {
 			slog.Warn("Isolated review home cleanup failed", "reason", "run_cleanup_failed")
 		}
 	}
@@ -103,6 +125,13 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 		closeSnapshots()
 		cleanup()
 		return nil, nil, err
+	}
+	if len(h.copied) != 0 {
+		if err := makePrivateRunDirectory(filepath.Join(h.dir, ".coderabbit")); err != nil {
+			closeSnapshots()
+			cleanup()
+			return nil, nil, err
+		}
 	}
 	for _, name := range sharedHomeFiles {
 		if snapshot, ok := h.copied[name]; ok {
@@ -148,6 +177,7 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 			}
 		}()
 		var releaseLease func()
+		var leaseFailed bool
 		defer func() {
 			if releaseLease != nil {
 				releaseLease()
@@ -190,11 +220,17 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 			}
 			// Protect the check-and-publish together across cooperating
 			// processes, including runners using separate isolated roots.
+			if leaseFailed {
+				continue
+			}
 			if releaseLease == nil {
-				releaseLease, err = acquireSharedLoginLease(ctx, h.shared)
+				// Cleanup owns a separate short lease wait after a clean
+				// exit. A command deadline after completion must not
+				// discard its only refreshed login copy.
+				releaseLease, err = acquireSharedLoginLease(context.WithoutCancel(ctx), h.shared)
 				if err != nil {
-					persistenceFailed = true
-					return
+					persistenceFailed, leaseFailed = true, true
+					continue
 				}
 			}
 			linked, err = sharedLoginLink(target)
@@ -419,12 +455,108 @@ func openHomeSnapshot(path string, stat func(string) (fs.FileInfo, error), follo
 	return homeLoginSnapshot{data: data, file: f}, nil
 }
 
+// Retry only inside the original run directory, and only for the known
+// private login subtree. Use the opened directory handle to change its mode;
+// a replaced or symlinked entry is never chmod'ed.
+func removePrivateRunHome(path string, identity fs.FileInfo) error {
+	current, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !current.IsDir() || !os.SameFile(identity, current) {
+		return fs.ErrInvalid
+	}
+	err = os.RemoveAll(path)
+	if !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	root, openErr := os.OpenRoot(path)
+	if openErr != nil {
+		return err
+	}
+	defer root.Close()
+	runDir, openErr := root.Open(".")
+	if openErr != nil {
+		return err
+	}
+	defer runDir.Close()
+	opened, statErr := runDir.Stat()
+	if statErr != nil || !os.SameFile(identity, opened) {
+		return err
+	}
+	if opened.Mode().Perm() != 0o700 && runDir.Chmod(0o700) != nil {
+		return err
+	}
+	before, statErr := root.Lstat(".coderabbit")
+	if statErr == nil && before.IsDir() {
+		dir, openErr := root.Open(".coderabbit")
+		if openErr != nil {
+			return err
+		}
+		defer dir.Close()
+		info, statErr := dir.Stat()
+		if statErr != nil || !os.SameFile(before, info) || dir.Chmod(0o700) != nil {
+			return err
+		}
+		_ = dir.Close()
+	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return err
+	}
+	// Windows may retain directory handles during removal.
+	_ = runDir.Close()
+	_ = root.Close()
+	return os.RemoveAll(path)
+}
+
+// Apply an explicit private mode only to a directory this run just created.
+func makePrivateRunDirectory(path string) error {
+	if err := os.Mkdir(path, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(path, 0o700); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// Like MkdirAll, but apply the required private mode only to directories
+// created by this invocation. An existing operator directory keeps its mode.
+func ensurePrivateHomePath(path string) error {
+	info, err := os.Stat(path)
+	if err == nil {
+		if !info.IsDir() {
+			return fs.ErrInvalid
+		}
+		return nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return err
+	}
+	if err := ensurePrivateHomePath(parent); err != nil {
+		return err
+	}
+	if err := makePrivateRunDirectory(path); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			if existing, statErr := os.Stat(path); statErr == nil && existing.IsDir() {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
+}
+
 func writeAtomic(path string, data []byte) error {
 	return writeHomeFile(path, data, true)
 }
 
 func writeHomeFile(path string, data []byte, replace bool) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := ensurePrivateHomePath(filepath.Dir(path)); err != nil {
 		return err
 	}
 	temp, err := os.CreateTemp(filepath.Dir(path), ".fc-home-*")

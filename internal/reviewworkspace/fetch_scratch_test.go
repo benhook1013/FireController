@@ -91,9 +91,20 @@ func TestFetchScratchSequencesSealedPairsAndPins(t *testing.T) {
 				}
 				stages = append(stages, "init")
 			} else {
-				stages = append(stages, args[1])
-				if args[1] == "fetch" && (token != "fixture-token" || !reflect.DeepEqual(args[len(args)-2:], []string{p.candidateSHA, p.baseSHA})) {
-					t.Fatal("fake fetch lost its pinned comparison")
+				stage := args[1]
+				if stage == "update-ref" {
+					stage += " " + args[2]
+				}
+				stages = append(stages, stage)
+				if args[1] == "fetch" {
+					wantTail := []string{
+						"--negotiation-tip=" + p.priorCandidate, "--negotiation-tip=" + p.priorBase,
+						"--", "https://github.com/" + p.repository + ".git", p.candidateSHA, p.baseSHA,
+					}
+					if token != "fixture-token" || len(args) < 2+len(wantTail) ||
+						!reflect.DeepEqual(args[len(args)-len(wantTail):], wantTail) {
+						t.Fatal("fake fetch lost its warm negotiation tips or pinned comparison")
+					}
 				}
 			}
 			return scratchFakeCommand(t, d, p, token, args)
@@ -135,7 +146,7 @@ func TestFetchScratchSequencesSealedPairsAndPins(t *testing.T) {
 	if err := provisionFetchScratch(t.Context(), p, "fixture-token", steps); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"init", "update-ref", "update-ref", "fetch", "rev-parse", "rev-parse", "rev-parse", "rev-parse", "rev-list", "sealed and verified", "publish", "publisher reverify", "verify exact stable closure", "update stable pins"}
+	want := []string{"init", "update-ref refs/firecontroller/cache/candidate", "update-ref refs/firecontroller/cache/base", "fetch", "rev-parse", "rev-parse", "rev-parse", "rev-parse", "rev-list", "sealed and verified", "publish", "publisher reverify", "verify exact stable closure", "update stable pins"}
 	if !reflect.DeepEqual(stages, want) {
 		t.Fatalf("unexpected sequence: %v", stages)
 	}
@@ -204,10 +215,11 @@ func TestFetchScratchDoesNotPublishSourcePathsOrPinBeforeExactClosure(t *testing
 				return scratchFakeCommand(t, d, p, token, args)
 			},
 			seal: func(_ context.Context, source *os.Root, sealed string) ([]scratchPackPair, error) {
+				pairs := []scratchPackPair{{filepath.Join(sealed, "data.pack"), filepath.Join(sealed, "data.idx")}}
 				if wrongSource {
-					sealed = source.Name()
+					pairs = append(pairs, scratchPackPair{filepath.Join(source.Name(), "later.pack"), filepath.Join(source.Name(), "later.idx")})
 				}
-				return []scratchPackPair{{filepath.Join(sealed, "data.pack"), filepath.Join(sealed, "data.idx")}}, nil
+				return pairs, nil
 			},
 			publish: func(context.Context, string, string, string, int64, func(context.Context, string, string) error) error {
 				published = true

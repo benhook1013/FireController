@@ -104,7 +104,7 @@ func TestManagedRetentionChangedBytesCannotReplaceRegisteredBundle(t *testing.T)
 					t.Fatal(reports)
 				}
 				bundles := retainedIntegrityBundles(t, m)
-				selected := bundles[1]
+				selected := bundles[0] // the newest keeper, the safety floor
 				if position == "deletion candidate" {
 					selected = bundles[2]
 				}
@@ -172,7 +172,7 @@ func TestManagedRetentionChangedBytesCannotReplaceRegisteredBundle(t *testing.T)
 				if err := m.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_bundles WHERE state='deleted'`).Scan(&deleted); err != nil || deleted != 0 {
 					t.Fatal("damaged keeper or candidate permitted pruning", deleted, err)
 				}
-				if _, err := Inspect(t.Context(), filepath.Join(bundles[0].destination, bundles[0].id)); err != nil {
+				if _, err := Inspect(t.Context(), filepath.Join(bundles[0].destination, bundles[0].id)); position == "deletion candidate" && err != nil {
 					t.Fatal("newest verified backup was lost", err)
 				}
 			})

@@ -238,16 +238,29 @@ func TestPreparedMessagesGraphAuthorityAndAtomicRefusals(t *testing.T) {
 	conserved(t, before, f.snapshot(false))
 }
 func TestPreparedMessagesMixedFailureRollsBackEverything(t *testing.T) {
-	for _, stage := range []string{"message-provenance", "event"} {
+	for _, stage := range []string{"message-provenance", "event", "second-resync"} {
 		t.Run(stage, func(t *testing.T) {
 			f := newImportFixture(t)
 			recipient := f.workerFor(f.project, "Recipient")
 			b := messageBatch(f.worker, recipient, 0)
 			b.Jobs = preparedBatch(f.worker, 0).Jobs
+			wantMessages := 1
+			if stage == "second-resync" {
+				second := b.Messages[0]
+				second.SourceKey = "second-recipient"
+				second.RecipientWorkerID = f.workerFor(f.project, "Other recipient")
+				b.Messages = append(b.Messages, second)
+				wantMessages = 2
+			}
 			p := f.preview(b)
 			trigger := `CREATE TRIGGER message_import_failure BEFORE INSERT ON coordination_import_messages BEGIN SELECT RAISE(ABORT,'controlled failure'); END`
 			if stage == "event" {
 				trigger = `CREATE TRIGGER message_import_failure BEFORE INSERT ON events WHEN NEW.event_type='coordination.imported' BEGIN SELECT RAISE(ABORT,'controlled failure'); END`
+			}
+			if stage == "second-resync" {
+				trigger = `CREATE TRIGGER message_import_failure BEFORE INSERT ON events
+				WHEN NEW.event_type='inbox.resync' AND EXISTS (SELECT 1 FROM events WHERE event_type='inbox.resync')
+				BEGIN SELECT RAISE(ABORT,'controlled second marker failure'); END`
 			}
 			if _, err := f.store.DB().Exec(trigger); err != nil {
 				t.Fatal(err)
@@ -262,8 +275,14 @@ func TestPreparedMessagesMixedFailureRollsBackEverything(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := checked[coordimport.Receipt](t, f.apply(b, p, "retryable"), 200)
-			if got.Revision != 1 || got.Counts.NewJobs != 1 || got.Counts.NewMessages != 1 {
+			if got.Revision != 1 || got.Counts.NewJobs != 1 || got.Counts.NewMessages != wantMessages {
 				t.Fatal("rollback consumed key or leaked partial import")
+			}
+			if stage == "second-resync" {
+				var markers int
+				if err := f.store.DB().QueryRow(`SELECT count(*) FROM events WHERE event_type='inbox.resync'`).Scan(&markers); err != nil || markers != 2 {
+					t.Fatalf("retry did not resync both recipients: count=%d, err=%v", markers, err)
+				}
 			}
 			assertImportSnapshot(t, f)
 		})

@@ -189,6 +189,8 @@ func longRetirementBlockers(fill string) client.WorkerRetirementBlockers {
 
 func TestWorkerRetirementMessageBlockerOffersAckHandoff(t *testing.T) {
 	preview := retirementPreview()
+	preview.Blockers.Jobs = client.WorkerRetirementBlocker{Count: 1, IDs: []string{"job-one"}}
+	preview.Blockers.Notes = client.WorkerRetirementBlocker{Count: 1, IDs: []string{"note-one"}}
 	preview.Blockers.Messages = client.WorkerRetirementBlocker{Count: 1, IDs: []string{"message-one"}}
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/instance" {
@@ -220,8 +222,8 @@ func TestWorkerRetirementMessageBlockerOffersAckHandoff(t *testing.T) {
 	remaining := failure.Action
 	for _, guidance := range []string{
 		"ACK as recipient", "inbox_ack(message_id, idempotency_key)", "inbox ack ID --key KEY",
-		"Project managers keep their worker", "select recipient via worker_id or --worker",
-		"Notice reads: X-FC-Inbox-Origin: controller-v1", "Refresh each batch",
+		"Managers keep acting worker", "select via worker_id or --worker",
+		"GET /api/v1/projects/{project_id}/messages/{message_id}; X-FC-Inbox-Origin: controller-v1", "Refresh each batch",
 	} {
 		_, after, ok := strings.Cut(remaining, guidance)
 		if !ok {
@@ -292,17 +294,19 @@ func TestWorkerRetirementGuidanceMatchesBlockers(t *testing.T) {
 	}
 	notes := client.WorkerRetirementBlocker{Count: 1, IDs: []string{"note-one"}}
 	messages := client.WorkerRetirementBlocker{Count: 1, IDs: []string{"msg-one"}}
-	ack := []string{"ACK as recipient", "inbox_ack(message_id, idempotency_key)", "inbox ack ID --key KEY", "Project managers keep their worker", "select recipient via worker_id or --worker", "Notice reads: X-FC-Inbox-Origin: controller-v1."}
+	const noteCleanup = "Stabilize job ownership; refresh; clear listed notes only."
+	noteAction := []string{noteCleanup, "If it shifts, stabilize and refresh.", "See docs/worker-retirement.md."}
+	ack := []string{"ACK as recipient", "inbox_ack(message_id, idempotency_key)", "inbox ack ID --key KEY", "Managers keep acting worker", "select via worker_id or --worker", "Notice GET /api/v1/projects/{project_id}/messages/{message_id}; X-FC-Inbox-Origin: controller-v1."}
 	for _, tc := range []struct {
 		name       string
 		blocks     client.WorkerRetirementBlockers
 		want, omit []string
 	}{
-		{"job", client.WorkerRetirementBlockers{Jobs: jobs, Notes: empty, Messages: empty}, []string{"Complete or reassign listed jobs."}, []string{"clear same-owner listed notes", "ACK as recipient"}},
-		{"note", client.WorkerRetirementBlockers{Jobs: empty, Notes: notes, Messages: empty}, []string{"Finish jobs; refresh.", "Reassign only this worker's completed jobs; don't reopen.", "Refresh; clear same-owner listed notes."}, []string{"Complete or reassign listed jobs.", "Finish/reassign listed jobs; refresh.", "ACK as recipient"}},
-		{"message", client.WorkerRetirementBlockers{Jobs: empty, Notes: empty, Messages: messages}, ack, []string{"Complete or reassign listed jobs.", "Finish/reassign listed jobs; refresh.", "clear same-owner listed notes"}},
-		{"fully listed jobs with mixed blockers", client.WorkerRetirementBlockers{Jobs: jobs, Notes: notes, Messages: messages}, append([]string{"Complete or reassign listed jobs.", "Finish jobs; refresh.", "Reassign only this worker's completed jobs; don't reopen.", "Refresh; clear same-owner listed notes."}, ack...), []string{"Finish/reassign listed jobs; refresh."}},
-		{"paged jobs with mixed blockers", client.WorkerRetirementBlockers{Jobs: pagedJobs, Notes: notes, Messages: messages}, append([]string{"Finish/reassign listed jobs; refresh.", "Finish jobs; refresh.", "Reassign only this worker's completed jobs; don't reopen.", "Refresh; clear same-owner listed notes."}, ack...), []string{"Complete or reassign listed jobs."}},
+		{"job", client.WorkerRetirementBlockers{Jobs: jobs, Notes: empty, Messages: empty}, []string{"Complete or reassign listed jobs."}, []string{noteCleanup, "ACK as recipient"}},
+		{"note", client.WorkerRetirementBlockers{Jobs: empty, Notes: notes, Messages: empty}, noteAction, []string{"Complete or reassign listed jobs.", "Finish/reassign listed jobs; refresh.", "ACK as recipient"}},
+		{"message", client.WorkerRetirementBlockers{Jobs: empty, Notes: empty, Messages: messages}, ack, []string{"Complete or reassign listed jobs.", "Finish/reassign listed jobs; refresh.", noteCleanup}},
+		{"fully listed jobs with mixed blockers", client.WorkerRetirementBlockers{Jobs: jobs, Notes: notes, Messages: messages}, append(append([]string{"Complete or reassign listed jobs."}, noteAction...), ack...), []string{"Finish/reassign listed jobs; refresh."}},
+		{"paged jobs with mixed blockers", client.WorkerRetirementBlockers{Jobs: pagedJobs, Notes: notes, Messages: messages}, append(append([]string{"Finish/reassign listed jobs; refresh."}, noteAction...), ack...), []string{"Complete or reassign listed jobs."}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -334,10 +338,9 @@ func TestWorkerRetirementGuidanceMatchesBlockers(t *testing.T) {
 					}
 				}
 			}
-			// Require all job batches before note cleanup, even when the error
-			// contains a pending note and fewer job IDs than the exact count.
+			// Keep the distinct job-batch guidance ahead of note cleanup.
 			remaining := action
-			for _, want := range append(tc.want, "Refresh each batch;", "stop if retired, retry if can_retire.", "Lost access? Confirm via authorized binding or manager.") {
+			for _, want := range append(tc.want, "Refresh each batch;", "stop if retired, retry if can_retire.", "Lost access? Check binding/manager.") {
 				_, after, ok := strings.Cut(remaining, want)
 				if !ok {
 					t.Errorf("guidance missing or out of order for %q: %q", want, action)
