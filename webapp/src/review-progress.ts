@@ -416,13 +416,20 @@ const reviewsNoun = (n: number) => (n === 1 ? 'review' : 'reviews');
 
 // Only outcomes the rules can reach: an open channel ends early only after a
 // completed review leaves the minimum met and the clean streak at the taper
-// target, so the earliest stop is whichever of those comes later.
+// target, so the earliest stop is whichever of those comes later. "More"
+// counts beyond rounds still pending (queued, running or awaiting
+// adjudication), whose own completions can already end the lane.
 export function roundProgressAllowance(c: ReviewRoundProgress): string {
   if (roundProgressStop(c)) return 'No reviews remaining';
-  const earliest = Math.max(c.minimum - c.used, c.taper - c.dry, 1);
-  if (c.maximum_unbounded) return `At least ${earliest} more ${reviewsNoun(earliest)}`;
-  const most = c.maximum - c.used;
-  if (most <= 0) return 'No reviews remaining';
+  const held = c.pending;
+  const earliest = Math.max(c.minimum - c.used - held, c.taper - c.dry - held, held > 0 ? 0 : 1);
+  if (c.maximum_unbounded) {
+    if (earliest === 0) return 'More reviews allowed';
+    return `At least ${earliest} more ${reviewsNoun(earliest)}`;
+  }
+  const most = c.maximum - c.used - held;
+  if (most <= 0) return 'No more reviews';
   if (earliest >= most) return `${most} more ${reviewsNoun(most)}`;
+  if (earliest === 0) return `Up to ${most} more ${reviewsNoun(most)}`;
   return `${earliest} to ${most} more reviews`;
 }

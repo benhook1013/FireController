@@ -33,8 +33,14 @@ func roundGrant(t *testing.T, f *attemptFixture, pull int64, channel string, rev
 	if json.Unmarshal(body, &receipt) != nil || receipt.PullNumber != pull || receipt.Channel != channel || receipt.Revision != revision+1 || receipt.Outcome != "granted" {
 		t.Fatal("invalid grant receipt")
 	}
-	// Every grant echoes lifetime totals: completed plus the requested bounds.
-	if receipt.MinimumTotal != receipt.Completed+minimum || receipt.MaximumTotal != receipt.Completed+maximum || !strings.Contains(receipt.Summary, fmt.Sprintf("Lifetime cap now %d = %d completed + %d more", receipt.MaximumTotal, receipt.Completed, maximum)) {
+	// Every grant echoes lifetime totals: rounds taken (completed plus in
+	// flight) plus the requested bounds.
+	taken := receipt.Completed + receipt.Pending
+	low := taken + minimum
+	if minimum == 0 {
+		low = receipt.Completed
+	}
+	if receipt.MinimumTotal != low || receipt.MaximumTotal != taken+maximum || !strings.Contains(receipt.Summary, fmt.Sprintf("Lifetime cap now %d = %d completed + ", receipt.MaximumTotal, receipt.Completed)) || !strings.Contains(receipt.Summary, fmt.Sprintf(" + %d more allowed", maximum)) {
 		t.Fatal("grant receipt does not echo lifetime totals", string(body))
 	}
 	return receipt
@@ -312,7 +318,7 @@ func TestRoundControlsInflightPreservesBindingAcrossLimitEdit(t *testing.T) {
 			}
 			c := roundRead(t, f, 2, channel)
 			var boundRevision int64
-			if err = f.store.DB().QueryRow(`SELECT grant_revision FROM review_round_operation_bindings WHERE operation_id=?`, receipt.ID).Scan(&boundRevision); err != nil || boundRevision != 1 || c.Epoch != 1 || c.Maximum != 2 {
+			if err = f.store.DB().QueryRow(`SELECT grant_revision FROM review_round_operation_bindings WHERE operation_id=?`, receipt.ID).Scan(&boundRevision); err != nil || boundRevision != 1 || c.Epoch != 1 || c.Maximum != 3 {
 				t.Fatal("limit edit changed active binding", c, boundRevision, err)
 			}
 			if _, err = f.e.RoundAdmission(t.Context(), attemptProject, receipt.ID); err != nil {

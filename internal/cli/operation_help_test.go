@@ -196,7 +196,7 @@ func TestExpandedOperationHelpExplainsGuardsAndCompactReads(t *testing.T) {
 	for operation, expected := range map[string][]string{
 		"reviews help":         {"reviews decide-batch --help", "reviews fix-batch --help"},
 		"reviews rounds":       {"reviews rounds read --help", "reviews rounds grant --help", "reviews rounds close --help", "reviews rounds taper --help"},
-		"reviews rounds grant": {"--expect-revision", "--expected-revision", "do not combine revision flags", "--max", "--min", "--exact", "including underway", "complete-unfinalized", "Preserves earned dry streak", "after taper", "without provider dispatch", "same key, exact request"},
+		"reviews rounds grant": {"--expect-revision", "--expected-revision", "do not combine revision flags", "--max", "--min", "--exact", "beyond the current round", "complete-unfinalized", "Preserves earned dry streak", "after taper", "without provider dispatch", "same key, exact request"},
 		"reviews rounds taper": {"--expect-revision", "--expected-revision", "do not combine revision flags", "--taper", "1-1000", "Preserves minimum", "does not reopen", "No provider dispatch", "same key, exact request"},
 		"reviews rounds close": {"--expect-revision", "--expected-revision", "do not combine revision flags", "Does not cancel", "Preserves earned dry streak", "no provider dispatch", "same key, exact request"},
 		"reviews decide-batch": {"2 MiB", "1-100", "unique", "reason", "expected_route_revision", "atomically", "rolls back", "implicit finalization", "same key, exact request"},

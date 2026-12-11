@@ -41,6 +41,9 @@ type ReviewRoundControl struct {
 	OriginSource     string `json:"origin_source,omitempty"`
 	OriginKey        string `json:"origin_key,omitempty"`
 	OriginSHA256     string `json:"origin_sha256,omitempty"`
+	// Pending counts rounds queued, running or awaiting adjudication. They
+	// already hold a round, so "more allowed" counts beyond them.
+	Pending int64 `json:"pending,omitempty"`
 }
 
 // Lane states, in the web UI's precedence (webapp/src/review-progress.ts
@@ -65,10 +68,17 @@ func (r *ReviewRoundControl) derive() {
 	case r.Closed:
 		r.State, r.StateDetail = RoundStateClosed, "Closed manually. No more reviews; set rounds to reopen this lane."
 	case r.MaximumUnbounded:
-		r.State, r.StateDetail = RoundStateOpen, fmt.Sprintf("Open: %d used, no maximum.", r.Used)
+		r.State, r.StateDetail = RoundStateOpen, fmt.Sprintf("Open: %d used%s, no maximum.", r.Used, r.heldText())
 	default:
-		r.State, r.StateDetail = RoundStateOpen, fmt.Sprintf("Open: %d of %d used, %d more allowed.", r.Used, r.Maximum, r.Maximum-r.Used)
+		r.State, r.StateDetail = RoundStateOpen, fmt.Sprintf("Open: %d of %d used%s, %d more allowed.", r.Used, r.Maximum, r.heldText(), max(r.Maximum-r.Used-r.Pending, 0))
 	}
+}
+
+func (r *ReviewRoundControl) heldText() string {
+	if r.Pending == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" and %d pending", r.Pending)
 }
 
 type ConfigureReviewRoundControlRequest struct {
@@ -85,8 +95,10 @@ type ReviewRoundControlReceipt struct {
 	Revision   int64  `json:"revision"`
 	Epoch      int64  `json:"epoch"`
 	Outcome    string `json:"outcome"`
-	// Grants echo the lifetime limits: completed plus the requested bounds.
+	// Grants echo the lifetime limits: completed plus pending plus the
+	// requested bounds (a zero minimum requires nothing beyond completed).
 	Completed    int64  `json:"completed,omitempty"`
+	Pending      int64  `json:"pending,omitempty"`
 	MinimumTotal int64  `json:"minimum_total,omitempty"`
 	MaximumTotal int64  `json:"maximum_total,omitempty"`
 	Summary      string `json:"summary,omitempty"`
@@ -154,7 +166,7 @@ func (c *Client) validRoundControl(r ReviewRoundControl, pull int64, channel str
 	} else if r.MaximumUnbounded || r.InitialDry != 0 || r.InitiallyTapered {
 		return false
 	}
-	return r.Revision >= 1 && r.Epoch >= 1 && r.Epoch <= r.Revision && r.Minimum >= 0 && r.Used >= 0 && r.Used <= 9007199254740991 && r.Dry >= 0 && r.Dry <= 9007199254740991 && r.Dry <= r.Used+r.InitialDry && (r.MaximumUnbounded && r.Maximum == 0 && r.Minimum <= 9007199254740991 || !r.MaximumUnbounded && r.Maximum >= maximumMinimum && r.Maximum <= 9007199254740991 && r.Minimum <= r.Maximum && r.Used <= r.Maximum) && (!r.Tapered || r.Used >= r.Minimum && (r.InitiallyTapered || r.Dry >= r.Taper)) && validID(r.ActorID) && controlTime(r.CreatedAt) && controlTime(r.UpdatedAt)
+	return r.Revision >= 1 && r.Epoch >= 1 && r.Epoch <= r.Revision && r.Minimum >= 0 && r.Used >= 0 && r.Used <= 9007199254740991 && r.Dry >= 0 && r.Dry <= 9007199254740991 && r.Pending >= 0 && r.Dry <= r.Used+r.InitialDry && (r.MaximumUnbounded && r.Maximum == 0 && r.Minimum <= 9007199254740991 || !r.MaximumUnbounded && r.Maximum >= maximumMinimum && r.Maximum <= 9007199254740991 && r.Minimum <= r.Maximum && r.Used <= r.Maximum) && (!r.Tapered || r.Used >= r.Minimum && (r.InitiallyTapered || r.Dry >= r.Taper)) && validID(r.ActorID) && controlTime(r.CreatedAt) && controlTime(r.UpdatedAt)
 }
 
 func (c *Client) ConfigureReviewRoundControl(ctx context.Context, pull int64, channel, key string, input ConfigureReviewRoundControlRequest) (ReviewRoundControlReceipt, error) {
@@ -192,5 +204,9 @@ func validGrantTotals(r ReviewRoundControlReceipt, input ConfigureReviewRoundCon
 	if r.MaximumTotal == 0 {
 		return r.Completed == 0 && r.MinimumTotal == 0 && r.Summary == ""
 	}
-	return input.Action == "grant" && r.Completed >= 0 && r.MinimumTotal == r.Completed+*input.Minimum && r.MaximumTotal == r.Completed+*input.Maximum && len(r.Summary) <= 512
+	low := r.Completed
+	if *input.Minimum > 0 {
+		low = r.Completed + r.Pending + *input.Minimum
+	}
+	return input.Action == "grant" && r.Completed >= 0 && r.Pending >= 0 && r.MinimumTotal == low && r.MaximumTotal == r.Completed+r.Pending+*input.Maximum && len(r.Summary) <= 512
 }

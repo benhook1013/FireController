@@ -183,7 +183,7 @@ describe('per-card Scheduling block', () => {
     expect(html).not.toContain('not counted');
     // The input counts rounds from now; the live line shows the resulting total.
     expect(html).toContain('New limit: 5 total, so 1 new review can start.');
-    expect(html).toContain('1 more on top of 4 done: cap 5 total, minimum 4 total');
+    expect(html).toContain('1 more beyond 4 done: cap 5 total, minimum 4 total');
   });
   it('breaks rounds taken into decided, awaiting and running work and names uncounted runs', () => {
     const busy = {
@@ -212,12 +212,15 @@ describe('per-card Scheduling block', () => {
     const queued = block(true, ['hosted'], [waiting]);
     expect(queued).toContain('28 of 32 rounds taken: 27 decided, 0 awaiting adjudication, 1 queued.');
     expect(queued).toContain(
-      'New limit: 28 total: the 1 review already holding a round keeps it, and no further review can start.',
+      'New limit: 29 total: the 1 review already holding a round keeps it, and 1 more review can start after it.',
     );
+    expect(queued).toContain('More rounds beyond the 27 done and 1 pending, up to');
     expect(html).toContain('<p>2 runs not counted</p>');
-    // One more is below the three reviews already holding a round.
-    expect(html).toContain('3 reviews already hold a round, so set at least 3 more.');
-    expect(html).not.toContain('New limit');
+    // One more is a round beyond the three reviews already holding one.
+    expect(html).toContain('1 more beyond 29 done and 3 pending: cap 33 total');
+    expect(html).toContain(
+      'New limit: 33 total: the 3 reviews already holding a round keep them, and 1 more review can start after them.',
+    );
     // Matching counts add no line.
     expect(block(true, ['hosted'], [busy], { hosted: 31 })).not.toContain('not counted');
   });

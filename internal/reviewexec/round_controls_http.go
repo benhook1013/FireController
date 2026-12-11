@@ -31,7 +31,7 @@ func (e *Engine) readRoundControlHTTP(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	value, err := e.ReadRoundControl(r.Context(), scope, number, channel)
+	value, err := e.ReadRoundControlView(r.Context(), scope, number, channel)
 	if err != nil {
 		core.WriteError(w, err)
 		return

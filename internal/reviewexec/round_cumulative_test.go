@@ -83,7 +83,7 @@ func TestRoundCumulativePreservesStreakMinimumAndMaxOnlyReopening(t *testing.T) 
 	adoptionValid(t, f)
 }
 
-func TestRoundCumulativeUnderwayAndUnfinalizedCountOnceAgainstOneMore(t *testing.T) {
+func TestRoundCumulativeOneMoreIsBeyondUnfinalizedWork(t *testing.T) {
 	f := roundFixture(t)
 	roundGrant(t, f, 2, "cli", 0, 0, 1, "first")
 	a, id := roundCapture(t, f, 0, true)
@@ -96,19 +96,20 @@ func TestRoundCumulativeUnderwayAndUnfinalizedCountOnceAgainstOneMore(t *testing
 		t.Fatal(err)
 	}
 	c := roundRead(t, f, 2, "cli")
-	if c.Epoch != original.Epoch || c.Used != 0 || c.Maximum != 1 {
-		t.Fatal("one more allocated a second pending round", c)
+	if c.Epoch != original.Epoch || c.Used != 0 || c.Minimum != 0 || c.Maximum != 2 {
+		t.Fatal("one more did not allow a round beyond the unfinalized one", c)
 	}
 	p := readProgress(t, f, 2).Items[0].Channels[1]
 	if p.Pending != 1 {
 		t.Fatal("completed-unfinalized capture freed its slot", p)
 	}
-	_, err = f.e.Enqueue(t.Context(), f.scope(t, attemptProject, f.writer, false), "extra-should-refuse", Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "cli", HeadSHA: strings.Repeat("a", 40)})
-	attemptCode(t, err, "review_round_capacity")
+	if _, err = f.e.Enqueue(t.Context(), f.scope(t, attemptProject, f.writer, false), "the-one-more", Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "cli", HeadSHA: strings.Repeat("a", 40)}); err != nil {
+		t.Fatal("the granted round beyond the unfinalized one was refused", err)
+	}
 	roundFinalize(t, f, a, id, 0, true)
 	c = roundRead(t, f, 2, "cli")
-	if c.Used != 1 || c.Dry != 0 || !roundDone(c) {
-		t.Fatal("old revision completion failed current allowance", c)
+	if c.Used != 1 || c.Dry != 0 || roundDone(c) {
+		t.Fatal("old revision completion consumed the extra round", c)
 	}
 	before := roundTables(t, f)
 	recovered, err := f.e.ConfigureRoundControl(t.Context(), scope, "one-more", 2, "cli", request)
@@ -216,29 +217,30 @@ func TestRoundCumulativeAcceptedAfterClosureResetsEffectiveTaper(t *testing.T) {
 	adoptionValid(t, f)
 }
 
-func TestRoundCumulativeCapacityRefusalAndOriginalKeyReplay(t *testing.T) {
+func TestRoundCumulativeGrantCountsBeyondPendingAndOriginalKeyReplay(t *testing.T) {
 	f := roundFixture(t)
 	roundGrant(t, f, 2, "cli", 0, 0, 4, "first")
-	// An unfinalized completion and one queued request both occupy the grant.
+	// An unfinalized completion and one queued request both occupy the grant,
+	// so "one more" is a round beyond both of them.
 	// Duplicate queued CLI requests are rejected at acceptance.
 	roundCapture(t, f, 650, true)
 	f.enqueue(t, attemptProject, "pending-one", "cli", 2, 1)
-	before := roundTables(t, f)
-	revision, min, max := int64(1), int64(0), int64(1)
+	revision, min, max := int64(1), int64(1), int64(1)
 	scope := f.scope(t, attemptProject, f.writer, false)
-	_, err := f.e.ConfigureRoundControl(t.Context(), scope, "too-small", 2, "cli", RoundControlRequest{ExpectedRevision: &revision, Action: "grant", Minimum: &min, Maximum: &max})
-	attemptCode(t, err, "review_round_inflight")
-	if roundTables(t, f) != before {
-		t.Fatal("capacity refusal changed records")
-	}
-	max = 2
 	request := RoundControlRequest{ExpectedRevision: &revision, Action: "grant", Minimum: &min, Maximum: &max}
 	first, err := f.e.ConfigureRoundControl(t.Context(), scope, "exact-recovery", 2, "cli", request)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var receipt RoundControlReceipt
+	if json.Unmarshal(first, &receipt) != nil || receipt.Completed != 0 || receipt.Pending != 2 || receipt.MinimumTotal != 3 || receipt.MaximumTotal != 3 {
+		t.Fatal("grant did not count beyond pending work", string(first))
+	}
+	if c := roundRead(t, f, 2, "cli"); c.Minimum != 3 || c.Maximum != 3 {
+		t.Fatal("stored grant did not count beyond pending work", c)
+	}
 	roundGrant(t, f, 2, "cli", 2, 1, 3, "later-edit")
-	before = roundTables(t, f)
+	before := roundTables(t, f)
 	replay, err := f.e.ConfigureRoundControl(t.Context(), scope, "exact-recovery", 2, "cli", request)
 	if err != nil || string(first) != string(replay) || roundTables(t, f) != before {
 		t.Fatal("old key recalculated a grant from current state", err)

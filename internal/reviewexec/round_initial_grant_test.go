@@ -203,8 +203,9 @@ func TestRoundInitialGrantPreservesLegacyBoundWorkOnReopening(t *testing.T) {
 		t.Fatal("reopening changed the original legacy binding or occupancy", grant, epoch, err)
 	}
 	roundRejectAndFinalize(t, f, a, evidence, 0)
-	if c := roundRead(t, f, 2, "cli"); c.Used != 1 || c.Dry != 1 || !roundDone(c) {
-		t.Fatal("original legacy completion failed to consume reopened allowance", c)
+	// The reopening grant's one more is beyond the occupied legacy round.
+	if c := roundRead(t, f, 2, "cli"); c.Used != 1 || c.Dry != 1 || c.Maximum != 2 || roundDone(c) {
+		t.Fatal("original legacy completion consumed the round granted beyond it", c)
 	}
 	roundSnapshotValid(t, f)
 }

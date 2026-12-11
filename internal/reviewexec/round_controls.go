@@ -55,18 +55,28 @@ type RoundControlReceipt struct {
 	Epoch      int64  `json:"epoch"`
 	Outcome    string `json:"outcome"`
 	// A grant echoes the lifetime limits it produced, because its minimum and
-	// maximum are counted from the rounds already completed, not from zero.
+	// maximum are counted beyond the rounds already taken (completed plus in
+	// flight), not from zero.
 	Completed    int64  `json:"completed,omitempty"`
+	Pending      int64  `json:"pending,omitempty"`
 	MinimumTotal int64  `json:"minimum_total,omitempty"`
 	MaximumTotal int64  `json:"maximum_total,omitempty"`
 	Summary      string `json:"summary,omitempty"`
 }
 
-// grantedRoundReceipt spells out completed + requested = lifetime limit.
-func grantedRoundReceipt(c RoundControl, minimum, maximum int64) RoundControlReceipt {
+// grantedRoundReceipt spells out completed + pending + requested = lifetime limit.
+func grantedRoundReceipt(c RoundControl, held, minimum, maximum int64) RoundControlReceipt {
 	used, low, high := c.Used, c.Minimum, c.Maximum
-	return RoundControlReceipt{PullNumber: c.PullNumber, Channel: c.Channel, Revision: c.Revision, Epoch: c.Epoch, Outcome: "granted", Completed: used, MinimumTotal: low, MaximumTotal: high,
-		Summary: fmt.Sprintf("Lifetime cap now %d = %d completed + %d more allowed; lifetime minimum %d = %d completed + %d more required.", high, used, maximum, low, used, minimum)}
+	base := fmt.Sprintf("%d completed", used)
+	if held > 0 {
+		base += fmt.Sprintf(" + %d pending", held)
+	}
+	required := fmt.Sprintf("lifetime minimum %d = %s + %d more required", low, base, minimum)
+	if minimum == 0 {
+		required = fmt.Sprintf("lifetime minimum %d = %d completed, nothing more required", low, used)
+	}
+	return RoundControlReceipt{PullNumber: c.PullNumber, Channel: c.Channel, Revision: c.Revision, Epoch: c.Epoch, Outcome: "granted", Completed: used, Pending: held, MinimumTotal: low, MaximumTotal: high,
+		Summary: fmt.Sprintf("Lifetime cap now %d = %s + %d more allowed; %s.", high, base, maximum, required)}
 }
 
 type roundRecord struct {
@@ -194,6 +204,32 @@ func (e *Engine) ReadRoundControl(ctx context.Context, scope core.Scope, pull in
 	return out, err
 }
 
+// RoundControlView is the read shape: the stored control plus the rounds still
+// pending (queued, running or awaiting adjudication), so readers can say how
+// many more rounds are allowed beyond them.
+type RoundControlView struct {
+	RoundControl
+	Pending int64 `json:"pending,omitempty"`
+}
+
+func (e *Engine) ReadRoundControlView(ctx context.Context, scope core.Scope, pull int64, channel string) (RoundControlView, error) {
+	if !roundScope(scope.ProjectID, pull, channel) {
+		return RoundControlView{}, invalid()
+	}
+	var out RoundControlView
+	err := e.store.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+		c, err := readRoundRecord(ctx, tx, scope.ProjectID, pull, channel)
+		if err != nil || !c.Configured {
+			out.RoundControl = c.RoundControl
+			return err
+		}
+		out.RoundControl = c.RoundControl
+		out.Pending, err = roundOccupied(ctx, tx, c, "")
+		return err
+	})
+	return out, err
+}
+
 func (e *Engine) ConfigureRoundControl(ctx context.Context, scope core.Scope, key string, pull int64, channel string, input RoundControlRequest) (json.RawMessage, error) {
 	// Store.Mutate rechecks current project write permission transactionally,
 	// including exact-key receipt replay before the callback is considered.
@@ -277,6 +313,7 @@ func (e *Engine) applyRoundControl(ctx context.Context, tx *sql.Tx, scope core.S
 	target := fmt.Sprintf("%d/%s", pull, channel)
 	previous := *input.ExpectedRevision
 	var cancelled []string
+	var held int64
 	receipt, err := func() (RoundControlReceipt, error) {
 		c, err := readRoundRecord(ctx, tx, scope.ProjectID, pull, channel)
 		if err != nil {
@@ -305,9 +342,6 @@ func (e *Engine) applyRoundControl(ctx context.Context, tx *sql.Tx, scope core.S
 		c.ActorID = scope.PrincipalID
 		c.UpdatedAt = at
 		if input.Action == "grant" {
-			if c.Used > roundSafeInteger-*input.Maximum {
-				return RoundControlReceipt{}, roundDenied("review_round_capacity", "The cumulative review limit cannot advance safely.")
-			}
 			// Closing an unconfigured pair can precede its first grant, so this
 			// guard must not depend on Configured or the placeholder grant revision.
 			unbound, err := roundUnboundOccupied(ctx, tx, c)
@@ -324,14 +358,22 @@ func (e *Engine) applyRoundControl(ctx context.Context, tx *sql.Tx, scope core.S
 				}
 			}
 			c.cumulative = true
-			occupied, err := roundOccupied(ctx, tx, c, "")
+			// "More" means beyond every round already taken: completed ones and
+			// work still queued, running or awaiting adjudication. A round that
+			// is decided and only awaiting fixes is already in Used.
+			held, err = roundOccupied(ctx, tx, c, "")
 			if err != nil {
 				return RoundControlReceipt{}, err
 			}
-			if occupied > *input.Maximum {
-				return RoundControlReceipt{}, roundDenied("review_round_inflight", "The requested maximum is below review work already underway.")
+			if c.Used+held > roundSafeInteger-*input.Maximum {
+				return RoundControlReceipt{}, roundDenied("review_round_capacity", "The cumulative review limit cannot advance safely.")
 			}
-			c.Minimum, c.Maximum = c.Used+*input.Minimum, c.Used+*input.Maximum
+			// A minimum of zero requires nothing more, so pending work that
+			// later fails or is withdrawn never forces a replacement review.
+			c.Minimum, c.Maximum = c.Used, c.Used+held+*input.Maximum
+			if *input.Minimum > 0 {
+				c.Minimum = c.Used + held + *input.Minimum
+			}
 			c.MaximumUnbounded = false
 			c.Closed = false
 			c.grantRevision = c.Revision
@@ -379,7 +421,7 @@ func (e *Engine) applyRoundControl(ctx context.Context, tx *sql.Tx, scope core.S
 			return RoundControlReceipt{}, err
 		}
 		if input.Action == "grant" {
-			return grantedRoundReceipt(c.RoundControl, *input.Minimum, *input.Maximum), nil
+			return grantedRoundReceipt(c.RoundControl, held, *input.Minimum, *input.Maximum), nil
 		}
 		outcome := ""
 		if input.Action == "close" {

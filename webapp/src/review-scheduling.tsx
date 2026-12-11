@@ -607,12 +607,18 @@ function roundsTakenText(progress: ReviewRoundProgress, stop: unknown) {
 }
 
 /** The resulting limit, in the same terms as "rounds taken". */
-// Grants count from rounds already done, so spell out the lifetime totals
-// before saving: "13 more on top of 19 done: cap 32 total, minimum 19 (unchanged)".
-export function grantPreviewText(used: number, max: number, min: number, previousMinimum: number) {
-  const minimum = used + min;
+// "More" counts beyond every round already taken, done or pending, so spell
+// out the lifetime totals before saving:
+// "13 more beyond 19 done and 1 pending: cap 33 total, minimum 19 total (unchanged)".
+// A zero minimum requires nothing beyond the rounds done.
+export function grantPreviewText(used: number, held: number, max: number, min: number, previousMinimum: number) {
+  const minimum = min > 0 ? used + held + min : used;
   const change = minimum === previousMinimum ? 'unchanged' : `was ${previousMinimum}`;
-  return `${max} more on top of ${used} done: cap ${used + max} total, minimum ${minimum} total (${change}).`;
+  return `${max} more beyond ${takenText(used, held)}: cap ${used + held + max} total, minimum ${minimum} total (${change}).`;
+}
+
+function takenText(used: number, held: number) {
+  return held > 0 ? `${used} done and ${held} pending` : `${used} done`;
 }
 
 function newLimitText(limit: number, open: number, held: number) {
@@ -625,8 +631,8 @@ function newLimitText(limit: number, open: number, held: number) {
     held === 1
       ? 'the 1 review already holding a round keeps it'
       : `the ${held} reviews already holding a round keep them`;
-  const more = open === 0 ? 'no further review' : open === 1 ? '1 more review' : `${open} more reviews`;
-  return `New limit: ${limit} total: ${holding}, and ${more} can start.`;
+  const more = open === 1 ? '1 more review' : `${open} more reviews`;
+  return `New limit: ${limit} total: ${holding}, and ${more} can start after ${held === 1 ? 'it' : 'them'}.`;
 }
 
 /** Double-click selects the whole number, wherever in the box it lands. */
@@ -678,12 +684,11 @@ export function ReviewRoundsControl({
   const max = Number(maximum),
     min = Number(minimum),
     streak = Number(taper || progress?.taper || 2);
-  // Work already running or awaiting adjudication keeps its round, so the
-  // service refuses a maximum below it.
+  // Work queued, running or awaiting adjudication keeps its round, and the
+  // service counts a grant beyond it.
   const held = progress?.pending ?? 0;
-  const grantShape =
+  const grantValid =
     Number.isSafeInteger(max) && max >= 1 && max <= 1000 && Number.isSafeInteger(min) && min >= 0 && min <= max;
-  const grantValid = grantShape && max >= held;
   const taperValid = Number.isSafeInteger(streak) && streak >= 1 && streak <= 1000;
   const blocked = action.busy || revision === undefined;
   return (
@@ -703,7 +708,8 @@ export function ReviewRoundsControl({
         <p>{progress?.configured ? roundsTakenText(progress, stop) : 'No round limit is set for this lane yet.'}</p>
         {progress?.configured && uncountedRunsText(progress, runs) && <p>{uncountedRunsText(progress, runs)}</p>}
         <p>
-          Setting rounds replaces the current limit, counted from reviews already done, so it can raise or lower it.
+          Setting rounds replaces the current limit, counted beyond reviews already done or pending, so it can raise or
+          lower it.
         </p>
         {revision === undefined && <p role="alert">Current round limits are still loading.</p>}
         {retained ? (
@@ -721,7 +727,7 @@ export function ReviewRoundsControl({
             >
               <span className="review-rounds-form-title">Set remaining rounds</span>
               <label>
-                {`More rounds on top of the ${progress?.used ?? 0} done, up to`}
+                {`More rounds beyond the ${takenText(progress?.used ?? 0, held)}, up to`}
                 <input
                   type="number"
                   inputMode="numeric"
@@ -750,12 +756,9 @@ export function ReviewRoundsControl({
             </form>
             {grantValid && progress && (
               <p>
-                {grantPreviewText(progress.used, max, min, progress.minimum)}{' '}
-                {newLimitText(progress.used + max, max - held, held)}
+                {grantPreviewText(progress.used, held, max, min, progress.minimum)}{' '}
+                {newLimitText(progress.used + held + max, max, held)}
               </p>
-            )}
-            {grantShape && !grantValid && (
-              <p>{`${held} ${held === 1 ? 'review already holds a round' : 'reviews already hold a round'}, so set at least ${held} more.`}</p>
             )}
             <form
               className="review-rounds-form"

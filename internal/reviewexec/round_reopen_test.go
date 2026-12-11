@@ -117,9 +117,9 @@ func TestRoundGrantReopeningIncludesAlreadyCapturedRound(t *testing.T) {
 	if !roundRead(t, f, 2, "cli").Tapered {
 		t.Fatal("fixture has not tapered")
 	}
-	roundGrant(t, f, 2, "cli", 1, 0, 1, "one-more-includes-occupied")
+	roundGrant(t, f, 2, "cli", 1, 0, 1, "one-more-beyond-occupied")
 	current := roundRead(t, f, 2, "cli")
-	if current.Tapered || current.Used != 3 || current.Minimum != 3 || current.Maximum != 4 || current.Dry != 3 {
+	if current.Tapered || current.Used != 3 || current.Minimum != 3 || current.Maximum != 5 || current.Dry != 3 {
 		t.Fatal("reopening changed one-more bounds or streak", current)
 	}
 	if pending := readProgress(t, f, 2).Items[0].Channels[1].Pending; pending != 1 {

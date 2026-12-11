@@ -83,12 +83,13 @@ func TestReviewRoundsMCPActualAuthorityGrantCloseAndReplay(t *testing.T) {
 	var receipt, replay client.ReviewRoundControlReceipt
 	decodeResult(t, call(t, session, "review_rounds_configure", grant), &receipt)
 	decodeResult(t, call(t, session, "review_rounds_configure", grant), &replay)
-	if receipt != replay || receipt.MaximumTotal != 5 || receipt.Revision != 2 || receipt.Epoch != 1 || receipt.Outcome != "granted" {
-		t.Fatal("grant replay changed receipt")
+	if receipt != replay || receipt.Pending != 1 || receipt.MaximumTotal != 6 || receipt.Revision != 2 || receipt.Epoch != 1 || receipt.Outcome != "granted" {
+		t.Fatal("grant replay changed receipt", receipt, replay)
 	}
 	var configured client.ReviewRoundControl
 	decodeResult(t, call(t, session, "review_rounds_read", map[string]any{"pull_number": 2, "channel": "cli"}), &configured)
-	if !configured.Configured || configured.Minimum != 2 || configured.Maximum != 5 || configured.Taper != 2 || configured.Used != 0 {
+	// The enrollment's queued request is pending, so the grant counts beyond it.
+	if !configured.Configured || configured.Minimum != 3 || configured.Maximum != 6 || configured.Pending != 1 || configured.Taper != 2 || configured.Used != 0 {
 		t.Fatal("grant read changed selected policy")
 	}
 	close := map[string]any{"pull_number": 2, "channel": "cli", "expected_revision": 2, "idempotency_key": "mcp-close-once", "action": "close"}

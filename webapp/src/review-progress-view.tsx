@@ -95,15 +95,17 @@ function laneSummary(value: ReviewRoundProgress, queued: boolean, showingFixes: 
   const stopReason = roundProgressStopReason(value);
   const allowance = roundProgressAllowance(value);
   const lead = showingFixes
-    ? stopReason || allowance === 'No reviews remaining'
+    ? stopReason || allowance === 'No reviews remaining' || allowance === 'No more reviews'
       ? 'No more runs'
       : allowance.replace(/reviews?$/u, (noun) => (noun === 'review' ? 'run' : 'runs'))
     : (stopReason ?? allowance);
+  const held = value.pending > 0 ? ` and ${value.pending} pending` : '';
+  const beyond = value.pending > 0 ? ' "More" counts beyond the rounds pending.' : '';
   const leadDetail = stopReason
     ? roundProgressStopDetail(value)
     : value.maximum_unbounded
-      ? `${value.used} rounds used; no maximum is set.`
-      : `${value.used} of ${value.maximum} rounds used${value.minimum ? `, at least ${value.minimum} required` : ''}.`;
+      ? `${value.used} rounds used${held}; no maximum is set.${beyond}`
+      : `${value.used} of ${value.maximum} rounds used${held}${value.minimum ? `, at least ${value.minimum} required` : ''}.${beyond}`;
   const rest: { text: string; detail?: string }[] = [];
   if (!stopReason)
     rest.push({
