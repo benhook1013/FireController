@@ -350,6 +350,9 @@ func removeRetiredTree(ctx context.Context, parent *os.Root, path string, retain
 	if err != nil || !os.SameFile(retained, latest) {
 		return errors.Join(errVerification, err)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return parent.Remove(path)
 }
 
