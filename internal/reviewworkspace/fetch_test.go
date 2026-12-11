@@ -619,6 +619,17 @@ func TestFetchVerifiesExactFetchedCommitsWithoutFallback(t *testing.T) {
 	if !reflect.DeepEqual(observed, want) {
 		t.Fatalf("exact closure used a fallback or skipped a required check: %v", observed)
 	}
+	observed = nil
+	closureFailure := func(args ...string) (string, error) {
+		if reflect.DeepEqual(args, want[len(want)-1]) {
+			observed = append(observed, args)
+			return "", fmt.Errorf("%w: decoding closure failed", errMaterialize)
+		}
+		return output(args...)
+	}
+	if err := checkFetchObjectClosure(closureFailure, checkout, candidate, base); !errors.Is(err, errMaterialize) || !reflect.DeepEqual(observed, want) {
+		t.Fatalf("a failed closure walk must refuse the otherwise exact pair: %v, %v", err, observed)
+	}
 }
 
 func TestFetchCancellationBoundsAndCooperativeSerialization(t *testing.T) {

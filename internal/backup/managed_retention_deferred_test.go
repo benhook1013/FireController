@@ -71,6 +71,18 @@ func deferredFixture(t *testing.T) (*restoreFixture, *Manager) {
 
 func TestDeferredMaintenanceCompletesBeforeNewSnapshot(t *testing.T) {
 	f, m := deferredFixture(t)
+	originalRemove := m.remove
+	resumeObserved := false
+	m.remove = func(ctx context.Context, path string, manifest Manifest) error {
+		if !resumeObserved {
+			resumeObserved = true
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) <= m.config.Timeout || time.Until(deadline) > resumedRetentionBudget(m.config.Timeout) {
+				t.Fatalf("resumed maintenance lacks its bounded extra time: deadline=%v", deadline)
+			}
+		}
+		return originalRemove(ctx, path, manifest)
+	}
 	calls := 0
 	original := m.create
 	m.create = func(c context.Context, s *core.Store, d, p string) (createdBundle, error) {
@@ -84,8 +96,8 @@ func TestDeferredMaintenanceCompletesBeforeNewSnapshot(t *testing.T) {
 	if e := m.attempt(t.Context()); e != nil {
 		t.Fatal(e)
 	}
-	if calls != 1 {
-		t.Fatal(calls)
+	if calls != 1 || !resumeObserved {
+		t.Fatal("expected resumed maintenance before a single creation", calls, resumeObserved)
 	}
 	status, e := ReadStatus(t.Context(), f.dir)
 	if e != nil || status.Retention.State != "complete" || status.LastAttempt.State != "complete" {
@@ -294,5 +306,11 @@ func TestManagedResumesNilMaintenanceAfterSchedulerSettlesStartFailure(t *testin
 	}
 	if reports := runManaged(t, m, 1); len(reports) != 0 {
 		t.Fatal(reports)
+	}
+}
+
+func TestResumedRetentionBudgetCannotExceedDailyBound(t *testing.T) {
+	if got := resumedRetentionBudget(23 * time.Hour); got != 24*time.Hour {
+		t.Fatal(got)
 	}
 }

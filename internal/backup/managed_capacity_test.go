@@ -386,3 +386,40 @@ func TestManagedMissingSoleCopyDoesNotPreventReplacement(t *testing.T) {
 		t.Fatal(oldState, err)
 	}
 }
+
+func TestManagedOlderStraySymlinkDoesNotStopGrowthBelowBothLimits(t *testing.T) {
+	f, m := newManagedFixture(t, 24)
+	if reports := runManaged(t, m, 2); len(reports) != 0 {
+		t.Fatal(reports)
+	}
+	bundles := retainedIntegrityBundles(t, m)
+	old := filepath.Join(bundles[1].destination, bundles[1].id)
+	target := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(target, []byte("leave this outside file intact"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(old, "stray")); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+	if reports := runManaged(t, m, 1); len(reports) != 0 {
+		t.Fatal("under-budget schedule stopped", reports)
+	}
+	if got := len(retainedIntegrityBundles(t, m)); got != 3 {
+		t.Fatal("verified next snapshot not registered", got)
+	}
+	cfg := m.config
+	cfg.Keep = 2
+	m, err := NewManager(f.store, f.dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.retain(t.Context()); err == nil {
+		t.Fatal("size accounting authorized deleting a changed bundle")
+	}
+	if _, err := os.Lstat(filepath.Join(old, "stray")); err != nil {
+		t.Fatal("unsafe old bundle contents changed", err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "leave this outside file intact" {
+		t.Fatal("capacity or verification followed the link", err)
+	}
+}

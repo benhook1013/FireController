@@ -49,6 +49,8 @@ func RetainCLI(ctx context.Context, captures *CaptureStore, engine *reviewexec.E
 	}
 	if !capture.Started {
 		review.Outcome, review.Complete, reason = "failed", false, "process_not_started"
+	} else if capture.Interrupted {
+		review.Outcome, review.Complete, reason = "uncertain", false, "execution_interrupted"
 	}
 	exitUnproven := capture.Started && review.Outcome == "completed" && !capture.Exited
 	anchor := *attempt.Anchor

@@ -37,33 +37,125 @@ func (m *Manager) pruneRetainedFetchScratch(ctx context.Context) (result error) 
 		return err
 	}
 	return cleanFetchScratchDirs(ctx, quarantine, dirs, func(path string) error {
-		return removeFetchScratch(ctx, path)
+		return m.removeTrackedFetchScratch(ctx, path)
 	})
 }
 
 const disposedFetchScratchPrefix = "fetch-disposed-v1-"
 const disposedFetchCleanupBudget = 250 * time.Millisecond
 
-// Transition only this lease holder's freshly created root. The new name
-// records positive disposal independently of recursive cleanup, so a later
-// lease holder can finish a partial removal without trusting absence of files.
-func releaseDisposedFetchScratch(ctx context.Context, path string) {
-	parent, err := os.OpenRoot(filepath.Dir(path))
+// A still-running trusted Git group may outlive the cancelled command. Keep
+// only in-process observations of groups this manager actually started;
+// restart or loss of the observation does not grant disposal.
+type fetchScratchCustody struct {
+	identity os.FileInfo
+	pending  []func() bool
+	unknown  bool
+}
+
+func newFetchScratchCustody(path string) *fetchScratchCustody {
+	identity, err := os.Lstat(path)
+	return &fetchScratchCustody{identity: identity, unknown: err != nil || !identity.IsDir()}
+}
+
+func (c *fetchScratchCustody) confirmed() bool {
+	if c.unknown {
+		return false
+	}
+	for _, observe := range c.pending {
+		if !observe() {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) rememberFetchScratch(path string, custody *fetchScratchCustody) {
+	m.fetchCustodyMu.Lock()
+	defer m.fetchCustodyMu.Unlock()
+	if m.fetchCustody == nil {
+		m.fetchCustody = make(map[string]*fetchScratchCustody)
+	}
+	if len(m.fetchCustody) >= maxQuarantinedFetches {
+		// An offline operator may already have moved a previous slot. Bound
+		// the process-local ledger even under inconsistent filesystem state.
+		for name := range m.fetchCustody {
+			if _, err := os.Lstat(name); errors.Is(err, os.ErrNotExist) {
+				delete(m.fetchCustody, name)
+			}
+		}
+	}
+	if len(m.fetchCustody) < maxQuarantinedFetches {
+		m.fetchCustody[path] = custody
+	}
+}
+
+func (m *Manager) finishFetchScratch(ctx context.Context, path string, custody *fetchScratchCustody) {
+	if custody.unknown {
+		return
+	}
+	if !custody.confirmed() {
+		m.rememberFetchScratch(path, custody)
+		return
+	}
+	// Record disposal even if cancellation stopped foreground disk cleanup.
+	// The next fetch or maintenance pass can safely remove the retired name.
+	retired, err := markDisposedFetchScratch(path, custody.identity)
 	if err != nil {
-		return
-	}
-	defer parent.Close()
-	name := filepath.Base(path)
-	disposed := disposedFetchScratchPrefix + strings.TrimPrefix(name, "fetch-")
-	if _, err := parent.Lstat(disposed); !errors.Is(err, os.ErrNotExist) {
-		return
-	}
-	if err := parent.Rename(name, disposed); err != nil {
+		// Keep the positive witness even if the filesystem could not publish
+		// the durable marker. Maintenance will retry this exact directory.
+		m.rememberFetchScratch(path, custody)
 		return
 	}
 	cleanupCtx, cancel := context.WithTimeout(ctx, disposedFetchCleanupBudget)
 	defer cancel()
-	_ = removeFetchScratch(cleanupCtx, filepath.Join(filepath.Dir(path), disposed))
+	_ = removeFetchScratch(cleanupCtx, retired)
+}
+
+func (m *Manager) removeTrackedFetchScratch(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.HasPrefix(filepath.Base(path), disposedFetchScratchPrefix) {
+		return removeFetchScratch(ctx, path)
+	}
+	m.fetchCustodyMu.Lock()
+	custody := m.fetchCustody[path]
+	m.fetchCustodyMu.Unlock()
+	if custody == nil || !custody.confirmed() {
+		return errMaterialize
+	}
+	retired, err := markDisposedFetchScratch(path, custody.identity)
+	if err != nil {
+		return err
+	}
+	m.fetchCustodyMu.Lock()
+	delete(m.fetchCustody, path)
+	m.fetchCustodyMu.Unlock()
+	return removeFetchScratch(ctx, retired)
+}
+
+// The retired name is durable proof, separate from recursive cleanup. Check
+// the original directory identity again before recording it.
+func markDisposedFetchScratch(path string, expected os.FileInfo) (string, error) {
+	parent, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	defer parent.Close()
+	name := filepath.Base(path)
+	before, err := parent.Lstat(name)
+	if err != nil || expected == nil || !before.IsDir() || !os.SameFile(before, expected) {
+		return "", errMaterialize
+	}
+	disposed := disposedFetchScratchPrefix + strings.TrimPrefix(name, "fetch-")
+	if _, err := parent.Lstat(disposed); !errors.Is(err, os.ErrNotExist) {
+		return "", errMaterialize
+	}
+	if err := parent.Rename(name, disposed); err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(path), disposed), nil
 }
 
 // removeFetchScratch cooperatively removes one owned, uniquely named scratch
