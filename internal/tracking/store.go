@@ -314,6 +314,13 @@ func applyItem(ctx context.Context, tx *sql.Tx, scope core.Scope, repository, ke
 	if err != nil {
 		return Receipt{}, err
 	}
+	// Positive guards name an exact existing revision. Reject a stale
+	// move before evaluating targets against newer state.
+	if expected != nil && *expected > 0 {
+		if err := guard(expected, exists, current.Revision); err != nil {
+			return Receipt{}, err
+		}
+	}
 	if keepLinks {
 		f.Links = []Link{}
 		if exists {

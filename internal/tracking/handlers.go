@@ -552,8 +552,12 @@ func batch(store *core.Store) http.HandlerFunc {
 		milestones := make([]normalizedMilestone, 0, len(b.Milestones))
 		seen := map[string]bool{}
 		for _, m := range b.Milestones {
-			if !validKey(m.Key) || seen["m:"+m.Key] {
+			if !validKey(m.Key) {
 				core.WriteError(w, invalid("Each batch milestone needs a unique valid key."))
+				return
+			}
+			if seen["m:"+m.Key] {
+				core.WriteError(w, batchError(invalid("Duplicate batch key."), "milestone", m.Key))
 				return
 			}
 			seen["m:"+m.Key] = true
@@ -566,8 +570,12 @@ func batch(store *core.Store) http.HandlerFunc {
 		}
 		items := make([]normalizedItem, 0, len(b.Items))
 		for _, i := range b.Items {
-			if !validKey(i.Key) || seen["i:"+i.Key] {
+			if !validKey(i.Key) {
 				core.WriteError(w, invalid("Each batch item needs a unique valid key."))
+				return
+			}
+			if seen["i:"+i.Key] {
+				core.WriteError(w, batchError(invalid("Duplicate batch key."), "item", i.Key))
 				return
 			}
 			seen["i:"+i.Key] = true
@@ -673,8 +681,8 @@ func scanSummaries(rows *sql.Rows, project string, limit int) ([]ItemSummary, bo
 		var raw sql.NullString
 		var key, status string
 		var milestone, parent sql.NullString
-		var position int64
-		if err := rows.Scan(&raw, &key, &position, &status, &milestone, &parent); err != nil {
+		var position, revision int64
+		if err := rows.Scan(&raw, &key, &position, &status, &milestone, &parent, &revision); err != nil {
 			return nil, false, 0, err
 		}
 		if !raw.Valid {
@@ -684,7 +692,7 @@ func scanSummaries(rows *sql.Rows, project string, limit int) ([]ItemSummary, bo
 		if err != nil {
 			return nil, false, 0, err
 		}
-		if item.ProjectID != project || item.Key != key || item.Position != position ||
+		if item.ProjectID != project || item.Key != key || item.Position != position || item.Revision != revision ||
 			item.Status != status || item.Milestone != milestone.String || item.Parent != parent.String ||
 			milestone.Valid != (item.Milestone != "") || parent.Valid != (item.Parent != "") {
 			return nil, false, 0, unavailable()
@@ -702,7 +710,7 @@ func scanSummaries(rows *sql.Rows, project string, limit int) ([]ItemSummary, bo
 // SQLite may be UTF-16, where a canonical JSON record uses up to two
 // bytes per UTF-8 byte. Keep the SQL allocation bounded, then enforce the
 // exact UTF-8 storage limit in the shared Go decoder.
-const recordColumn = `CASE WHEN length(CAST(record_json AS BLOB))<=65536 THEN record_json ELSE NULL END`
+const recordColumn = `CASE WHEN typeof(record_json)='text' AND length(CAST(record_json AS BLOB))<=65536 THEN record_json ELSE NULL END`
 
 func listItems(store *core.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -734,7 +742,7 @@ func listItems(store *core.Store) http.HandlerFunc {
 		}
 		result := Page[ItemSummary]{}
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-			query := `SELECT ` + recordColumn + `,key,position,status,milestone_key,parent_key FROM tracking_items WHERE project_id=?`
+			query := `SELECT ` + recordColumn + `,key,position,status,milestone_key,parent_key,revision FROM tracking_items WHERE project_id=?`
 			args := []any{scope.ProjectID}
 			if q.milestone != "" {
 				query += ` AND milestone_key=?`
@@ -913,7 +921,7 @@ func getMilestone(store *core.Store) http.HandlerFunc {
 			if view.Counts, err = countBy(ctx, tx, `SELECT status,count(*) FROM tracking_items WHERE project_id=? AND milestone_key=? GROUP BY status`, scope.ProjectID, key); err != nil {
 				return err
 			}
-			rows, err := tx.QueryContext(ctx, `SELECT `+recordColumn+`,key,position,status,milestone_key,parent_key FROM tracking_items WHERE project_id=? AND milestone_key=? AND status IN ('planned','active','blocked','deferred') ORDER BY position,key LIMIT 101`, scope.ProjectID, key)
+			rows, err := tx.QueryContext(ctx, `SELECT `+recordColumn+`,key,position,status,milestone_key,parent_key,revision FROM tracking_items WHERE project_id=? AND milestone_key=? AND status IN ('planned','active','blocked','deferred') ORDER BY position,key LIMIT 101`, scope.ProjectID, key)
 			if err != nil {
 				return err
 			}
