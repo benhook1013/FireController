@@ -178,7 +178,7 @@ func evaluate(ctx context.Context, store ReviewStore, source Source, project rev
 	proof, err := source.ObserveMergeGateCI(ctx, top, config.Branch, config.NativeChecks, CheckName)
 	if err != nil || proof.State != "satisfied" || proof.Target != top || proof.Candidate == nil ||
 		!exactMerge(*proof.Candidate, top) || proof.Candidate.MergeSHA != d.checks[len(d.checks)-1].SHA {
-		d.held = fmt.Sprintf("native CI is unproven or unsatisfied for stack top #%d", top.PullNumber)
+		d.held = fmt.Sprintf("native CI is unproven or unsatisfied for #%d", top.PullNumber)
 	}
 	return d
 }
@@ -309,7 +309,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, store ReviewStore, sources f
 				}
 			}
 			check.Conclusion = "success"
-			check.Summary = fmt.Sprintf("FireController review obligations are settled. The current stack top #%d passed native CI.", top)
+			check.Summary = fmt.Sprintf("FireController review obligations are settled and #%d passed native CI.", top)
 			if err := r.remember(check, d.basis); err != nil {
 				return err
 			}
@@ -359,7 +359,7 @@ func readInventory(ctx context.Context, store ReviewStore, sources func(string) 
 	}
 	slices.SortFunc(pulls, comparePull)
 	inv := inventory{project: project, source: source, repo: repo, pulls: pulls,
-		groups: groupsFromInventory(repo, project.Configuration.Mode, project.Configuration.Queue, pulls),
+		groups: groupsFromInventory(repo, project.Configuration.Queue, pulls),
 		queued: make(map[int64]bool, len(project.Configuration.Queue)), bases: map[string]bool{}, heads: map[string]bool{}}
 	for _, group := range inv.groups {
 		if group.held == "" {
@@ -375,8 +375,8 @@ func readInventory(ctx context.Context, store ReviewStore, sources func(string) 
 	return inv, nil
 }
 
-// current marks journaled approvals whose exact group basis is still present.
-// Any member, CI-top or policy movement changes the basis of the whole group.
+// current marks journaled approvals whose exact basis is still present. A
+// comparison, required-check or policy change moves the basis.
 func (r *Reconciler) current(inv inventory) map[string]bool {
 	keep := make(map[string]bool, len(r.ledger))
 	for sha := range r.ledger {
@@ -385,8 +385,8 @@ func (r *Reconciler) current(inv inventory) map[string]bool {
 	return keep
 }
 
-// Sweep revokes approvals whose group changed since publication, such as a
-// lower slice whose stack top was force-pushed. It reads only the inventory,
+// Sweep revokes approvals whose basis changed since publication, such as a
+// front PR that was force-pushed or retargeted. It reads only the inventory,
 // so the daemon runs it between full proof passes to shorten the window in
 // which GitHub keeps a stale success. It spends nothing while no approval is
 // published.

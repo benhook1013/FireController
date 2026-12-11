@@ -45,8 +45,8 @@ func (f *gateFixture) MergeGateProject(context.Context, string) (reviewexec.Merg
 }
 
 func (f *gateFixture) MergeGateReviewReasons(_ context.Context, _ reviewexec.MergeGateProject, plans []reviewexec.SourcePlan) ([]string, error) {
-	if len(plans) != 2 || plans[0].Pull.Number != 1 || plans[1].ParentPullNumber != 1 {
-		return nil, errors.New("incorrect source order or parent")
+	if len(plans) != 1 || plans[0].Pull.BaseRef != "main" || plans[0].ParentPullNumber != 0 {
+		return nil, errors.New("the gate must judge one front PR with no parent")
 	}
 	for _, plan := range plans {
 		if plan.Pull.IsDraft == nil || *plan.Pull.IsDraft || plan.Pull.ChangedFiles != 3 || plan.ParentSHA != plan.Pull.BaseSHA {
@@ -124,26 +124,29 @@ func (f *gateFixture) reconcile(t *testing.T, r *Reconciler) {
 	}
 }
 
-func TestMergeGateChecksOnlyStackTopAndRevokesBothMembers(t *testing.T) {
+func TestMergeGateJudgesOnlyTheFrontPROnItsOwn(t *testing.T) {
 	f := newGateFixture()
-	f.badCI = 1 // Lower-slice CI cannot hold the group.
+	f.badCI, f.badReview = 2, 2 // The PR behind the front cannot hold it.
 	path := filepath.Join(t.TempDir(), "gate.json")
 	gate, err := NewReconciler(path, f.repo.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.reconcile(t, gate)
-	if !slices.Equal(f.ciReads, []int64{2}) {
-		t.Fatalf("CI reads = %v, want just the top", f.ciReads)
+	if !slices.Equal(f.ciReads, []int64{1}) {
+		t.Fatalf("CI reads = %v, want just the front PR", f.ciReads)
 	}
-	if f.statuses[gateSHA("a")].Conclusion != "failure" || f.statuses[gateSHA("b")].Conclusion != "failure" ||
-		f.statuses[gateSHA("d")].Conclusion != "success" || f.statuses[gateSHA("e")].Conclusion != "success" {
-		t.Fatalf("expected only exact test-merge commits to pass: %+v", f.statuses)
+	if f.statuses[gateSHA("a")].Conclusion != "failure" || f.statuses[gateSHA("d")].Conclusion != "success" {
+		t.Fatalf("expected the front exact test-merge commit to pass and its head to fail: %+v", f.statuses)
 	}
-	// A top force-push leaves the lower comparison SHA unchanged. The sweep
-	// between full passes must still revoke the lower approval.
+	for _, sha := range []string{gateSHA("b"), gateSHA("e")} {
+		if _, ok := f.statuses[sha]; ok {
+			t.Fatalf("a PR not targeting the default branch got a status: %+v", f.statuses[sha])
+		}
+	}
 	config := Project{ID: "project_a", Repository: f.repo.FullName, RepositoryID: f.repo.ID, Branch: "main",
 		NativeChecks: []reviewprovider.RequiredCheck{{Context: "Test", AppID: 1}}}
+	// A force-push behind the front leaves the front approval in place.
 	pushed := *f
 	pushed.pulls = slices.Clone(f.pulls)
 	pushed.pulls[1].HeadSHA, pushed.pulls[1].MergeHint = gateSHA("f"), gateSHA("9")
@@ -151,44 +154,47 @@ func TestMergeGateChecksOnlyStackTopAndRevokesBothMembers(t *testing.T) {
 	if err := gate.Sweep(t.Context(), &pushed, func(string) Source { return &pushed }, &pushed, config); err != nil {
 		t.Fatal(err)
 	}
-	if f.statuses[gateSHA("d")].Conclusion != "failure" || f.statuses[gateSHA("e")].Conclusion != "failure" || len(gate.ledger) != 0 {
-		t.Fatalf("top force-push left a stale group approval: %+v", f.statuses)
+	if f.statuses[gateSHA("d")].Conclusion != "success" || len(gate.ledger) != 1 {
+		t.Fatalf("a change behind the front revoked it: %+v", f.statuses)
+	}
+	// A force-push of the front itself revokes its approval at the sweep.
+	pushed.pulls[0].HeadSHA, pushed.pulls[0].MergeHint = gateSHA("7"), gateSHA("8")
+	pushed.pulls[1].BaseSHA = gateSHA("7")
+	if err := gate.Sweep(t.Context(), &pushed, func(string) Source { return &pushed }, &pushed, config); err != nil {
+		t.Fatal(err)
+	}
+	if f.statuses[gateSHA("d")].Conclusion != "failure" || len(gate.ledger) != 0 {
+		t.Fatalf("front force-push left a stale approval: %+v", f.statuses)
 	}
 	f.reconcile(t, gate)
 	if f.statuses[gateSHA("d")].Conclusion != "success" {
-		t.Fatal("unchanged group was not re-approved")
+		t.Fatal("unchanged front was not re-approved")
 	}
 	gate, err = NewReconciler(path, f.repo.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.badCI = 2
+	f.badCI = 1
 	f.reconcile(t, gate)
-	for _, sha := range []string{gateSHA("d"), gateSHA("e")} {
-		if f.statuses[sha].Conclusion != "failure" {
-			t.Fatalf("top CI fail left former success: %+v", f.statuses[sha])
-		}
-	}
-	if len(gate.ledger) != 0 {
-		t.Fatal("revoked checks remain in the ledger")
+	if f.statuses[gateSHA("d")].Conclusion != "failure" || len(gate.ledger) != 0 {
+		t.Fatalf("front CI failure left a former success: %+v", f.statuses[gateSHA("d")])
 	}
 }
 
-func TestMergeGateHoldsLowerReviewAndUnresolvedThreads(t *testing.T) {
-	for _, kind := range []string{"lower review", "lower thread", "fork descendant"} {
+func TestMergeGateHoldsFrontReviewThreadsAndUnqueued(t *testing.T) {
+	for _, kind := range []string{"review", "thread", "unqueued"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newGateFixture()
 			switch kind {
-			case "lower review":
+			case "review":
 				f.badReview = 1
-			case "lower thread":
+			case "thread":
 				f.badThread = 1
-			case "fork descendant":
-				f.pulls[1].HeadRepositoryID = 2
-				f.project.Configuration.Queue = []int64{1}
+			case "unqueued":
+				f.project.Configuration.Queue = []int64{2}
 			}
 			f.reconcile(t, &Reconciler{})
-			if f.statuses[gateSHA("d")].Conclusion != "failure" || f.statuses[gateSHA("e")].Conclusion == "success" {
+			if f.statuses[gateSHA("d")].Conclusion == "success" {
 				t.Fatalf("held proof led to a success: %+v", f.statuses)
 			}
 		})

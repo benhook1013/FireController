@@ -14,56 +14,19 @@ type group struct {
 
 func comparePull(a, b reviewprovider.MergeGatePull) int { return cmp.Compare(a.Number, b.Number) }
 
-// groupsFromInventory never infers parentage from queue order. A child on a
-// queued parent's branch can change its group even before being enqueued.
-func groupsFromInventory(repo reviewprovider.Repository, mode string, queue []int64, pulls []reviewprovider.MergeGatePull) []group {
+// groupsFromInventory selects the front of each queue: every queued PR whose
+// base is the configured default branch is judged on its own exact comparison.
+// Stacks land one PR at a time, so PRs behind the front never hold it, and PRs
+// that do not target the default branch are not subject to the gate.
+func groupsFromInventory(repo reviewprovider.Repository, queue []int64, pulls []reviewprovider.MergeGatePull) []group {
 	queued := make(map[int64]bool, len(queue))
 	for _, number := range queue {
 		queued[number] = true
 	}
-	parents := make(map[string]int)
-	children := make(map[string][]reviewprovider.MergeGatePull)
-	for _, pull := range pulls {
-		if pull.BaseRef != repo.DefaultBranch {
-			children[pull.BaseRef] = append(children[pull.BaseRef], pull)
-		}
-		if pull.HeadRepositoryID == repo.ID {
-			parents[pull.HeadRef]++
-		}
-	}
 	var groups []group
-	seen := make(map[int64]bool)
 	for _, pull := range pulls {
-		if !queued[pull.Number] || pull.BaseRef != repo.DefaultBranch {
-			continue
-		}
-		next := group{}
-		for {
-			next.pulls = append(next.pulls, pull)
-			seen[pull.Number] = true
-			if pull.HeadRepositoryID != repo.ID || len(children[pull.HeadRef]) == 0 {
-				break
-			}
-			if mode == "independent" {
-				next.held = "dependent PRs require stacked mode"
-				break
-			}
-			if parents[pull.HeadRef] != 1 || len(children[pull.HeadRef]) != 1 {
-				next.held = "stack topology is ambiguous"
-				break
-			}
-			child := children[pull.HeadRef][0]
-			if seen[child.Number] || !queued[child.Number] || child.HeadRepositoryID != repo.ID || child.BaseSHA != pull.HeadSHA {
-				next.held = "stack membership or parent comparison is unproven"
-				break
-			}
-			pull = child
-		}
-		groups = append(groups, next)
-	}
-	for _, pull := range pulls {
-		if queued[pull.Number] && !seen[pull.Number] {
-			groups = append(groups, group{[]reviewprovider.MergeGatePull{pull}, "queued PR has no proven stack on the configured base"})
+		if queued[pull.Number] && pull.BaseRef == repo.DefaultBranch {
+			groups = append(groups, group{pulls: []reviewprovider.MergeGatePull{pull}})
 		}
 	}
 	return groups
