@@ -117,6 +117,9 @@ func TestPruneBoundsProtectedScanAndMaintainsProgress(t *testing.T) {
 		if err != nil || examined > checkoutPruneScanLimit {
 			t.Fatalf("pass %d examined %d entries: %v", i, examined, err)
 		}
+		if i == 0 && (examined != 0 || n != 0 || cursor.scans[0].atEnd || cursor.scans[1].dir != nil) {
+			t.Fatal("the first pass must spend its entire budget scanning ordinary names in the retired phase")
+		}
 		removed += n
 	}
 	if len(seen) != candidates || removed != 1 {
@@ -143,5 +146,42 @@ func TestPruneReportsExpiredPassBeforeScratch(t *testing.T) {
 		if !errors.Is(err, context.Canceled) || maintenanceCalled == expireEarly {
 			t.Fatalf("deadline gate lost its cancellation: early=%t, maintenance=%t, err=%v", expireEarly, maintenanceCalled, err)
 		}
+	}
+}
+
+type checkoutFixtureRecordError struct{ error }
+
+func (checkoutFixtureRecordError) CheckoutEligibilityRecordError() {}
+func (e checkoutFixtureRecordError) Unwrap() error { return e.error }
+
+func TestPruneContinuesPastIndependentEligibilityFailure(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	first := "review_attempt_" + fmt.Sprintf("%032x", 1)
+	second := "review_attempt_" + fmt.Sprintf("%032x", 2)
+	for _, id := range []string{first, second} {
+		if err := root.Mkdir(id, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	localFailure := errors.New("fixture checkout eligibility unavailable")
+	var cursor pruneCursor
+	defer cursor.close()
+	var protected string
+	n, err := pruneCheckouts(t.Context(), root, &cursor, func(_ context.Context, id string) (bool, error) {
+		if protected == "" {
+			protected = id // Check that a candidate after the failure advances.
+			return false, checkoutFixtureRecordError{localFailure}
+		}
+		return true, nil
+	})
+	if n != 1 || !errors.Is(err, localFailure) {
+		t.Fatalf("independent error lost or stopped progress: removed %d, error %v", n, err)
+	}
+	if _, err := root.Stat(protected); err != nil {
+		t.Fatal("a checkout with unproven eligibility was not protected", err)
 	}
 }
