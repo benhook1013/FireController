@@ -196,6 +196,7 @@ type Engine struct {
 	sourceRunning              atomic.Bool
 	lifecycleRunning           atomic.Bool
 	lifecycleMu                sync.RWMutex
+	syncedPulls                syncedPulls
 	lifecycleSchedule          *lifecycleSchedule
 	sourceMu                   sync.Mutex
 	sourceWaiters              map[string]map[*sourceRefreshWaiter]struct{}

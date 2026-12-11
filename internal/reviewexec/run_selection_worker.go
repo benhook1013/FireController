@@ -102,7 +102,11 @@ func (b *runSourceBudget) read(ctx context.Context, read func(context.Context) e
 
 // runReads coalesces source identities only within one bounded selection phase.
 type runReads struct {
-	reader             TargetReader
+	reader TargetReader
+	// synced, when set, answers member reads from the lifecycle observer's
+	// recent live reads; fromSync records which members it answered.
+	synced             func(repository, number int64) (reviewprovider.Pull, bool)
+	fromSync           map[int64]bool
 	repos              map[int64]reviewprovider.Repository
 	pulls              map[string]map[int64]reviewprovider.Pull
 	parents            map[string]reviewprovider.Pull
@@ -127,6 +131,9 @@ func (r *runReads) Pull(ctx context.Context, repo string, n int64) (reviewprovid
 	if v, ok := r.pulls[repo][n]; ok {
 		return v, nil
 	}
+	if v, ok := r.syncedPull(repo, n); ok {
+		return v, nil
+	}
 	v, err := r.reader.Pull(ctx, repo, n)
 	if err == nil {
 		if r.pulls[repo] == nil {
@@ -135,6 +142,34 @@ func (r *runReads) Pull(ctx context.Context, repo string, n int64) (reviewprovid
 		r.pulls[repo][n] = v
 	}
 	return v, err
+}
+
+// syncedPull serves a member from the lifecycle observer's recent live read
+// and caches it for this pass like a live read. Only the repository whose ID
+// the pass already resolved can match.
+func (r *runReads) syncedPull(repo string, n int64) (reviewprovider.Pull, bool) {
+	if r.synced == nil {
+		return reviewprovider.Pull{}, false
+	}
+	var id int64
+	for repositoryID, repository := range r.repos {
+		if repository.FullName == repo {
+			id = repositoryID
+		}
+	}
+	if id == 0 {
+		return reviewprovider.Pull{}, false
+	}
+	v, ok := r.synced(id, n)
+	if !ok || !sameTarget(v, id, n) {
+		return reviewprovider.Pull{}, false
+	}
+	if r.pulls[repo] == nil {
+		r.pulls[repo] = map[int64]reviewprovider.Pull{}
+	}
+	r.pulls[repo][n] = v
+	r.fromSync[n] = true
+	return v, true
 }
 
 func (r *runReads) RefreshParentMismatch(ctx context.Context, old SourcePlan) (SourcePlan, bool, error) {
@@ -166,6 +201,11 @@ func (r *runReads) pullWindow(ctx context.Context, repo string, repositoryID int
 	for i, number := range numbers {
 		completed[i] = make(chan struct{})
 		if value, ok := r.pulls[repo][number]; ok {
+			results[i].pull = value
+			close(completed[i])
+			continue
+		}
+		if value, ok := r.syncedPull(repo, number); ok {
 			results[i].pull = value
 			close(completed[i])
 			continue
@@ -376,6 +416,15 @@ func (e *Engine) chooseRun(ctx context.Context, r Run, repo int64, c Configurati
 
 // chooseRunWithBudget applies the budget's wall, if any, around one scan.
 func (e *Engine) chooseRunWithBudget(ctx context.Context, r Run, repo int64, c Configuration, reader TargetReader, budget selectionBudget) (runChoice, error) {
+	choice, err := e.chooseRunOnce(ctx, r, repo, c, reader, budget)
+	if errors.Is(err, errSyncedPullStale) {
+		// The chosen PR moved since the observer read it: walk again live.
+		return e.chooseRunOnce(context.WithValue(ctx, noSyncedPullsKey{}, true), r, repo, c, reader, budget)
+	}
+	return choice, err
+}
+
+func (e *Engine) chooseRunOnce(ctx context.Context, r Run, repo int64, c Configuration, reader TargetReader, budget selectionBudget) (runChoice, error) {
 	if budget.wall <= 0 {
 		return e.scanRun(ctx, r, repo, c, reader, budget)
 	}
@@ -397,7 +446,12 @@ func (e *Engine) scanRun(ctx context.Context, r Run, repo int64, c Configuration
 	if len(c.Queue) == 0 {
 		return runChoice{state: "empty", reason: "queue_complete"}, nil
 	}
-	reads := &runReads{reader: reader, repos: map[int64]reviewprovider.Repository{}, pulls: map[string]map[int64]reviewprovider.Pull{}}
+	reads := &runReads{reader: reader, repos: map[int64]reviewprovider.Repository{}, pulls: map[string]map[int64]reviewprovider.Pull{}, fromSync: map[int64]bool{}}
+	if syncedPullsAllowed(ctx) {
+		reads.synced = func(repository, number int64) (reviewprovider.Pull, bool) {
+			return e.syncedPulls.get(repository, number, time.Now())
+		}
+	}
 	sourceBudget := budget.source
 	source := runSourceBudget{remaining: sourceBudget, perRead: budget.perRead}
 	defer func() {
@@ -666,6 +720,23 @@ func (e *Engine) scanRun(ctx context.Context, r Run, repo int64, c Configuration
 			if r.ExpectedPullNumber != 0 && r.ExpectedPullNumber != target {
 				choice.state, choice.reason = "held", "expected_pr_mismatch"
 				return choice, nil
+			}
+			if reads.fromSync[target] {
+				// Only the PR about to be chosen is re-read live. Any
+				// difference discards the synced walk and repeats it live.
+				var live reviewprovider.Pull
+				err = source.read(ctx, func(ctx context.Context) error {
+					var err error
+					live, err = reader.Pull(ctx, repository.FullName, target)
+					return err
+				})
+				if err != nil {
+					return sourceFailure(runReason(err)), nil
+				}
+				if !sameSelectionPull(reads.pulls[repository.FullName][target], live) {
+					e.syncedPulls.drop(repo, target)
+					return runChoice{}, errSyncedPullStale
+				}
 			}
 			choice.state, choice.reason, choice.number = "selected", "", target
 			for _, selected := range choice.prefix {

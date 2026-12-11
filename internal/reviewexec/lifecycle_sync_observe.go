@@ -88,10 +88,18 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 		pull, repo, err = target.prepared.pull, target.prepared.repo, target.prepared.err
 		observedAt = target.prepared.observedAt
 	} else {
+		gen := e.syncedPulls.generation(target.repository, target.number)
 		readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		pull, repo, err = readLifecyclePull(readCtx, target)
 		cancel()
 		observedAt = stamp()
+		if err == nil && sameTarget(pull, target.repository, target.number) {
+			defer func() {
+				if result == nil && providerErr == nil {
+					e.syncedPulls.store(gen, pull, time.Now())
+				}
+			}()
+		}
 	}
 	if err != nil {
 		providerErr = err

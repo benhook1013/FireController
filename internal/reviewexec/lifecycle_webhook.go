@@ -141,6 +141,12 @@ func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 	if err != nil {
 		return lifecycleHintUnavailable()
 	}
+	// A metadata event may move what selection would read from the observer.
+	for _, match := range matches {
+		if match.metadata {
+			e.syncedPulls.drop(hint.RepositoryID, match.key.number)
+		}
+	}
 	e.lifecycleMu.RLock()
 	defer e.lifecycleMu.RUnlock()
 	s := e.lifecycleSchedule
