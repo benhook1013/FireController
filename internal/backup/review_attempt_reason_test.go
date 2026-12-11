@@ -73,6 +73,15 @@ func TestReviewAttemptReasonBackupRoundTripAndSchema7Inspection(t *testing.T) {
 			if version == "7" {
 				reconstructReviewVersionElevenForFixture(t, f.store)
 				removeChannelRunCountsForLegacyFixture(t, f.store)
+				// Reviews v7 predates the independently installed Hosted identity
+				// layout. Preserve every retained row by requiring it to be empty.
+				var populated bool
+				if err := f.store.DB().QueryRow(`SELECT EXISTS(SELECT 1 FROM review_external_hosted_identities)`).Scan(&populated); err != nil || populated {
+					t.Fatalf("predecessor reconstruction requires empty Hosted identities: populated=%t, err=%v", populated, err)
+				}
+				if _, err := f.store.DB().Exec(`DROP TABLE review_external_hosted_identities; DELETE FROM metadata WHERE key=?`, "schema:"+reviews.ExternalHostedIdentityDomain); err != nil {
+					t.Fatal(err)
+				}
 				for _, statement := range []string{`DROP VIEW review_attempts`, `ALTER TABLE review_attempt_versions DROP COLUMN reason`, reviews.HistoryReadViewSQLV7()["review_attempts"], `UPDATE metadata SET value='7' WHERE key='schema:reviews'`} {
 					if _, err := f.store.DB().Exec(statement); err != nil {
 						t.Fatal(err)
