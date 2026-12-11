@@ -89,7 +89,7 @@ func normalizeInboxSchemaReadError(err error) error {
 // migrating old bundles or manufacturing delivery events for imported workers.
 func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	invalid := func(cause error) error {
-		if version == WorkerCreationSchemaVersion && IsSnapshotReadUnavailable(cause) {
+		if IsSnapshotReadUnavailable(cause) {
 			return ErrSnapshotReadUnavailable
 		}
 		return core.Fail("storage_unavailable", "Stored inbox origins or conversation references are unavailable.", 500)
