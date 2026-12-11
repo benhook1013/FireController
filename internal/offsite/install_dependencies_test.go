@@ -38,9 +38,10 @@ func TestInspectBatchInstallationCredentialNotParsedOrExecuted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The fixture already places the transport on a resolved temporary root.
 	// A real Unix executable leaves a private marker if inspection runs it.
 	// On Windows the fixture still proves malformed credentials are not parsed.
-	marker := filepath.Join(filepath.Dir(path), "inspection-executed-transport")
+	marker := filepath.Join(filepath.Dir(c.RcloneBinary), "inspection-executed-transport")
 	executable := "never execute this"
 	if runtime.GOOS != "windows" {
 		executable = "#!/bin/sh\n: > \"${0%/*}/inspection-executed-transport\"\n"

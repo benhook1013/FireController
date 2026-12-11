@@ -81,7 +81,13 @@ func TestFetchScratchRetainsExactWitnessUntilDispositionRenameCanRetry(t *testin
 	if err := os.WriteFile(retired, []byte("synthetic collision"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	manager.finishFetchScratch(t.Context(), path, newFetchScratchCustody(path))
+	custody := newFetchScratchCustody(path)
+	observations := 0
+	custody.pending = append(custody.pending, func() bool {
+		observations++
+		return observations == 1
+	})
+	manager.finishFetchScratch(t.Context(), path, custody)
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal("failed retirement removed its source", err)
 	}
@@ -93,6 +99,9 @@ func TestFetchScratchRetainsExactWitnessUntilDispositionRenameCanRetry(t *testin
 	}
 	if dirs, err := fetchScratchDirs(quarantine); err != nil || len(dirs) != 0 {
 		t.Fatalf("retried witness did not reclaim slot: %v, %v", dirs, err)
+	}
+	if observations != 1 {
+		t.Fatalf("re-read the observer %d times after known disposal", observations)
 	}
 }
 
