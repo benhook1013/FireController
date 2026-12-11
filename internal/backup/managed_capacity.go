@@ -20,7 +20,7 @@ func (m *Manager) retentionCount(ctx context.Context) (int, bool, error) {
 		return 0, false, err
 	}
 	budget := max(m.retainedByteBudget()-held, 0)
-	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id) ORDER BY sequence DESC LIMIT ?`, m.config.Destination, m.store.InstanceID(), m.config.Keep)
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id AND u.destination=managed_backup_bundles.destination AND u.source_instance_id=managed_backup_bundles.source_instance_id AND u.manifest_sha256=managed_backup_bundles.manifest_sha256) ORDER BY sequence DESC LIMIT ?`, m.config.Destination, m.store.InstanceID(), m.config.Keep)
 	if err != nil {
 		return 0, false, unavailable()
 	}
@@ -149,7 +149,7 @@ func boundedBundleDiskBytes(ctx context.Context, path string, limit int) (int64,
 // Count all retained copies (not just the newest Keep) until their cumulative
 // bytes meet the budget. Count overflow alone does not exhaust the byte budget.
 func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
-	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id) ORDER BY sequence DESC`, m.config.Destination, m.store.InstanceID())
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id AND u.destination=managed_backup_bundles.destination AND u.source_instance_id=managed_backup_bundles.source_instance_id AND u.manifest_sha256=managed_backup_bundles.manifest_sha256) ORDER BY sequence DESC`, m.config.Destination, m.store.InstanceID())
 	if err != nil {
 		return false, unavailable()
 	}

@@ -376,6 +376,7 @@ func (m *Manager) attempt(parent context.Context) error {
 		return unavailable()
 	}
 	defer release()
+	carryKeeperWarning := false
 	// An incomplete pass must be resumed before more snapshot
 	// growth. The same serial worker owns this bounded phase; no second job
 	// or unverified cache is created. Once maintenance completes, normal
@@ -401,7 +402,7 @@ func (m *Manager) attempt(parent context.Context) error {
 			if owned != 0 {
 				return core.Fail("backup_retention_failed", "Managed maintenance requires retained creation history; existing owned bundles are preserved.", 503)
 			}
-		} else if err := m.maintain(parent); err != nil {
+		} else if err := m.maintainCarrying(parent, false); err != nil {
 			// Unfinished or failed maintenance deletes nothing more, but it no
 			// longer stops fresh copies while the retained bytes, bad copies
 			// included, are under budget. This replaces 56ff5d49's rule that
@@ -415,6 +416,9 @@ func (m *Manager) attempt(parent context.Context) error {
 			if budgetErr != nil || exhausted {
 				return err
 			}
+			// Keep the set-aside warning visible past this attempt's own
+			// clean follow-up pass, so the operator alert is not lost.
+			carryKeeperWarning = errors.Is(err, errManagedRetentionKeeperDropped)
 		}
 	}
 	ctx, cancel := context.WithTimeout(parent, m.config.Timeout)
@@ -438,7 +442,7 @@ func (m *Manager) attempt(parent context.Context) error {
 		// Creation already verified these exact bytes. Settlement must not use
 		// an expired snapshot context or rescan a potentially large bundle.
 		settle, done := context.WithTimeout(context.Background(), managedSettlementTimeout)
-		err = m.registerCreated(settle, result, start)
+		err = m.registerCreatedCarrying(settle, result, start, carryKeeperWarning)
 		done()
 		if err != nil {
 			m.publicationHeld = true
@@ -480,10 +484,15 @@ func (m *Manager) attempt(parent context.Context) error {
 		}
 		return safeManaged(err)
 	}
-	return m.maintain(parent)
+	return m.maintainCarrying(parent, carryKeeperWarning)
 }
 
-func (m *Manager) maintain(parent context.Context) error {
+func (m *Manager) maintain(parent context.Context) error { return m.maintainCarrying(parent, false) }
+
+// maintainCarrying runs one maintenance pass. carryKeeperWarning keeps a
+// keeper set aside earlier in the same attempt reported even when this pass
+// is clean; a later attempt's clean pass clears it.
+func (m *Manager) maintainCarrying(parent context.Context, carryKeeperWarning bool) error {
 	// Persist activity before hashing; retain prior maintenance debt until a
 	// complete pass, including across cancellation, restart or a true error.
 	startCtx, startDone := context.WithTimeout(context.WithoutCancel(parent), managedSettlementTimeout)
@@ -500,6 +509,9 @@ func (m *Manager) maintain(parent context.Context) error {
 	retentionCtx, cancelRetention := context.WithTimeout(parent, m.config.Timeout)
 	err := m.retain(retentionCtx)
 	cancelRetention()
+	if err == nil && carryKeeperWarning {
+		err = errManagedRetentionKeeperDropped
+	}
 	if errors.Is(err, errManagedRetentionSafetyFloor) {
 		// The capacity warning does not imply unsettled deletion custody.
 		// A later successful snapshot can replace the oversize safety copy.
@@ -521,7 +533,7 @@ func (m *Manager) maintain(parent context.Context) error {
 		return saveErr
 	}
 	if errors.Is(err, errManagedRetentionKeeperDropped) {
-		return core.Fail("backup_retention_failed", "A protected backup was missing or corrupt; it was set aside without deletion and newer backups replace it.", 503)
+		return errors.Join(errManagedRetentionKeeperDropped, core.Fail("backup_retention_failed", "A protected backup was missing or corrupt; it was set aside without deletion and newer backups replace it.", 503))
 	}
 	if err != nil {
 		return core.Fail("backup_retention_failed", "Managed retention failed; the newest verified backup remains retained.", 503)
@@ -532,6 +544,10 @@ func (m *Manager) maintain(parent context.Context) error {
 // A returned transaction error does not prove rollback. Recover only an exact
 // committed row plus its atomic success record; otherwise preserve the bundle.
 func (m *Manager) registerCreated(ctx context.Context, b createdBundle, started string) error {
+	return m.registerCreatedCarrying(ctx, b, started, false)
+}
+
+func (m *Manager) registerCreatedCarrying(ctx context.Context, b createdBundle, started string, carryKeeperWarning bool) error {
 	current, err := os.Lstat(b.Path)
 	if err != nil || b.owned == nil || !os.SameFile(b.owned, current) || !current.IsDir() || current.Mode()&os.ModeSymlink != 0 || filepath.Dir(b.Path) != m.config.Destination || b.SourceInstanceID != m.store.InstanceID() || b.manifest.ID != b.ID || b.manifest.SourceInstanceID != b.SourceInstanceID || !digest.MatchString(b.hash) {
 		return invalid()
@@ -543,7 +559,9 @@ func (m *Manager) registerCreated(ctx context.Context, b createdBundle, started 
 		r.Status.LastSuccess = &b.Summary
 		// A newly registered creation starts its own unsettled pruning phase.
 		// Wall-clock ordering cannot attribute the previous pass's result.
-		r.Status.Retention = nil
+		if !carryKeeperWarning {
+			r.Status.Retention = nil
+		}
 		r.Status.LastAttempt = &AttemptStatus{StartedAt: started, FinishedAt: managedFinish(started, m.now()), State: "complete", SourceInstanceID: m.store.InstanceID()}
 		return nil
 	})

@@ -112,6 +112,9 @@ func TestCorruptKeeperIsReplacedByFreshBackups(t *testing.T) {
 	if e := f.store.DB().QueryRow(`SELECT reason FROM managed_backup_unusable WHERE bundle_id=?`, bundles[0].id).Scan(&reason); e != nil || reason != "corrupt" {
 		t.Fatal("corrupt keeper not recorded", reason, e)
 	}
+	if status, e := ReadStatus(t.Context(), f.dir); e != nil || status.Retention == nil || status.Retention.State != "failed" {
+		t.Fatal("set-aside warning cleared within the same attempt", status, e)
+	}
 	if e := m.attempt(t.Context()); e != nil {
 		t.Fatal("retention did not recover after the replacement", e)
 	}

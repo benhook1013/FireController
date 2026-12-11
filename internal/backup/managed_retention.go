@@ -107,11 +107,11 @@ func (m *Manager) recordUnusableKeeper(ctx context.Context, bad *managedKeeperUn
 	})
 }
 
-// unusableBytes is the disk space still held by dropped copies. A missing
-// copy holds none; a corrupt one is measured leniently since its layout is
-// no longer trusted. Both count against the retained-byte budget.
+// unusableBytes is the disk space still held by set-aside copies. A missing
+// copy holds none; any other unmeasurable copy is an error, never zero, so
+// growth cannot pass the budget on an undercount.
 func (m *Manager) unusableBytes(ctx context.Context) (int64, error) {
-	rows, err := m.store.DB().QueryContext(ctx, `SELECT bundle_id FROM managed_backup_unusable WHERE destination=? AND source_instance_id=?`, m.config.Destination, m.store.InstanceID())
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT u.bundle_id FROM managed_backup_unusable u JOIN managed_backup_bundles b ON b.id=u.bundle_id AND b.destination=u.destination AND b.source_instance_id=u.source_instance_id AND b.manifest_sha256=u.manifest_sha256 AND b.state='retained' WHERE u.destination=? AND u.source_instance_id=?`, m.config.Destination, m.store.InstanceID())
 	if err != nil {
 		return 0, unavailable()
 	}
@@ -131,26 +131,48 @@ func (m *Manager) unusableBytes(ctx context.Context) (int64, error) {
 	}
 	var total int64
 	for _, id := range ids {
-		entries := 0
-		walkErr := filepath.WalkDir(filepath.Join(m.config.Destination, id), func(_ string, d os.DirEntry, err error) error {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			entries++
-			if entries > maxArtifacts+10 {
-				return errors.New("too many entries")
-			}
-			if err != nil || d.IsDir() {
-				return nil
-			}
-			if info, e := d.Info(); e == nil && info.Mode().IsRegular() {
-				total += info.Size()
-			}
-			return nil
-		})
-		if walkErr != nil && !errors.Is(walkErr, os.ErrNotExist) {
+		path := filepath.Join(m.config.Destination, id)
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) && ctx.Err() == nil {
+			continue
+		} else if err != nil {
 			return 0, unavailable()
 		}
+		size, err := setAsideDiskBytes(ctx, path)
+		if err != nil {
+			return 0, err
+		}
+		total += size
+	}
+	return total, nil
+}
+
+// setAsideDiskBytes measures a copy whose layout is no longer trusted: every
+// regular file counts, symlinks are not followed, and any unreadable entry
+// or an oversized tree is an error rather than zero.
+func setAsideDiskBytes(ctx context.Context, path string) (int64, error) {
+	var total int64
+	entries := 0
+	err := filepath.WalkDir(path, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if entries++; entries > maxArtifacts+10 {
+			return errors.New("set-aside copy too large to measure")
+		}
+		if d.Type().IsRegular() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			total += info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, unavailable()
 	}
 	return total, nil
 }
@@ -181,7 +203,7 @@ func (m *Manager) retainPass(ctx context.Context) (result error) {
 		return err
 	}
 	var candidate int
-	if err := m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id) ORDER BY sequence DESC LIMIT 1 OFFSET ?)`, m.config.Destination, m.store.InstanceID(), keep).Scan(&candidate); err != nil {
+	if err := m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id AND u.destination=managed_backup_bundles.destination AND u.source_instance_id=managed_backup_bundles.source_instance_id AND u.manifest_sha256=managed_backup_bundles.manifest_sha256) ORDER BY sequence DESC LIMIT 1 OFFSET ?)`, m.config.Destination, m.store.InstanceID(), keep).Scan(&candidate); err != nil {
 		return unavailable()
 	}
 	if candidate == 0 {
@@ -207,7 +229,7 @@ func (m *Manager) retainPass(ctx context.Context) (result error) {
 			return unavailable()
 		}
 		var b ownedBundle
-		err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id) ORDER BY sequence DESC LIMIT 1 OFFSET ?`, m.config.Destination, m.store.InstanceID(), keep).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
+		err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id AND u.destination=managed_backup_bundles.destination AND u.source_instance_id=managed_backup_bundles.source_instance_id AND u.manifest_sha256=managed_backup_bundles.manifest_sha256) ORDER BY sequence DESC LIMIT 1 OFFSET ?`, m.config.Destination, m.store.InstanceID(), keep).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
 		if errors.Is(err, sql.ErrNoRows) {
 			if oversized {
 				return errManagedRetentionSafetyFloor
@@ -298,7 +320,7 @@ func (m *Manager) verifyKeepersObserved(ctx context.Context, keep int, verified 
 		return invalid()
 	}
 	var b ownedBundle
-	err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id) ORDER BY sequence DESC LIMIT 1`, m.config.Destination, m.store.InstanceID()).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
+	err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id AND u.destination=managed_backup_bundles.destination AND u.source_instance_id=managed_backup_bundles.source_instance_id AND u.manifest_sha256=managed_backup_bundles.manifest_sha256) ORDER BY sequence DESC LIMIT 1`, m.config.Destination, m.store.InstanceID()).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return invalid()
 	}
