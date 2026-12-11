@@ -342,15 +342,30 @@ func retentionSettledAfter(r *RetentionStatus, finished string) bool {
 	return aok && eok && !at.Before(end)
 }
 
-// Registration records a completed creation and clears retention in one
-// transaction. A failed maintenance-start write may leave exactly this state
-// even after Run settles the due time; nil is not proof that pruning finished.
-func maintenancePending(s Status, instance string) bool {
-	if s.Retention != nil {
-		return s.Retention.State != "complete"
+// The singleton is an operator status projection, not a custody record.
+// An upgraded destination without a scoped row must settle its retained
+// copies once, even if another destination overwrote the old status.
+func (m *Manager) pendingRetention(ctx context.Context, db sqlReader) (bool, error) {
+	var pending int
+	err := db.QueryRowContext(ctx, `SELECT pending FROM managed_backup_retention_scopes WHERE source_instance_id=? AND destination=?`,
+		m.store.InstanceID(), m.config.Destination).Scan(&pending)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state!='deleted')`,
+			m.config.Destination, m.store.InstanceID()).Scan(&pending)
 	}
-	return s.LastAttempt != nil && s.LastAttempt.State == "complete" &&
-		(s.LastAttempt.SourceInstanceID == "" || s.LastAttempt.SourceInstanceID == instance)
+	if err != nil {
+		return false, unavailable()
+	}
+	if pending != 0 && pending != 1 {
+		return false, invalid()
+	}
+	return pending != 0, nil
+}
+
+func (m *Manager) storeRetentionScope(ctx context.Context, tx *sql.Tx, pending bool) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO managed_backup_retention_scopes(source_instance_id,destination,pending) VALUES(?,?,?)
+  ON CONFLICT(source_instance_id,destination) DO UPDATE SET pending=excluded.pending`, m.store.InstanceID(), m.config.Destination, pending)
+	return err
 }
 
 func (m *Manager) attempt(parent context.Context) error {
@@ -364,30 +379,33 @@ func (m *Manager) attempt(parent context.Context) error {
 	// or unverified cache is created. Once maintenance completes, normal
 	// creation proceeds immediately with its unchanged phase budget.
 	readCtx, readDone := context.WithTimeout(parent, managedSettlementTimeout)
-	prior, readErr := loadManaged(readCtx, m.store.DB())
+	prior, pending, readErr := func() (*managedRecord, bool, error) {
+		tx, err := m.store.DB().BeginTx(readCtx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil, false, unavailable()
+		}
+		defer tx.Rollback()
+		prior, err := loadManaged(readCtx, tx)
+		if err != nil {
+			return nil, false, err
+		}
+		pending, err := m.pendingRetention(readCtx, tx)
+		return prior, pending, err
+	}()
 	readDone()
 	if readErr != nil {
 		return readErr
 	}
-	if prior != nil && prior.SourceInstanceID == m.store.InstanceID() && maintenancePending(prior.Status, m.store.InstanceID()) {
-		if prior.Status.LastAttempt == nil {
-			// Legacy retention-only history cannot be labelled as a running
-			// creation. With no owned files there is no maintenance to perform;
-			// otherwise preserve custody and surface the missing history.
-			check, done := context.WithTimeout(parent, managedSettlementTimeout)
-			var owned int
-			e := m.store.DB().QueryRowContext(check, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state!='deleted')`, m.config.Destination, m.store.InstanceID()).Scan(&owned)
-			done()
-			if e != nil {
-				return unavailable()
-			}
-			if owned != 0 {
-				return core.Fail("backup_retention_failed", "Managed maintenance requires retained creation history; existing owned bundles are preserved.", 503)
-			}
-		} else if err := m.maintain(parent, resumedRetentionBudget(m.config.Timeout)); err != nil {
+	if pending {
+		// Keep the existing fail-closed rule for legacy data with no recorded creation.
+		if prior == nil || prior.Status.LastAttempt == nil {
+			return core.Fail("backup_retention_failed", "Managed maintenance requires retained creation history; existing owned bundles are preserved.", 503)
+		}
+		if err := m.maintain(parent, resumedRetentionBudget(m.config.Timeout)); err != nil {
 			return err
 		}
 	}
+
 	ctx, cancel := context.WithTimeout(parent, m.config.Timeout)
 	defer cancel()
 	start := managedStamp(m.now())
@@ -485,14 +503,15 @@ func (m *Manager) maintain(parent context.Context, budget time.Duration) error {
 	stamp := managedStamp(m.now())
 	settle, done := context.WithTimeout(context.Background(), 5*time.Second)
 	defer done()
-	saveErr := m.update(settle, func(r *managedRecord, _ *sql.Tx) error {
+	saveErr := m.update(settle, func(r *managedRecord, tx *sql.Tx) error {
 		r.Status.Retention = &RetentionStatus{AttemptedAt: stamp, State: "complete"}
 		m.settleAttemptStatus(r)
 		if err != nil {
 			r.Status.Retention.State = "failed"
 			r.Status.Retention.Reason = "backup_retention_failed"
+			return nil
 		}
-		return nil
+		return m.storeRetentionScope(settle, tx, false)
 	})
 	if saveErr != nil {
 		return saveErr
@@ -513,6 +532,9 @@ func (m *Manager) registerCreated(ctx context.Context, b createdBundle, started 
 	err = m.update(ctx, func(r *managedRecord, tx *sql.Tx) error {
 		if _, e := tx.ExecContext(ctx, `INSERT INTO managed_backup_bundles(id,destination,source_instance_id,manifest_sha256,created_at,state) VALUES(?,?,?,?,?,'retained')`, b.ID, m.config.Destination, b.SourceInstanceID, b.hash, managedStamp(m.now())); e != nil {
 			return e
+		}
+		if err := m.storeRetentionScope(ctx, tx, true); err != nil {
+			return err
 		}
 		r.Status.LastSuccess = &b.Summary
 		// A newly registered creation starts its own unsettled pruning phase.
