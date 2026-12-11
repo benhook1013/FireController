@@ -130,5 +130,20 @@ func TestBatchMeasuredExpansionBelowConfiguredMaximum(t *testing.T) {
 	if probes != 2 || need <= 0 || need >= 128<<20 {
 		t.Fatalf("not measured: %d", need)
 	}
+	const reserve = int64(1 << 20)
+	refusalProbes := 0
+	refusal := &batchPreparation{floor: reserve, space: func(string) (uint64, error) {
+		refusalProbes++
+		return uint64(need + reserve - 1), nil
+	}}
+	stage := filepath.Join(t.TempDir(), "expanded")
+	err = refusal.validateVerifiedArchive(t.Context(), verified, stage, r, f.c)
+	wantCode(t, err, "offsite_storage_headroom")
+	if refusalProbes != 1 || len(refusal.verified) != 0 {
+		t.Fatal("insufficient expansion space recorded verification")
+	}
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Fatal("insufficient expansion space created staging", err)
+	}
 	t.Logf("archive=%d expansion allocation budget=%d configured bound=%d", r.ArchiveBytes, need, f.c.MaxBundleBytes)
 }

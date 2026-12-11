@@ -133,6 +133,13 @@ func resolveSourcePrefix(path string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
+	// Leading current-directory components are relative to the link's
+	// parent. Don't strip one if the remainder could change the volume
+	// or turn into an absolute path.
+	for len(target) > 2 && target[0] == '.' && os.IsPathSeparator(target[1]) &&
+		!os.IsPathSeparator(target[2]) && filepath.VolumeName(target[2:]) == "" {
+		target = target[2:]
+	}
 	// Removing only trailing separators preserves the directory target.
 	for len(target) > len(filepath.VolumeName(target))+1 && os.IsPathSeparator(target[len(target)-1]) {
 		target = target[:len(target)-1]
