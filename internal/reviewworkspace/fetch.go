@@ -199,6 +199,10 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 				reclaimAfterDiskPressure()
 				return errors.Join(errMaterialize, errFetchSealDiskFull)
 			}
+			if operationCtx.Err() == nil && errors.Is(err, errFetchPublishDiskFull) {
+				reclaimAfterDiskPressure()
+				return errors.Join(errMaterialize, errFetchPublishDiskFull)
+			}
 			if transferFailed && len(dirs) != 0 && operationCtx.Err() == nil {
 				// Git failures do not reliably identify disk pressure. Give
 				// the next attempt some headroom by reclaiming only previously

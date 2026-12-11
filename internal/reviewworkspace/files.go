@@ -51,7 +51,7 @@ func (m *Manager) ChangedFiles(ctx context.Context, w Workspace) ([]string, erro
 // verify the workspace before collecting and after its last comparison read.
 func (m *Manager) collectChangedPaths(ctx context.Context, w Workspace) ([]string, error) {
 	var output bytes.Buffer
-	if err := m.run(ctx, w.Directory, &output, changedFilesOutputLimit, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", w.MergeBaseSHA, w.CandidateSHA, "--"); err != nil {
+	if err := m.run(ctx, w.Directory, &output, changedFilesOutputLimit, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", w.MergeBaseSHA, w.CandidateSHA, "--"); err != nil {
 		return nil, err
 	}
 	return parseChangedPaths(output.Bytes())
@@ -169,7 +169,7 @@ func (m *Manager) reviewPaths(ctx context.Context, w Workspace, raw []string) ([
 	// two bytes for a one-path status or five bytes for each two-path rename.
 	statusAllowance := int64(2*len(raw) + len(raw)/2)
 	// Explicitly bound exhaustive rename detection, independent of local Git config.
-	if err := m.run(ctx, w.Directory, &output, changedFilesOutputLimit+statusAllowance, "diff", "--no-ext-diff", "--no-textconv", "--find-renames=50%", "-l1000", "--name-status", "-z", w.MergeBaseSHA, w.CandidateSHA, "--"); err != nil {
+	if err := m.run(ctx, w.Directory, &output, changedFilesOutputLimit+statusAllowance, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--find-renames=50%", "-l1000", "--name-status", "-z", w.MergeBaseSHA, w.CandidateSHA, "--"); err != nil {
 		return nil, err
 	}
 	logical, err := reconcileRenamePaths(output.Bytes(), raw)

@@ -27,8 +27,9 @@ const maxHomeFile = 1 << 20
 // a refresh in a private run is not carried to the next run through that link.
 // Use managed regular login files for unattended refresh writeback, or refresh
 // linked input explicitly through its owner. Managed snapshots and writeback
-// require space for the private lease file; snapshots with only linked inputs
-// do not need it. First-time writeback of a new login file also requires
+// require space and exclusive-rename support to publish the private lease
+// file. Snapshots with only linked inputs do not need that lease. First-time
+// writeback of a new login file also requires
 // hard-link support within the configured HOME to publish without replacing a
 // concurrently created file. Use a compatible HOME for managed writeback.
 // A runner releases its own home
