@@ -785,3 +785,43 @@ func TestUnownedWaitsGoStraightToStuckWork(t *testing.T) {
 		t.Fatalf("stuck work: %+v", list)
 	}
 }
+
+// An explicit review request that went stale (held target_changed: the PR
+// moved before the review started) tells its requester once, and never the
+// operators; an automatic request's scheduler asks again by itself.
+func TestStaleExplicitRequestTellsItsRequesterOnce(t *testing.T) {
+	f := setup(t)
+	if w := f.do(http.MethodPut, "/api/v1/projects/"+f.home+"/health/settings", f.admin, "", map[string]any{"operations_home_project_id": f.home, "operators": []string{f.operator}}); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	requester := f.create("/api/v1/projects/"+f.other+"/workers", map[string]any{"name": "Requester"})
+	start := time.Now().UTC()
+	now := start
+	if _, err := f.store.DB().Exec(`INSERT INTO review_execution_config(project_id,revision,body_json) VALUES (?,1,'{}')`, f.other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`INSERT INTO review_operations (id,project_id,actor_id,worker_id,configuration_revision,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,capability_fingerprint,policy_revision) VALUES ('op-stale',?,'',?,1,9,'hosted',?,'held',2,'target_changed','',?,?,'',1)`,
+		f.other, requester, strings.Repeat("c", 40), start.Format(time.RFC3339Nano), start.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	m := instancehealth.New(f.store, instancehealth.Config{DataDir: f.dir, Now: func() time.Time { return now }, LocalBackup: func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error) {
+		return backuphealth.LocalRecord{}, nil
+	}})
+	count := func(worker, text string) int {
+		t.Helper()
+		var n int
+		if err := f.store.DB().QueryRow(`SELECT count(*) FROM inbox_messages WHERE recipient_worker_id=? AND instr(body,?)>0`, worker, text).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for _, d := range []time.Duration{0, 20 * time.Minute, 55 * time.Minute, 2 * time.Hour, 6 * time.Hour} {
+		now = start.Add(d)
+		if err := m.Check(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count(requester, "ask again for the current head") != 1 || count(requester, "reminder") != 0 || count(f.operator, "review_blocked") != 0 {
+		t.Fatal("stale request must reach its requester exactly once", pending(t, f.store, requester), pending(t, f.store, f.operator))
+	}
+}

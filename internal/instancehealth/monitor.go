@@ -505,9 +505,11 @@ func blockedReviews(ctx context.Context, tx *sql.Tx, now time.Time) (finding, er
 		return f, err
 	}
 	for _, p := range pulls {
-		owner, err := reviews.FollowerNoticeRecipient(ctx, tx, p.ProjectID, p.PullNumber, false)
-		if err != nil {
-			return f, err
+		owner := p.Recipient
+		if owner == "" {
+			if owner, err = reviews.FollowerNoticeRecipient(ctx, tx, p.ProjectID, p.PullNumber, false); err != nil {
+				return f, err
+			}
 		}
 		lanes := strings.Join(p.Lanes, " and ")
 		detail := fmt.Sprintf("%s PR #%d at %s: the %s review lane is held (%s) and cannot review it.", p.ProjectName, p.PullNumber, p.Head[:12], lanes, p.Reason)
@@ -517,6 +519,9 @@ func blockedReviews(ctx context.Context, tx *sql.Tx, now time.Time) (finding, er
 		if conflict := reviewexec.RestackConflict(p.ProjectID, p.PullNumber, p.Head); conflict != "" {
 			// Auto-restack hit a conflict: same condition, reworded in place.
 			detail = fmt.Sprintf("%s PR #%d at %s: %s", p.ProjectName, p.PullNumber, p.Head[:12], conflict)
+		}
+		if p.Reason == "target_changed" {
+			detail = fmt.Sprintf("%s PR #%d: your %s review request was for head %s, but the PR moved to a new head before the review started, so it was not run. If you still want it, ask again for the current head; nothing else will.", p.ProjectName, p.PullNumber, lanes, p.Head[:12])
 		}
 		if p.Reason == reviewexec.HostedReplyWaitReason {
 			detail += " CodeRabbit did not answer FireController's rate-limit query through the reply wait and its one re-ask, or the retry chain reached its cap. Check CodeRabbit on the PR, then make one fresh Hosted review request; a newer request, a new push or closing the PR clears this."

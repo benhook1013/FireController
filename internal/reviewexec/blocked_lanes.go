@@ -18,6 +18,9 @@ type BlockedPull struct {
 	Head        string
 	Reason      string
 	Lanes       []string
+	// Recipient, when set, is who must act instead of the PR's review owner:
+	// the worker whose explicit request went stale.
+	Recipient string
 }
 
 // ownerFixedHolds are lane holds only the PR's owner can clear. A
@@ -118,7 +121,11 @@ func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []s
 	if err != nil {
 		return nil, err
 	}
-	return append(out, unanswered...), nil
+	stale, err := staleExplicitRequests(ctx, tx, since)
+	if err != nil {
+		return nil, err
+	}
+	return append(append(out, unanswered...), stale...), nil
 }
 
 // unansweredHostedReplyAge bounds how old an ended reply-wait chain may be and
@@ -156,6 +163,47 @@ func unansweredHostedPulls(ctx context.Context, tx *sql.Tx, since time.Time) ([]
 			continue
 		}
 		b.Reason, b.Lanes = HostedReplyWaitReason, []string{"hosted"}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// staleRequestNoticeFor is shorter than the owned-condition first reminder
+// (one hour), so a stale explicit request is one notice, never a reminder.
+const staleRequestNoticeFor = 50 * time.Minute
+
+// staleExplicitRequests returns explicit review requests that ended held
+// target_changed (the PR moved to a new head before the review started) and
+// are still their PR lane's newest operation, so their requester learns to ask
+// again for the current head. Automatic requests are excluded: the scheduler
+// asks again by itself. The requester is told once: the condition lasts less
+// than the hour before the first owned-condition reminder and then clears
+// silently, as do a newer request and closing the PR.
+func staleExplicitRequests(ctx context.Context, tx *sql.Tx, since time.Time) ([]BlockedPull, error) {
+	// since is the monitor's lane freshness bound, 30 minutes before now.
+	cutoff := since.Add(30*time.Minute - staleRequestNoticeFor).UTC().Format(time.RFC3339Nano)
+	rows, err := tx.QueryContext(ctx, `SELECT o.project_id,p.name,o.pull_number,o.head_sha,o.channel,o.worker_id FROM review_operations o JOIN projects p ON p.id=o.project_id
+ WHERE o.state='held' AND o.reason='target_changed' AND o.updated_at>=? AND o.worker_id<>''
+ AND NOT `+HostedPullClosedSQL("o")+`
+ AND NOT EXISTS(SELECT 1 FROM review_selections s JOIN review_automatic_selections a ON a.selection_id=s.id AND a.project_id=s.project_id WHERE s.project_id=o.project_id AND s.operation_id=o.id)
+ AND NOT EXISTS(SELECT 1 FROM review_operations n WHERE n.project_id=o.project_id AND n.pull_number=o.pull_number AND n.channel=o.channel AND n.id<>o.id AND (n.created_at>o.created_at OR n.created_at=o.created_at AND n.id>o.id))
+ AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=o.project_id AND r.worker_id=o.worker_id)
+ ORDER BY o.project_id,o.pull_number LIMIT 200`, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BlockedPull
+	for rows.Next() {
+		var b BlockedPull
+		var channel string
+		if err := rows.Scan(&b.ProjectID, &b.ProjectName, &b.PullNumber, &b.Head, &channel, &b.Recipient); err != nil {
+			return nil, err
+		}
+		if !sha.MatchString(b.Head) {
+			continue
+		}
+		b.Reason, b.Lanes = "target_changed", []string{channel}
 		out = append(out, b)
 	}
 	return out, rows.Err()

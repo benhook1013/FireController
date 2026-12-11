@@ -134,7 +134,9 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 	}
 	target.due.baseSHA, target.due.baseRef = pull.BaseSHA, pull.BaseRef
 	if target.lane == lifecycleMetadata {
+		movedHeadRetired := false
 		err = retrySourceRefreshLocal(ctx, func() error {
+			movedHeadRetired = false
 			published = false
 			return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 				bound, err := e.lifecycleBinding(ctx, tx, target)
@@ -152,12 +154,24 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 					return err
 				}
 				_, err = reviews.PublishSourceStatus(ctx, tx, core.Scope{ProjectID: target.project, PrincipalID: "service-lifecycle-sync"}, target.repository, pins, []reviews.SourceStatus{{Pull: display, Mergeability: mergeability, MergeStateStatus: mergeState, AutoMerge: sourceAutoMerge(pull)}})
+				if err == nil && display.State == "open" {
+					retired, retireErr := e.retireMovedAutomatic(ctx, tx, target.project, target.number, pull.HeadSHA, observedAt)
+					if err = retireErr; retired > 0 {
+						movedHeadRetired = true
+					}
+				}
 				published = err == nil
 				return err
 			})
 		})
 		if err == nil && published {
 			target.due.successAt = s.options.Now()
+			if movedHeadRetired {
+				select {
+				case e.wake <- struct{}{}:
+				default:
+				}
+			}
 		}
 		return err
 	}
