@@ -31,6 +31,12 @@ type archiveAbsenceProbe interface {
 	archiveAbsent(context.Context, string) (bool, error)
 }
 
+// receiptAbsenceProbe proves the exact receipt is absent, not a directory
+// or a missing/failed listing.
+type receiptAbsenceProbe interface {
+	receiptAbsent(context.Context, string) (bool, error)
+}
+
 var notFound = errors.New("offsite object absent")
 
 type rclone struct {
@@ -148,8 +154,16 @@ func (r *rclone) exactFileSize(ctx context.Context, name string) (int64, error) 
 	return matches[0].Size, nil
 }
 func (r *rclone) archiveAbsent(ctx context.Context, name string) (bool, error) {
+	return r.retainedObjectAbsent(ctx, name, "archive.tar.gz")
+}
+
+func (r *rclone) receiptAbsent(ctx context.Context, name string) (bool, error) {
+	return r.retainedObjectAbsent(ctx, name, "receipt.json")
+}
+
+func (r *rclone) retainedObjectAbsent(ctx context.Context, name, leaf string) (bool, error) {
 	i := strings.LastIndexByte(name, '/')
-	if i <= 0 || name[i+1:] != "archive.tar.gz" {
+	if i <= 0 || name[i+1:] != leaf {
 		return false, failure("offsite_configuration_invalid")
 	}
 	// Include case aliases in the scoped listing so a backend's case
@@ -157,7 +171,7 @@ func (r *rclone) archiveAbsent(ctx context.Context, name string) (bool, error) {
 	// directory-shaped responses: a matching directory is a conflict, not
 	// affirmative evidence that no archive exists.
 	directory := name[:i]
-	body, err := r.run(ctx, "lsjson", directory, "--max-depth", "1", "--ignore-case", "--include", "/archive.tar.gz", "--include", "/archive.tar.gz/")
+	body, err := r.run(ctx, "lsjson", directory, "--max-depth", "1", "--ignore-case", "--include", "/"+leaf, "--include", "/"+leaf+"/")
 	if errors.Is(err, notFound) {
 		// A missing directory cannot tell us whether the command read
 		// the right scope. Establish its absence by a successful list
@@ -180,7 +194,7 @@ func (r *rclone) archiveAbsent(ctx context.Context, name string) (bool, error) {
 	if len(entries) == 0 {
 		return true, nil
 	}
-	if len(entries) != 1 || entries[0].Name != "archive.tar.gz" || entries[0].IsDir == nil ||
+	if len(entries) != 1 || entries[0].Name != leaf || entries[0].IsDir == nil ||
 		*entries[0].IsDir || entries[0].Size == nil || *entries[0].Size < 0 {
 		return false, failure("offsite_remote_conflict")
 	}
