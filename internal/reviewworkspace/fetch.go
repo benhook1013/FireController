@@ -339,12 +339,17 @@ func fetchScratchDirs(quarantine string) ([]string, error) {
 }
 
 func freeFetchScratchSlot(ctx context.Context, quarantine string, dirs []string, remove func(string) error) ([]string, error) {
-	for i, dir := range dirs {
+	for _, dir := range dirs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if err := remove(filepath.Join(quarantine, dir)); err == nil {
-			return append(dirs[:i:i], dirs[i+1:]...), ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			// A previous removal can already have renamed a known directory
+			// before failing. Keep its present name in disk-pressure cleanup.
+			return fetchScratchDirs(quarantine)
 		}
 	}
 	if err := ctx.Err(); err != nil {

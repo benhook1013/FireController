@@ -604,15 +604,24 @@ func cleanFetchScratchFixture(t *testing.T, quarantine string, remove func(strin
 
 func TestFetchScratchMakesOneSlotBeforeProvisioning(t *testing.T) {
 	dirs := []string{"fetch-first", "fetch-unavailable", "fetch-third", "fetch-fourth"}
+	root := t.TempDir()
+	for _, name := range dirs {
+		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	tries := 0
-	remaining, err := freeFetchScratchSlot(t.Context(), t.TempDir(), dirs, func(path string) error {
+	remaining, err := freeFetchScratchSlot(t.Context(), root, dirs, func(path string) error {
 		tries++
 		if filepath.Base(path) != dirs[0] {
 			t.Fatal("pre-fetch cleanup continued after opening a slot")
 		}
-		return nil
+		return os.Remove(path)
 	})
-	if err != nil || tries != 1 || !slices.Equal(remaining, dirs[1:]) {
+	want := slices.Clone(dirs[1:])
+	slices.Sort(want)
+	slices.Sort(remaining)
+	if err != nil || tries != 1 || !slices.Equal(remaining, want) {
 		t.Fatalf("slot reopening: remaining=%v tries=%d err=%v", remaining, tries, err)
 	}
 }

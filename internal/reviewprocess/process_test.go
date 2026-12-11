@@ -584,8 +584,12 @@ func TestReviewCancellationAndOutputBoundsAreUnknownAfterStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { _, err := r.Review(ctx, f.workspace); done <- err }()
+	type reviewResult struct {
+		capture Capture
+		err     error
+	}
+	done := make(chan reviewResult, 1)
+	go func() { capture, err := r.Review(ctx, f.workspace); done <- reviewResult{capture, err} }()
 	deadline := time.After(3 * time.Second)
 	for {
 		if _, err := os.Stat(started); err == nil {
@@ -599,9 +603,9 @@ func TestReviewCancellationAndOutputBoundsAreUnknownAfterStart(t *testing.T) {
 	}
 	cancel()
 	select {
-	case err := <-done:
-		if !outcomeUnknown(err) {
-			t.Fatalf("canceled process not marked uncertain: %v", err)
+	case outcome := <-done:
+		if !outcomeUnknown(outcome.err) || !outcome.capture.Started || !outcome.capture.Interrupted {
+			t.Fatalf("canceled process not marked interrupted: started=%v interrupted=%v err=%v", outcome.capture.Started, outcome.capture.Interrupted, outcome.err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("canceled process did not return within bound")
@@ -614,7 +618,7 @@ func TestReviewCancellationAndOutputBoundsAreUnknownAfterStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	capture, err := r2.Review(context.Background(), f2.workspace)
-	if !outcomeUnknown(err) || !capture.Started || len(capture.Stdout) > maxReviewOutput {
+	if !outcomeUnknown(err) || !capture.Started || !capture.Interrupted || len(capture.Stdout) > maxReviewOutput {
 		t.Fatalf("output-bound result capture=%d started=%v err=%v", len(capture.Stdout), capture.Started, err)
 	}
 	if strings.Contains(err.Error(), f2.dir) || strings.Contains(err.Error(), "x") {
@@ -1553,5 +1557,31 @@ if [ "$PWD" = %s ]; then printf '%%s' %q; else printf '%%s' %q; fi`, shellPath(o
 	}
 	if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil || r.permits[key] == nil {
 		t.Fatal("verified inactive allowance did not recover", err)
+	}
+}
+
+func TestReviewProcessExitOneRequiresCompleteOutputCollection(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("missing process timing fixture")
+	}
+	for _, keepPipe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("descendant=%v", keepPipe), func(t *testing.T) {
+			f := newProcessFixture(t)
+			body := "printf 'benign fixture output'; "
+			if keepPipe {
+				body += shellPath(sleep) + " 4 & "
+			}
+			r := f.runner(t, body+"exit 1")
+			ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+			defer cancel()
+			got := r.run(ctx, f.workspace.Directory, []string{"usage"}, maxUsageOutput, maxErrorOutput)
+			if !got.capture.Started || got.capture.ExitCode != 1 || string(got.capture.Stdout) != "benign fixture output" {
+				t.Fatalf("provider fixture: started=%v status=%d", got.capture.Started, got.capture.ExitCode)
+			}
+			if (got.err != nil) != keepPipe {
+				t.Fatalf("incomplete output was classified like EOF: held=%v err=%v", keepPipe, got.err)
+			}
+		})
 	}
 }
