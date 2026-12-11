@@ -1,6 +1,6 @@
 # Design and Delivery
 
-**In short:** this is the index of FireController's design and feature documents. For a quick start, read the [README](https://github.com/benhook1013/FireController/blob/068deb9d6177f1f344d3458a0e66da621b6749b9/README.md), the [onboarding guide](onboarding.md) and the [browser guide](browser-guide.md) first. The rest of this page is the detailed reference.
+**In short:** this is the index of FireController's design and feature documents. For a quick start, read the [README](https://github.com/benhook1013/FireController/blob/783997765ac1379f5c9a7f95c1829640a5261aa3/README.md), the [onboarding guide](onboarding.md) and the [browser guide](browser-guide.md) first. The rest of this page is the detailed reference.
 
 ## Implementation status
 
@@ -35,7 +35,7 @@ The service implements project-scoped jobs, durable messages and native CLI/host
 - [Development](development.md): implemented profile-bound CLI reads/mutations, build/check commands, and current proof limits.
 - [Database retention](database-retention.md): archived history windows, receipt expiry, bounded local maintenance and dry-run qualification.
 - [Managed backups](backups.md): verified local bundles, managed scheduling/retention and inactive restore, with activation limits.
-- [Operator artifact retention](https://github.com/benhook1013/FireController/blob/068deb9d6177f1f344d3458a0e66da621b6749b9/tools/deploy/artifact-retention.md): opt-in bounded cleanup of verified redundant local operation copies, with producer/consumer leases; separate from backup retention and not automatically installed.
+- [Operator artifact retention](https://github.com/benhook1013/FireController/blob/783997765ac1379f5c9a7f95c1829640a5261aa3/tools/deploy/artifact-retention.md): opt-in bounded cleanup of verified redundant local operation copies, with producer/consumer leases; separate from backup retention and not automatically installed.
 - [Offsite backups](offsite-backups.md): optional rclone transfer, independent retention, private connection setup and verified recovery.
 - [Instance health](instance-health.md): detected instance problems, operator inbox notices, critical phone pushes and the weekly restore proof.
 - [Provider resumption](provider-resumption.md): explicit operator reconciliation, retained-work abandonment and release after restore; implementation and proof status are recorded at that owner.
@@ -83,7 +83,7 @@ The service implements project-scoped jobs, durable messages and native CLI/host
 - [Prepared map import](map-import.md): additive map preview/application, stable source mappings and private provenance/history.
 - [Selected history collection](history-collection.md): bounded GitHub acquisition, durable source captures and explicit resume; implementation and proof status are recorded at the owner.
 - [Prepared review import](review-import.md): scoped project-management preview/apply of complete exports or bounded additive mixed-producer batches, with explicit implementation and proof status.
-- [Onboarding](onboarding.md) owns AI-guided project setup and historical import; the bundled [onboarding skill](https://github.com/benhook1013/FireController/blob/068deb9d6177f1f344d3458a0e66da621b6749b9/skills/firecontroller-onboard/SKILL.md) guides the supported setup.
+- [Onboarding](onboarding.md) owns AI-guided project setup and historical import; the bundled [onboarding skill](https://github.com/benhook1013/FireController/blob/783997765ac1379f5c9a7f95c1829640a5261aa3/skills/firecontroller-onboard/SKILL.md) guides the supported setup.
 - [Review orchestration](reviews.md) owns reusable review invariants and configurable policy.
 - [Acceptance and performance](acceptance.md) defines observable proof requirements.
 - [Inherited evidence](inherited-evidence.md) records source provenance and disposition of existing behavior and tests.
