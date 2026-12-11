@@ -117,14 +117,44 @@ func (p *batchPreparation) linkArchive(ctx context.Context, s backup.Summary, ta
 	return *p.receipt, nil
 }
 func pathsOverlap(a, b string) bool {
+	return pathsOverlapResolved(a, b, resolveBatchPrefix, resolveBatchPrefix)
+}
+
+// Only the configured source may be a dangling symlink. Read its target
+// and prove it disjoint without weakening validation of mutation paths.
+func sourcePathOverlaps(source, other string) bool {
+	return pathsOverlapResolved(source, other, resolveSourcePrefix, resolveBatchPrefix)
+}
+
+func resolveSourcePrefix(path string) (string, bool) {
+	if resolved, ok := resolveBatchPrefix(path); ok {
+		return resolved, true
+	}
+	target, err := os.Readlink(path)
+	if err != nil || target != filepath.Clean(target) {
+		return "", false
+	}
+	if !filepath.IsAbs(target) {
+		parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err != nil {
+			return "", false
+		}
+		target = filepath.Join(parent, target)
+	}
+	// No recursive interpretation of another dangling link or cycle.
+	// The current supported case is the original link to a removed volume.
+	return resolveBatchPrefix(filepath.Clean(target))
+}
+
+func pathsOverlapResolved(a, b string, resolveA, resolveB func(string) (string, bool)) bool {
 	if a == "" || b == "" {
 		return false
 	}
 	if pathWithin(a, b) || pathWithin(b, a) {
 		return true
 	}
-	a, okA := resolveBatchPrefix(a)
-	b, okB := resolveBatchPrefix(b)
+	a, okA := resolveA(a)
+	b, okB := resolveB(b)
 	if !okA || !okB {
 		// An unresolved alias is not proof that scratch and operator data are disjoint.
 		return true
@@ -326,7 +356,7 @@ func validateBatchConfiguration(b BatchConfig, configs []Config) error {
 		return failure("offsite_configuration_invalid")
 	}
 	for i, c := range configs {
-		if c.SourceRoot != configs[0].SourceRoot || c.InstanceID != configs[0].InstanceID || c.MaxBundleBytes != configs[0].MaxBundleBytes || pathsOverlap(b.StateDir, c.SourceRoot) || pathsOverlap(b.StateDir, c.StateDir) || pathsOverlap(b.StateDir, b.Configs[i]) || pathsOverlap(b.StateDir, c.RcloneConfig) || pathsOverlap(b.StateDir, c.RcloneBinary) {
+		if c.SourceRoot != configs[0].SourceRoot || c.InstanceID != configs[0].InstanceID || c.MaxBundleBytes != configs[0].MaxBundleBytes || sourcePathOverlaps(c.SourceRoot, b.StateDir) || pathsOverlap(b.StateDir, c.StateDir) || pathsOverlap(b.StateDir, b.Configs[i]) || pathsOverlap(b.StateDir, c.RcloneConfig) || pathsOverlap(b.StateDir, c.RcloneBinary) {
 			return failure("offsite_configuration_invalid")
 		}
 		for j := 0; j < i; j++ {
@@ -358,7 +388,10 @@ func validateBatchConfiguration(b BatchConfig, configs []Config) error {
 		if backupphase.ValidatePath(b.PhaseLease) != nil {
 			return failure("offsite_configuration_invalid")
 		}
-		for _, input := range append(append(mutable, configs[0].SourceRoot), protected...) {
+		if sourcePathOverlaps(configs[0].SourceRoot, b.PhaseLease) {
+			return failure("offsite_configuration_invalid")
+		}
+		for _, input := range append(mutable, protected...) {
 			if pathsOverlap(input, b.PhaseLease) {
 				return failure("offsite_configuration_invalid")
 			}
