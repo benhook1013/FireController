@@ -155,10 +155,11 @@ func admit(ctx context.Context, tx *sql.Tx, scope core.Scope, batch Batch) (Coun
 		counts.Checkpoints += len(item.Checkpoints)
 		body, _ := json.Marshal(item)
 		id := resourceID(scope.ProjectID, batch.Source, "job", "", item.SourceKey)
-		var oldID, oldHash string
+		var oldID string
+		var oldHash sql.NullString
 		err := tx.QueryRowContext(ctx, `SELECT job_id,CASE WHEN typeof(item_sha256)='text' AND length(CAST(item_sha256 AS BLOB))=64*`+importStorageTextScale+` THEN item_sha256 END FROM coordination_import_records WHERE project_id COLLATE BINARY=? AND source COLLATE BINARY=? AND source_key COLLATE BINARY=?`, scope.ProjectID, batch.Source, item.SourceKey).Scan(&oldID, &oldHash)
 		if err == nil {
-			if oldID != id || oldHash != digest(body) {
+			if oldID != id || !oldHash.Valid || oldHash.String != digest(body) {
 				return Counts{}, nil, conflict()
 			}
 			counts.UnchangedJobs++

@@ -39,18 +39,22 @@ func readPreparedMessage(ctx context.Context, q SnapshotReader, project, source,
 
 func readRetainedMessage(ctx context.Context, q SnapshotReader, project, source, key string, proof *inbox.PreparedMessageBatch, snapshotTx *sql.Tx, inboxVersion int) (retainedMessage, error) {
 	var v retainedMessage
-	var body, hash string
+	var id, conversation, reply, body, hash sql.NullString
 	err := q.QueryRowContext(ctx, `SELECT
 		CASE WHEN typeof(message_id)='text' AND length(CAST(message_id AS BLOB))<=128*`+importStorageTextScale+` THEN message_id END,
 		CASE WHEN typeof(conversation_id)='text' AND length(CAST(conversation_id AS BLOB))<=128*`+importStorageTextScale+` THEN conversation_id END,
 		CASE WHEN typeof(reply_message_id)='text' AND length(CAST(reply_message_id AS BLOB))<=128*`+importStorageTextScale+` THEN reply_message_id END,
 		CASE WHEN typeof(item_json)='text' AND length(CAST(item_json AS BLOB))<=262144*`+importStorageTextScale+` THEN item_json END,
 		CASE WHEN typeof(item_sha256)='text' AND length(CAST(item_sha256 AS BLOB))=64*`+importStorageTextScale+` THEN item_sha256 END,import_revision
-		FROM coordination_import_messages WHERE project_id COLLATE BINARY=? AND source COLLATE BINARY=? AND source_key COLLATE BINARY=?`, project, source, key).Scan(&v.id, &v.conversation, &v.reply, &body, &hash, &v.revision)
+		FROM coordination_import_messages WHERE project_id COLLATE BINARY=? AND source COLLATE BINARY=? AND source_key COLLATE BINARY=?`, project, source, key).Scan(&id, &conversation, &reply, &body, &hash, &v.revision)
 	if err != nil {
 		return v, err
 	}
-	if err := verifyRetainedMapping(project, source, key, body, hash, &v); err != nil {
+	if !id.Valid || !conversation.Valid || !reply.Valid || !body.Valid || !hash.Valid {
+		return v, conflict()
+	}
+	v.id, v.conversation, v.reply = id.String, conversation.String, reply.String
+	if err := verifyRetainedMapping(project, source, key, body.String, hash.String, &v); err != nil {
 		return v, err
 	}
 	switch {
@@ -176,13 +180,18 @@ func verifySourceClosure(ctx context.Context, tx *sql.Tx, project, source string
 		read := 0
 		for rows.Next() {
 			var depth int
-			var key, body, hash string
+			var key, id, conversation, reply, body, hash sql.NullString
 			var parent retainedMessage
 			var facts inbox.PreparedMessageSnapshotFacts
-			if err = rows.Scan(append([]any{&depth, &key, &parent.id, &parent.conversation, &parent.reply, &body, &hash, &parent.revision}, facts.ScanTargets()...)...); err != nil {
+			if err = rows.Scan(append([]any{&depth, &key, &id, &conversation, &reply, &body, &hash, &parent.revision}, facts.ScanTargets()...)...); err != nil {
 				break
 			}
-			if depth != read+1 || parent.id != child.reply || key != child.item.ReplyToSourceKey || parent.conversation != child.conversation || parent.revision > child.revision {
+			if !key.Valid || !id.Valid || !conversation.Valid || !reply.Valid || !body.Valid || !hash.Valid {
+				err = conflict()
+				break
+			}
+			parent.id, parent.conversation, parent.reply = id.String, conversation.String, reply.String
+			if depth != read+1 || parent.id != child.reply || key.String != child.item.ReplyToSourceKey || parent.conversation != child.conversation || parent.revision > child.revision {
 				err = conflict()
 				break
 			}
@@ -193,7 +202,7 @@ func verifySourceClosure(ctx context.Context, tx *sql.Tx, project, source string
 				err = conflict()
 				break
 			}
-			if err = verifyRetainedMapping(project, source, key, body, hash, &parent); err != nil {
+			if err = verifyRetainedMapping(project, source, key.String, body.String, hash.String, &parent); err != nil {
 				break
 			}
 			if err = inbox.ValidatePreparedMessageDestination(project, parent.id, parent.conversation, parent.reply, parent.item); err != nil {

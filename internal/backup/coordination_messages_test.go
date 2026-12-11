@@ -62,7 +62,7 @@ func messageBackupApply(t *testing.T, f *restoreFixture, batch coordimport.Batch
 	return receipt, raw
 }
 func messageBackupBatch(f *restoreFixture, recipient string, revision int64) coordimport.Batch {
-	return coordimport.Batch{Version: 1, RepositoryID: 991, ExpectedRevision: &revision, Source: "selected-message-export", SourceSHA256: strings.Repeat("a", 64), Jobs: []jobs.PreparedJob{}, Messages: []coordimportmodel.PreparedMessage{{SourceKey: "root", SenderWorkerID: f.worker, RecipientWorkerID: recipient, Body: "  Historical <literal body>\noriginal spacing  ", CreatedAt: "2024-01-02T03:04:05.123456789+13:00"}}}
+	return coordimport.Batch{Version: 1, RepositoryID: 991, ExpectedRevision: &revision, Source: "selected-message-export", SourceSHA256: strings.Repeat("a", 64), Jobs: []jobs.PreparedJob{}, Messages: []coordimportmodel.PreparedMessage{{SourceKey: "root", SenderWorkerID: f.worker, RecipientWorkerID: recipient, Body: "  PrvA77-z Historical <literal body>\nPrvB86-y original spacing  ", CreatedAt: "2024-01-02T03:04:05.123456789+13:00"}}}
 }
 func messageBackupJob(f *restoreFixture) jobs.PreparedJob {
 	return jobs.PreparedJob{SourceKey: "selected-job", SourceRevision: 19, Title: "Original selected job", Brief: "Original current snapshot", WorkerID: f.worker, Status: "parked", CreatedAt: "2024-01-01T00:00:00Z", UpdatedAt: "2024-02-01T00:00:00Z", Checkpoints: []jobs.PreparedCheckpoint{}}
@@ -322,6 +322,9 @@ func receiptContainsString(t *testing.T, raw []byte, body string) bool {
 	for _, line := range strings.Split(body, "\n") {
 		if marker := strings.TrimSpace(line); marker != "" {
 			markers = append(markers, marker)
+			if prefix, _, ok := strings.Cut(marker, " "); ok && strings.HasPrefix(prefix, "Prv") {
+				markers = append(markers, prefix)
+			}
 		}
 	}
 	if len(markers) == 0 {
