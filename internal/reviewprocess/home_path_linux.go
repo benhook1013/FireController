@@ -1,8 +1,10 @@
 package reviewprocess
 
 import (
+	"errors"
 	"io/fs"
 	"os"
+	"strconv"
 
 	"golang.org/x/sys/unix"
 )
@@ -30,5 +32,25 @@ func repairUnreadableRunDirectory(root *os.Root, name string, identity fs.FileIn
 	if !os.SameFile(identity, info) {
 		return fs.ErrInvalid
 	}
-	return unix.Fchmodat(int(d.Fd()), "", 0o700, unix.AT_EMPTY_PATH)
+	err = unix.Fchmodat(int(d.Fd()), "", 0o700, unix.AT_EMPTY_PATH)
+	if !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EINVAL) {
+		return err
+	}
+	return repairRunDirectoryViaProcFD(d)
+}
+
+// Older Linux kernels cannot apply mode changes to O_PATH descriptors with
+// AT_EMPTY_PATH. Follow the descriptor through genuine procfs (not through
+// the run directory's old pathname) while the checked descriptor is open.
+func repairRunDirectoryViaProcFD(d *os.File) error {
+	proc, err := os.Open("/proc/self/fd")
+	if err != nil {
+		return err
+	}
+	defer proc.Close()
+	var stat unix.Statfs_t
+	if err := unix.Fstatfs(int(proc.Fd()), &stat); err != nil || stat.Type != unix.PROC_SUPER_MAGIC {
+		return fs.ErrPermission
+	}
+	return unix.Fchmodat(int(proc.Fd()), strconv.FormatUint(uint64(d.Fd()), 10), 0o700, 0)
 }

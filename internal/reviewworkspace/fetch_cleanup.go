@@ -70,34 +70,41 @@ func (c *fetchScratchCustody) confirmed() bool {
 	return true
 }
 
+func (m *Manager) rememberFetchScratch(path string, custody *fetchScratchCustody) {
+	m.fetchCustodyMu.Lock()
+	defer m.fetchCustodyMu.Unlock()
+	if m.fetchCustody == nil {
+		m.fetchCustody = make(map[string]*fetchScratchCustody)
+	}
+	if len(m.fetchCustody) >= maxQuarantinedFetches {
+		// An offline operator may already have moved a previous slot. Bound
+		// the process-local ledger even under inconsistent filesystem state.
+		for name := range m.fetchCustody {
+			if _, err := os.Lstat(name); errors.Is(err, os.ErrNotExist) {
+				delete(m.fetchCustody, name)
+			}
+		}
+	}
+	if len(m.fetchCustody) < maxQuarantinedFetches {
+		m.fetchCustody[path] = custody
+	}
+}
+
 func (m *Manager) finishFetchScratch(ctx context.Context, path string, custody *fetchScratchCustody) {
 	if custody.unknown {
 		return
 	}
 	if !custody.confirmed() {
-		m.fetchCustodyMu.Lock()
-		defer m.fetchCustodyMu.Unlock()
-		if m.fetchCustody == nil {
-			m.fetchCustody = make(map[string]*fetchScratchCustody)
-		}
-		if len(m.fetchCustody) >= maxQuarantinedFetches {
-			// An offline operator may already have moved a previous slot. Bound
-			// the process-local ledger even under inconsistent filesystem state.
-			for name := range m.fetchCustody {
-				if _, err := os.Lstat(name); errors.Is(err, os.ErrNotExist) {
-					delete(m.fetchCustody, name)
-				}
-			}
-		}
-		if len(m.fetchCustody) < maxQuarantinedFetches {
-			m.fetchCustody[path] = custody
-		}
+		m.rememberFetchScratch(path, custody)
 		return
 	}
 	// Record disposal even if cancellation stopped foreground disk cleanup.
 	// The next fetch or maintenance pass can safely remove the retired name.
 	retired, err := markDisposedFetchScratch(path, custody.identity)
 	if err != nil {
+		// Keep the positive witness even if the filesystem could not publish
+		// the durable marker. Maintenance will retry this exact directory.
+		m.rememberFetchScratch(path, custody)
 		return
 	}
 	cleanupCtx, cancel := context.WithTimeout(ctx, disposedFetchCleanupBudget)

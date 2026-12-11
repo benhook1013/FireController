@@ -123,3 +123,25 @@ func TestPruneBoundsProtectedScanAndMaintainsProgress(t *testing.T) {
 		t.Fatalf("bounded continuation saw %d of %d, removed %d", len(seen), candidates, removed)
 	}
 }
+
+func TestPruneReportsExpiredPassBeforeScratch(t *testing.T) {
+	for _, expireEarly := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(t.Context())
+		maintenanceCalled := false
+		if expireEarly {
+			cancel()
+		}
+		err := completePruneMaintenance(ctx, nil, func(context.Context) error {
+			maintenanceCalled = true
+			cancel()
+			return nil
+		}, func(context.Context) error {
+			t.Fatal("scratch ran after pass expired")
+			return nil
+		})
+		cancel()
+		if !errors.Is(err, context.Canceled) || maintenanceCalled == expireEarly {
+			t.Fatalf("deadline gate lost its cancellation: early=%t, maintenance=%t, err=%v", expireEarly, maintenanceCalled, err)
+		}
+	}
+}

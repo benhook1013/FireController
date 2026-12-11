@@ -66,3 +66,32 @@ func TestFetchScratchRetryReclaimsOnlyTheObservedDisposedSlot(t *testing.T) {
 		t.Fatalf("confirmed-disposed slot reserved: %v, %v", dirs, err)
 	}
 }
+
+func TestFetchScratchRetainsExactWitnessUntilDispositionRenameCanRetry(t *testing.T) {
+	manager := &Manager{root: t.TempDir()}
+	quarantine := filepath.Join(manager.root, "fetch-scratch")
+	if err := os.Mkdir(quarantine, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(quarantine, "fetch-fixture")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	retired := filepath.Join(quarantine, disposedFetchScratchPrefix+"fixture")
+	if err := os.WriteFile(retired, []byte("synthetic collision"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manager.finishFetchScratch(t.Context(), path, newFetchScratchCustody(path))
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("failed retirement removed its source", err)
+	}
+	if err := os.Remove(retired); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.pruneRetainedFetchScratch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if dirs, err := fetchScratchDirs(quarantine); err != nil || len(dirs) != 0 {
+		t.Fatalf("retried witness did not reclaim slot: %v, %v", dirs, err)
+	}
+}

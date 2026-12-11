@@ -191,6 +191,9 @@ func (m *Manager) Prepare(ctx context.Context, repositoryID int64, attemptID, ca
 	if err != nil || m.verify(ctx, w) != nil || !m.checkoutRootStillCurrent() {
 		return Workspace{}, errMaterialize
 	}
+	if err := ctx.Err(); err != nil {
+		return Workspace{}, errors.Join(errMaterialize, err)
+	}
 	return w, nil
 }
 

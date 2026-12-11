@@ -552,3 +552,30 @@ func TestPrivateRunHomeRepairsWritableCustodyForNestedXDGDirectories(t *testing.
 		t.Fatal("external target changed", err)
 	}
 }
+
+func TestPrivateRunHomeRepairsUnreadableRootWithoutFollowingNames(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
+		t.Skip("requires unprivileged Linux")
+	}
+	run := filepath.Join(t.TempDir(), "run")
+	if err := makePrivateRunDirectory(run); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(run, 0700) })
+	identity, err := os.Lstat(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(run, "fixture"), []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(run, 0300); err != nil {
+		t.Fatal(err)
+	}
+	if err := removePrivateRunHome(run, identity); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unreadable owned directory remained", err)
+	}
+}

@@ -471,6 +471,18 @@ func removePrivateRunHome(path string, identity fs.FileInfo) error {
 		return err
 	}
 	root, openErr := os.OpenRoot(path)
+	if errors.Is(openErr, fs.ErrPermission) {
+		parent, parentErr := os.OpenRoot(filepath.Dir(path))
+		if parentErr != nil {
+			return err
+		}
+		repairErr := repairUnreadableRunDirectory(parent, filepath.Base(path), identity)
+		_ = parent.Close()
+		if repairErr != nil {
+			return err
+		}
+		root, openErr = os.OpenRoot(path)
+	}
 	if openErr != nil {
 		return err
 	}
