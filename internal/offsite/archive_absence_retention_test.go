@@ -294,7 +294,8 @@ func TestOrdinaryOffsiteReceiptRetirementRestartsAfterSettlementFailure(t *testi
 	tr.onRemove = nil
 	tr.absent = true
 	tr.probes = nil
-	retry, err := openSession(f.c, tr)
+	proof := &completeRetirementProbe{retentionAbsenceFixture: tr, receiptMissing: true}
+	retry, err := openSession(f.c, proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,8 +305,8 @@ func TestOrdinaryOffsiteReceiptRetirementRestartsAfterSettlementFailure(t *testi
 	if err := retry.prune(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
-	if saved := state(t, f.c); saved.ReceiptRetirement != nil || len(saved.Owned) != 1 || !slices.Equal(tr.probes, []string{archive}) || !slices.Equal(tr.removes, []string{archive, receipt}) {
-		t.Fatal("restart did not settle the exact absent copy", saved, tr.probes, tr.removes)
+	if saved := state(t, f.c); saved.ReceiptRetirement != nil || len(saved.Owned) != 1 || !slices.Equal(tr.probes, []string{archive}) || !slices.Equal(proof.receipts, []string{receipt}) || !slices.Equal(tr.removes, []string{archive, receipt}) {
+		t.Fatal("restart did not settle the exact absent copy", saved, tr.probes, proof.receipts, tr.removes)
 	}
 }
 
