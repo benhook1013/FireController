@@ -493,19 +493,15 @@ func TestOffsiteDownloadCutoffReportsSizeLimit(t *testing.T) {
 	}
 	f := newFixture(t)
 	script := `#!/bin/sh
-cap=
 while [ "$#" -gt 0 ]; do
 case "$1" in
---max-transfer) cap="$2"; shift;;
-copyto)
+cat)
   printf 'PRIVATE_PROVIDER_TOKEN_SENTINEL' >&2
-  case "$cap:$2" in
-  6B:remote:fixture/archive.tar.gz) exit 8;;
-  7B:remote:fixture/archive.tar.gz) printf archive > "$3"; exit 0;;
-  5B:remote:fixture/archive.tar.gz) exit 1;;
-  *B:*) exit 8;;
-  esac
-  exit 1;;
+  case "$2" in
+    remote:fixture/archive.tar.gz) printf archive; exit 0;;
+    *) exit 1;;
+  esac;;
+copyto) printf 'PRIVATE_PROVIDER_TOKEN_SENTINEL' >&2; exit 8;;
 esac
 shift
 done
@@ -529,7 +525,11 @@ exit 1
 	if err := tr.get(t.Context(), name, filepath.Join(box, "provider-exact"), 7); err != nil {
 		t.Fatal("exact byte budget refused", err)
 	}
-	generic := tr.get(t.Context(), name, filepath.Join(box, "provider-generic"), 5)
+	if _, err := os.Stat(filepath.Join(box, "provider-cutoff")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("over-cap stream retained a partial download", err)
+	}
+	wantCode(t, tr.get(t.Context(), name, filepath.Join(box, "provider-short"), 8), "offsite_archive_invalid")
+	generic := tr.get(t.Context(), "remote:fixture/generic.tar.gz", filepath.Join(box, "provider-generic"), 5)
 	wantCode(t, generic, "offsite_transport_failed")
 	upload := tr.put(t.Context(), filepath.Join(box, "exact"), name)
 	wantCode(t, upload, "offsite_transport_failed")

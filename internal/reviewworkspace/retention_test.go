@@ -308,7 +308,7 @@ func TestPruningMaintenanceSharesDeadlineAfterPrune(t *testing.T) {
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	scratch := filepath.Join(f.root, "fetch-scratch", "fetch-retained")
+	scratch := filepath.Join(f.root, "fetch-scratch", "fetch-disposed-v1-fixture")
 	if err := os.MkdirAll(scratch, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestPruningMaintenanceContinuesAfterIndependentCheckoutFailure(t *testing.T
 	if err := os.WriteFile(filepath.Join(f.root, "workspaces", ".retired-"+id), []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	scratch := filepath.Join(f.root, "fetch-scratch", "fetch-retained")
+	scratch := filepath.Join(f.root, "fetch-scratch", "fetch-disposed-v1-fixture")
 	if err := os.MkdirAll(scratch, 0700); err != nil {
 		t.Fatal(err)
 	}

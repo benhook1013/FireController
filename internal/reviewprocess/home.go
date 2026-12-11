@@ -470,42 +470,101 @@ func removePrivateRunHome(path string, identity fs.FileInfo) error {
 	if !errors.Is(err, fs.ErrPermission) {
 		return err
 	}
-	root, openErr := os.OpenRoot(path)
+	parent, openErr := os.OpenRoot(filepath.Dir(path))
 	if openErr != nil {
 		return err
 	}
-	defer root.Close()
-	runDir, openErr := root.Open(".")
-	if openErr != nil {
+	// Acquire the top-level entry from its parent before requiring
+	// search permission inside the run directory itself.
+	repairErr := repairPrivateRunDirectory(parent, filepath.Base(path), identity, 0)
+	_ = parent.Close()
+	if repairErr != nil {
 		return err
 	}
-	defer runDir.Close()
-	opened, statErr := runDir.Stat()
-	if statErr != nil || !os.SameFile(identity, opened) {
-		return err
+	latest, statErr := os.Lstat(path)
+	if errors.Is(statErr, fs.ErrNotExist) {
+		return nil
 	}
-	if opened.Mode().Perm() != 0o700 && runDir.Chmod(0o700) != nil {
-		return err
+	if statErr != nil || !latest.IsDir() || !os.SameFile(identity, latest) {
+		return fs.ErrInvalid
 	}
-	before, statErr := root.Lstat(".coderabbit")
-	if statErr == nil && before.IsDir() {
-		dir, openErr := root.Open(".coderabbit")
-		if openErr != nil {
-			return err
-		}
-		defer dir.Close()
-		info, statErr := dir.Stat()
-		if statErr != nil || !os.SameFile(before, info) || dir.Chmod(0o700) != nil {
-			return err
-		}
-		_ = dir.Close()
-	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
-		return err
-	}
-	// Windows may retain directory handles during removal.
-	_ = runDir.Close()
-	_ = root.Close()
 	return os.RemoveAll(path)
+}
+
+// Walk only directories in the pinned run tree. Files and symlinks are
+// removed by RemoveAll, without changing their mode or following their targets.
+func repairPrivateRunChildren(parent *os.Root, depth int) error {
+	if depth >= 32 {
+		// This directory was repaired before entering this call. Bound
+		// deeper traversal but keep repairing siblings and retry removal.
+		return nil
+	}
+	entries, err := parent.Open(".")
+	if err != nil {
+		return err
+	}
+	defer entries.Close()
+	for {
+		page, readErr := entries.ReadDir(32)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return readErr
+		}
+		for _, entry := range page {
+			if !entry.IsDir() {
+				continue
+			}
+			if err := repairPrivateRunChild(parent, entry.Name(), depth+1); err != nil {
+				return err
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			return nil
+		}
+	}
+}
+
+func repairPrivateRunChild(parent *os.Root, name string, depth int) error {
+	before, err := parent.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !before.IsDir() {
+		return fs.ErrInvalid
+	}
+	return repairPrivateRunDirectory(parent, name, before, depth)
+}
+
+func repairPrivateRunDirectory(parent *os.Root, name string, before fs.FileInfo, depth int) error {
+	dir, err := parent.Open(name)
+	if errors.Is(err, fs.ErrPermission) {
+		if err := repairUnreadableRunDirectory(parent, name, before); err != nil {
+			return err
+		}
+		dir, err = parent.Open(name)
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	opened, err := dir.Stat()
+	if err != nil || !os.SameFile(before, opened) {
+		return fs.ErrInvalid
+	}
+	if opened.Mode().Perm() != 0o700 {
+		if err := dir.Chmod(0o700); err != nil {
+			return err
+		}
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return err
+	}
+	defer child.Close()
+	pinned, err := child.Stat(".")
+	if err != nil || !os.SameFile(before, pinned) {
+		return fs.ErrInvalid
+	}
+	return repairPrivateRunChildren(child, depth)
 }
 
 // Apply an explicit private mode only to a directory this run just created.

@@ -127,7 +127,7 @@ func boundedBundleDiskBytes(ctx context.Context, path string, limit int) (int64,
 						return errors.Join(unavailable(), ctx.Err())
 					}
 					count++
-					if count > limit || entry.Type()&fs.ModeSymlink != 0 {
+					if count > limit {
 						return invalid()
 					}
 					if entry.IsDir() {
@@ -138,7 +138,11 @@ func boundedBundleDiskBytes(ctx context.Context, path string, limit int) (int64,
 					if err != nil {
 						return capacityReadError(err)
 					}
-					if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > math.MaxInt64-total {
+					// FileInfo for a DirEntry describes the link itself, never its
+					// target. Charge the link's bytes for planning, but leave shape
+					// and identity rejection to the independent deletion checks.
+					measurable := info.Mode().IsRegular() || info.Mode()&fs.ModeSymlink != 0
+					if !measurable || info.Size() < 0 || info.Size() > math.MaxInt64-total {
 						return invalid()
 					}
 					total += info.Size()

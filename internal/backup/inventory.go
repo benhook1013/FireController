@@ -29,6 +29,7 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 	"github.com/benhook1013/FireController/internal/strictjson"
 	"github.com/benhook1013/FireController/internal/tracking"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const maxCLIExhaustionArtifactBytes int64 = reviewruntime.MaxCLIExhaustionArtifactBytes
@@ -238,7 +239,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviews.ExternalHostedIdentityDomain: 1, "coordination_import": 2, opvars.Domain: 1, tracking.Domain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 10, jobs.ProgressRetentionDomain: 1, jobs.AssignmentProvenanceDomain: 1, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviews.ExternalHostedIdentityDomain: 1, "coordination_import": 2, opvars.Domain: 1, tracking.Domain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 10, jobs.ProgressRetentionDomain: 1, jobs.AssignmentProvenanceDomain: 1, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, managedRetentionDomain: 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_external_hosted_identities": {reviews.ExternalHostedIdentityDomain, 1, "project_id run_id origin_snapshot_id origin_revision origin_event_sequence repository_id pull_number source_run_id head_sha provider_attempt_id review_ids_json"},
 	"operator_variable_history":         {"operator_variables", 1, "project_id key revision value actor_id created_at"},
@@ -299,6 +300,7 @@ var tables = map[string]tableVersion{
 	"review_current_run_order":            {"reviews", 6, "project_id id pull_number channel outcome finalized run_order"},
 	"project_publications":                {"public_site", 1, "project_id revision slug enabled manifest_json round_salt generation public_revision public_updated_at refresh_error"},
 	"public_project_snapshots":            {"public_site", 1, "project_id generation revision content_json created_at"},
+	"managed_backup_retention_scopes":     {managedRetentionDomain, 1, "source_instance_id destination pending"},
 	"managed_backup_publication_holds":    {"managed_backup_publications", 1, "bundle_id destination source_instance_id manifest_sha256 summary_json"},
 	"project_presentations":               {"project_presentation", 1, "project_id revision state_json"},
 	"project_presentation_history":        {"project_presentation", 1, "project_id revision actor_id state_json created_at"},
@@ -1215,6 +1217,17 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		return nil, schemaInventoryError(ctx)
 	}
 
+	if versions[managedRetentionDomain] > 0 && versions["managed_backups"] == 0 {
+		return nil, invalid()
+	}
+	if err := validateDomainPhysicalSchemaPresence(ctx, db, versions[managedRetentionDomain] > 0,
+		[]string{managedRetentionSchemaSQL}, "managed_backup_retention_scopes"); err != nil {
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, err
+	}
+
 	for _, domain := range []struct {
 		version     string
 		definitions []string
@@ -1499,7 +1512,7 @@ func validateIntegratedV10HostedFrontiers(ctx context.Context, tx *sql.Tx, versi
 	}
 	var present bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_discovery_state')`).Scan(&present); err != nil {
-		return schemaInventoryError(ctx)
+		return classifySchemaInventoryRead(ctx, err)
 	}
 	if present {
 		if err := reviews.ValidateExternalHostedFrontiers(ctx, tx); err != nil {
@@ -1637,7 +1650,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	}
 	if versions["coordination_import"] > 0 {
 		if err := coordimport.ValidateSnapshot(ctx, tx); err != nil {
-			return schemaInventoryError(ctx)
+			return coordinationImportInventoryError(ctx, err)
 		}
 	}
 	var identity, key string
@@ -2774,6 +2787,20 @@ func validateAdministrationContent(ctx context.Context, db sqlReader, versions m
 			return invalid()
 		}
 	}
+	if versions[managedRetentionDomain] > 0 {
+		var bad int
+		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_retention_scopes
+   WHERE typeof(source_instance_id)<>'text' OR octet_length(source_instance_id) NOT BETWEEN 1 AND 128
+      OR typeof(destination)<>'text' OR octet_length(destination) NOT BETWEEN 1 AND 4096 OR length(destination)>2048
+      OR typeof(pending)<>'integer' OR pending NOT IN (0,1))`).Scan(&bad)
+		if err != nil {
+			return unavailable()
+		}
+		if bad != 0 {
+			return invalid()
+		}
+	}
+
 	return nil
 }
 
@@ -2952,6 +2979,18 @@ func validateHostedRequestTimes(ctx context.Context, db sqlReader, checkRun bool
 		return unavailable()
 	}
 	return nil
+}
+
+// A failed physical read does not establish that the snapshot is invalid.
+func coordinationImportInventoryError(ctx context.Context, err error) error {
+	if stop := checkContext(ctx); stop != nil {
+		return stop
+	}
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) && coded.Code()&255 == sqlite3.SQLITE_IOERR {
+		return unavailable()
+	}
+	return invalid()
 }
 
 func schemaInventoryError(ctx context.Context) error {

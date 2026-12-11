@@ -813,3 +813,24 @@ func TestRetainCLIDoesNotMaskLedgerConflictOrStorageFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestInterruptedCLIWithProvenExitStaysIncompleteOnReplay(t *testing.T) {
+	f := newCLIEvidenceFixture(t)
+	attempt, workspace := f.startAdmitted(t, 2)
+	capture := makeCompleteCLICapture(t, workspace, mustChangedFiles(t, f.manager, workspace))
+	capture.Exited = true
+	capture.Interrupted = true
+	started, finished := time.Now().Add(-time.Second).UTC(), time.Now().UTC()
+	first, err := RetainCLI(t.Context(), f.captures, f.engine, f.manager, attempt, workspace, capture, started, finished)
+	if err != nil || first.Outcome != "uncertain" || first.Complete || first.Reason != "execution_interrupted" {
+		t.Fatal("interrupted result earned completed coverage", first, err)
+	}
+	retained, _, err := f.captures.Read(t.Context(), attempt.ID)
+	if err != nil || !retained.Capture.Started || !retained.Capture.Exited || !retained.Capture.Interrupted || !bytes.Equal(retained.Capture.Stdout, capture.Stdout) {
+		t.Fatal("durable capture lost original output, process proof, or interruption", err)
+	}
+	replayed, err := RetainCLI(t.Context(), f.captures, f.engine, f.manager, attempt, workspace, retained.Capture, retained.StartedAt, retained.FinishedAt)
+	if err != nil || replayed != first {
+		t.Fatal("replay changed interrupted capture", replayed, err)
+	}
+}

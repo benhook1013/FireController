@@ -254,6 +254,37 @@ func TestBatchPathContainmentAndLeaseInputs(t *testing.T) {
 	}
 }
 
+func TestBatchUncreatedPathsCannotClaimCaseAliases(t *testing.T) {
+	root := t.TempDir()
+	for _, check := range []struct {
+		first, second string
+		overlap       bool
+	}{
+		{"Provider", "provider", true},
+		{"Provider", filepath.Join("provider", "child"), true},
+		{"Provider", "provider-old", false},
+		{"Other", "provider", false},
+		{"Keeper", "keeper", true},
+	} {
+		a, b := filepath.Join(root, check.first), filepath.Join(root, check.second)
+		if pathsOverlap(a, b) != check.overlap || pathsOverlap(b, a) != check.overlap {
+			t.Fatalf("uncreated paths %q/%q: want overlap=%v", check.first, check.second, check.overlap)
+		}
+	}
+	a, b := filepath.Join(root, "Provisioned"), filepath.Join(root, "provisioned")
+	if err := os.Mkdir(a, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(b, 0o700); os.IsExist(err) {
+		return
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if pathsOverlap(filepath.Join(a, "Outer"), filepath.Join(b, "outer")) {
+		t.Fatal("distinct provisioned parents incorrectly collided")
+	}
+}
+
 // An earlier local preparation failure can leave an archive name inaccessible
 // to cleanup. An independent retry must not reuse that name.
 func TestBatchArchivePreparationIgnoresAbandonedName(t *testing.T) {
@@ -609,5 +640,51 @@ func TestWindowsLiteralPath(t *testing.T) {
 		if windowsLiteralPath(path) {
 			t.Fatalf("nonliteral Windows spelling accepted: %q", path)
 		}
+	}
+}
+
+func TestBatchDanglingSourceWithTrailingSeparator(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(root, "removed-volume")
+	workspace := filepath.Join(root, "workspace")
+	link := filepath.Join(root, "source")
+	sep := string(filepath.Separator)
+	if err := os.Symlink(missing+sep, link); err != nil {
+		t.Skipf("cannot create source symlink: %v", err)
+	}
+	if sourcePathOverlaps(link, workspace) {
+		t.Fatal("a dangling directory source with a trailing separator is disjoint")
+	}
+	if !sourcePathOverlaps(link, filepath.Join(missing, "workspace")) {
+		t.Fatal("a workspace inside the dangling directory source was admitted")
+	}
+
+	aliased := filepath.Join(root, "ambiguous")
+	if err := os.Symlink(missing+sep+".."+sep+"elsewhere"+sep, aliased); err != nil {
+		t.Fatal(err)
+	}
+	if !sourcePathOverlaps(aliased, workspace) {
+		t.Fatal("unresolved traversal did not fail closed")
+	}
+}
+
+func TestBatchDanglingSourceWithLeadingCurrentDirectory(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "source")
+	sep := string(filepath.Separator)
+	if err := os.Symlink("."+sep+"."+sep+"removed-volume"+sep, link); err != nil {
+		t.Skipf("cannot create source symlink: %v", err)
+	}
+	if sourcePathOverlaps(link, filepath.Join(root, "workspace")) {
+		t.Fatal("a disjoint dangling relative source was refused")
+	}
+	if !sourcePathOverlaps(link, filepath.Join(root, "removed-volume", "workspace")) {
+		t.Fatal("a workspace inside the dangling relative source was admitted")
 	}
 }

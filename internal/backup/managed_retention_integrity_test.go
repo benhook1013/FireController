@@ -202,9 +202,19 @@ func TestManagedRetentionIntegrityBoundedWorkload(t *testing.T) {
 		}
 	}
 	fullElapsed := time.Since(fullStarted)
+	// A same-length mutation makes a rehash-all regression observable
+	// without asserting on local timing. The newest keeper is unchanged.
+	older := filepath.Join(bundles[1].destination, bundles[1].id, "firecontroller.sqlite")
+	body, err := os.ReadFile(older)
+	if err != nil || len(body) == 0 {
+		t.Fatalf("older keeper fixture: bytes=%d err=%v", len(body), err)
+	}
+	body[len(body)-1] ^= 1
+	if err := os.WriteFile(older, body, 0600); err != nil {
+		t.Fatal(err)
+	}
 	cfg := m.config
 	cfg.Keep = keep
-	var err error
 	m, err = NewManager(m.store, m.dataDir, cfg)
 	if err != nil {
 		t.Fatal(err)
