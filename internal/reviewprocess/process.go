@@ -278,14 +278,13 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	query := r.usageGeneration[key]
-	if ctx.Err() != nil {
-		return Usage{}, processError("usage_unavailable", false)
-	}
 	// A verified zero or active billing can retire older matching permits
-	// even when a refresh superseded this caller. Returning usable allowance
-	// still requires its current token.
+	// even when a refresh superseded this caller or the caller canceled.
 	if (billingActive || usage.Remaining == 0) && observedZero != 0 {
 		r.fenceOlderQuotaPermits(key, expectedOrganization, generation, observedZero)
+	}
+	if ctx.Err() != nil {
+		return Usage{}, processError("usage_unavailable", false)
 	}
 	if billingActive {
 		return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageResponseUnproven}
@@ -916,10 +915,19 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 	}
 	if event.Status == "unavailable" || event.Status == "partial" {
 		var quota map[string]json.RawMessage
+		quotaDecoded := json.Unmarshal(root["includedReviews"], &quota) == nil
+		if hasAliases(quota, "repository") {
+			return zero, processError("usage_unavailable", false)
+		}
+		if _, supplied := quota["repository"]; supplied {
+			var repository string
+			if decodeExact(quota, "repository", &repository) != nil || repository != expectedRepository {
+				return zero, processError("usage_unavailable", false)
+			}
+		}
 		// An explicit billing lookup failure can be reported without quota facts.
 		// Neither failure is allowance; it can only trigger the bounded recheck.
-		if usageLookupFailed(billing) ||
-			json.Unmarshal(root["includedReviews"], &quota) == nil && usageLookupFailed(quota) {
+		if usageLookupFailed(billing) || quotaDecoded && usageLookupFailed(quota) {
 			return zero, errUsageLookupFailed
 		}
 	}

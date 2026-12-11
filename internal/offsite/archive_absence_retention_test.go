@@ -353,10 +353,12 @@ func TestOffsiteLegacyRetirementSettlesOnlyAfterBothExactAbsences(t *testing.T) 
 	for _, tc := range []struct {
 		name                         string
 		receiptAbsent, archiveAbsent bool
+		reducedCap                   bool
 	}{
-		{"both absent", true, true},
-		{"receipt unproven", false, true},
-		{"archive unproven", true, false},
+		{"both absent", true, true, false},
+		{"receipt unproven", false, true, false},
+		{"archive unproven", true, false, false},
+		{"both absent after lowering transfer cap", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -372,6 +374,11 @@ func TestOffsiteLegacyRetirementSettlesOnlyAfterBothExactAbsences(t *testing.T) 
 				t.Fatal(err)
 			}
 			f.c.Keep = 1
+			if tc.reducedCap {
+				// The verified keeper still fits; only the already absent
+				// predecessor's recorded size exceeds this new transfer cap.
+				f.c.MaxBundleBytes = 32 << 20
+			}
 			probe := &completeRetirementProbe{retentionAbsenceFixture: &retentionAbsenceFixture{memoryTransport: m, absent: tc.archiveAbsent}, receiptMissing: tc.receiptAbsent}
 			s, err := openSession(f.c, &batchTimedTransport{transport: probe})
 			if err != nil {

@@ -54,7 +54,14 @@ type fetchScratchCustody struct {
 }
 
 func newFetchScratchCustody(path string) *fetchScratchCustody {
-	identity, err := os.Lstat(path)
+	// A rooted stat captures handle-derived identity on Windows rather than
+	// deferring file-ID resolution until a later SameFile comparison.
+	parent, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return &fetchScratchCustody{unknown: true}
+	}
+	defer parent.Close()
+	identity, err := parent.Lstat(filepath.Base(path))
 	return &fetchScratchCustody{identity: identity, unknown: err != nil || !identity.IsDir()}
 }
 
@@ -62,10 +69,14 @@ func (c *fetchScratchCustody) confirmed() bool {
 	if c.unknown {
 		return false
 	}
-	for _, observe := range c.pending {
-		if !observe() {
+	// A positive observation proves the original writer is gone. Retain
+	// it across retries (Unix can later reuse the numeric group ID).
+	for len(c.pending) != 0 {
+		if !c.pending[0]() {
 			return false
 		}
+		c.pending[0] = nil
+		c.pending = c.pending[1:]
 	}
 	return true
 }
