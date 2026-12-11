@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -471,29 +472,42 @@ func TestRunHomeRootRequiresEffectiveOwner(t *testing.T) {
 }
 
 func TestPrivateRunHomeRemovesReadOnlyLoginDirectory(t *testing.T) {
-	run := filepath.Join(t.TempDir(), "run")
-	if err := makePrivateRunDirectory(run); err != nil {
-		t.Fatal(err)
+	modes := []os.FileMode{0o500}
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
+		modes = append(modes, 0o300)
 	}
-	identity, err := os.Lstat(run)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Join(run, ".coderabbit")
-	if err := makePrivateRunDirectory(dir); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte("synthetic login"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	if err := removePrivateRunHome(run, identity); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("run home with private login remained", err)
+	for _, mode := range modes {
+		t.Run(fmt.Sprintf("%o", mode), func(t *testing.T) {
+			run := filepath.Join(t.TempDir(), "run")
+			if err := makePrivateRunDirectory(run); err != nil {
+				t.Fatal(err)
+			}
+			identity, err := os.Lstat(run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(run, ".coderabbit")
+			if err := makePrivateRunDirectory(dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte("synthetic login"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			if err := os.Chmod(dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			if mode == 0o300 {
+				if _, readErr := os.ReadDir(dir); !errors.Is(readErr, os.ErrPermission) {
+					t.Fatalf("test directory did not deny listing: %v", readErr)
+				}
+			}
+			if err := removePrivateRunHome(run, identity); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("run home with private login remained", err)
+			}
+		})
 	}
 }
