@@ -61,8 +61,11 @@ func TestRunReapsChildBeforePropagatingStartCallbackPanic(t *testing.T) {
 	if err != nil {
 		t.Skip("shell unavailable")
 	}
-	homeRoot := t.TempDir()
-	r := &Runner{executable: shell, now: time.Now, home: t.TempDir(), homeRoot: homeRoot}
+	homeRoot := filepath.Join(t.TempDir(), "isolated-homes")
+	r := &Runner{executable: shell, now: time.Now, home: t.TempDir()}
+	if err := WithIsolatedHomes(homeRoot)(r); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	sentinel := &struct{ message string }{"synthetic start callback panic"}

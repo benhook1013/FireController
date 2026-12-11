@@ -64,7 +64,7 @@ func WithIsolatedHomes(root string) Option {
 			return processError("configuration_invalid", false)
 		}
 
-		r.homeRoot = cleanRoot
+		r.homeRoot, r.homeRootIdentity = cleanRoot, info
 		return nil
 	}
 }
@@ -91,6 +91,11 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 	env := append([]string(nil), r.env...)
 	if r.homeRoot == "" {
 		return env, func(bool, bool) {}, nil
+	}
+	currentRoot, err := os.Lstat(r.homeRoot)
+	if err != nil || !currentRoot.IsDir() || currentRoot.Mode().Perm() != 0o700 ||
+		r.homeRootIdentity == nil || !os.SameFile(r.homeRootIdentity, currentRoot) {
+		return nil, nil, processError("configuration_invalid", false)
 	}
 	suffix := make([]byte, 12)
 	if _, err := rand.Read(suffix); err != nil {
@@ -172,6 +177,7 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 			}
 		}()
 		var releaseLease func()
+		var leaseFailed bool
 		defer func() {
 			if releaseLease != nil {
 				releaseLease()
@@ -214,14 +220,17 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 			}
 			// Protect the check-and-publish together across cooperating
 			// processes, including runners using separate isolated roots.
+			if leaseFailed {
+				continue
+			}
 			if releaseLease == nil {
 				// Cleanup owns a separate short lease wait after a clean
 				// exit. A command deadline after completion must not
 				// discard its only refreshed login copy.
 				releaseLease, err = acquireSharedLoginLease(context.WithoutCancel(ctx), h.shared)
 				if err != nil {
-					persistenceFailed = true
-					return
+					persistenceFailed, leaseFailed = true, true
+					continue
 				}
 			}
 			linked, err = sharedLoginLink(target)
@@ -466,24 +475,35 @@ func removePrivateRunHome(path string, identity fs.FileInfo) error {
 		return err
 	}
 	defer root.Close()
-	if opened, statErr := root.Stat("."); statErr != nil || !os.SameFile(identity, opened) {
-		return err
-	}
-	before, statErr := root.Lstat(".coderabbit")
-	if statErr != nil || !before.IsDir() {
-		return err
-	}
-	dir, openErr := root.Open(".coderabbit")
+	runDir, openErr := root.Open(".")
 	if openErr != nil {
 		return err
 	}
-	defer dir.Close()
-	info, statErr := dir.Stat()
-	if statErr != nil || !os.SameFile(before, info) || dir.Chmod(0o700) != nil {
+	defer runDir.Close()
+	opened, statErr := runDir.Stat()
+	if statErr != nil || !os.SameFile(identity, opened) {
+		return err
+	}
+	if opened.Mode().Perm() != 0o700 && runDir.Chmod(0o700) != nil {
+		return err
+	}
+	before, statErr := root.Lstat(".coderabbit")
+	if statErr == nil && before.IsDir() {
+		dir, openErr := root.Open(".coderabbit")
+		if openErr != nil {
+			return err
+		}
+		defer dir.Close()
+		info, statErr := dir.Stat()
+		if statErr != nil || !os.SameFile(before, info) || dir.Chmod(0o700) != nil {
+			return err
+		}
+		_ = dir.Close()
+	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
 		return err
 	}
 	// Windows may retain directory handles during removal.
-	_ = dir.Close()
+	_ = runDir.Close()
 	_ = root.Close()
 	return os.RemoveAll(path)
 }
