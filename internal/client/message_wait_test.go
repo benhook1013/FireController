@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
@@ -373,24 +374,42 @@ func TestMessageWaitPublicHandlerRetainsReplayWithoutAcknowledgment(t *testing.T
 }
 
 func TestMessageWaitReadinessRequiresPageWithinFiveSeconds(t *testing.T) {
-	s := waitServer(t, func(w http.ResponseWriter, r *http.Request) {
+	synctest.Test(t, testMessageWaitReadinessRequiresPageWithinFiveSeconds)
+}
+
+func newWaitDeadlineClient(t *testing.T, serve http.HandlerFunc) *client.Client {
+	t.Helper()
+	return client.NewWaitDeadlineTestClient(t, binding(t, "http://127.0.0.1:1"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/instance" {
+			handshake(w)
+			return
+		}
+		serve(w, r)
+	}))
+}
+
+func testMessageWaitReadinessRequiresPageWithinFiveSeconds(t *testing.T) {
+	c := newWaitDeadlineClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprint(w, ": keepalive is not readiness\n\n")
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	})
-	c := newClient(t, s)
 	start := time.Now()
-	_, err := c.WaitForMessages(context.Background(), "cursor", 1, 1)
+	_, err := c.WaitForMessages(t.Context(), "cursor", 1, 1)
 	checkError(t, err, "deadline_exceeded")
-	if elapsed := time.Since(start); elapsed < 4500*time.Millisecond || elapsed > 6*time.Second {
+	if elapsed := time.Since(start); elapsed != 5*time.Second {
 		t.Fatalf("readiness deadline was not separately bounded: %s", elapsed)
 	}
 }
 
 func TestMessageWaitEstablishedStreamOutlivesNormalReadBudget(t *testing.T) {
+	synctest.Test(t, testMessageWaitEstablishedStreamOutlivesNormalReadBudget)
+}
+
+func testMessageWaitEstablishedStreamOutlivesNormalReadBudget(t *testing.T) {
 	connected := make(chan struct{})
-	s := waitServer(t, func(w http.ResponseWriter, r *http.Request) {
+	c := newWaitDeadlineClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/stream") {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = fmt.Fprint(w, waitFrame(waitPage("ready")))
@@ -399,28 +418,28 @@ func TestMessageWaitEstablishedStreamOutlivesNormalReadBudget(t *testing.T) {
 		}
 		<-r.Context().Done()
 	})
-	c := newClient(t, s)
 	type result struct {
-		page client.MessageEventPage
-		err  error
+		page    client.MessageEventPage
+		err     error
+		elapsed time.Duration
 	}
 	done := make(chan result, 1)
 	start := time.Now()
 	go func() {
-		page, err := c.WaitForMessages(context.Background(), "cursor", 1, 6)
-		done <- result{page, err}
+		page, err := c.WaitForMessages(t.Context(), "cursor", 1, 6)
+		done <- result{page, err, time.Since(start)}
 	}()
 	<-connected
 	finiteStart := time.Now()
-	_, err := c.Workers(context.Background(), client.PageOptions{})
+	_, err := c.Workers(t.Context(), client.PageOptions{})
 	checkError(t, err, "deadline_exceeded")
-	if elapsed := time.Since(finiteStart); elapsed < 4500*time.Millisecond || elapsed > 6*time.Second {
+	if elapsed := time.Since(finiteStart); elapsed != 5*time.Second {
 		t.Fatalf("wait changed the concurrent ordinary read deadline: %s", elapsed)
 	}
 	select {
 	case result := <-done:
-		if result.err != nil || !result.page.TimedOut || result.page.Cursor != "ready" || time.Since(start) < 5800*time.Millisecond {
-			t.Fatalf("established wait was cut off by finite client timeout: %+v err=%v elapsed=%s", result.page, result.err, time.Since(start))
+		if result.err != nil || !result.page.TimedOut || result.page.Cursor != "ready" || result.elapsed != 6*time.Second {
+			t.Fatalf("established wait lost its selected deadline: %+v err=%v elapsed=%s", result.page, result.err, result.elapsed)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("established stream exceeded selected wait")

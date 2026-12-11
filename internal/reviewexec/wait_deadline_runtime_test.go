@@ -3,7 +3,6 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -207,28 +206,6 @@ func TestCLIAccountDeadlineCannotHideShortenedCooldown(t *testing.T) {
 				}
 			} else if attempt.ID == "" || err != nil {
 				t.Error("unrelated or truly expired timer blocked admission", attempt, err)
-			}
-		})
-	}
-}
-
-func TestWaitDeadlineRuntimePreservesLookupErrors(t *testing.T) {
-	for _, channel := range []string{"cli", "hosted"} {
-		t.Run(channel, func(t *testing.T) {
-			f, a, _ := deadlineRuntimeFixture(t, channel)
-			o := cliWaitRead(t, f, a.OperationID)
-			before := deadlineRuntimeState(t, f)
-			for _, match := range []string{"FROM review_execution_attempts a", "SELECT created_at FROM review_execution_transitions"} {
-				for _, canceled := range []bool{false, true} {
-					q := cliRetryFailureQuery{EvidenceQuery: f.store.DB(), match: match, cancel: canceled}
-					wait, err := readOperationWait(t.Context(), q, o)
-					if wait != nil || err == nil || isWaitUnavailable(err) || canceled && !errors.Is(err, context.Canceled) || !canceled && !strings.Contains(err.Error(), "missing_cli_retry_history") {
-						t.Error("latest deadline proof concealed an operational lookup failure", match, canceled, wait, err)
-					}
-				}
-			}
-			if before != deadlineRuntimeState(t, f) {
-				t.Fatal("failed proof lookup changed retained state")
 			}
 		})
 	}

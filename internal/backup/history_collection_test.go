@@ -237,6 +237,7 @@ func TestHistoryCollectionBundlePredecessorRemainsOptional(t *testing.T) {
 
 func TestHistoryCollectionBundleRejectsResealedCorruptionBeforeDestinationWrites(t *testing.T) {
 	f, _, captured, _ := historyCollectionRestoreFixture(t)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	cases := map[string]string{
 		"cross-project-page": `UPDATE history_collection_pages SET project_id='another-project' WHERE sequence=1`,
 		"missing-page":       `DELETE FROM history_collection_seen WHERE page_id IN (SELECT id FROM history_collection_pages WHERE sequence=1); DELETE FROM history_collection_pages WHERE sequence=1`,
@@ -251,7 +252,7 @@ func TestHistoryCollectionBundleRejectsResealedCorruptionBeforeDestinationWrites
 	}
 	for name, query := range cases {
 		t.Run(name, func(t *testing.T) {
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			if strings.Contains(query, "?") {
 				mutateBundleSQL(t, bundle.Path, query, captured)
 			} else {
@@ -261,7 +262,7 @@ func TestHistoryCollectionBundleRejectsResealedCorruptionBeforeDestinationWrites
 		})
 	}
 	t.Run("rehash-wrong-body-scope", func(t *testing.T) {
-		bundle := restoreBundle(t, f)
+		bundle := copyBundle(t)
 		db, err := sql.Open("sqlite", filepath.Join(bundle.Path, "firecontroller.sqlite"))
 		if err != nil {
 			t.Fatal(err)

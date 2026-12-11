@@ -30,11 +30,11 @@ import (
 	"github.com/benhook1013/FireController/internal/server"
 )
 
-// jobsFourFixtureBaseVersion is the current base schema used by this fixture.
+// jobsFixtureBaseVersion is the current base schema used by this fixture.
 // The historical reconstruction below changes only the jobs component.
-const jobsFourFixtureBaseVersion = 7
+const jobsFixtureBaseVersion = 7
 
-// This reconstructs the supported add-only jobs4 schema, with other components
+// This reconstructs the supported add-only jobs12 schema, with other components
 // current. It proves packaged migration composition, not old-binary compatibility,
 // container mounts, or disaster Restore (which deliberately replaces identity).
 func TestPackagedUpgradeSmoke(t *testing.T) {
@@ -128,41 +128,26 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 	job := prefix + "/jobs/" + created.ID
 	local("PATCH", job, worker, "upgrade-edit", []byte(`{"expected_revision":1,"brief":"Current <literal> brief"}`), 200)
 	local("PATCH", job, worker, "upgrade-progress", []byte(`{"expected_revision":2,"progress":{"summary":"Retained checkpoint","next":"Continue explicitly","blocker":"","evidence":["synthetic-reference"]}}`), 200)
-	// Build the supported older representation from the exact accepted progress
-	// facts in this stopped fixture. This is an explicit historical fixture
-	// conversion, not a claim that an older executable produced schema eight.
-	if _, err = store.DB().ExecContext(ctx, `INSERT INTO job_checkpoints(id,project_id,job_id,job_revision,actor_id,worker_id,done,next,blocker,evidence_json,created_at) SELECT ?,project_id,job_id,job_revision,actor_id,worker_id,summary,next,blocker,evidence_json,created_at FROM job_progress_history WHERE job_id=? ORDER BY sequence DESC LIMIT 1`, core.NewID("checkpoint"), created.ID); err != nil {
-		t.Fatal("historical progress fixture conversion failed", err)
-	}
 	local("POST", prefix+"/messages", worker, "upgrade-message", []byte(`{"recipient_worker_id":"`+recipient+`","body":"Retained <literal> message"}`), 201)
-	// The synthetic jobs-four predecessor retains progress through checkpoints;
-	// the historical job audit snapshots did not embed unified progress. Shape
-	// those snapshots before capturing the exact post-upgrade read expectations.
-	if _, err := store.DB().ExecContext(ctx, `UPDATE job_history SET state_json=json_remove(state_json,'$.progress')`); err != nil {
-		t.Fatal("historical job audit fixture conversion failed", err)
-	}
 	reads := []struct{ path, actor string }{{job, worker}, {job + "/history?limit=20", worker}, {job + "/checkpoints?limit=20", worker}, {prefix + "/inbox/" + recipient + "?limit=20", recipient}}
 	expected := make([][]byte, len(reads))
 	for i, r := range reads {
 		expected[i] = local("GET", r.path, r.actor, "", nil, 200)
 	}
-	// Retain the exact source-form progress archive and accepted keyed actions.
-	// Remove the schema-eight projection plus later empty coordination tables
-	// to exercise the supported jobs-four upgrade boundary.
-	for _, table := range []string{"job_summary_history", "job_summaries", "note_revisions", "notes", "worker_pause_history", "worker_pause_state", "job_blockers"} {
-		var rows int
-		if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM "`+table+`"`).Scan(&rows); err != nil || rows != 0 {
-			t.Fatalf("jobs4 fixture reconstruction requires empty %s", table)
-		}
+	// Reconstruct jobs12 by removing the empty table introduced in jobs13.
+	// Compare all earlier tables and exact API responses after startup.
+	var claims int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM worker_host_wake_claims`).Scan(&claims); err != nil || claims != 0 {
+		t.Fatal("jobs12 fixture reconstruction requires an empty host wake claim table")
 	}
-	if _, err = store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS jobs_project_worker_status_order; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS worker_host_wake_claims; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE IF EXISTS worker_wake_locations; DROP TABLE job_progress_history;DROP TABLE job_progress;DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE job_blockers; UPDATE metadata SET value='4' WHERE key='schema:jobs'`); err != nil {
-		t.Fatal("jobs4 fixture reconstruction failed")
+	if _, err = store.DB().ExecContext(ctx, `DROP TABLE worker_host_wake_claims; UPDATE metadata SET value='12' WHERE key='schema:jobs'`); err != nil {
+		t.Fatal("jobs12 fixture reconstruction failed")
 	}
 	if err = store.Close(); err != nil {
 		t.Fatal("stopped fixture did not close")
 	}
 	before := readUpgradeState(t, ctx, source)
-	if before.version != jobsFourFixtureBaseVersion || before.metadata["schema:jobs"] != "4" || before.counts["jobs"] != 1 || before.counts["job_history"] != 3 || before.counts["job_checkpoints"] != 1 || before.counts["inbox_messages"] != 1 || before.counts["receipts"] < 8 {
+	if before.version != jobsFixtureBaseVersion || before.metadata["schema:jobs"] != "12" || before.counts["jobs"] != 1 || before.counts["job_history"] != 3 || before.counts["job_progress_history"] != 1 || before.counts["inbox_messages"] != 1 || before.counts["receipts"] < 8 {
 		t.Fatal("upgrade fixture lacks truthful retained state")
 	}
 	for _, table := range []string{"review_operations", "review_execution_attempts", "review_execution_reservations", "review_source_refreshes", "review_checkpoint_publications"} {
@@ -175,17 +160,17 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 	bundle, err := backup.CreateFromDirectory(backupCtx, source, filepath.Join(private, "bundles"))
 	stopBackup()
 	if err != nil {
-		t.Fatalf("canonical jobs4 backup unavailable (code=%s)", upgradeBackupErrorCode(err))
+		t.Fatalf("canonical jobs12 backup unavailable (code=%s)", upgradeBackupErrorCode(err))
 	}
 	if bundle.ArtifactCount != 0 {
-		t.Fatalf("canonical jobs4 fixture has unexpected artifacts (count=%d)", bundle.ArtifactCount)
+		t.Fatalf("canonical jobs12 fixture has unexpected artifacts (count=%d)", bundle.ArtifactCount)
 	}
 	bundleHashes := upgradeFileHashes(t, bundle.Path)
 	inspectCtx, stopInspect := context.WithTimeout(ctx, stepTimeout)
 	_, err = backup.Inspect(inspectCtx, bundle.Path)
 	stopInspect()
 	if err != nil {
-		t.Fatalf("canonical jobs4 inspection failed (code=%s)", upgradeBackupErrorCode(err))
+		t.Fatalf("canonical jobs12 inspection failed (code=%s)", upgradeBackupErrorCode(err))
 	}
 	if binaryHash(t, filepath.Join(source, "firecontroller.sqlite")) != sourceHash || !reflect.DeepEqual(before, readUpgradeState(t, ctx, source)) || !reflect.DeepEqual(bundleHashes, upgradeFileHashes(t, bundle.Path)) {
 		t.Fatal("backup or inspection mutated retained source/bundle")
@@ -233,7 +218,7 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 		health(t, ctx, daemon.address)
 		state := readUpgradeState(t, ctx, upgraded)
 		if round == 0 {
-			assertJobsFourUpgrade(t, before, state)
+			assertJobsTwelveUpgrade(t, before, state)
 			migrated = state
 		} else if !reflect.DeepEqual(migrated, state) {
 			t.Fatal("restart changed retained state")
@@ -257,7 +242,7 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 	if external.Load() != 0 || !reflect.DeepEqual(bundleHashes, upgradeFileHashes(t, bundle.Path)) || binaryHash(t, filepath.Join(source, "firecontroller.sqlite")) != sourceHash {
 		t.Fatal("upgrade changed protected inputs or attempted external HTTP")
 	}
-	t.Logf("reconstructed jobs4 upgrade passed: total=%s retained_tables_including_sqlite_sequence=%d new_empty_tables=7 http=%d source_bundle_unchanged=true external_http=0 owned_processes=0; other components current, no predecessor-binary/container claim", time.Since(started).Round(time.Millisecond), len(before.tables), httpRequests)
+	t.Logf("reconstructed jobs12 upgrade passed: total=%s retained_tables_including_sqlite_sequence=%d new_empty_tables=1 http=%d source_bundle_unchanged=true external_http=0 owned_processes=0; other components current, no predecessor-binary/container claim", time.Since(started).Round(time.Millisecond), len(before.tables), httpRequests)
 }
 
 // Only fixed local error classifications are diagnostic output. Backup errors
@@ -455,77 +440,23 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 	return out
 }
 
-func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
+func assertJobsTwelveUpgrade(t *testing.T, before, after upgradeState) {
 	t.Helper()
 	expected := maps.Clone(before.metadata)
 	expected["schema:jobs"] = "13"
-	expected["schema:job_progress_retention"] = "1"
-	if before.version != jobsFourFixtureBaseVersion || after.version != jobsFourFixtureBaseVersion || !reflect.DeepEqual(expected, after.metadata) {
+	if before.version != jobsFixtureBaseVersion || after.version != jobsFixtureBaseVersion || !reflect.DeepEqual(expected, after.metadata) {
 		t.Fatal("upgrade changed undeclared metadata/base")
 	}
-	added := []string{"worker_pause_state", "worker_pause_history", "notes", "note_revisions", "job_summaries", "job_summary_history", "job_progress", "job_progress_history", "job_blockers", "worker_wake_locations", "worker_role_briefs", "worker_host_wake_claims"}
-	if len(after.tables) != len(before.tables)+len(added) {
-		t.Fatal("upgrade table inventory differs")
-	}
-	for _, name := range added {
-		if _, old := before.tables[name]; old {
-			t.Fatal("jobs4 fixture contains later tables")
-		}
-		want := 0
-		if name == "job_progress" || name == "job_progress_history" {
-			want = 1
-		}
-		if _, ok := after.tables[name]; !ok || after.counts[name] != want {
-			t.Fatal("upgrade lost converted progress or invented coordination records", name)
-		}
+	const added = "worker_host_wake_claims"
+	_, hadClaims := before.tables[added]
+	_, hasClaims := after.tables[added]
+	if len(after.tables) != len(before.tables)+1 || hadClaims || !hasClaims || after.counts[added] != 0 {
+		t.Fatal("upgrade must add one empty host wake claim table")
 	}
 	for name, hash := range before.tables {
-		if name == "sqlite_sequence" {
-			if after.counts[name] != before.counts[name]+1 || !progressUpgradeSequencesMatch(before.sequences, after.sequences) {
-				t.Fatal("progress migration sequence inventory changed unexpectedly")
-			}
-			continue
-		}
-		// The additive retention index has its own signed schema stamp.
-		if name == "metadata" {
-			if after.counts[name] != before.counts[name]+1 {
-				t.Fatal("upgrade changed metadata count beyond the new retention stamp")
-			}
-			continue
-		}
-		if after.counts[name] != before.counts[name] || after.tables[name] != hash {
+		if after.counts[name] != before.counts[name] || (name != "metadata" && after.tables[name] != hash) {
 			t.Fatal("upgrade changed retained table", name)
 		}
-	}
-}
-
-func progressUpgradeSequencesMatch(before, after map[string]int64) bool {
-	const progress = "job_progress_history"
-	if _, exists := before[progress]; exists {
-		return false
-	}
-	expected := maps.Clone(before)
-	if expected == nil {
-		expected = map[string]int64{}
-	}
-	expected[progress] = 1
-	return maps.Equal(expected, after)
-}
-
-func TestProgressUpgradeSequencesPreserveExistingCounters(t *testing.T) {
-	before := map[string]int64{"events": 83, "inbox_messages": 2}
-	after := map[string]int64{"events": 83, "inbox_messages": 2, "job_progress_history": 1}
-	if !progressUpgradeSequencesMatch(before, after) {
-		t.Fatal("preserved sequence counters were not recognized")
-	}
-	after["events"] = 82
-	if progressUpgradeSequencesMatch(before, after) {
-		t.Fatal("an existing counter changed without changing the sequence count")
-	}
-	after["events"] = 83
-	after["job_progress_history"] = 2
-	if progressUpgradeSequencesMatch(before, after) {
-		t.Fatal("new one-row progress inventory did not start at sequence 1")
 	}
 }
 

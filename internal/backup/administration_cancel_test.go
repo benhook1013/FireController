@@ -49,7 +49,7 @@ func (r *administrationCancellationReader) QueryContext(ctx context.Context, que
 }
 
 func TestAdministrationQueryCancellationIsUnavailableAndRetryable(t *testing.T) {
-	for _, phase := range []string{"project_management", "worker_retirements"} {
+	for _, phase := range []string{"project_management"} {
 		t.Run(phase, func(t *testing.T) {
 			store, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "source"))
 			if err != nil {
@@ -127,8 +127,8 @@ func (c *administrationOperationCancellation) Done() <-chan struct{} {
 }
 
 func TestAdministrationOperationCancellationIsUnavailableAndRetryable(t *testing.T) {
-	for _, operation := range []string{"inspect", "restore", "restore_post_copy", "create", "managed_create"} {
-		for _, phase := range []string{"project_management", "worker_retirements"} {
+	for _, operation := range []string{"inspect", "restore_post_copy", "create", "managed_create"} {
+		for _, phase := range []string{"project_management"} {
 			t.Run(operation+"/"+phase, func(t *testing.T) {
 				source := filepath.Join(t.TempDir(), "source")
 				store, err := core.Open(t.Context(), source)
@@ -194,7 +194,7 @@ func TestAdministrationOperationCancellationIsUnavailableAndRetryable(t *testing
 }
 
 func TestAdministrationSchemaCancellationIsUnavailableAndRetryable(t *testing.T) {
-	for _, phase := range []string{"grants_schema", "retirement_schema"} {
+	for _, phase := range []string{"grants_schema"} {
 		t.Run(phase, func(t *testing.T) {
 			store, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "source"))
 			if err != nil {

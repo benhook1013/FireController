@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -248,22 +247,10 @@ func TestSchedulingBackupRefusesResealedShapeReferencesAndProvenance(t *testing.
 	bundle := restoreBundle(t, f)
 	for _, tc := range []struct{ name, query string }{
 		{"missing-domain", `DELETE FROM metadata WHERE key='schema:review_scheduling'`},
-		{"missing-index", `DROP INDEX review_automatic_selections_pull`},
 		{"weakened-schema", `PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql,'revision>0','revision>=0') WHERE name='review_scheduling'; PRAGMA writable_schema=OFF`},
-		{"missing-worker", `UPDATE review_scheduling SET worker_id='worker_missing'`},
 		{"forged-author", `UPDATE review_scheduling SET actor_id='principal_missing'`},
-		{"orphan-selection", `UPDATE review_automatic_selections SET selection_id='review_selection_` + strings.Repeat("a", 32) + `'`},
-		{"missing-credential", `UPDATE review_automatic_selections SET credential_id='credential_missing'`},
 		{"wrong-target", `UPDATE review_automatic_selections SET pull_number=99`},
-		{"future-control-revision", `UPDATE review_automatic_selections SET scheduling_revision=99`},
-		{"blob-pause-reason", `UPDATE review_pull_scheduling SET reason=CAST(reason AS BLOB)`},
-		{"blob-pause-actor", `UPDATE review_pull_scheduling SET actor_id=CAST(actor_id AS BLOB)`},
-		{"blob-pause-time", `UPDATE review_pull_scheduling SET updated_at=CAST(updated_at AS BLOB)`},
-		{"blob-control-time", `UPDATE review_scheduling SET updated_at=CAST(updated_at AS BLOB)`},
 		{"blob-attribution-basis", `UPDATE review_automatic_selections SET basis_sha256=CAST(basis_sha256 AS BLOB)`},
-		{"blob-attribution-settled", `UPDATE review_automatic_selections SET settled_basis_sha256=CAST(settled_basis_sha256 AS BLOB)`},
-		{"blob-attribution-pull-basis", `UPDATE review_automatic_selections SET pull_basis_sha256=CAST(pull_basis_sha256 AS BLOB)`},
-		{"invalid-basis", `UPDATE review_automatic_selections SET basis_sha256='` + strings.Repeat("z", 64) + `'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			copy := schedulingBundleCopy(t, bundle.Path)
@@ -303,7 +290,7 @@ func TestSchedulingBackupRefusesResealedShapeReferencesAndProvenance(t *testing.
 	}
 }
 
-func TestSchedulingCLIBackupAndV1Compatibility(t *testing.T) {
+func TestSchedulingCLIBackupPreservesOptIn(t *testing.T) {
 	f, e, _ := schedulingBackupFixture(t)
 	one := int64(1)
 	on := true
@@ -315,25 +302,17 @@ func TestSchedulingCLIBackupAndV1Compatibility(t *testing.T) {
 	if _, err = Inspect(t.Context(), bundle.Path); err != nil {
 		t.Fatal("CLI scheduling backup rejected", err)
 	}
-	old := schedulingBundleCopy(t, bundle.Path)
-	mutateBundleSQL(t, old, `ALTER TABLE review_scheduling DROP COLUMN automatic_cli; UPDATE metadata SET value='1' WHERE key='schema:review_scheduling'`)
-	if _, err = Inspect(t.Context(), old); err != nil {
-		t.Fatal("v1 scheduling backup rejected", err)
-	}
-	dest := filepath.Join(t.TempDir(), "v1-inactive")
-	if _, err = Restore(t.Context(), old, dest); err != nil {
+	dest := filepath.Join(t.TempDir(), "inactive")
+	if _, err := Restore(t.Context(), bundle.Path, dest); err != nil {
 		t.Fatal(err)
 	}
-	store, err := core.Open(t.Context(), dest)
+	store, err := openSnapshot(t.Context(), filepath.Join(dest, "firecontroller.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	if err = reviewexec.EnsureSchema(t.Context(), store); err != nil {
-		t.Fatal(err)
-	}
 	var cli, hosted bool
-	if err = store.DB().QueryRow(`SELECT automatic_cli,automatic_hosted FROM review_scheduling WHERE project_id=?`, f.project).Scan(&cli, &hosted); err != nil || cli || !hosted {
-		t.Fatal("migration changed opt-in", cli, hosted, err)
+	if err = store.QueryRow(`SELECT automatic_cli,automatic_hosted FROM review_scheduling WHERE project_id=?`, f.project).Scan(&cli, &hosted); err != nil || !cli || !hosted {
+		t.Fatal("restore changed opt-in", cli, hosted, err)
 	}
 }

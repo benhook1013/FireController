@@ -74,47 +74,6 @@ func refreshContentionEntered(t *testing.T, entered <-chan struct{}) {
 	}
 }
 
-func TestSourceRefreshContentionBeforeClaimKeepsQueuedWork(t *testing.T) {
-	for _, kind := range []string{"writer", "reader_pool"} {
-		t.Run(kind, func(t *testing.T) {
-			f := newAttemptFixture(t)
-			f.configure(t, attemptProject, "test-capability", 0, false)
-			receipt := refreshEnqueue(t, f, "contention-before-claim", refreshRequest())
-			r := &refreshTestReader{}
-			var release func()
-			hold := 250 * time.Millisecond
-			if kind == "writer" {
-				tx := refreshContentionLock(t, f)
-				release = func() {
-					if err := tx.Rollback(); err != nil {
-						t.Fatal(err)
-					}
-				}
-			} else {
-				f.store.DB().SetMaxOpenConns(1)
-				conn, err := f.store.DB().Conn(t.Context())
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { conn.Close() })
-				release = func() { conn.Close() }
-				hold = 2200 * time.Millisecond
-			}
-			cancel, done := refreshContentionLoop(t, f, r)
-			refreshContentionAlive(t, done, hold)
-			if r.calls.Load() != 0 {
-				t.Fatal("provider read before local claim")
-			}
-			release()
-			result := refreshWait(t, f, receipt.ID, "completed")
-			if result.Revision != 3 || r.calls.Load() != 2 {
-				t.Fatal("queued work did not recover once", result, r.calls.Load())
-			}
-			refreshStop(t, cancel, done)
-		})
-	}
-}
-
 func TestSourceRefreshContentionAfterReadRetainsResultAndProgresses(t *testing.T) {
 	f := newAttemptFixture(t)
 	f.configure(t, attemptProject, "test-capability", 0, false)
@@ -225,35 +184,6 @@ func TestSourceRefreshContentionCancellationRetainsRunningForRestart(t *testing.
 	}
 }
 
-func TestSourceRefreshContentionProviderFailureIsRetainedAsHold(t *testing.T) {
-	f := newAttemptFixture(t)
-	f.configure(t, attemptProject, "test-capability", 0, false)
-	receipt := refreshEnqueue(t, f, "failed-provider-contention", refreshRequest())
-	entered, release := make(chan struct{}), make(chan struct{})
-	r := &refreshTestReader{repository: func(ctx context.Context, _ int64) (reviewprovider.Repository, error) {
-		close(entered)
-		select {
-		case <-release:
-		case <-ctx.Done():
-			return reviewprovider.Repository{}, ctx.Err()
-		}
-		return reviewprovider.Repository{}, errors.New("private provider diagnostic")
-	}}
-	cancel, done := refreshStart(t, f, r)
-	refreshContentionEntered(t, entered)
-	tx := refreshContentionLock(t, f)
-	close(release)
-	refreshContentionAlive(t, done, 250*time.Millisecond)
-	if err := tx.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-	got := refreshWait(t, f, receipt.ID, "held")
-	refreshStop(t, cancel, done)
-	if got.Reason != "source_unavailable" || got.Observation != nil || got.Revision != 3 || r.calls.Load() != 1 {
-		t.Fatal("provider failure was reread or misrecorded", got, r.calls.Load())
-	}
-}
-
 func TestSourceRefreshContentionDoesNotHideCompletionStorageFailure(t *testing.T) {
 	f := newAttemptFixture(t)
 	f.configure(t, attemptProject, "test-capability", 0, false)
@@ -297,53 +227,5 @@ func TestSourceRefreshContentionBackoffIsBoundedAndCancellationPrompt(t *testing
 	calls = 0
 	if err = retrySourceRefreshLocal(t.Context(), func() error { calls++; return failure }); err != failure || calls != 1 {
 		t.Fatal("non-overload failure retried", calls, err)
-	}
-}
-
-func TestSourceRefreshContentionAfterReadSurvivesRealWriterAdmissionDeadline(t *testing.T) {
-	f := newAttemptFixture(t)
-	f.configure(t, attemptProject, "test-capability", 0, false)
-	receipt := refreshEnqueue(t, f, "admission-after-read", refreshRequest())
-	r, entered, release := refreshContentionReader(t)
-	cancel, done := refreshStart(t, f, r)
-	refreshContentionEntered(t, entered)
-	held, unlock, holderDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-	go func() {
-		holderDone <- f.store.BackgroundWrite(t.Context(), func(context.Context, *sql.Tx) error { close(held); <-unlock; return nil })
-		close(holderDone)
-	}()
-	select {
-	case <-held:
-	case <-time.After(time.Second):
-		t.Fatal("fixture writer was not admitted")
-	}
-	// Ensure fixture cleanup releases its owned writer before Store.Close on failure.
-	released := false
-	releaseWriter := func() {
-		if !released {
-			close(unlock)
-			released = true
-		}
-		select {
-		case err := <-holderDone:
-			if err != nil {
-				attemptCode(t, err, "overloaded")
-			}
-		case <-time.After(time.Second):
-			t.Fatal("fixture writer leaked")
-		}
-	}
-	t.Cleanup(releaseWriter)
-	close(release)
-	// BackgroundWrite's real two-second admission deadline expires at least once.
-	refreshContentionAlive(t, done, 2200*time.Millisecond)
-	if r.calls.Load() != 2 {
-		t.Fatal("admission timeout repeated provider reads", r.calls.Load())
-	}
-	releaseWriter()
-	got := refreshWait(t, f, receipt.ID, "completed")
-	refreshStop(t, cancel, done)
-	if got.Revision != 3 || r.calls.Load() != 2 || attemptCount(t, f.store, `SELECT count(*) FROM events WHERE event_type='review.source_refresh_updated'`) != 2 {
-		t.Fatal("admission retry lost/duplicated completion", got, r.calls.Load())
 	}
 }

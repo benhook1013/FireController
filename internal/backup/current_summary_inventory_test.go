@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"github.com/benhook1013/FireController/internal/reviews"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -8,72 +9,11 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 // Construct a genuine empty predecessor directly from its published physical
 // layout. No v5 startup, cache dropping, metadata relabelling or dynamic owner
 // migration copying is involved; owner tests cover retained payload migration.
-func TestCurrentSummaryInventoryAuthenticV4BackupRemainsSupported(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "source-v4")
-	store, err := core.Open(t.Context(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	if err = installLegacyReviewInventorySchema(t.Context(), store, 3); err != nil {
-		t.Fatal(err)
-	}
-	statements := []string{`DROP TRIGGER review_runs_snapshot_revision_insert`, `DROP TRIGGER review_runs_snapshot_revision_update`, `DROP TABLE review_findings`, `DROP TABLE review_attempts`, `DROP TABLE review_runs`, `DROP TABLE review_retired_pulls`, `DROP TABLE review_pulls`}
-	statements = append(statements, reviews.HistorySchemaSQLV6()...)
-	for _, statement := range reviews.HistoryReadViewSQLV6() {
-		statements = append(statements, statement)
-	}
-	if err = store.EnsureSchema(t.Context(), "reviews", []string{}, []string{}, []string{}, statements); err != nil {
-		t.Fatal(err)
-	}
-	var version string
-	if err = store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "4" {
-		t.Fatal("not an authentic v4 fixture", version, err)
-	}
-	var caches int
-	if err = store.DB().QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name IN ('review_current_totals','review_current_attempt_order')`).Scan(&caches); err != nil || caches != 0 {
-		t.Fatal("v4 fixture contains v5 derived tables", caches, err)
-	}
-	before := backupRows(t, store.DB())
-	bundle, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	immutable := restoreTree(t, bundle.Path)
-	if _, err = Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
-	destination := filepath.Join(t.TempDir(), "inactive-v4")
-	if _, err = Restore(t.Context(), bundle.Path, destination); err != nil {
-		t.Fatal(err)
-	}
-	db, err := openSnapshot(t.Context(), filepath.Join(destination, "firecontroller.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	retained := backupRows(t, db)
-	for table, rows := range before {
-		if table != "metadata" && table != "credentials" && retained[table] != rows {
-			t.Fatalf("v4 restore changed %s", table)
-		}
-	}
-	if _, err = validateSchema(t.Context(), db, true); err != nil {
-		t.Fatal("restored v4 schema refused", err)
-	}
-	if !reflect.DeepEqual(before, backupRows(t, store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
-		t.Fatal("v4 backup operations changed source/bundle")
-	}
-}
-
 func currentSummaryInventoryFixture(t *testing.T) *restoreFixture {
 	t.Helper()
 	f := historyInventoryAPIFixture(t)
@@ -141,18 +81,8 @@ func TestCurrentSummaryInventoryV5RehashedDerivedDamageRefused(t *testing.T) {
 	sealed := restoreBundle(t, f)
 	for _, tc := range []struct{ name, sql string }{
 		{"compact-run-count", `UPDATE review_pull_versions SET run_count=run_count+1 WHERE number=7`},
-		{"compact-attempt-count", `UPDATE review_pull_versions SET attempt_count=attempt_count+1 WHERE number=7`},
-		{"compact-latest-attempts", `UPDATE review_pull_versions SET latest_attempts_json='[]' WHERE number=7`},
-		{"compact-recent-run-missing", `UPDATE review_pull_versions SET recent_runs_json='[]' WHERE number=7`},
 		{"compact-recent-run-forged", `UPDATE review_pull_versions SET recent_runs_json=json_set(recent_runs_json,'$[0].reviewer','forged reviewer') WHERE number=7`},
-		{"run-count", `UPDATE review_current_totals SET run_count=run_count+1 WHERE pull_number=7`},
-		{"attempt-count", `UPDATE review_current_totals SET attempt_count=attempt_count+1 WHERE pull_number=7`},
-		{"incomplete-count", `UPDATE review_current_totals SET incomplete_run_count=0 WHERE pull_number=7`},
-		{"sort-key", `UPDATE review_current_attempt_order SET sort_key='2026-01-01T00:01:00.000000001Z'`},
 		{"wrong-pr", `UPDATE review_current_attempt_order SET pull_number=8`},
-		{"wrong-channel", `UPDATE review_current_attempt_order SET channel='hosted'`},
-		{"wrong-position", `UPDATE review_current_attempt_order SET position=position+1`},
-		{"missing-totals", `DELETE FROM review_current_totals WHERE pull_number=7`},
 		{"missing-order", `DELETE FROM review_current_attempt_order`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

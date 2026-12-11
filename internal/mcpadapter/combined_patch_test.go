@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -24,33 +27,68 @@ func TestCombinedJobPatchAcrossClients(t *testing.T) {
 	var job client.JobReceipt
 	decodeResult(t, call(t, session, "jobs_create", map[string]any{"idempotency_key": "fresh-combined-create", "title": "Combined text editing"}), &job)
 	brief, summary, next := strings.Repeat("<", 32<<10), strings.Repeat("<", 8<<10), strings.Repeat("<", 8<<10)
-	patch := map[string]any{"expected_revision": 1, "brief": brief, "progress": map[string]any{"summary": summary, "next": next}}
-	encoded, _ := json.Marshal(patch)
-	if len(encoded) <= 256<<10 || len(encoded) > 384<<10 {
-		t.Fatal("combined encoded fixture outside documented API bound", len(encoded))
+	directory := t.TempDir()
+	privateFile := func(name, content string) string {
+		t.Helper()
+		file := filepath.Join(directory, name)
+		if err := os.WriteFile(file, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return file
 	}
-	// The command accepts and sends the exact same logical content.
-	var out, diagnostic bytes.Buffer
-	code := cli.Run([]string{"--profiles-file", path, "--profile", "chosen", "jobs", "update", job.ID, "--expect-revision", "1", "--key", "fresh-combined-write", "--brief", brief, "--progress", summary, "--next", next}, nil, &out, &diagnostic)
-	if code != cli.ExitSuccess || diagnostic.Len() != 0 {
-		t.Fatalf("CLI did not support valid combined patch: code=%d diagnostic=%s", code, &diagnostic)
+	update := func(revision, key string, flags ...string) client.JobReceipt {
+		t.Helper()
+		args := []string{"--profiles-file", path, "--profile", "chosen", "jobs", "update", job.ID, "--expect-revision", revision, "--key", key}
+		var out, diagnostic bytes.Buffer
+		code := cli.Run(append(args, flags...), nil, &out, &diagnostic)
+		if code != cli.ExitSuccess || diagnostic.Len() != 0 {
+			t.Fatalf("CLI update at revision %s failed: code=%d diagnostic=%s", revision, code, &diagnostic)
+		}
+		var receipt client.JobReceipt
+		if json.Unmarshal(out.Bytes(), &receipt) != nil || receipt.ID != job.ID {
+			t.Fatal("CLI update did not return a receipt for the job")
+		}
+		return receipt
 	}
-	var receipt client.JobReceipt
-	if json.Unmarshal(out.Bytes(), &receipt) != nil || receipt.Revision != 2 {
+	const key = "fresh-combined-write"
+	receipt := update("1", key, "--brief-file", privateFile("brief.md", brief), "--progress-file", privateFile("summary.md", summary), "--next-file", privateFile("next.md", next))
+	if receipt.Revision != 2 {
 		t.Fatal("CLI did not commit one patch")
 	}
-	patch["job_id"], patch["idempotency_key"] = job.ID, "fresh-combined-write"
-	// Same-key replay through MCP must recover the CLI receipt and must not
-	// require splitting one atomic update into multiple domain revisions.
-	var replay client.JobReceipt
-	decodeResult(t, call(t, session, "job_update", patch), &replay)
-	if replay != receipt {
-		t.Fatal("cross-client exact replay changed receipt")
+	const laterTitle = "Later title"
+	if later := update("2", "later-title", "--title", laterTitle); later.Revision != 3 {
+		t.Fatal("later CLI edit did not advance the job revision")
+	}
+	patch := map[string]any{
+		"expected_revision": 1, "brief": brief,
+		"progress": map[string]any{"summary": summary, "next": next},
+	}
+	body, err := json.Marshal(patch)
+	if err != nil || len(body) <= 256<<10 || len(body) > 384<<10 {
+		t.Fatalf("combined encoded fixture outside documented API bound: bytes=%d err=%v", len(body), err)
+	}
+	patch["job_id"], patch["idempotency_key"] = job.ID, key
+	encoded, err := json.Marshal(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both SDK argument forms must recover the original receipt after a later edit.
+	for _, input := range []struct {
+		name string
+		args any
+	}{{"sdk-map", patch}, {"escaped-json", json.RawMessage(encoded)}} {
+		t.Run(input.name, func(t *testing.T) {
+			var replay client.JobReceipt
+			decodeResult(t, call(t, session, "job_update", input.args), &replay)
+			if replay != receipt {
+				t.Fatal("cross-client exact replay changed receipt")
+			}
+		})
 	}
 	var current client.Job
 	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": job.ID}), &current)
-	if current.Revision != 2 || current.Brief != brief || current.Progress.Summary != summary || current.Progress.Next != next {
-		t.Fatal("combined content did not survive exact recovery")
+	if current.Revision != 3 || current.Title != laterTitle || current.Brief != brief || current.Progress.Summary != summary || current.Progress.Next != next {
+		t.Fatal("exact recovery changed the later title or combined content")
 	}
 	// The larger transport budget must not widen other mutation parsers or
 	// admit a larger job body. All refusals leave this session usable.
@@ -59,15 +97,16 @@ func TestCombinedJobPatchAcrossClients(t *testing.T) {
 		body string
 	}{
 		{"jobs_create", `{"idempotency_key":"oversize-create","title":"Bounded","brief":"` + strings.Repeat("x", 256<<10) + `"}`},
-		{"job_update", `{"job_id":"` + job.ID + `","idempotency_key":"oversize-patch","expected_revision":2,"brief":"` + strings.Repeat("x", client.JobPatchMaxEncodedBytes) + `"}`},
+		{"job_update", `{"job_id":"` + job.ID + `","idempotency_key":"oversize-patch","expected_revision":3,"brief":"` + strings.Repeat("x", client.JobPatchMaxEncodedBytes) + `"}`},
 	} {
 		errorResult(t, call(t, session, invalid.tool, json.RawMessage(invalid.body)), "invalid_arguments")
 	}
-	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": job.ID}), &current)
-	if current.Revision != 2 {
+	var afterRefusal client.Job
+	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": job.ID}), &afterRefusal)
+	if !reflect.DeepEqual(current, afterRefusal) {
 		t.Fatal("oversized inputs changed durable state")
 	}
-	if _, err := client.DecodeJobPatch(append(bytes.Repeat([]byte(" "), client.JobPatchMaxEncodedBytes), []byte(`{"expected_revision":2,"status":"parked"}`)...)); err == nil {
+	if _, err := client.DecodeJobPatch(append(bytes.Repeat([]byte(" "), client.JobPatchMaxEncodedBytes), []byte(`{"expected_revision":3,"status":"parked"}`)...)); err == nil {
 		t.Fatal("job decoder admitted an above-contract encoded body")
 	}
 }

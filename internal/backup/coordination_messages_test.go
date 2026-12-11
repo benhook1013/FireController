@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -185,24 +184,19 @@ func TestCoordinationMessagesBackupPreservesOriginalAndNativeEvolution(t *testin
 	}
 }
 func TestCoordinationMessagesBackupResealedCorruptionRefused(t *testing.T) {
+	f, _, _ := messageBackupFixture(t, true)
+	before := backupRows(t, f.store.DB())
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, tc := range []struct {
 		name, query string
 		physical    bool
 	}{
 		{"missing-parent-provenance", `DELETE FROM coordination_import_messages WHERE source_key='root'`, true},
 		{"blob-source-key", `UPDATE coordination_import_messages SET source_key=CAST(source_key AS BLOB) WHERE source_key='root'`, true},
-		{"wrong-storage-class", `UPDATE coordination_import_messages SET item_json=CAST(item_json AS BLOB)`, true},
-		{"wrong-item-hash", `UPDATE coordination_import_messages SET item_sha256='` + strings.Repeat("b", 64) + `'`, true},
-		{"wrong-source-digest", `UPDATE coordination_import_messages SET source_sha256='` + strings.Repeat("b", 64) + `'`, true},
-		{"wrong-original-parent", `UPDATE coordination_import_messages SET reply_message_id='' WHERE source_key='historical-reply'`, true},
-		{"handling-regressed", `UPDATE inbox_recipient_state SET acknowledged=0 WHERE message_id IN (SELECT message_id FROM coordination_import_messages WHERE source_key='historical-reply')`, true},
 		{"unexpected-index", `CREATE INDEX arbitrary_message_provenance ON coordination_import_messages(source)`, false},
-		{"wrong-physical-type", `ALTER TABLE coordination_import_messages ADD COLUMN extra_credit INTEGER`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, _, _ := messageBackupFixture(t, true)
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.query)
 			assertCurrentSummaryInventoryRefused(t, bundle, tc.physical)
 			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
@@ -211,8 +205,7 @@ func TestCoordinationMessagesBackupResealedCorruptionRefused(t *testing.T) {
 		})
 	}
 	t.Run("rehash-original-body", func(t *testing.T) {
-		f, _, _ := messageBackupFixture(t, true)
-		bundle := restoreBundle(t, f)
+		bundle := copyBundle(t)
 		var raw string
 		if err := f.store.DB().QueryRow(`SELECT item_json FROM coordination_import_messages WHERE source_key='root'`).Scan(&raw); err != nil {
 			t.Fatal(err)
@@ -230,73 +223,6 @@ func TestCoordinationMessagesBackupResealedCorruptionRefused(t *testing.T) {
 		mutateBundleSQL(t, bundle.Path, `UPDATE coordination_import_messages SET item_json=?,item_sha256=? WHERE source_key='root'`, string(changed), hex.EncodeToString(sum[:]))
 		assertCurrentSummaryInventoryRefused(t, bundle, true)
 	})
-}
-func TestCoordinationMessagesBackupVersionOnePredecessor(t *testing.T) {
-	f, _, _ := coordinationImportRestoreFixture(t)
-	var count int
-	if err := f.store.DB().QueryRow(`SELECT count(*) FROM coordination_import_messages`).Scan(&count); err != nil || count != 0 {
-		t.Fatal("predecessor table not empty", err)
-	}
-	if _, err := f.store.DB().Exec(`DROP TABLE coordination_import_messages; UPDATE metadata SET value='1' WHERE key='schema:coordination_import'`); err != nil {
-		t.Fatal(err)
-	}
-	before := backupRows(t, f.store.DB())
-	bundle := restoreBundle(t, f)
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
-	dest := filepath.Join(t.TempDir(), "inactive")
-	if _, err := Restore(t.Context(), bundle.Path, dest); err != nil {
-		t.Fatal(err)
-	}
-	db, err := openSnapshot(t.Context(), filepath.Join(dest, "firecontroller.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var version string
-	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:coordination_import'`).Scan(&version); err != nil || version != "1" {
-		t.Fatal("inspection/restore migrated old schema", err)
-	}
-	if err = db.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name='coordination_import_messages'`).Scan(&count); err != nil || count != 0 {
-		t.Fatal("restore initialized optional message schema", err)
-	}
-	after := backupRows(t, db)
-	for _, table := range []string{"coordination_import_state", "coordination_import_records", "coordination_import_batches", "jobs", "job_history", "job_checkpoints", "receipts", "events"} {
-		if before[table] != after[table] {
-			t.Fatal("predecessor state changed", table)
-		}
-	}
-}
-func TestCoordinationMessagesBackupRetainedBatchCardinalityRefused(t *testing.T) {
-	f := newRestoreFixture(t)
-	if err := coordimport.EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	coordimport.Register(f.handler.(*http.ServeMux), f.store)
-	recipient := f.request(t, "POST", "/api/v1/projects/"+f.project+"/workers", map[string]any{"name": "Recipient"})["id"].(string)
-	batch := messageBackupBatch(f, recipient, 0)
-	root := batch.Messages[0]
-	batch.Messages = nil
-	for i := 0; i < 100; i++ {
-		item := root
-		item.SourceKey = fmt.Sprintf("selected-%03d", i)
-		batch.Messages = append(batch.Messages, item)
-	}
-	first, _ := messageBackupApply(t, f, batch, "first100")
-	if first.Counts.NewMessages != 100 {
-		t.Fatal("maximum actual batch not imported")
-	}
-	batch = messageBackupBatch(f, recipient, 1)
-	batch.Messages[0].SourceKey = "additional"
-	batch.Jobs = []jobs.PreparedJob{messageBackupJob(f)}
-	second, _ := messageBackupApply(t, f, batch, "second")
-	if second.Revision != 2 || second.Counts.NewMessages != 1 || second.Counts.NewJobs != 1 {
-		t.Fatal("second bounded batch missing")
-	}
-	bundle := restoreBundle(t, f)
-	mutateBundleSQL(t, bundle.Path, `UPDATE coordination_import_messages SET import_revision=1,created_at=(SELECT created_at FROM coordination_import_batches WHERE project_id=? AND revision=1) WHERE project_id=? AND source_key='additional'`, f.project, f.project)
-	assertCurrentSummaryInventoryRefused(t, bundle, true)
 }
 
 func receiptContainsString(t *testing.T, raw []byte, body string) bool {

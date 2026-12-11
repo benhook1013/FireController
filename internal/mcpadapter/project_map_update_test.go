@@ -1,10 +1,9 @@
 package mcpadapter_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -12,24 +11,26 @@ import (
 	"github.com/benhook1013/FireController/internal/profile"
 )
 
-func TestProjectMapPartialToolSDKActualAPINoHiddenReadAndReplay(t *testing.T) {
-	f := mapSDKFixture(t)
-	var reads, writes atomic.Int64
+func TestProjectMapPartialToolSDKExplicitPatchWithoutHiddenRead(t *testing.T) {
+	binding := localContext()
+	var calls atomic.Int64
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/map/entries/") {
-			if r.Method == "GET" {
-				reads.Add(1)
-			}
-			if r.Method == "PATCH" {
-				writes.Add(1)
-			}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/instance" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"instance_id": binding.InstanceID})
+			return
 		}
-		f.handler.ServeHTTP(w, r)
+		calls.Add(1)
+		var input map[string]json.RawMessage
+		if json.NewDecoder(r.Body).Decode(&input) != nil || len(input) != 2 || string(input["expected_revision"]) != "2" || string(input["changes"]) != `{"description":""}` || r.Method != http.MethodPatch || r.URL.Path != "/api/v1/projects/"+binding.ProjectID+"/map/entries/entry-one" || r.Header.Get("X-FC-Worker") != binding.WorkerID || r.Header.Get("Idempotency-Key") != "clear" {
+			t.Error("partial update performed a hidden read or changed bound patch", input)
+		}
+		_ = json.NewEncoder(w).Encode(client.ProjectMapReceipt{ID: "entry-one", Revision: 3, Outcome: "updated"})
 	}))
 	defer service.Close()
-	identity := profile.Context{Profile: "chosen", ServerURL: service.URL, InstanceID: f.store.InstanceID(), ProjectID: f.project, WorkerID: f.sender}
-	path := profiles(t, map[string]profile.Context{"chosen": identity}, f.credential)
-	session := connect(t, adapter(t, path, "chosen"), "")
+	bound := binding
+	bound.ServerURL = service.URL
+	session := connect(t, adapter(t, profiles(t, map[string]profile.Context{"chosen": bound}, credential(t)), "chosen"), "")
 	catalog, err := allDiscoveredTools(t, session)
 	if err != nil {
 		t.Fatal(err)
@@ -47,38 +48,10 @@ func TestProjectMapPartialToolSDKActualAPINoHiddenReadAndReplay(t *testing.T) {
 	if !found {
 		t.Fatal("partial update missing from discovery")
 	}
-	var created client.ProjectMapReceipt
-	decodeResult(t, call(t, session, "map_entry_create", map[string]any{"idempotency_key": "partial-create", "entry": map[string]any{"kind": "workstream", "title": "Area", "description": "PRIVATE_UNCHANGED", "phases": []any{map[string]any{"id": "first", "name": "First"}}}}), &created)
-	request := map[string]any{"entry_id": created.ID, "expected_revision": 1, "idempotency_key": "partial-update", "changes": map[string]any{"state": "Ready"}}
-	var updated client.ProjectMapReceipt
-	decodeResult(t, call(t, session, "map_entry_update", request), &updated)
-	if updated.Revision != 2 || updated.Outcome != "updated" || reads.Load() != 0 || writes.Load() != 1 {
-		t.Fatal(updated, reads.Load(), writes.Load())
-	}
-	before := mapSDKCounts(t, f)
-	var replay client.ProjectMapReceipt
-	decodeResult(t, call(t, session, "map_entry_update", request), &replay)
-	if replay != updated || !reflect.DeepEqual(before, mapSDKCounts(t, f)) {
-		t.Fatal("replay changed effects")
-	}
-	stale := map[string]any{"entry_id": created.ID, "expected_revision": 1, "idempotency_key": "stale", "changes": map[string]any{"state": "Ready"}}
-	diagnosticResult(t, call(t, session, "map_entry_update", stale), "revision_conflict", false)
-	beforeWrites := writes.Load()
-	for i, changes := range []any{nil, map[string]any{}, map[string]any{"kind": "section"}, map[string]any{"state": nil}, map[string]any{"links": nil}} {
-		bad := map[string]any{"entry_id": created.ID, "expected_revision": 2, "idempotency_key": string(rune('a' + i)), "changes": changes}
-		diagnosticResult(t, call(t, session, "map_entry_update", bad), "invalid_arguments", false)
-	}
-	if writes.Load() != beforeWrites || !reflect.DeepEqual(before, mapSDKCounts(t, f)) {
-		t.Fatal("invalid changes dispatched")
-	}
-	var current client.ProjectMapEntry
-	decodeResult(t, call(t, session, "map_entry_read", map[string]any{"entry_id": created.ID}), &current)
-	if current.Description != "PRIVATE_UNCHANGED" || len(current.Phases) != 1 || current.State != "Ready" {
-		t.Fatal(current)
-	}
-	// A selected empty string clears only that field; unselected phase state survives.
-	decodeResult(t, call(t, session, "map_entry_update", map[string]any{"entry_id": created.ID, "expected_revision": 2, "idempotency_key": "clear", "changes": map[string]any{"description": ""}}), &updated)
-	if updated.Revision != 3 {
-		t.Fatal(updated)
+	diagnosticResult(t, call(t, session, "map_entry_update", map[string]any{"entry_id": "entry-one", "expected_revision": 2, "idempotency_key": "bad", "changes": map[string]any{"state": nil}}), "invalid_arguments", false)
+	var receipt client.ProjectMapReceipt
+	decodeResult(t, call(t, session, "map_entry_update", map[string]any{"entry_id": "entry-one", "expected_revision": 2, "idempotency_key": "clear", "changes": map[string]any{"description": ""}}), &receipt)
+	if receipt.ID != "entry-one" || receipt.Revision != 3 || calls.Load() != 1 {
+		t.Fatal(receipt)
 	}
 }

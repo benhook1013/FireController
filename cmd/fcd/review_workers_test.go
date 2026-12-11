@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/fixturestore"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/reviewexec"
@@ -81,16 +82,7 @@ type observerTestFixture struct {
 func newObserverTestFixture(t *testing.T) *observerTestFixture {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "private")
-	store, err := core.Open(t.Context(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	for _, ensure := range []func(context.Context, *core.Store) error{reviews.EnsureSchema, reviewexec.EnsureSchema, jobs.EnsureSchema, inbox.EnsureSchema} {
-		if err := ensure(t.Context(), store); err != nil {
-			t.Fatal(err)
-		}
-	}
+	store := fixturestore.Open(t, dir, "fcd-observer", reviews.EnsureSchema, reviewexec.EnsureSchema, jobs.EnsureSchema, inbox.EnsureSchema)
 	data, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))
 	if err != nil {
 		t.Fatal(err)

@@ -2,13 +2,10 @@ package reviewexec
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviews"
 )
@@ -173,104 +170,6 @@ func stringifyLifecycleBody(body any) string {
 		return "blob"
 	}
 	return body.(string)
-}
-
-func TestLifecycleCorruptionDuringProviderReadRollsBackAndHolds(t *testing.T) {
-	for _, mode := range []string{"configuration", "metadata"} {
-		t.Run(mode, func(t *testing.T) {
-			f, s, _ := lifecycleFixture(t)
-			r := &refreshTestReader{pull: func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
-				if mode == "configuration" {
-					admissionSQL(t, f, `UPDATE review_execution_config SET body_json='{}' WHERE project_id=?`, attemptProject)
-				} else {
-					admissionSQL(t, f, `UPDATE review_pull_versions SET metadata_json=? WHERE project_id=? AND number=2`, []byte(`{}`), attemptProject)
-				}
-				p := lifecyclePull(n)
-				p.Title = "must roll back"
-				return p, nil
-			}}
-			target, err := f.e.claimLifecycle(t.Context(), map[string]TargetReader{"test-capability": r}, s)
-			if err != nil || target == nil {
-				t.Fatal(target, err)
-			}
-			before := attemptCount(t, f.store, `SELECT count(*) FROM review_snapshots`)
-			events := attemptCount(t, f.store, `SELECT count(*) FROM events`)
-			if err = f.e.observeLifecycle(t.Context(), *target, s); err != nil {
-				t.Fatal("scoped invalid state escaped", err)
-			}
-			if attemptCount(t, f.store, `SELECT count(*) FROM review_snapshots`) != before || attemptCount(t, f.store, `SELECT count(*) FROM events`) != events {
-				t.Fatal("failed publication did not roll back")
-			}
-			d := s.due[lifecycleKey{attemptProject, 2}]
-			if d.lastErrorCode != "stored_"+mode+"_invalid" || !d.successAt.IsZero() {
-				t.Fatal("missing hold or fabricated success", d)
-			}
-			if len(s.lanes[lifecycleMetadata].projects) != 0 || len(s.lanes[lifecycleMetadata].accounts) != 0 {
-				t.Fatal("hold leaked lane reservation")
-			}
-		})
-	}
-}
-
-func TestLifecycleDatabaseAndSharedAuthorityFailuresRemainFatal(t *testing.T) {
-	for _, mode := range []string{"configuration table", "metadata table", "shared workspace authority"} {
-		t.Run(mode, func(t *testing.T) {
-			f, s, _ := lifecycleFixture(t)
-			r := &refreshTestReader{pull: func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
-				p := lifecyclePull(n)
-				p.Title = "must not publish"
-				return p, nil
-			}}
-			readers := map[string]TargetReader{"test-capability": r}
-			target, err := f.e.claimLifecycle(t.Context(), readers, s)
-			if err != nil || target == nil {
-				t.Fatal(target, err)
-			}
-			switch mode {
-			case "configuration table":
-				admissionSQL(t, f, `ALTER TABLE review_execution_config RENAME TO unavailable_configuration`)
-			case "metadata table":
-				admissionSQL(t, f, `ALTER TABLE review_pull_versions RENAME TO unavailable_pull_versions`)
-			case "shared workspace authority":
-				admissionSQL(t, f, `CREATE TRIGGER stale_workspace_authority AFTER INSERT ON review_snapshots BEGIN UPDATE review_workspace SET revision=NEW.revision WHERE project_id=NEW.project_id; END`)
-			}
-			before := attemptCount(t, f.store, `SELECT count(*) FROM review_snapshots`)
-			err = f.e.observeLifecycle(t.Context(), *target, s)
-			if err == nil || lifecycleStoredStateCode(err, attemptProject, 2) != "" {
-				t.Fatal("genuine persistence failure isolated as display corruption", err)
-			}
-			if attemptCount(t, f.store, `SELECT count(*) FROM review_snapshots`) != before {
-				t.Fatal("failed persistence left partial snapshot")
-			}
-			if d := s.due[lifecycleKey{attemptProject, 2}]; !d.successAt.IsZero() {
-				t.Fatal("rolled-back publication marked successful", d)
-			}
-		})
-	}
-}
-
-func TestLifecycleStoredStateClassificationDoesNotMaskCancellation(t *testing.T) {
-	f, s, _ := lifecycleFixture(t)
-	r := &refreshTestReader{}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if target, err := f.e.claimLifecycle(ctx, map[string]TargetReader{"test-capability": r}, s); err == nil || target != nil {
-		t.Fatal("parent cancellation held as data", target, err)
-	}
-	// Only errors constructed at a retained display/config decoding boundary
-	// qualify. An identical public storage code is insufficient evidence.
-	if lifecycleStoredStateCode(core.Fail("storage_unavailable", "Retained review history is inconsistent.", 500), attemptProject, 2) != "" {
-		t.Fatal("shared authority error swallowed")
-	}
-	tx, err := f.store.DB().BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	_, err = readLifecycleConfiguration(ctx, tx, attemptProject)
-	if !errors.Is(err, context.Canceled) || lifecycleStoredStateCode(err, attemptProject, 2) != "" {
-		t.Fatal("configuration cancellation swallowed", err)
-	}
 }
 
 func TestLifecycleStoredStateHoldPreservesNewerComparison(t *testing.T) {

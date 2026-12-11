@@ -5,10 +5,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
@@ -225,29 +227,34 @@ func TestWaitTransportFailedCallPreservesBoundsAndRecovers(t *testing.T) {
 }
 
 func TestWaitTransportWarmReadKeepsNativeDeadline(t *testing.T) {
+	synctest.Test(t, testWaitTransportWarmReadKeepsNativeDeadline)
+}
+
+func testWaitTransportWarmReadKeepsNativeDeadline(t *testing.T) {
 	var block atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/instance" {
-			handshake(w)
-			return
-		}
+	c := newWaitDeadlineClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if block.Load() {
 			<-r.Context().Done()
 			return
 		}
 		write(w, 200, sampleReviewOperation())
-	}))
-	defer srv.Close()
-	c := newClient(t, srv)
+	})
 	if _, err := c.WaitReviewOperation(t.Context(), executionOperationID, 3); err != nil {
 		t.Fatal(err)
 	}
 	block.Store(true)
+	var reused atomic.Bool
+	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		reused.Store(info.Reused)
+	}})
 	started := time.Now()
-	_, err := c.WaitReviewOperation(t.Context(), executionOperationID, 3)
+	_, err := c.WaitReviewOperation(ctx, executionOperationID, 3)
 	elapsed := time.Since(started)
 	checkError(t, err, "deadline_exceeded")
-	if elapsed < 7500*time.Millisecond || elapsed > 10*time.Second {
+	if !reused.Load() {
+		t.Fatal("the second wait did not reuse the warm connection")
+	}
+	if elapsed != 8*time.Second {
 		t.Fatal("native wait+5 deadline changed", elapsed)
 	}
 }

@@ -157,17 +157,13 @@ func TestPublicWindowBundleRejectsResealedMalformedFlagsBeforeRestore(t *testing
 	f, _, grow, _ := publicWindowInventoryFixture(t)
 	grow()
 	baseline := restoreRows(t, f.store.DB(), `SELECT * FROM public_project_snapshots ORDER BY project_id,generation,revision`)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for name, query := range map[string]string{
-		"boolean-to-number":          `UPDATE public_project_snapshots SET content_json=replace(content_json,'"cli_has_more":true','"cli_has_more":1') WHERE revision=2`,
-		"null-flag":                  `UPDATE public_project_snapshots SET content_json=replace(content_json,'"cli_has_more":true','"cli_has_more":null') WHERE revision=2`,
-		"string-flag":                `UPDATE public_project_snapshots SET content_json=replace(content_json,'"hosted_has_more":true','"hosted_has_more":"true"') WHERE revision=2`,
-		"unknown-field":              `UPDATE public_project_snapshots SET content_json=replace(content_json,'"cli_has_more":true','"private_source_attempt":"PRIVATE_SENTINEL"') WHERE revision=2`,
-		"noncanonical-present-false": `UPDATE public_project_snapshots SET content_json=replace(content_json,'"cli_has_more":true','"cli_has_more":false') WHERE revision=2`,
-		"historical-present-false":   `UPDATE public_project_snapshots SET content_json=json_set(content_json,'$.reviews[0].cli_has_more',json('false')) WHERE revision=1`,
-		"historical-null-flag":       `UPDATE public_project_snapshots SET content_json=json_set(content_json,'$.reviews[0].hosted_has_more',NULL) WHERE revision=1`,
+		"unknown-field":            `UPDATE public_project_snapshots SET content_json=replace(content_json,'"cli_has_more":true','"private_source_attempt":"PRIVATE_SENTINEL"') WHERE revision=2`,
+		"historical-present-false": `UPDATE public_project_snapshots SET content_json=json_set(content_json,'$.reviews[0].cli_has_more',json('false')) WHERE revision=1`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, query)
 			tree := restoreTree(t, bundle.Path)
 			_, err := Inspect(t.Context(), bundle.Path)

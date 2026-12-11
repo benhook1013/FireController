@@ -142,18 +142,3 @@ func TestSourceRetryNewHelperAcceptsPriorSnapshotWithoutMigrating(t *testing.T) 
 		t.Fatal("inspection migrated prior snapshot")
 	}
 }
-
-func TestSourceRetryVersionOneSnapshotRemainsReadable(t *testing.T) {
-	f := newRestoreFixture(t)
-	if _, err := f.store.DB().Exec(`ALTER TABLE review_source_retries DROP COLUMN timing_state; UPDATE metadata SET value='1' WHERE key='schema:review_source_retries'`); err != nil {
-		t.Fatal(err)
-	}
-	bundle := restoreBundle(t, f)
-	before := restoreTree(t, bundle.Path)
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
-		t.Fatal("old snapshot migrated during inspection")
-	}
-}

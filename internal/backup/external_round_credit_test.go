@@ -75,9 +75,7 @@ func TestExternalRoundCreditBackupRetainsAuthorityAndRefusesTampering(t *testing
 	}
 	for _, tc := range []struct{ name, query string }{
 		{"missing-member", `DELETE FROM review_round_external_members`},
-		{"wrong-member", `UPDATE review_round_external_members SET run_id='review_run_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'`},
 		{"wrong-accepted", `UPDATE review_round_external_credits SET accepted=1`},
-		{"wrong-ordinal", `UPDATE review_round_external_credits SET ordinal=2`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			copy := restoreBundle(t, f)

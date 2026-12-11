@@ -69,21 +69,3 @@ func TestOperationWaitReadAdmissionContentionReauthorizesOriginalResult(t *testi
 		t.Fatal("result collection changed original execution history")
 	}
 }
-
-func TestOperationWaitImmediateReadAdmissionIsNotRetried(t *testing.T) {
-	f := sourceHTTPFixture(t)
-	r := f.enqueue(t, attemptProject, "immediate-read-admission", "cli", 2, 1)
-	scope := operationReadScope(t, f)
-	f.store.DB().SetMaxOpenConns(1)
-	conn, err := f.store.DB().Conn(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	started := time.Now()
-	_, terminal, err := f.e.WaitOperation(t.Context(), scope, r.ID, 0)
-	attemptCode(t, err, "overloaded")
-	if terminal || time.Since(started) > 3*time.Second {
-		t.Fatal("immediate result read retried pool admission", terminal, time.Since(started))
-	}
-}

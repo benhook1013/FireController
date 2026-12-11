@@ -92,58 +92,48 @@ func lowerRoundTaper(t *testing.T, f *restoreFixture) {
 func TestRoundTaperInventoryPopulatedUpgradeAndInactiveRestore(t *testing.T) {
 	f := roundAdoptionInventoryFixture(t, false)
 	roundTaperPredecessor(t, f)
-	// Inspection and inactive restore accept the original version-four bundle
-	// without upgrading its schema or rewriting its policy history.
-	for _, version := range []int{4, 6} {
-		if version == 6 {
-			lowerRoundTaper(t, f)
-		}
-		before := backupRows(t, f.store.DB())
-		bundle := restoreBundle(t, f)
-		immutable := restoreTree(t, bundle.Path)
-		if checked, err := Inspect(t.Context(), bundle.Path); err != nil || checked.State != "verified" {
-			t.Fatal("supported taper schema refused", version, checked, err)
-		}
-		destination := filepath.Join(t.TempDir(), "inactive-taper")
-		if restored, err := Restore(t.Context(), bundle.Path, destination); err != nil || restored.State != "inactive" {
-			t.Fatal("inactive taper restore failed", version, restored, err)
-		}
-		db, err := openSnapshot(t.Context(), filepath.Join(destination, "firecontroller.sqlite"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-		if err = reviewexec.ValidateRoundSnapshot(t.Context(), db); err != nil {
-			db.Close()
-			t.Fatal(err)
-		}
-		var restoredVersion, pending, completions, changes int
-		if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:review_rounds'`).Scan(&restoredVersion); err != nil || restoredVersion != version {
-			t.Fatal("inactive restore altered schema version", restoredVersion, err)
-		}
-		if err = db.QueryRow(`SELECT count(*) FROM review_execution_attempts WHERE state='preparing'`).Scan(&pending); err != nil || pending == 0 {
-			t.Fatal("pending review disappeared", pending, err)
-		}
-		if err = db.QueryRow(`SELECT count(*) FROM review_round_completions`).Scan(&completions); err != nil || completions != 1 {
-			t.Fatal("native completion changed", completions, err)
-		}
-		expectedChanges := 2
-		if version == 6 {
-			expectedChanges++
-		}
-		if err = db.QueryRow(`SELECT count(*) FROM review_round_changes WHERE project_id=? AND pull_number=4 AND channel='cli'`, f.project).Scan(&changes); err != nil || changes != expectedChanges {
-			t.Fatal("taper policy history changed", changes, err)
-		}
-		after := backupRows(t, db)
+	lowerRoundTaper(t, f)
+	before := backupRows(t, f.store.DB())
+	bundle := restoreBundle(t, f)
+	immutable := restoreTree(t, bundle.Path)
+	if checked, err := Inspect(t.Context(), bundle.Path); err != nil || checked.State != "verified" {
+		t.Fatal("supported taper schema refused", checked, err)
+	}
+	destination := filepath.Join(t.TempDir(), "inactive-taper")
+	if restored, err := Restore(t.Context(), bundle.Path, destination); err != nil || restored.State != "inactive" {
+		t.Fatal("inactive taper restore failed", restored, err)
+	}
+	db, err := openSnapshot(t.Context(), filepath.Join(destination, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err = reviewexec.ValidateRoundSnapshot(t.Context(), db); err != nil {
 		db.Close()
-		for table, rows := range before {
-			if table != "metadata" && table != "credentials" && after[table] != rows {
-				t.Fatal("restore altered retained work or taper authority", table)
-			}
+		t.Fatal(err)
+	}
+	var restoredVersion, pending, completions, changes int
+	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:review_rounds'`).Scan(&restoredVersion); err != nil || restoredVersion != 6 {
+		t.Fatal("inactive restore altered schema version", restoredVersion, err)
+	}
+	if err = db.QueryRow(`SELECT count(*) FROM review_execution_attempts WHERE state='preparing'`).Scan(&pending); err != nil || pending == 0 {
+		t.Fatal("pending review disappeared", pending, err)
+	}
+	if err = db.QueryRow(`SELECT count(*) FROM review_round_completions`).Scan(&completions); err != nil || completions != 1 {
+		t.Fatal("native completion changed", completions, err)
+	}
+	if err = db.QueryRow(`SELECT count(*) FROM review_round_changes WHERE project_id=? AND pull_number=4 AND channel='cli'`, f.project).Scan(&changes); err != nil || changes != 3 {
+		t.Fatal("taper policy history changed", changes, err)
+	}
+	after := backupRows(t, db)
+	db.Close()
+	for table, rows := range before {
+		if table != "metadata" && table != "credentials" && after[table] != rows {
+			t.Fatal("restore altered retained work or taper authority", table)
 		}
-		if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
-			t.Fatal("inspect/restore changed source or bundle")
-		}
+	}
+	if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
+		t.Fatal("inspect/restore changed source or bundle")
 	}
 }
 

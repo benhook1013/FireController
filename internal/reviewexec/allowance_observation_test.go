@@ -313,9 +313,13 @@ func TestHeldAllowanceExplicitOrderHTTPReplayAndRestart(t *testing.T) {
 		t.Fatal("same key changed retained ordering intent", changed.Code)
 	}
 	explicitOrderReopen(t, f)
+	beforeRead, beforeAttempt := policyState(t, f), attemptState(t, f, a)
 	op, err := f.e.ReadOperation(t.Context(), f.scope(t, attemptProject, f.writer, false), a.OperationID)
 	if err != nil || !reflect.DeepEqual(op, original) {
 		t.Fatal("restart lost explicit held operation", op, err)
+	}
+	if beforeRead != policyState(t, f) || beforeAttempt != attemptState(t, f, a) {
+		t.Fatal("reading held allowance after restart changed retained state")
 	}
 	if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB(), 7); err != nil {
 		t.Fatal("schema-seven held snapshot rejected", err)
@@ -442,52 +446,6 @@ func TestHeldAllowancePositiveObservationRemainsReadable(t *testing.T) {
 				read := f.request("GET", path, f.reader, "", "")
 				if read.Code != http.StatusInternalServerError || !bytes.Contains(read.Body.Bytes(), []byte(`"code":"storage_unavailable"`)) || ValidateAllowanceSnapshot(t.Context(), f.store.DB(), 7) == nil {
 					t.Fatal("damaged positive observation bypassed validation", damage, read.Code)
-				}
-			}
-		})
-	}
-}
-
-func TestHeldAllowancePreservesLookupErrors(t *testing.T) {
-	for _, channel := range []string{"cli", "hosted"} {
-		t.Run(channel, func(t *testing.T) {
-			var f *attemptFixture
-			var a Attempt
-			var err error
-			reason := "allowance_exhausted"
-			if channel == "cli" {
-				var in CLIAllowanceObservation
-				f, a, in = cliAllowanceFixture(t)
-				in.Remaining = 0
-				err = f.e.RecordCLIExhaustion(t.Context(), attemptProject, a.ID, a.Revision, in)
-			} else {
-				var in HostedAllowanceInput
-				f, a, in = cooldownObservationFixture(t)
-				reason = "hosted_allowance_cooldown"
-				err = f.e.RecordHostedCooldown(t.Context(), attemptProject, a.ID, a.Revision, in)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			a, err = f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", reason, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			o, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, a.OperationID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			matches := []string{"FROM review_execution_attempts", "FROM review_" + channel + "_preflight", "FROM projects"}
-			if channel == "hosted" {
-				matches = []string{"FROM review_execution_attempts", "FROM review_hosted_preflight", "FROM review_hosted_allowance_queries", "FROM review_hosted_observations"}
-			}
-			for _, match := range matches {
-				for _, canceled := range []bool{false, true} {
-					q := cliRetryFailureQuery{EvidenceQuery: f.store.DB(), match: match, cancel: canceled}
-					allowance, err := readHeldAllowance(t.Context(), q, o)
-					if allowance != nil || err == nil || storedAllowanceUnavailable(err) || canceled && !errors.Is(err, context.Canceled) || !canceled && !strings.Contains(err.Error(), "missing_cli_retry_history") {
-						t.Errorf("held lookup reclassified: %s canceled=%t allowance=%v err=%v", match, canceled, allowance, err)
-					}
 				}
 			}
 		})

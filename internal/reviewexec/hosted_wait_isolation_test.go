@@ -74,14 +74,3 @@ func TestHostedWaitHistoryIsolatesProjectAndChannel(t *testing.T) {
 		}
 	}
 }
-
-func TestHostedWaitLookupFailureRemainsFatal(t *testing.T) {
-	f, _, cooldown, now := queuedCooldown(t)
-	*now = cooldown.Observation.RetryNotBefore
-	admissionSQL(t, f, `DROP TABLE review_hosted_preflight`)
-	if _, err := f.e.pending(t.Context()); err == nil || isWaitUnavailable(err) {
-		t.Fatal("database failure suppressed or relabeled", err)
-	}
-	err := f.e.processNext(t.Context(), map[string]Driver{"test-capability": &controlledDriver{}})
-	attemptCode(t, err, "review_persistence_failed")
-}

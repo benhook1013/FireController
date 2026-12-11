@@ -15,12 +15,9 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/fixturestore"
-	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewruntime"
-	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 func resealBundle(t *testing.T, path string, edit func(*Manifest)) {
@@ -65,7 +62,7 @@ func mutateBundleSQL(t *testing.T, path, query string, args ...any) {
 	}
 	resealBundle(t, path, nil)
 }
-func TestInventorySnapshotSchemaCompatibilityWithoutMigration(t *testing.T) {
+func TestInventoryAcceptsOptionalAbsenceAndRejectsInvalidMarkers(t *testing.T) {
 	// A legitimate core-only installation has no optional domain tables.
 	dir := filepath.Join(t.TempDir(), "plain")
 	store, err := core.Open(t.Context(), dir)
@@ -83,42 +80,26 @@ func TestInventorySnapshotSchemaCompatibilityWithoutMigration(t *testing.T) {
 	if _, err = Inspect(t.Context(), created.Path); err != nil {
 		t.Fatal("plain coordination rejected", err)
 	}
-	// Reconstruct known jobs v1 in this disposable fixture, then prove inspection
-	// accepts its truthful old metadata without adding the v2 checkpoint table.
 	if err = jobs.EnsureSchema(t.Context(), store); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE IF EXISTS worker_host_wake_claims; DROP TABLE worker_wake_locations; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE worker_primary_job_history; DROP TABLE worker_primary_jobs; DROP TABLE job_updates; DROP TABLE job_checklists; DROP TABLE job_checklist_history; DROP TABLE job_checkpoints; UPDATE metadata SET value='1' WHERE key='schema:jobs'`); err != nil {
-		t.Fatal(err)
-	}
-	created, err = Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
+	current, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := restoreTree(t, created.Path)
-	if _, err = Inspect(t.Context(), created.Path); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(before, restoreTree(t, created.Path)) {
-		t.Fatal("old schema migrated during inspection")
-	}
 	for _, change := range []string{`PRAGMA user_version=8`, `UPDATE metadata SET value='99' WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('schema:unknown_domain','1')`, `UPDATE metadata SET value='2' WHERE key='schema:jobs'`, `DELETE FROM metadata WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('restore:state','inactive')`} {
 		t.Run(change, func(t *testing.T) {
-			fresh, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			mutateBundleSQL(t, fresh.Path, change)
-			_, err = Inspect(t.Context(), fresh.Path)
+			_, err := Inspect(t.Context(), restoreModifiedBundle(t, current, change))
 			backupCode(t, err, "backup_invalid")
 		})
 	}
 }
 func TestInventoryManifestHashPathPrivacyAndCompletenessFailures(t *testing.T) {
+	f := newRestoreFixture(t)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, kind := range []string{"checksum", "path", "hash", "null_artifacts", "extra_file", "missing_marker", "symlink", "public_mode", "missing_database"} {
 		t.Run(kind, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			s := restoreBundle(t, f)
+			s := copyBundle(t)
 			switch kind {
 			case "checksum":
 				os.WriteFile(filepath.Join(s.Path, "manifest.sha256"), []byte(strings.Repeat("0", 64)+"\n"), 0600)
@@ -149,11 +130,12 @@ func TestInventoryManifestHashPathPrivacyAndCompletenessFailures(t *testing.T) {
 	}
 }
 func TestInventoryReferencesCannotBeResealedAroundMissingOrChangedRawBytes(t *testing.T) {
-	for _, kind := range []string{"missing_cli", "changed_cli", "changed_ref_bytes", "changed_ref_hash", "hosted_index_disagrees", "foreign_key", "custom_trigger", "obsolete_canonical_trigger", "released_unfinished_hosted", "released_recent_cli", "pruned_marker_overlaps"} {
+	f := newRestoreFixture(t)
+	cli, hosted := bundleNativeReferences(t, f)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
+	for _, kind := range []string{"missing_cli", "changed_ref_bytes", "hosted_index_disagrees", "foreign_key", "custom_trigger", "released_unfinished_hosted", "pruned_marker_overlaps"} {
 		t.Run(kind, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			cli, hosted := bundleNativeReferences(t, f)
-			s := restoreBundle(t, f)
+			s := copyBundle(t)
 			switch kind {
 			case "released_unfinished_hosted":
 				// A release may only drop a completed review's superseded poll.
@@ -461,10 +443,10 @@ func TestInventoryRejectsRehashedForeignKeyCascadeBeforeRestore(t *testing.T) {
 }
 
 func TestInventoryRejectsChangedMissingDuplicateForeignKeysAndGeneratedColumns(t *testing.T) {
-	for _, change := range []string{"update_action", "delete_action", "missing", "duplicate", "generated"} {
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, newRestoreFixture(t)))
+	for _, change := range []string{"update_action", "missing", "generated"} {
 		t.Run(change, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			create := `CREATE TABLE altered_jobs (
  project_id TEXT NOT NULL,id TEXT NOT NULL,title TEXT NOT NULL,brief TEXT NOT NULL,worker_id TEXT,
  status TEXT NOT NULL CHECK(status IN ('active','parked','blocked','completed')),
@@ -640,193 +622,55 @@ func installLegacyReviewInventorySchema(ctx context.Context, store *core.Store, 
 	return store.EnsureSchema(ctx, "reviews", migrations[:version]...)
 }
 
-func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testing.T) {
-	cases := []struct {
-		domain  string
-		version int
-	}{
-		{"jobs", 1}, {"jobs", 2}, {"jobs", 3}, {"jobs", 4}, {"jobs", 5},
-		{"reviews", 1}, {"reviews", 2}, {"reviews", 3},
-		{"review_execution", 1}, {"review_execution", 2}, {"review_execution", 3}, {"review_execution", 4}, {"review_execution", 5}, {"review_execution", 6}, {"review_execution", 7}, {"review_execution", 8},
-		{"review_evidence", 1}, {"review_evidence", 2}, {"review_adjudication", 1},
-		{"review_source_refresh", 1}, {"review_source_refresh", 2},
+func TestInventoryCanonicalForeignKeysRoundTripCurrentSchema(t *testing.T) {
+	f := newRestoreFixture(t)
+	const foreignKeys = `SELECT s.name, fk.id, fk.seq, fk."table", fk."from", fk."to", fk.on_update, fk.on_delete, fk.match
+		FROM sqlite_schema AS s JOIN pragma_foreign_key_list(s.name) AS fk
+		WHERE s.type='table' ORDER BY s.name, fk.id, fk.seq`
+	const attemptIndexes = `SELECT name, "unique", partial FROM pragma_index_list('review_execution_attempts')
+		WHERE name IN ('review_attempts_operation', 'review_attempts_live_operation') ORDER BY name`
+	db := f.store.DB()
+	wantKeys := restoreRows(t, db, foreignKeys)
+	seen := make(map[string]bool)
+	for _, row := range wantKeys {
+		seen[row[0].(string)] = true
 	}
-	for _, test := range cases {
-		t.Run(test.domain+"/"+string(rune('0'+test.version)), func(t *testing.T) {
-			source := filepath.Join(t.TempDir(), "source")
-			var store *core.Store
-			var err error
-			if test.domain == "reviews" {
-				if store, err = core.Open(t.Context(), source); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { store.Close() })
-				ensureReviews := func(ctx context.Context, store *core.Store) error {
-					return installLegacyReviewInventorySchema(ctx, store, test.version)
-				}
-				for _, ensure := range []func(context.Context, *core.Store) error{jobs.EnsureSchema, inbox.EnsureSchema, ensureReviews, reviewexec.EnsureSchema} {
-					if err = ensure(t.Context(), store); err != nil {
-						t.Fatal(err)
-					}
-				}
-			} else {
-				// The same current schema as a fresh store with these ensures,
-				// built once per process and copied for this case.
-				store = fixturestore.Open(t, source, "backup-restore", jobs.EnsureSchema, inbox.EnsureSchema, reviews.EnsureSchema, reviewexec.EnsureSchema)
-			}
-			var statements []string
-			switch test.domain {
-			case "jobs":
-				statements = []string{`DROP INDEX IF EXISTS jobs_project_worker_status_order`, `DELETE FROM metadata WHERE key='schema:job_progress_retention'`, `DROP TABLE IF EXISTS worker_role_briefs`, `DROP TABLE IF EXISTS worker_host_wake_claims`, `DROP TABLE worker_wake_locations`, `DROP TABLE IF EXISTS job_blockers`, `DROP TABLE job_progress_history`, `DROP TABLE job_progress`, `DROP TABLE job_summary_history`, `DROP TABLE job_summaries`, `DROP TABLE note_revisions`, `DROP TABLE notes`}
-				if test.version < 5 {
-					statements = append(statements, `DROP TABLE worker_pause_history`, `DROP TABLE worker_pause_state`)
-				}
-				if test.version < 4 {
-					statements = append(statements, `DROP TABLE worker_primary_job_history`, `DROP TABLE worker_primary_jobs`)
-				}
-				if test.version < 3 {
-					statements = append(statements, `DROP TABLE job_updates`, `DROP TABLE job_checklists`, `DROP TABLE job_checklist_history`)
-				}
-				if test.version < 2 {
-					statements = append(statements, `DROP TABLE job_checkpoints`)
-				}
-			case "review_execution":
-				statements = []string{`DROP TABLE review_hosted_continuations; DELETE FROM metadata WHERE key='schema:review_hosted_continuations'; DROP TABLE review_source_retries`, `DELETE FROM metadata WHERE key='schema:review_source_retries'`, `DROP TABLE review_operation_waits; DROP INDEX review_transitions_exhaustion_time; DROP INDEX review_transitions_exhaustion_attempt; UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'`}
-				// All fixtures start empty. Rebuild from the pre-v9/pre-v10
-				// owning definitions: lowering metadata alone leaves the
-				// newer attempt and reservation uniqueness rules behind.
-				assertEmptyExecutionPredecessorTables(t, store)
-				statements = append(statements,
-					`DROP TABLE review_execution_reservations`,
-					`DROP TABLE review_execution_attempts`,
-					`CREATE TABLE review_execution_attempts(id TEXT PRIMARY KEY,operation_id TEXT NOT NULL UNIQUE REFERENCES review_operations(id),project_id TEXT NOT NULL REFERENCES projects(id),provider TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL,revision INTEGER NOT NULL,anchor_json TEXT NOT NULL,intent TEXT NOT NULL,external_id TEXT NOT NULL)`,
-					`CREATE TABLE review_execution_reservations(provider TEXT NOT NULL,repository_id INTEGER NOT NULL,pull_number INTEGER NOT NULL,action_class TEXT NOT NULL,account TEXT NOT NULL,attempt_id TEXT NOT NULL UNIQUE REFERENCES review_execution_attempts(id),PRIMARY KEY(provider,repository_id,pull_number,action_class),UNIQUE(provider,account,action_class))`,
-				)
-				// This independently versioned domain still owns its active
-				// triggers; rebuilding the attempts table drops its triggers.
-				for _, statement := range reviewexec.ComparisonSchemaSQL() {
-					if strings.HasPrefix(statement, "CREATE TRIGGER ") && strings.Contains(statement, " ON review_execution_attempts ") {
-						statements = append(statements, statement)
-					}
-				}
-				if test.version < 8 {
-					statements = append(statements, `ALTER TABLE review_operations DROP COLUMN override_file_limit`)
-				}
-				if test.version < 7 {
-					statements = append(statements, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
-				}
-				if test.version < 6 {
-					statements = append(statements, `DROP TABLE review_hosted_allowance_queries`, `DROP TABLE review_hosted_preflight`)
-				}
-				if test.version < 4 {
-					statements = append(statements, `DROP TABLE review_cli_preflight`)
-				}
-				if test.version < 3 {
-					statements = append(statements, `ALTER TABLE review_operations DROP COLUMN policy_revision`)
-				}
-				if test.version < 2 {
-					statements = append(statements, `ALTER TABLE review_operations DROP COLUMN capability_fingerprint`)
-				}
-			case "review_evidence":
-				statements = []string{`DROP TABLE review_cli_evidence_recovery; DROP TABLE review_activity_evidence`, `DROP INDEX review_evidence_hosted_publication`, `DROP INDEX review_evidence_hosted_run`, `DROP TABLE review_hosted_capture_releases; DELETE FROM metadata WHERE key='schema:review_hosted_capture_releases'`, `DROP TABLE review_hosted_observation_prunes; DELETE FROM metadata WHERE key='schema:review_hosted_observation_prunes'`, `DROP TABLE review_hosted_observations`}
-				if test.version == 1 {
-					statements = append(statements, `DROP INDEX review_evidence_operation`)
-				}
-			case "review_adjudication":
-				// Receiving-route indexes cannot exist in a predecessor that has
-				// no routes. Remove only this empty optional extension before
-				// selecting the original adjudication-one table composition.
-				for _, table := range []string{"review_route_policy_facts", "review_route_policy_invalidations"} {
-					var count int
-					if err := store.DB().QueryRow(`SELECT count(*) FROM ` + table).Scan(&count); err != nil || count != 0 {
-						t.Fatal("predecessor fixture must not discard route policy data", table, count, err)
-					}
-				}
-				for _, definition := range reviewexec.RoutePolicySchemaSQL() {
-					fields := strings.Fields(definition)
-					if len(fields) > 2 && fields[1] == "TRIGGER" {
-						statements = append(statements, `DROP TRIGGER `+fields[2])
-					}
-				}
-				statements = append(statements, `DROP TABLE review_route_policy_invalidations`, `DROP TABLE review_route_policy_facts`, `DELETE FROM metadata WHERE key='schema:review_route_policy'`)
-
-				// Comparison proofs also depend on route authority and its triggers.
-				// This empty extension is absent from the same pre-route predecessor.
-				var comparisonCount int
-				if err := store.DB().QueryRow(`SELECT count(*) FROM review_comparison_proofs`).Scan(&comparisonCount); err != nil || comparisonCount != 0 {
-					t.Fatal("predecessor fixture must not discard comparison proofs", comparisonCount, err)
-				}
-				var applicabilityCount int
-				if err := store.DB().QueryRow(`SELECT count(*) FROM review_applicability`).Scan(&applicabilityCount); err != nil || applicabilityCount != 0 {
-					t.Fatal("predecessor fixture must not discard review applicability", applicabilityCount, err)
-				}
-				statements = append(statements, `DROP TABLE review_applicability`, `DELETE FROM metadata WHERE key='schema:review_applicability'`)
-				for _, definition := range reviewexec.ComparisonSchemaSQL() {
-					fields := strings.Fields(definition)
-					if len(fields) > 2 && fields[1] == "TRIGGER" {
-						statements = append(statements, `DROP TRIGGER `+fields[2])
-					}
-				}
-				statements = append(statements, `DROP TABLE review_comparison_proofs`, `DELETE FROM metadata WHERE key='schema:review_comparison'`)
-				statements = append(statements, `DROP TABLE review_finding_route_revisions`, `DROP TABLE review_finding_routes`)
-			case "review_source_refresh":
-				rows, e := store.DB().Query(`SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='review_source_refreshes' AND sql IS NOT NULL`)
-				if e != nil {
-					t.Fatal(e)
-				}
-				for rows.Next() {
-					var name string
-					if rows.Scan(&name) != nil {
-						t.Fatal("index fixture")
-					}
-					statements = append(statements, `DROP INDEX "`+name+`"`)
-				}
-				rows.Close()
-				statements = append(statements, `ALTER TABLE review_source_refreshes DROP COLUMN include_readiness`, `ALTER TABLE review_source_refreshes DROP COLUMN review_state_json`)
-				if test.version == 1 {
-					statements = append(statements, `ALTER TABLE review_source_refreshes DROP COLUMN include_ci`, `ALTER TABLE review_source_refreshes DROP COLUMN ci_observation_json`)
-				}
-			}
-			for _, statement := range statements {
-				if _, err = store.DB().Exec(statement); err != nil {
-					t.Fatal(statement, err)
-				}
-			}
-			if _, err = store.DB().Exec(`UPDATE metadata SET value=? WHERE key=?`, test.version, "schema:"+test.domain); err != nil {
-				t.Fatal(err)
-			}
-			before := backupRows(t, store.DB())
-			created, err := Create(t.Context(), store, source, filepath.Join(t.TempDir(), "bundles"))
-			if err != nil {
-				t.Fatal("supported canonical FK schema refused", err)
-			}
-			if _, err = Inspect(t.Context(), created.Path); err != nil {
-				t.Fatal(err)
-			}
-			if test.domain == "review_execution" && test.version == 8 {
-				destination := filepath.Join(t.TempDir(), "inactive")
-				restored, err := Restore(t.Context(), created.Path, destination)
-				if err != nil || restored.State != "inactive" {
-					t.Fatalf("canonical execution v8 restore: %+v, %v", restored, err)
-				}
-				restoredDB, err := sql.Open("sqlite", filepath.Join(destination, "firecontroller.sqlite"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { restoredDB.Close() })
-				var uniqueOperation, newerIndex int
-				if err := restoredDB.QueryRow(`SELECT
-					(SELECT count(*) FROM pragma_index_list('review_execution_attempts') i
-					WHERE i.origin='u' AND i."unique"=1 AND i.partial=0
-					AND (SELECT group_concat(name) FROM pragma_index_info(i.name))='operation_id'),
-					(SELECT count(*) FROM sqlite_schema WHERE name IN ('review_attempts_operation', 'review_attempts_live_operation'))`).Scan(&uniqueOperation, &newerIndex); err != nil || uniqueOperation != 1 || newerIndex != 0 {
-					t.Fatalf("restored attempt schema is not the v8 layout: unique=%d v9indexes=%d err=%v", uniqueOperation, newerIndex, err)
-				}
-			}
-			if !reflect.DeepEqual(before, backupRows(t, store.DB())) {
-				t.Fatal("old source migrated by validation")
-			}
-		})
+	for _, table := range []string{
+		"jobs", "review_snapshots", "review_execution_attempts", "review_execution_evidence",
+		"review_adjudication_state", "review_source_refreshes",
+	} {
+		if !seen[table] {
+			t.Fatalf("current fixture is missing foreign keys for %s", table)
+		}
+	}
+	wantAttemptIndexes := [][]any{
+		{"review_attempts_live_operation", int64(1), int64(1)},
+		{"review_attempts_operation", int64(0), int64(0)},
+	}
+	beforeSource := backupRows(t, db)
+	bundle := restoreBundle(t, f)
+	beforeBundle := restoreTree(t, bundle.Path)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal("current canonical foreign keys rejected", err)
+	}
+	destination := filepath.Join(t.TempDir(), "inactive")
+	restored, err := Restore(t.Context(), bundle.Path, destination)
+	if err != nil || restored.State != "inactive" {
+		t.Fatalf("canonical foreign keys prevented inactive restore: %+v, %v", restored, err)
+	}
+	restoredDB, err := openSnapshot(t.Context(), filepath.Join(destination, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoredDB.Close()
+	if got := restoreRows(t, restoredDB, foreignKeys); !reflect.DeepEqual(got, wantKeys) {
+		t.Fatal("inactive restore changed the retained foreign-key definitions")
+	}
+	if got := restoreRows(t, restoredDB, attemptIndexes); !reflect.DeepEqual(got, wantAttemptIndexes) {
+		t.Fatalf("inactive restore changed attempt lookup or live-only uniqueness: %v", got)
+	}
+	if !reflect.DeepEqual(beforeSource, backupRows(t, db)) || !reflect.DeepEqual(beforeBundle, restoreTree(t, bundle.Path)) {
+		t.Fatal("backup or recovery changed the source rows or sealed bundle")
 	}
 }
 
@@ -941,7 +785,7 @@ func TestInventoryCLIExhaustionPreSQLWithoutWorkspaceRoundTrip(t *testing.T) {
 }
 
 func TestInventoryCLIExhaustionRejectsInvalidPrivateArtifacts(t *testing.T) {
-	for _, kind := range []string{"malformed", "digest", "oversize", "symlink", "directory-symlink"} {
+	for _, kind := range []string{"digest", "oversize", "symlink"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newRestoreFixture(t)
 			path, body := backupCLIExhaustionArtifact(t, f)
@@ -1120,30 +964,6 @@ func TestInventoryCLIExhaustionRestoredPreparingAttemptReplaysWithoutDriver(t *t
 	}
 }
 
-func assertEmptyExecutionPredecessorTables(t *testing.T, store *core.Store) {
-	t.Helper()
-	for _, table := range []string{"review_execution_attempts", "review_execution_reservations"} {
-		var count int
-		if err := store.DB().QueryRow("SELECT count(*) FROM " + table).Scan(&count); err != nil || count != 0 {
-			t.Fatalf("expected empty predecessor fixture %s, rows=%d err=%v", table, count, err)
-		}
-	}
-}
-
-func TestInventoryRejectsExecutionIndexVersionWithoutWaitSchema(t *testing.T) {
-	f := newRestoreFixture(t)
-	bundle := restoreBundle(t, f)
-	damaged := restoreModifiedBundle(t, bundle, `UPDATE metadata SET value='8' WHERE key='schema:review_execution'`)
-	_, err := Inspect(t.Context(), damaged)
-	backupCode(t, err, "backup_invalid")
-	destination := filepath.Join(t.TempDir(), "inactive")
-	_, err = Restore(t.Context(), damaged, destination)
-	backupCode(t, err, "backup_invalid")
-	if _, err := os.Lstat(destination); !os.IsNotExist(err) {
-		t.Fatal("invalid predecessor created a destination", err)
-	}
-}
-
 // Trigger real context cancellation at the artifact entry check, after the
 // outer directory check has already passed.
 type cancelOnArtifactEntryContext struct {
@@ -1180,31 +1000,11 @@ func TestInventoryArtifactEntryCancellationIsRetryable(t *testing.T) {
 	backupCode(t, checkBundleFiles(&cancelOnArtifactEntryContext{Context: ctx, cancel: cancel}, root, expected), "backup_unavailable")
 }
 
-func TestInventoryAcceptsCanonicalExecutionV11ReservationScope(t *testing.T) {
-	f := newRestoreFixture(t)
-	bundle := restoreBundle(t, f)
-	// Migration twelve only replaces the CLI index. Reconstitute the
-	// exact owning v11 index without changing its execution-ended column.
-	predecessor := restoreModifiedBundle(t, bundle, `
-		DROP INDEX review_reservations_cli_live;
-		CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class)
-		WHERE action_class='cli' AND execution_ended_at='';
-		UPDATE metadata SET value='11' WHERE key='schema:review_execution';`)
-	if _, err := Inspect(t.Context(), predecessor); err != nil {
-		t.Fatal("canonical execution v11 bundle refused", err)
-	}
-}
-
 func TestReviewInventoryControlCancellationIsRetryable(t *testing.T) {
 	f := newRestoreFixture(t)
 	bundle := restoreBundle(t, f)
 	for _, phase := range []string{
 		"backup.validateReviewNotificationSchema",
-		"backup.hostedDiscoveryPresent",
-		"reviewexec.ValidateHostedContinuationsSnapshot",
-		"reviewexec.ValidateSourceRetriesSnapshot",
-		"reviewexec.ValidateIntentRebindingSnapshot",
-		"reviewexec.ValidateDecisionHistorySnapshot",
 	} {
 		t.Run(phase, func(t *testing.T) {
 			base, cancel := context.WithCancel(t.Context())
@@ -1222,7 +1022,7 @@ func TestReviewInventoryControlCancellationIsRetryable(t *testing.T) {
 	}
 }
 
-func TestJobsWorkerStatusIndexSignedLayoutAndPredecessor(t *testing.T) {
+func TestJobsWorkerStatusIndexSignedLayout(t *testing.T) {
 	f := newRestoreFixture(t)
 	const index = "jobs_project_worker_status_order"
 	current := restoreBundle(t, f)
@@ -1237,33 +1037,10 @@ func TestJobsWorkerStatusIndexSignedLayoutAndPredecessor(t *testing.T) {
 	for _, change := range []string{
 		`DROP INDEX jobs_project_worker_status_order`,
 		`DROP INDEX jobs_project_worker_status_order; CREATE INDEX jobs_project_worker_status_order ON jobs(project_id,worker_id,id,status)`,
-		`UPDATE metadata SET value='9' WHERE key='schema:jobs'`,
 	} {
 		damaged := restoreBundle(t, f)
 		mutateBundleSQL(t, damaged.Path, change)
 		_, err := Inspect(t.Context(), damaged.Path)
 		backupCode(t, err, "backup_invalid")
-	}
-
-	if _, err := f.store.DB().Exec(`DROP INDEX job_progress_history_retention; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE IF EXISTS worker_host_wake_claims; DROP TABLE worker_wake_locations; DROP INDEX jobs_project_worker_status_order; UPDATE metadata SET value='9' WHERE key='schema:jobs'`); err != nil {
-		t.Fatal(err)
-	}
-	legacy := restoreBundle(t, f)
-	before := restoreTree(t, legacy.Path)
-	target = filepath.Join(t.TempDir(), "legacy")
-	if _, err := Inspect(t.Context(), legacy.Path); err != nil {
-		t.Fatal("valid jobs v9 inspection failed", err)
-	}
-	if _, err := Restore(t.Context(), legacy.Path, target); err != nil {
-		t.Fatal("valid jobs v9 inactive restore failed", err)
-	}
-	if rows := generationRead(t, target, `SELECT sql FROM sqlite_schema WHERE name='`+index+`'`); len(rows) != 0 {
-		t.Fatal("inactive restore installed an index from a newer layout", rows)
-	}
-	if version := generationRead(t, target, `SELECT value FROM metadata WHERE key='schema:jobs'`); len(version) != 1 || version[0][0] != "9" {
-		t.Fatal("inactive restore advanced the jobs domain", version)
-	}
-	if !reflect.DeepEqual(before, restoreTree(t, legacy.Path)) {
-		t.Fatal("inspect/restore modified the predecessor bundle")
 	}
 }

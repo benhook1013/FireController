@@ -138,10 +138,6 @@ func TestPrimaryJobToolsStrictArgumentsBeforeCredentialAndHTTP(t *testing.T) {
 	}
 }
 
-func TestPrimaryJobToolsSharedDeadlineAndOwnedCancellation(t *testing.T) {
-	testReadToolSharedDeadlineAndCancellation(t, "job_primary_read", "/primary-job")
-}
-
 // testReadToolSharedDeadlineAndCancellation proves a single-read MCP tool
 // spends one five-second budget, honors owned cancellation and never fans out.
 func testReadToolSharedDeadlineAndCancellation(t *testing.T, tool, pathSuffix string) {

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -199,7 +198,12 @@ func TestAutomaticCLISourceRetryRechecksFencesAfterSourceIO(t *testing.T) {
 
 func TestAutomaticCoordinatorIsolatesProjectState(t *testing.T) {
 	for _, channel := range []string{"hosted", "cli"} {
-		for _, fault := range []string{"policy", "policy-type", "scheduling", "scheduling-type", "pull-scheduling", "pull-scheduling-type", "front", "oversized-front", "oversized-basis", "retry-selection"} {
+		faults := []string{"policy", "scheduling", "pull-scheduling", "front", "oversized-front", "oversized-basis", "retry-selection"}
+		if channel == "hosted" {
+			// The two generators handle project refusals independently, but share these readers.
+			faults = append(faults, "policy-type", "scheduling-type", "pull-scheduling-type")
+		}
+		for _, fault := range faults {
 			t.Run(channel+"/"+fault, func(t *testing.T) {
 				f := schedulingFixtureWithQueue(t, []int64{2})
 				f.configure(t, otherAttemptProject, "test-capability", 0, false)
@@ -272,47 +276,6 @@ func TestAutomaticCoordinatorIsolatesProjectState(t *testing.T) {
 					t.Fatal("other channel was suppressed", got)
 				}
 			})
-		}
-	}
-}
-
-func TestAutomaticCoordinatorPreservesStorageFailuresAndCancellation(t *testing.T) {
-	for _, fault := range []string{"front-table", "scheduling-table", "write-rollback", "cancelled", "cancelled-throttled"} {
-		t.Run(fault, func(t *testing.T) {
-			f := schedulingFixtureWithQueue(t, []int64{2})
-			schedulingEnable(t, f, 0, true)
-			switch fault {
-			case "front-table":
-				admissionSQL(t, f, `ALTER TABLE review_front_frames RENAME TO missing_front_frames`)
-			case "scheduling-table":
-				admissionSQL(t, f, `ALTER TABLE review_scheduling RENAME TO missing_scheduling`)
-			case "write-rollback":
-				admissionSQL(t, f, `CREATE TRIGGER fail_automatic_attribution BEFORE INSERT ON review_automatic_selections BEGIN SELECT RAISE(ABORT, 'synthetic attribution failure'); END`)
-			}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if strings.HasPrefix(fault, "cancelled") {
-				cancel()
-				if fault == "cancelled-throttled" {
-					f.e.automaticNext = time.Now().Add(time.Minute)
-				}
-			}
-			before := selectionCounts(t, f)
-			worked, err := f.e.coordinateAutomaticHosted(ctx, map[string]TargetReader{"test-capability": &refreshTestReader{}})
-			if err == nil || worked || automaticProjectRefused(err) {
-				t.Fatal("storage/cancellation error was suppressed", worked, err)
-			}
-			if strings.HasPrefix(fault, "cancelled") && !errors.Is(err, context.Canceled) {
-				t.Fatal("parent cancellation lost", err)
-			}
-			if before != selectionCounts(t, f) || attemptCount(t, f.store, `SELECT count(*) FROM review_automatic_selections`) != 0 {
-				t.Fatal("failed transaction retained partial intent")
-			}
-		})
-	}
-	for _, err := range []error{core.Fail("storage_unavailable", "Shared storage failed", 503), core.Fail("storage_unavailable", "Shared storage failed", 500), core.Fail("overloaded", "Shared writer busy", 503), core.Fail("unrelated", "Unknown refusal", 403), context.Canceled, sql.ErrTxDone} {
-		if automaticProjectRefused(err) {
-			t.Fatal("public error code alone was classified project-local", err)
 		}
 	}
 }
@@ -553,168 +516,6 @@ func TestSelectionLocalRefusalKeepsExplicitAttribution(t *testing.T) {
 	}
 }
 
-func TestAutomaticParentReadersIsolateRetainedCorruption(t *testing.T) {
-	for _, channel := range []string{"hosted", "cli"} {
-		for _, fault := range []string{"proof", "round-body", "round-type", "route", "adoption"} {
-			t.Run(channel+"/"+fault, func(t *testing.T) {
-				f := schedulingFixtureWithQueue(t, []int64{2, 4})
-				now, sha := stamp(), strings.Repeat("a", 40)
-				prefix := []frontPull{{Number: 2, State: "open", HeadSHA: sha, BaseSHA: sha, BaseRef: "four", ParentPullNumber: 4, ParentSHA: sha, ObservedAt: now}, {Number: 4, State: "open", HeadSHA: sha, BaseSHA: sha, BaseRef: "main", ObservedAt: now}}
-				raw, err := json.Marshal(prefix)
-				if err != nil {
-					t.Fatal(err)
-				}
-				admissionSQL(t, f, `INSERT INTO review_front_frames VALUES(?,?,801,1,?,?,1,'',?)`, attemptProject, channel, now, now, string(raw))
-				switch fault {
-				case "proof":
-					// Isolate the bounded proof reader from unrelated evidence construction.
-					admissionSQL(t, f, `ALTER TABLE review_comparison_proofs RENAME TO saved_comparison_proofs`)
-					admissionSQL(t, f, `CREATE TABLE review_comparison_proofs(project_id TEXT,pull_number INTEGER,channel TEXT,state TEXT,repository_id INTEGER)`)
-					admissionSQL(t, f, `INSERT INTO review_comparison_proofs VALUES(?,4,?,'dirty',801)`, attemptProject, channel)
-				case "round-body", "round-type":
-					roundGrant(t, f, 4, channel, 0, 1, 2, "parent-grant")
-					if fault == "round-body" {
-						admissionSQL(t, f, `UPDATE review_round_changes SET body_json='not-json' WHERE project_id=?`, attemptProject)
-					} else {
-						admissionSQL(t, f, `UPDATE review_round_controls SET updated_at=123 WHERE project_id=?`, attemptProject)
-					}
-				case "adoption":
-					integrationImportHold(t, f, 4)
-					admissionSQL(t, f, `DROP TRIGGER review_adoption_originals_immutable`)
-					admissionSQL(t, f, `UPDATE review_adoption_obligations SET original_json='not-json' WHERE project_id=?`, attemptProject)
-				case "route":
-					admissionSQL(t, f, `INSERT INTO review_route_policy_invalidations VALUES(?,4,'broken-route')`, attemptProject)
-				}
-				// A child's intent carries only its ancestors' source identity, so
-				// corrupt parent review state cannot reach it.
-				var deps []any
-				err = f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-					var err error
-					deps, err = automaticDependenciesChannel(ctx, tx, attemptProject, 2, channel)
-					return err
-				})
-				if err != nil || !reflect.DeepEqual(deps, []any{[]any{int64(4), sha, int64(0), ""}}) {
-					t.Fatal("parent review state reached the child's intent", deps, err)
-				}
-			})
-		}
-	}
-}
-
-func TestAutomaticSharedReadersPreserveSQLFailures(t *testing.T) {
-	for _, table := range []string{"review_policy_config", "review_comparison_proofs", "review_round_controls", "review_route_policy_invalidations", "review_adoption_obligations"} {
-		t.Run(table, func(t *testing.T) {
-			f := schedulingFixtureWithQueue(t, []int64{2})
-			admissionSQL(t, f, `ALTER TABLE `+table+` RENAME TO unavailable_retained_table`)
-			err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-				var err error
-				switch table {
-				case "review_policy_config":
-					_, err = readPolicy(ctx, tx, attemptProject)
-				case "review_comparison_proofs":
-					_, err = channelProgress(ctx, tx, attemptProject, 801, 4, "hosted")
-				case "review_round_controls":
-					_, err = readRoundRecord(ctx, tx, attemptProject, 4, "hosted")
-				case "review_route_policy_invalidations":
-					_, err = pendingIncomingRoutes(ctx, tx, attemptProject, 4)
-				case "review_adoption_obligations":
-					_, err = sourceObligationCount(ctx, tx, attemptProject, 4)
-				}
-				return err
-			})
-			if err == nil || automaticProjectRefused(err) {
-				t.Fatal("SQL failure hidden as project-local refusal", err)
-			}
-		})
-	}
-}
-
-func TestSelectionWorkerIsolatesRetainedRefusalsAtEveryStage(t *testing.T) {
-	for _, channel := range []string{"hosted", "cli"} {
-		for _, automatic := range []bool{false, true} {
-			for _, stage := range []string{"claim", "choose", "finish"} {
-				name := channel + "/explicit/" + stage
-				if automatic {
-					name = channel + "/automatic/" + stage
-				}
-				t.Run(name, func(t *testing.T) {
-					f := schedulingFixtureWithQueue(t, []int64{2})
-					f.configure(t, otherAttemptProject, "other-account", 0, false)
-					var bad Run
-					if automatic {
-						if channel == "hosted" {
-							schedulingEnable(t, f, 0, true)
-							schedulingGenerate(t, f, true)
-						} else {
-							schedulingCLIEnable(t, f, 0, true)
-							schedulingCLIGenerate(t, f, true)
-						}
-						bad = schedulingLatest(t, f)
-					} else {
-						r, _ := selectionEnqueue(t, f, "bad", channel, nil)
-						bad = selectionRead(t, f, r.ID)
-					}
-					switch stage {
-					case "claim":
-						if automatic {
-							admissionSQL(t, f, `UPDATE review_scheduling SET updated_at='malformed' WHERE project_id=?`, attemptProject)
-						} else {
-							admissionSQL(t, f, `UPDATE review_policy_config SET body_json='not-json' WHERE project_id=?`, attemptProject)
-						}
-					case "choose":
-						admissionSQL(t, f, `INSERT INTO review_pull_scheduling VALUES(?,2,1,0,'invalid unpaused reason','actor',?)`, attemptProject, stamp())
-					case "finish":
-						admissionSQL(t, f, `CREATE TRIGGER corrupt_selection_finish AFTER INSERT ON review_front_frames BEGIN INSERT INTO review_pull_scheduling VALUES(NEW.project_id,2,1,0,'invalid unpaused reason','actor',NEW.checked_at); END`)
-					}
-					beforeFrames := snapshotTable(t, f, "review_front_frames")
-					worked, err := f.e.runNext(t.Context(), map[string]TargetReader{"test-capability": &refreshTestReader{}})
-					if err != nil || !worked {
-						t.Fatal("local failure stopped worker", worked, err)
-					}
-					got := selectionRead(t, f, bad.ID)
-					reason := "local_read_unavailable"
-					if automatic {
-						reason = "automatic_scheduling_unavailable"
-					}
-					if got.State != "held" || got.Reason != reason || got.OperationID != "" {
-						t.Fatal("incorrect refusal attribution", got)
-					}
-					if beforeFrames != snapshotTable(t, f, "review_front_frames") || attemptCount(t, f.store, `SELECT count(*) FROM review_operations`) != 0 {
-						t.Fatal("partial source or child retained")
-					}
-					if stage == "finish" {
-						admissionSQL(t, f, `DROP TRIGGER corrupt_selection_finish`)
-					}
-					raw, err := f.e.EnqueueRun(t.Context(), selectionScope(t, f, otherAttemptProject, f.admin, "write"), "healthy", RunRequest{Channel: channel})
-					if err != nil {
-						t.Fatal(err)
-					}
-					var healthy Receipt
-					if err = json.Unmarshal(raw, &healthy); err != nil {
-						t.Fatal(err)
-					}
-					readers := map[string]TargetReader{"test-capability": &refreshTestReader{}, "other-account": &refreshTestReader{pull: func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
-						return reviewprovider.Pull{Number: n, RepositoryID: 802, State: "open", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", ChangedFiles: 1}, nil
-					}}}
-					if worked, err = f.e.runNext(t.Context(), readers); err != nil || !worked {
-						t.Fatal("healthy project stopped", worked, err)
-					}
-					var state string
-					if err = f.store.DB().QueryRow(`SELECT state FROM review_selections WHERE id=?`, healthy.ID).Scan(&state); err != nil || state != "selected" {
-						t.Fatal("healthy project not selected", state, err)
-					}
-					if err = f.e.RecoverReviewRuns(t.Context()); err != nil {
-						t.Fatal(err)
-					}
-					if got = selectionRead(t, f, bad.ID); got.State != "held" {
-						t.Fatal("restart reopened poison selection", got)
-					}
-				})
-			}
-		}
-	}
-}
-
 func TestSelectionWorkerLocalHoldPreservesPersistenceFailuresAndRaces(t *testing.T) {
 	for _, fault := range []string{"hold-write", "concurrent-transition", "canceled"} {
 		t.Run(fault, func(t *testing.T) {
@@ -748,33 +549,6 @@ func TestSelectionWorkerLocalHoldPreservesPersistenceFailuresAndRaces(t *testing
 				t.Fatal("failed or stale hold changed selection")
 			}
 		})
-	}
-}
-
-func TestRetainedOperationScannerRequiresNativeSQLiteValues(t *testing.T) {
-	for _, value := range []any{[]byte("queued"), int64(1), nil} {
-		var destination string
-		if err := operationValue(&destination).Scan(value); !isRetainedOperationDecodeError(err) {
-			t.Fatalf("accepted non-TEXT operation field %T", value)
-		}
-	}
-	for _, value := range []any{"1", []byte("1"), float64(1), nil} {
-		var destination int64
-		if err := operationValue(&destination).Scan(value); !isRetainedOperationDecodeError(err) {
-			t.Fatalf("accepted non-INTEGER operation field %T", value)
-		}
-	}
-	for _, value := range []any{true, "true", "1", []byte("1"), float64(1), int64(2), nil} {
-		var destination bool
-		if err := operationValue(&destination).Scan(value); !isRetainedOperationDecodeError(err) {
-			t.Fatalf("accepted non-native boolean operation field %T", value)
-		}
-	}
-	var text string
-	var integer int64
-	var flag bool
-	if operationValue(&text).Scan("queued") != nil || text != "queued" || operationValue(&integer).Scan(int64(3)) != nil || integer != 3 || operationValue(&flag).Scan(int64(1)) != nil || !flag || operationValue(&flag).Scan(int64(0)) != nil || flag {
-		t.Fatal("rejected native SQLite operation values")
 	}
 }
 

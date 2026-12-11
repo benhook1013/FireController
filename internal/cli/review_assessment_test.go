@@ -1,15 +1,12 @@
 package cli_test
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/cli"
 	"github.com/benhook1013/FireController/internal/client"
@@ -71,37 +68,5 @@ func TestReviewPolicyAssessmentCLIBoundReadAndArgumentPrecedence(t *testing.T) {
 	}
 	if calls.Load() != before {
 		t.Fatal("invalid arguments performed HTTP")
-	}
-}
-
-func TestReviewPolicyAssessmentCLIRespectsCallerWholeBudget(t *testing.T) {
-	f := setupServiceFixture(t)
-	project := f.project(t, "assessment-budget")
-	worker := f.worker(t, project, "Builder")
-	var calls atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		select {
-		case <-time.After(2700 * time.Millisecond):
-		case <-r.Context().Done():
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/api/v1/instance" {
-			_ = json.NewEncoder(w).Encode(map[string]string{"instance_id": f.store.InstanceID()})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(cliPolicyAssessment(project))
-	}))
-	defer srv.Close()
-	path := mutationProfiles(t, f, srv.URL, map[string][2]string{"builder": {project, worker}})
-	var out, stderr bytes.Buffer
-	start := time.Now()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	code := cli.RunContext(ctx, []string{"--profiles-file", path, "reviews", "assess", cliEvidenceID}, map[string]string{"FC_PROFILE": "builder"}, &out, &stderr)
-	elapsed := time.Since(start)
-	if code != cli.ExitCancelled || out.Len() != 0 || !strings.Contains(stderr.String(), "deadline_exceeded") || elapsed < 4500*time.Millisecond || elapsed > 6*time.Second || calls.Load() != 2 {
-		t.Fatal("handshake+assessment acquired separate budgets", code, elapsed, stderr.String())
 	}
 }

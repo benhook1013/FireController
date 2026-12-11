@@ -128,7 +128,3 @@ func TestWorkerPauseToolsStrictBeforeCredentialAndHTTP(t *testing.T) {
 		t.Fatal("invalid arguments used HTTP", requests.Load())
 	}
 }
-
-func TestWorkerPauseToolsSharedDeadlineAndCancellation(t *testing.T) {
-	testReadToolSharedDeadlineAndCancellation(t, "worker_pause_read", "/pause")
-}

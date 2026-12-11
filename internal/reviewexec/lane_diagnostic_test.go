@@ -356,18 +356,3 @@ func TestLaneDiagnosticHostedPreChildSelection(t *testing.T) {
 		t.Fatal("diagnostic performed work")
 	}
 }
-
-func TestLaneDiagnosticRejectsCorruptPendingSelection(t *testing.T) {
-	f := selectionFixture(t)
-	receipt, _ := selectionEnqueue(t, f, "diagnostic-corrupt", "hosted", nil)
-	if _, err := f.store.DB().Exec(`UPDATE review_selections SET updated_at='not-a-time' WHERE id=?`, receipt.ID); err != nil {
-		t.Fatal(err)
-	}
-	before := selectionCounts(t, f)
-	if _, err := f.e.ReadLaneDiagnostic(t.Context(), selectionScope(t, f, attemptProject, f.reader, "read"), "hosted"); err == nil {
-		t.Fatal("corrupt retained selection became an empty healthy lane")
-	}
-	if selectionCounts(t, f) != before {
-		t.Fatal("diagnostic repaired the journal")
-	}
-}

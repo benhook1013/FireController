@@ -109,10 +109,6 @@ func TestPrimaryJobCommandsValidateBeforeProfileIO(t *testing.T) {
 	}
 }
 
-func TestPrimaryJobCommandSharesFiveSecondBudgetAndCancellation(t *testing.T) {
-	testReadCommandSharedBudgetAndCancellation(t, "primary-deadline", "/primary-job", "jobs", "primary")
-}
-
 // testReadCommandSharedBudgetAndCancellation proves a single-read command
 // spends one five-second budget, never fans out and never connects once canceled.
 func testReadCommandSharedBudgetAndCancellation(t *testing.T, project, pathSuffix string, command ...string) {

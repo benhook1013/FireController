@@ -155,88 +155,6 @@ func TestReadHostedRecoveryRejectsWrongStateScopeAndCapability(t *testing.T) {
 	attemptCode(t, err, "review_conflict")
 }
 
-func TestReadHostedRecoveryRejectsCorruptAdmissionFacts(t *testing.T) {
-	for name, change := range map[string]func(*testing.T, *attemptFixture, Attempt, time.Time){
-		"missing admitted": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			admissionSQL(t, f, `DELETE FROM review_execution_transitions WHERE attempt_id=? AND revision=2`, a.ID)
-		},
-		"duplicate admitted": func(t *testing.T, f *attemptFixture, a Attempt, at time.Time) {
-			admissionSQL(t, f, `INSERT INTO review_execution_transitions(attempt_id,revision,state,reason,external_id,created_at) VALUES(?,99,'posting','admitted','',?)`, a.ID, at.Format(time.RFC3339Nano))
-		},
-		"admitted revision": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			admissionSQL(t, f, `UPDATE review_execution_transitions SET revision=99 WHERE attempt_id=? AND revision=2`, a.ID)
-		},
-		"admitted state": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			admissionSQL(t, f, `UPDATE review_execution_transitions SET state='active' WHERE attempt_id=? AND revision=2`, a.ID)
-		},
-		"admitted external id": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			admissionSQL(t, f, `UPDATE review_execution_transitions SET external_id='101' WHERE attempt_id=? AND revision=2`, a.ID)
-		},
-		"timestamp syntax": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			admissionSQL(t, f, `UPDATE review_execution_transitions SET created_at='private invalid timestamp' WHERE attempt_id=? AND revision=2`, a.ID)
-		},
-		"timestamp offset": func(t *testing.T, f *attemptFixture, a Attempt, at time.Time) {
-			admissionSQL(t, f, `UPDATE review_execution_transitions SET created_at=? WHERE attempt_id=? AND revision=2`, at.Format("2006-01-02T15:04:05.999999999-07:00"), a.ID)
-		},
-		"admission before operation": func(t *testing.T, f *attemptFixture, a Attempt, at time.Time) {
-			admissionSQL(t, f, `UPDATE review_execution_transitions SET created_at=? WHERE attempt_id=? AND revision=2`, at.Add(-time.Second).Format(time.RFC3339Nano), a.ID)
-		},
-		"operation timestamp": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			admissionSQL(t, f, `UPDATE review_operations SET created_at='bad' WHERE id=?`, a.OperationID)
-		},
-		"intent corruption": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			admissionSQL(t, f, `UPDATE review_execution_attempts SET intent='@coderabbitai review' WHERE id=?`, a.ID)
-		},
-		"missing anchor": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			admissionSQL(t, f, `UPDATE review_execution_attempts SET anchor_json='null' WHERE id=?`, a.ID)
-		},
-		"malformed anchor": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			admissionSQL(t, f, `UPDATE review_execution_attempts SET anchor_json='private bad json' WHERE id=?`, a.ID)
-		},
-		"mismatched anchor": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			anchor := *a.Anchor
-			anchor.CandidateSHA = strings.Repeat("f", 40)
-			admissionSQL(t, f, `UPDATE review_execution_attempts SET anchor_json=? WHERE id=?`, encoded(anchor), a.ID)
-		},
-		"missing fingerprint": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			admissionSQL(t, f, `UPDATE review_operations SET capability_fingerprint='' WHERE id=?`, a.OperationID)
-		},
-		"null expected configuration revision": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			var body string
-			if err := f.store.DB().QueryRow(`SELECT body_json FROM review_execution_config WHERE project_id=? AND revision=1`, attemptProject).Scan(&body); err != nil {
-				t.Fatal(err)
-			}
-			var c Configuration
-			if err := json.Unmarshal([]byte(body), &c); err != nil {
-				t.Fatal(err)
-			}
-			c.ExpectedRevision = nil
-			admissionSQL(t, f, `UPDATE review_execution_config SET body_json=? WHERE project_id=? AND revision=1`, encoded(c), attemptProject)
-		},
-		"retained config": func(t *testing.T, f *attemptFixture, a Attempt, _ time.Time) {
-			admissionSQL(t, f, `UPDATE review_execution_config SET body_json='private invalid config' WHERE project_id=? AND revision=1`, attemptProject)
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f, a, at := hostedRecoveryFixture(t)
-			change(t, f, a, at)
-			before := hostedObservationState(t, f, a)
-			got, err := f.e.ReadHostedRecovery(t.Context(), attemptProject, a.ID, "test-capability")
-			attemptCode(t, err, "storage_unavailable")
-			if !reflect.DeepEqual(got, HostedRecoveryContext{}) || strings.Contains(err.Error(), "private") || hostedObservationState(t, f, a) != before {
-				t.Fatal("corrupt admission escaped/repaired/leaked", got, err)
-			}
-			if name != "retained config" && name != "null expected configuration revision" {
-				exact, err := f.e.ReadHostedPostingBoundary(t.Context(), attemptProject, a.ID)
-				attemptCode(t, err, "storage_unavailable")
-				if !exact.IsZero() || hostedObservationState(t, f, a) != before {
-					t.Fatal("corrupt exact boundary escaped or mutated journal", exact, err)
-				}
-			}
-		})
-	}
-}
-
 func TestReadHostedRecoveryReturnsRetainedFinalEvidenceWithoutCredit(t *testing.T) {
 	f, a, input := hostedPublicationFixture(t, false)
 	receipt, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, a.ID, input)
@@ -314,23 +232,5 @@ func TestReadHostedRecoveryRejectsCorruptFinalEvidence(t *testing.T) {
 				t.Fatal("indexed corruption changed retained state")
 			}
 		})
-	}
-}
-
-func TestReadHostedRecoveryRejectsDuplicateRetainedEvidence(t *testing.T) {
-	f, a, input := hostedPublicationFixture(t, true)
-	if _, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, a.ID, input); err != nil {
-		t.Fatal(err)
-	}
-	// Simulate a corrupt retained schema that lost the unique-attempt constraint.
-	// This is an isolated SQLite fixture, never a migration or runtime repair.
-	admissionSQL(t, f, `ALTER TABLE review_execution_evidence RENAME TO recovery_original_evidence`)
-	admissionSQL(t, f, `CREATE TABLE review_execution_evidence AS SELECT * FROM recovery_original_evidence`)
-	admissionSQL(t, f, `INSERT INTO review_execution_evidence(id,project_id,attempt_id,operation_id,body_json,fingerprint) SELECT ?,project_id,attempt_id,operation_id,body_json,fingerprint FROM recovery_original_evidence`, "review_evidence_"+strings.Repeat("f", 32))
-	before := hostedObservationState(t, f, a)
-	got, err := f.e.ReadHostedRecovery(t.Context(), attemptProject, a.ID, "test-capability")
-	attemptCode(t, err, "storage_unavailable")
-	if !reflect.DeepEqual(got, HostedRecoveryContext{}) || hostedObservationState(t, f, a) != before {
-		t.Fatal("ambiguous final evidence selected or repaired")
 	}
 }

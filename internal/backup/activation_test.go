@@ -322,37 +322,39 @@ func TestRecoveryStatusStrictMetadataAndRetainedClock(t *testing.T) {
 	}
 }
 
-func TestActivationMigratesV1ReceiptOriginsWithoutRewritingHistory(t *testing.T) {
-	source, db := receiptOriginSource(t, 1)
-	db.Close()
-	bundle, err := CreateFromDirectory(t.Context(), source.dir, filepath.Join(t.TempDir(), "bundles"))
-	if err != nil {
+func TestActivationRefusesBelowFloorWithoutChangingV1Receipts(t *testing.T) {
+	source, db := preFloorReceiptOriginSource(t, 1)
+	var sequence int64
+	if err := db.QueryRow(`SELECT COALESCE(MAX(sequence),0) FROM events`).Scan(&sequence); err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(t.TempDir(), "inactive")
-	restored, err := Restore(t.Context(), bundle.Path, dir)
-	if err != nil {
+	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	before := activationRows(t, dir)
+	// Reconstruct the inactive layout an older recovery executable could write.
+	// The core receipt-origin test independently proves the storage migration.
+	instance := core.NewID("instance")
+	manifest := Manifest{
+		ID:                 core.NewID("backup"),
+		SourceInstanceID:   source.store.InstanceID(),
+		SnapshotStartedAt:  time.Unix(1_800_000_000, 0).UTC().Format(time.RFC3339Nano),
+		SnapshotFinishedAt: time.Unix(1_800_000_001, 0).UTC().Format(time.RFC3339Nano),
+		EventSequence:      sequence,
+	}
+	if err := restoreIdentity(t.Context(), source.dir, manifest, instance, strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	before := backupFloorSourceTree(t, source.dir)
 	token := filepath.Join(t.TempDir(), "fresh.token")
-	os.WriteFile(token, []byte("synthetic-fresh-activation-token-1234567890"), 0600)
-	_, err = Activate(t.Context(), dir, ActivationRequest{ExpectedInstanceID: restored.InstanceID, FencedPredecessorID: restored.SourceInstanceID, AdminTokenFile: token})
-	if err != nil {
+	if err := os.WriteFile(token, []byte("synthetic-fresh-activation-token-1234567890"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	after := activationRows(t, dir)
-	if len(before["receipts"]) != len(after["receipts"]) {
-		t.Fatal("v1 receipts lost")
-	}
-	for i, row := range after["receipts"] {
-		if len(row) != len(before["receipts"][i])+2 || row[0] != source.store.InstanceID() ||
-			!reflect.DeepEqual(row[1:len(row)-1], before["receipts"][i]) {
-			t.Fatal("v1 predecessor receipts relabeled or rewritten")
-		}
-		if _, err := time.Parse(time.RFC3339Nano, row[len(row)-1].(string)); err != nil {
-			t.Fatalf("v1 predecessor receipt missing migration timestamp: %v", err)
-		}
+	_, err := Activate(t.Context(), source.dir, ActivationRequest{
+		ExpectedInstanceID: instance, FencedPredecessorID: manifest.SourceInstanceID, AdminTokenFile: token,
+	})
+	restoreCode(t, err, "backup_invalid")
+	if !reflect.DeepEqual(before, backupFloorSourceTree(t, source.dir)) {
+		t.Fatal("activation refusal changed the v1 database")
 	}
 }
 

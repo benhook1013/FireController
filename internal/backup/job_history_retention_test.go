@@ -75,12 +75,13 @@ func TestJobHistoryGapsPassInspectAndInactiveRestore(t *testing.T) {
 func TestJobHistoryInspectRefusesUnretainedCurrentOrInvalidPresentRow(t *testing.T) {
 	f := newRestoreFixture(t)
 	seedBackupJobSummaries(t, f)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, query := range []string{
 		"DELETE FROM job_history WHERE revision=2",
 		"UPDATE job_history SET state_json='{}' WHERE revision=1",
 	} {
 		t.Run(query, func(t *testing.T) {
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, query)
 			assertSharedProjectBundleRefused(t, bundle.Path)
 		})

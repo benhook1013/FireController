@@ -441,12 +441,22 @@ func TestPublishEvidenceOversizedDetailRollsBackInitialProjection(t *testing.T) 
 		t.Fatal(err)
 	}
 	scope := f.scope(t, attemptProject, f.writer, false)
-	for i := int64(0); i < 100; i++ {
-		body, err := f.e.DecideReviewFinding(context.Background(), scope, fmt.Sprintf("large-decision-%d", i), r.ID, FindingDecisionRequest{ExpectedRevision: adjudicationRevision(i * 2), Finding: i, Disposition: "accepted", Reason: strings.Repeat("<", 2048)})
-		adjudicationReceipt(t, body, err, r.ID, "adjudicated", i*2+1)
-		body, err = f.e.RecordFindingFix(context.Background(), scope, fmt.Sprintf("large-fix-%d", i), r.ID, FindingFixRequest{ExpectedRevision: adjudicationRevision(i*2 + 1), Finding: i, ExpectedSHA: adjudicationSHA(""), FixSHA: strings.Repeat("f", 40), ProofNote: strings.Repeat("<", 2048)})
-		adjudicationReceipt(t, body, err, r.ID, "fix_recorded", i*2+2)
+	positions := make([]int64, len(input.Review.Findings))
+	for i := range positions {
+		positions[i] = int64(i)
 	}
+	decisions := decisionBatch(0, positions...)
+	fixes := fixBatch(1, positions...)
+	expandedNote := strings.Repeat("<", 2048)
+	for i := range positions {
+		decisions.Items[i].Reason = expandedNote
+		fixes.Items[i].FixSHA = strings.Repeat("f", 40)
+		fixes.Items[i].ProofNote = expandedNote
+	}
+	response, err := f.e.DecideReviewFindings(t.Context(), scope, "large-decisions", r.ID, decisions)
+	adjudicationReceipt(t, response, err, r.ID, "adjudicated_batch", 1)
+	response, err = f.e.RecordFindingFixes(t.Context(), scope, "large-fixes", r.ID, fixes)
+	adjudicationReceipt(t, response, err, r.ID, "fixes_recorded_batch", 2)
 	// Demonstrate this fixture exceeds the existing native detail byte cap,
 	// rather than relying only on individually valid maximum field lengths.
 	evidence, state, err := func() (ReviewEvidence, ReviewAdjudication, error) {

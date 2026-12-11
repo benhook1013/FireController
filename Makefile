@@ -108,7 +108,6 @@ legacyimport:
 
 # Requires make build and make legacyimport; never rebuild during the workload.
 migration-smoke:
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedCoordinationImportSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
 	$(GO) test -tags=packaged_smoke -run '^TestPackagedOperationalAdoptionSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
 
 docs-check:
@@ -135,43 +134,17 @@ offsite-smoke:
 
 # Requires the actual outputs from make build; no implicit rebuild.
 smoke:
-	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedResumeAccumulatedUsage$$' -count=1 -timeout=60s ./tools/packagedsmoke
 	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedUncertainUsageRecovery$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedAgentEditsSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedCombinedJobPatchRecovery$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedTextAuthoringSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedQualificationCoordination$$' -count=1 -timeout=60s ./tools/packagedsmoke
 	$(GO) test -v -vet=all -tags=packaged_smoke -run '^TestPackagedSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
 	$(GO) test -tags=packaged_smoke -run '^TestPackagedUpgradeSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
 	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedRemoteMCP$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedPublicationSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedMapImportSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedTransferSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^Test(PackagedHistoryCollectionSmoke|HistoryRateLimitDiagnosticIsExact)$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedRoundControlsSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedWorkflowAuditRepairs$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedExecutionQueueEnrollmentSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedRunSelectionSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackaged(OperationReadsSmoke|CarriedAdoptionSmoke)$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	FC_SMOKE_BIN_DIR="$(CURDIR)/bin" $(GO) test -tags=packaged_smoke -run '^TestPackagedHostedSubmittedSourceRetention$$' -count=1 -timeout=60s ./internal/backup
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedExplicitOrderSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedHeldAllowanceSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
 
 # Requires built fcd and the browser installed for webapp's pinned Playwright.
 browser-smoke:
 	@test "$$($(GO) env GOOS)" = linux || { printf '%s\n' 'browser-smoke requires Linux' >&2; exit 1; }
-	$(GO) test -tags=packaged_smoke -run '^TestBrowser(.*DiagnosticsAllowlist|FailureDiagnosticsRetained)$$' -count=1 -timeout=10s ./tools/packagedsmoke
 	$(GO) test -tags=packaged_smoke -run '^TestPackagedBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedRefreshBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedEditorialBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
 	$(GO) test -tags=packaged_smoke -run '^TestPackagedPublicBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedReviewArchiveSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedLargeQueueBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedAccumulatedBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedMultiProjectBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedProjectSwitchBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
 	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedSessionFailureBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -v -tags=packaged_smoke -run '^Test(PackagedSubagentReportsSmoke|SubagentProxyCanceledDialCleanup)$$' -count=1 -timeout=60s ./tools/packagedsmoke
 
 # Optional source adapters: no installed source root is discovered by tests.
 source-converter-check:

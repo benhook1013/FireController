@@ -37,7 +37,12 @@ func newAttemptFixture(t *testing.T) *attemptFixture {
 
 func newAttemptFixtureWithPolicy(t *testing.T, configured bool) *attemptFixture {
 	t.Helper()
-	f := &attemptFixture{httpFixture: newHTTPFixtureWithPolicy(t, configured)}
+	return attemptFixtureFromHTTP(t, newHTTPFixtureWithPolicy(t, configured))
+}
+
+func attemptFixtureFromHTTP(t *testing.T, httpFixture *httpFixture) *attemptFixture {
+	t.Helper()
+	f := &attemptFixture{httpFixture: httpFixture}
 	phaseStarted := time.Now()
 	var err error
 	f.e, err = New(f.store, attemptCapabilities)

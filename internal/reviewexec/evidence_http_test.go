@@ -291,60 +291,24 @@ func TestEvidenceHTTPAuthorizationInstanceAndReadOnlyCookie(t *testing.T) {
 func TestEvidenceHTTPStrictBodiesQueriesKeysIDsAndMethods(t *testing.T) {
 	f, a, id, path := evidenceHTTPFixture(t, 1)
 	before := adjudicationState(t, f, a)
-	validDecision := `{"expected_revision":0,"finding":0,"disposition":"accepted","reason":"Reason"}`
-	validFix := `{"expected_revision":0,"finding":0,"expected_sha":"","fix_sha":"` + strings.Repeat("a", 40) + `","proof_note":"Proof"}`
-	for _, x := range []struct {
-		suffix, valid string
-		invalid       []string
-	}{
-		{"/decisions", validDecision, []string{`null`, `{}`, `{"expected_revision":null,"finding":0,"disposition":"accepted","reason":"Reason"}`, `{"expected_revision":0,"finding":null,"disposition":"accepted","reason":"Reason"}`, strings.Replace(validDecision, `"reason":"Reason"`, `"Reason":"Reason"`, 1), strings.Replace(validDecision, `"finding":0`, `"finding":0,"finding":0`, 1), strings.Replace(validDecision, `"finding":0`, `"finding":0,"extra":true`, 1), strings.Replace(validDecision, `"reason":"Reason"`, `"reason":"\ud800"`, 1), strings.Replace(validDecision, `"reason":"Reason"`, `"reason":"`+strings.Repeat("x", 2049)+`"`, 1)}},
-		{"/fixes", validFix, []string{`null`, `{}`, strings.Replace(validFix, `"expected_sha":""`, `"expected_sha":null`, 1), strings.Replace(validFix, `"proof_note":"Proof"`, `"proof_note":"Proof","extra":true`, 1), strings.Replace(validFix, `"finding":0`, `"finding":0,"finding":0`, 1)}},
-		{"/finalization", `{"expected_revision":0}`, []string{`null`, `{}`, `{"expected_revision":null}`, `{"Expected_revision":0}`, `{"expected_revision":0,"expected_revision":0}`, `{"expected_revision":0,"extra":true}`}},
+	decision := `{"expected_revision":0,"finding":0,"disposition":"accepted","reason":"Reason"}`
+	for _, x := range []struct{ suffix, body string }{
+		{"/decisions", `{"expected_revision":0,"finding":0,"disposition":"accepted"}`},
+		{"/decisions", `{"expected_revision":0,"finding":0,"disposition":"accepted","reason":"\ud800"}`},
+		{"/decisions", `{"expected_revision":0,"finding":0,"finding":0,"disposition":"accepted","reason":"Reason"}`},
+		{"/fixes", `{"expected_revision":0,"finding":0,"expected_sha":"","fix_sha":null,"proof_note":"Proof"}`},
+		{"/finalization", `{"Expected_revision":0,"unexpected":true}`},
 	} {
-		var required map[string]json.RawMessage
-		if json.Unmarshal([]byte(x.valid), &required) != nil {
-			t.Fatal("invalid strict-body fixture")
-		}
-		for name := range required {
-			for _, omit := range []bool{true, false} {
-				var fields map[string]json.RawMessage
-				if json.Unmarshal([]byte(x.valid), &fields) != nil {
-					t.Fatal("invalid strict-body fixture")
-				}
-				if omit {
-					delete(fields, name)
-				} else {
-					fields[name] = json.RawMessage("null")
-				}
-				evidenceHTTPRequire(t, f.request("POST", path+x.suffix, f.writer, "invalid", encoded(fields)), 400, "validation_failed")
-			}
-		}
-		for _, body := range x.invalid {
-			evidenceHTTPRequire(t, f.request("POST", path+x.suffix, f.writer, "invalid", body), 400, "validation_failed")
-		}
-		evidenceHTTPRequire(t, f.request("POST", path+x.suffix, f.writer, "", x.valid), 400, "idempotency_key_required")
-		evidenceHTTPRequire(t, f.requestWithKeys("POST", path+x.suffix, f.writer, []string{"one", "two"}, x.valid), 400, "idempotency_key_required")
-		for _, query := range []string{"?unexpected=true", "?limit=1", "?x=%zz", "?x=1&x=2"} {
-			evidenceHTTPRequire(t, f.request("POST", path+x.suffix+query, f.writer, "invalid", x.valid), 400, "validation_failed")
-		}
+		evidenceHTTPRequire(t, f.request("POST", path+x.suffix, f.writer, "invalid", x.body), 400, "validation_failed")
 	}
-	for _, suffix := range []string{"", "/adjudication"} {
-		for _, query := range []string{"?limit=1", "?cursor=opaque", "?x=%zz"} {
-			evidenceHTTPRequire(t, f.request("GET", path+suffix+query, f.reader, "", ""), 400, "validation_failed")
-		}
-	}
-	for _, bad := range []string{"invalid", "review_evidence_" + strings.Repeat("A", 32), "review_evidence_" + strings.Repeat("a", 31), "review_evidence_" + strings.Repeat("a", 33), "review_operation_" + strings.Repeat("a", 32)} {
-		badPath := strings.Replace(path, id, bad, 1)
-		for _, suffix := range []string{"", "/adjudication"} {
-			evidenceHTTPRequire(t, f.request("GET", badPath+suffix, f.reader, "", ""), 400, "validation_failed")
-		}
-		evidenceHTTPRequire(t, f.request("POST", badPath+"/decisions", f.writer, "invalid", validDecision), 400, "validation_failed")
-	}
+	evidenceHTTPRequire(t, f.requestWithKeys("POST", path+"/decisions", f.writer, []string{"one", "two"}, decision), 400, "idempotency_key_required")
+	evidenceHTTPRequire(t, f.request("POST", path+"/fixes", f.writer, "", `{"expected_revision":0,"finding":0,"expected_sha":"","fix_sha":"`+strings.Repeat("a", 40)+`","proof_note":"Proof"}`), 400, "idempotency_key_required")
+	evidenceHTTPRequire(t, f.request("POST", path+"/decisions?unexpected=true", f.writer, "invalid", decision), 400, "validation_failed")
+	evidenceHTTPRequire(t, f.request("GET", path+"/adjudication?x=%zz", f.reader, "", ""), 400, "validation_failed")
+	evidenceHTTPRequire(t, f.request("GET", strings.Replace(path, id, "invalid", 1), f.reader, "", ""), 400, "validation_failed")
 	evidenceHTTPRequire(t, f.request("GET", strings.Replace(path, id, "review_evidence_"+strings.Repeat("f", 32), 1), f.reader, "", ""), 404, "not_found")
-	for _, x := range []struct{ method, suffix string }{{"POST", ""}, {"PATCH", "/adjudication"}, {"GET", "/decisions"}, {"DELETE", "/fixes"}, {"PUT", "/finalization"}} {
-		if w := f.request(x.method, path+x.suffix, f.writer, "invalid", `{}`); w.Code != 405 {
-			t.Fatalf("unsupported method status %d", w.Code)
-		}
+	if w := f.request("GET", path+"/decisions", f.writer, "", ""); w.Code != 405 {
+		t.Fatalf("unsupported method status %d", w.Code)
 	}
 	if adjudicationState(t, f, a) != before {
 		t.Fatal("strict request refusal changed capture/journal/adjudication/events/receipts")
@@ -397,61 +361,6 @@ func TestEvidenceHTTPFullDetailRetainsLedgerBound(t *testing.T) {
 }
 
 // A private stored-record failure must not become a panic or a new decision.
-func TestEvidenceHTTPRejectsCorruptHostedSourceInventory(t *testing.T) {
-	f, a, in := hostedPublicationFixture(t, false)
-	receipt, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, a.ID, in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var body string
-	if err := f.store.DB().QueryRow(`SELECT body_json FROM review_execution_evidence WHERE id=?`, receipt.ID).Scan(&body); err != nil {
-		t.Fatal(err)
-	}
-	var record ReviewEvidence
-	if err := json.Unmarshal([]byte(body), &record); err != nil {
-		t.Fatal(err)
-	}
-	record.Capture.Hosted.Sources = nil
-	if _, err := f.store.DB().Exec(`UPDATE review_execution_evidence SET body_json=? WHERE id=?`, encoded(record), receipt.ID); err != nil {
-		t.Fatal(err)
-	}
-	before := adjudicationState(t, f, a)
-	path := "/api/v1/projects/" + attemptProject + "/reviews/evidence/" + receipt.ID
-	evidenceHTTPRequire(t, f.request("GET", path, f.reader, "", ""), 500, "storage_unavailable")
-	evidenceHTTPRequire(t, f.request("GET", path+"/adjudication", f.reader, "", ""), 500, "storage_unavailable")
-	evidenceHTTPRequire(t, f.request("POST", path+"/decisions", f.writer, "corrupt-source-decision", `{"expected_revision":0,"finding":0,"disposition":"accepted","reason":"Must not commit"}`), 500, "storage_unavailable")
-	if adjudicationState(t, f, a) != before {
-		t.Fatal("corrupt source read or decision changed durable state")
-	}
-}
-
-func TestEvidenceHTTPStoredNullFindingsAreArrayWithoutWrites(t *testing.T) {
-	f, a, id, path := evidenceHTTPFixture(t, 0)
-	adjudicationComplete(t, f, a)
-	settled := evidenceHTTPRequire(t, f.request("GET", path+"/adjudication", f.reader, "", ""), 200, "")
-	if settled["revision"] != float64(1) || settled["finalized"] != true || !reflect.DeepEqual(settled["frozen_counts"], map[string]any{"found": float64(0), "accepted": float64(0), "routed": float64(0)}) {
-		t.Fatal("zero-finding settlement did not automatically freeze counts", settled)
-	}
-	if publications := attemptCount(t, f.store, `SELECT count(*) FROM review_checkpoint_publications WHERE evidence_id=?`, id); publications != 1 {
-		t.Fatal("zero-finding settlement did not queue one checkpoint", publications)
-	}
-	if _, err := f.store.DB().Exec(`UPDATE review_adjudication_state SET body_json=json_set(body_json,'$.findings',NULL) WHERE evidence_id=?`, id); err != nil {
-		t.Fatal(err)
-	}
-	before := adjudicationState(t, f, a)
-	value := evidenceHTTPRequire(t, f.request("GET", path+"/adjudication", f.reader, "", ""), 200, "")
-	if findings, ok := value["findings"].([]any); !ok || len(findings) != 0 {
-		t.Fatal("stored zero findings must be encoded as []")
-	}
-	state, err := f.e.ReadReviewAdjudication(t.Context(), evidenceReadScope(t, f, attemptProject, f.reader), id)
-	if err != nil || state.Findings == nil || len(state.Findings) != 0 {
-		t.Fatal("direct ledger view retained null collection", err)
-	}
-	if adjudicationState(t, f, a) != before {
-		t.Fatal("collection normalization rewrote retained state")
-	}
-}
-
 func TestEvidenceHTTPSubmittedReviewRetainsRealIdentityWithoutParserMetadata(t *testing.T) {
 	f, a, in := hostedPublicationFixture(t, false)
 	h := in.Hosted

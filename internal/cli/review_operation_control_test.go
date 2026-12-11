@@ -4,65 +4,34 @@ import (
 	"encoding/json"
 	"github.com/benhook1013/FireController/internal/cli"
 	"github.com/benhook1013/FireController/internal/client"
-	"github.com/benhook1013/FireController/internal/strictjson"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
-func TestReviewOperationControlCLIActualRevisionReplayAndBinding(t *testing.T) {
-	f, project, worker := reviewExecutionFixture(t, true)
+func TestReviewOperationControlCLIBoundWire(t *testing.T) {
+	id := "review_operation_" + strings.Repeat("a", 32)
+	var requests atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/control") && (r.Header.Get("X-FC-Worker") != worker || !strings.HasPrefix(r.URL.Path, "/api/v1/projects/"+project+"/")) {
-			t.Error("control lost identity/project")
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/instance" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"instance_id": wireInstance})
+			return
 		}
-		f.handler.ServeHTTP(w, r)
+		requests.Add(1)
+		var input client.ReviewOperationControl
+		if json.NewDecoder(r.Body).Decode(&input) != nil || input.ExpectedRevision != 3 || input.Action != "pause" || r.Method != http.MethodPost || r.URL.Path != "/api/v1/projects/"+wireProject+"/reviews/operations/"+id+"/control" || r.Header.Get("X-FC-Worker") != wireWorker || r.Header.Get("X-FC-Instance") != wireInstance || r.Header.Get("Authorization") != "Bearer "+wireToken || r.Header.Get("Idempotency-Key") != "pause-key" {
+			t.Error("control lost explicit action, key or bound scope", input)
+		}
+		_ = json.NewEncoder(w).Encode(client.ReviewOperationControlReceipt{ID: id, State: "queued", Revision: 4, Paused: true})
 	}))
 	defer server.Close()
-	profiles := mutationProfiles(t, f, server.URL, map[string][2]string{"builder": {project, worker}})
-	code, out, stderr := mutationInvoke(t, profiles, "builder", reviewRequestArgs()...)
-	var queued struct {
-		ID         string                            `json:"id"`
-		State      string                            `json:"state"`
-		Revision   int64                             `json:"revision"`
-		Diagnostic *client.ReviewOperationDiagnostic `json:"diagnostic,omitempty"`
-	}
-	if code != 0 || stderr != "" || strictjson.Decode([]byte(out), &queued) != nil || queued.State != "queued" || queued.Revision != 1 || !strings.HasPrefix(queued.ID, "review_operation_") {
-		t.Fatal("invalid adapted queued receipt", code, out, stderr)
-	}
-	id := queued.ID
-	invoke := func(action, rev, key string) client.ReviewOperationControlReceipt {
-		t.Helper()
-		code, out, stderr := mutationInvoke(t, profiles, "builder", "reviews", "operation-control", id, "--action", action, "--expect-revision", rev, "--key", key)
-		var v client.ReviewOperationControlReceipt
-		if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &v) != nil {
-			t.Fatal(code, out, stderr)
-		}
-		return v
-	}
-	paused := invoke("pause", "1", "pause")
-	if !paused.Paused || paused.Revision != 2 {
-		t.Fatal(paused)
-	}
-	if replay := invoke("pause", "1", "pause"); replay != paused {
-		t.Fatal("replay changed", replay)
-	}
-	code, out, stderr = mutationInvoke(t, profiles, "builder", "reviews", "operation-control", id, "--action", "resume", "--expect-revision", "1", "--key", "stale")
-	if code != cli.ExitConflict || out != "" || !strings.Contains(stderr, "review_conflict") {
-		t.Fatal(code, out, stderr)
-	}
-	code, out, stderr = mutationInvoke(t, profiles, "builder", "reviews", "operation", id)
-	if code != 0 || !strings.Contains(out, `"wait":{"paused":true}`) {
-		t.Fatal(code, out, stderr)
-	}
-	resumed := invoke("resume", "2", "resume")
-	if resumed.Paused || resumed.Revision != 3 {
-		t.Fatal(resumed)
-	}
-	cancelled := invoke("cancel", "3", "cancel")
-	if cancelled.State != "cancelled" || cancelled.Revision != 4 {
-		t.Fatal(cancelled)
+	code, stdout, stderr := mutationInvoke(t, wireCLIProfile(t, server.URL), "chosen", "reviews", "operation-control", id, "--action", "pause", "--expect-revision", "3", "--key", "pause-key")
+	var receipt client.ReviewOperationControlReceipt
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(stdout), &receipt) != nil || receipt.ID != id || !receipt.Paused || receipt.Revision != 4 || requests.Load() != 1 {
+		t.Fatal(code, stdout, stderr)
 	}
 }
 

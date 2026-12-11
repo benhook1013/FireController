@@ -15,7 +15,6 @@ func TestSourceRefusalBackupPreservesOriginalComparison(t *testing.T) {
 		reason string
 		value  reviewexec.SourceRefusal
 	}{
-		{"predecessor_parent_moved", reviewexec.SourceRefusal{PullNumber: 4, ParentPullNumber: 6, ObservedBaseSHA: strings.Repeat("a", 40), ExpectedParentSHA: strings.Repeat("b", 40)}},
 		{"parent_unavailable", reviewexec.SourceRefusal{PullNumber: 2, BaseRef: "codex/former-parent"}},
 		{"predecessor_unfinished", reviewexec.SourceRefusal{PullNumber: 4, Cause: "discovery_incomplete"}},
 		{"parent_moved", reviewexec.SourceRefusal{PullNumber: 2, ParentPullNumber: 4, ObservedBaseSHA: strings.Repeat("a", 40), ExpectedParentSHA: strings.Repeat("b", 40)}},
@@ -30,13 +29,6 @@ func sourceRefusalBackup(t *testing.T, reason string, value reviewexec.SourceRef
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantVersion := "3"
-	if reason == "predecessor_parent_moved" {
-		wantVersion = "1"
-		if _, err := f.store.DB().Exec(`UPDATE metadata SET value='1' WHERE key='schema:review_source_refusals'`); err != nil {
-			t.Fatal(err)
-		}
-	}
 	var attempt string
 	if err := f.store.DB().QueryRow(`SELECT id FROM review_execution_attempts WHERE state='preparing'`).Scan(&attempt); err != nil {
 		t.Fatal(err)
@@ -47,31 +39,6 @@ func sourceRefusalBackup(t *testing.T, reason string, value reviewexec.SourceRef
 	body, _ := json.Marshal(value)
 	if _, err := f.store.DB().Exec(`UPDATE review_execution_transitions SET source_refusal_json=? WHERE attempt_id=? AND state='held'`, string(body), attempt); err != nil {
 		t.Fatal(err)
-	}
-	if reason == "parent_unavailable" || reason == "predecessor_unfinished" || reason == "parent_moved" {
-		oldVersion := "1"
-		wantVersion = "2"
-		if reason == "predecessor_unfinished" {
-			oldVersion, wantVersion = "2", "3"
-		}
-		if reason == "parent_moved" {
-			oldVersion, wantVersion = "3", "4"
-		}
-		if _, err := f.store.DB().Exec(`UPDATE metadata SET value=? WHERE key='schema:review_source_refusals'`, oldVersion); err != nil {
-			t.Fatal(err)
-		}
-		tx, err := f.store.DB().BeginTx(t.Context(), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		refused := reviewexec.ValidateSourceRefusalsSnapshot(t.Context(), tx)
-		tx.Rollback()
-		if refused == nil {
-			t.Fatal("new refusal accepted under old format metadata")
-		}
-		if _, err := f.store.DB().Exec(`UPDATE metadata SET value=? WHERE key='schema:review_source_refusals'`, wantVersion); err != nil {
-			t.Fatal(err)
-		}
 	}
 	var indexVersion string
 	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_execution_indexes'`).Scan(&indexVersion); err != nil || indexVersion != "3" {
@@ -92,7 +59,7 @@ func sourceRefusalBackup(t *testing.T, reason string, value reviewexec.SourceRef
 	}
 	defer db.Close()
 	var version string
-	if err := db.QueryRow(`SELECT value FROM metadata WHERE key='schema:review_source_refusals'`).Scan(&version); err != nil || version != wantVersion {
+	if err := db.QueryRow(`SELECT value FROM metadata WHERE key='schema:review_source_refusals'`).Scan(&version); err != nil || version != "4" {
 		t.Fatal("format gate was lost", version, err)
 	}
 	if err := db.QueryRow(`SELECT value FROM metadata WHERE key='schema:review_execution_indexes'`).Scan(&indexVersion); err != nil || indexVersion != "3" {

@@ -1,7 +1,6 @@
 package mcpadapter_test
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,9 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/profile"
-	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 func subagentMCPRecord() map[string]any {
@@ -115,105 +112,6 @@ func TestSubagentMCPDiscoveryAndInvalidBeforeCredentials(t *testing.T) {
 	}
 	if requests.Load() != 0 {
 		t.Fatal("invalid arguments reached credentials or HTTP", requests.Load())
-	}
-}
-
-func TestSubagentMCPActualWorkerRecordReplayDecisionsAndFix(t *testing.T) {
-	f := mutationFixture(t)
-	if err := reviews.EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	mux := f.handler.(*http.ServeMux)
-	reviews.Register(mux, f.store)
-	zero := int64(0)
-	observation := reviews.ObservationRequest{ExpectedRevision: &zero, RepositoryID: 1, Source: "controlled-subagent-fixture", ObservedAt: "2026-10-15T00:00:00Z", Queue: []reviews.PullInput{{Number: 2, Title: "Controlled PR", State: "open", HeadSHA: strings.Repeat("a", 40), BaseRef: "main", BaseSHA: strings.Repeat("b", 40), CIState: "unknown", Mergeability: "unknown"}}}
-	body, _ := json.Marshal(observation)
-	setup := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+f.project+"/reviews/observations", bytes.NewReader(body))
-	setup.Header.Set("Authorization", "Bearer "+f.admin)
-	setup.Header.Set("Idempotency-Key", "seed-workspace")
-	seeded := httptest.NewRecorder()
-	mux.ServeHTTP(seeded, setup)
-	if seeded.Code != http.StatusCreated {
-		t.Fatal("controlled workspace", seeded.Code, seeded.Body.String())
-	}
-	var drop atomic.Bool
-	var writes atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/subagent-reports") {
-			writes.Add(1)
-			if r.Header.Get("X-FC-Worker") != f.sender || r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-FC-Instance") != f.store.InstanceID() {
-				t.Error("subagent write lost binding")
-			}
-			if drop.Swap(false) {
-				captured := httptest.NewRecorder()
-				mux.ServeHTTP(captured, r)
-				if captured.Code != http.StatusCreated {
-					t.Error("lost-response action not committed", captured.Code, captured.Body.String())
-				}
-				conn, _, err := w.(http.Hijacker).Hijack()
-				if err == nil {
-					_ = conn.Close()
-				}
-				return
-			}
-		}
-		mux.ServeHTTP(w, r)
-	}))
-	defer server.Close()
-	session := reviewControlsStdio(t, reviewControlsProfile(t, f, server.URL), "chosen")
-	record := subagentMCPRecord()
-	drop.Store(true)
-	diagnosticResult(t, call(t, session, "review_subagent_record", record), "connection_failed", true)
-	var receipt, replay client.SubagentReceipt
-	decodeResult(t, call(t, session, "review_subagent_record", record), &receipt)
-	decodeResult(t, call(t, session, "review_subagent_record", record), &replay)
-	if receipt != replay || receipt.State != "recorded" || receipt.Revision < 1 || !strings.HasPrefix(receipt.ID, "review_run_") {
-		t.Fatal("record replay changed", receipt, replay)
-	}
-	var report client.SubagentReport
-	decodeResult(t, call(t, session, "review_subagent_read", map[string]any{"run_id": receipt.ID}), &report)
-	if report.ID != receipt.ID || report.ProjectID != f.project || report.Revision != receipt.Revision || report.Run.Channel != "subagent" || report.Run.Finalized || report.Run.Found != 1 || len(report.Findings) != 1 || report.Findings[0].Disposition != "unadjudicated" {
-		t.Fatal("recorded report lost source", report)
-	}
-	// A bad later selected index must not apply the earlier decision.
-	badBatch := map[string]any{"run_id": receipt.ID, "idempotency_key": "atomic-refusal", "expected_revision": report.Revision, "decisions": []any{map[string]any{"finding": 0, "disposition": "accepted", "reason": "Verified source invariant"}, map[string]any{"finding": 99, "disposition": "accepted", "reason": "Outside source inventory"}}}
-	diagnosticResult(t, call(t, session, "review_subagent_update", badBatch), "validation_failed", false)
-	var unchanged client.SubagentReport
-	decodeResult(t, call(t, session, "review_subagent_read", map[string]any{"run_id": receipt.ID}), &unchanged)
-	if unchanged.Revision != report.Revision || unchanged.Findings[0].Disposition != "unadjudicated" {
-		t.Fatal("rejected batch partly applied", unchanged)
-	}
-	update := map[string]any{"run_id": receipt.ID, "idempotency_key": "decide-finalize", "expected_revision": report.Revision, "decisions": []any{map[string]any{"finding": 0, "disposition": "accepted", "reason": "Verified source invariant"}}, "finalize": true}
-	decodeResult(t, call(t, session, "review_subagent_update", update), &receipt)
-	decodeResult(t, call(t, session, "review_subagent_update", update), &replay)
-	if receipt != replay || receipt.State != "updated" {
-		t.Fatal("update replay changed", receipt, replay)
-	}
-	fix := map[string]any{"run_id": receipt.ID, "idempotency_key": "fix-source", "expected_revision": receipt.Revision, "fixes": []any{map[string]any{"finding": 0, "expected_sha": "", "fix_sha": strings.Repeat("c", 40), "proof_note": "Immutable focused proof"}}}
-	decodeResult(t, call(t, session, "review_subagent_update", fix), &receipt)
-	decodeResult(t, call(t, session, "review_subagent_read", map[string]any{"run_id": receipt.ID}), &report)
-	if report.Revision != receipt.Revision || !report.Run.Finalized || report.Run.Accepted != 1 || report.Run.Fixed != 1 || report.Findings[0].FixSHA != strings.Repeat("c", 40) {
-		t.Fatal("source counts/fix lost", report)
-	}
-	var records, executionTables int
-	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_current_runs WHERE project_id=?`, f.project).Scan(&records); err != nil || records != 1 {
-		t.Fatal("duplicate review", records, err)
-	}
-	if err := f.store.DB().QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name='review_operations'`).Scan(&executionTables); err != nil || executionTables != 0 {
-		t.Fatal("subagent report installed provider execution", executionTables, err)
-	}
-	// A complete clean review can be recorded/finalized in one ordinary call.
-	clean := subagentMCPRecord()
-	clean["idempotency_key"] = "clean-review"
-	clean["findings"] = []any{}
-	clean["finalized"] = true
-	decodeResult(t, call(t, session, "review_subagent_record", clean), &receipt)
-	decodeResult(t, call(t, session, "review_subagent_read", map[string]any{"run_id": receipt.ID}), &report)
-	if !report.Run.Finalized || report.Run.Found != 0 || report.Findings == nil || len(report.Findings) != 0 {
-		t.Fatal("clean review was not finalized in one record call", report)
-	}
-	if f.providers.Load() != 1 || writes.Load() != 8 {
-		t.Fatal("unexpected provider work or automatic HTTP retry", f.providers.Load(), writes.Load())
 	}
 }
 

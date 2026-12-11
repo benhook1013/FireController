@@ -1,12 +1,9 @@
 package mcpadapter_test
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -58,65 +55,48 @@ func TestReviewRoundsMCPArgumentsBeforeCredentials(t *testing.T) {
 	}
 }
 
-func TestReviewRoundsMCPActualAuthorityGrantCloseAndReplay(t *testing.T) {
-	f, handler, _ := reviewControlsFixture(t)
-	server := httptest.NewServer(handler)
+func TestReviewRoundsMCPExplicitGrantAndTaperWire(t *testing.T) {
+	binding := localContext()
+	var posts atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/instance" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"instance_id": binding.InstanceID})
+			return
+		}
+		posts.Add(1)
+		var input client.ConfigureReviewRoundControlRequest
+		if json.NewDecoder(r.Body).Decode(&input) != nil || input.ExpectedRevision == nil || r.Method != http.MethodPost || r.URL.Path != "/api/v1/projects/"+binding.ProjectID+"/reviews/rounds/2/cli" || r.Header.Get("X-FC-Worker") != binding.WorkerID {
+			t.Error("round control lost bound target or revision")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch input.Action {
+		case "grant":
+			if r.Header.Get("Idempotency-Key") != "grant-once" || *input.ExpectedRevision != 1 || input.Minimum == nil || *input.Minimum != 2 || input.Maximum == nil || *input.Maximum != 5 || input.Taper != nil {
+				t.Error("grant changed its exact fields")
+			}
+			_ = json.NewEncoder(w).Encode(client.ReviewRoundControlReceipt{PullNumber: 2, Channel: "cli", Revision: 2, Epoch: 1, Outcome: "granted", MinimumTotal: 3, MaximumTotal: 6, Pending: 1})
+		case "taper":
+			if r.Header.Get("Idempotency-Key") != "taper-once" || *input.ExpectedRevision != 2 || input.Taper == nil || *input.Taper != 1 || input.Minimum != nil || input.Maximum != nil {
+				t.Error("taper changed its exact fields")
+			}
+			_ = json.NewEncoder(w).Encode(client.ReviewRoundControlReceipt{PullNumber: 2, Channel: "cli", Revision: 3, Epoch: 1, Outcome: "taper_updated"})
+		default:
+			t.Error("unexpected action", input.Action)
+		}
+	}))
 	defer server.Close()
-	binding := profile.Context{Profile: "chosen", ServerURL: server.URL, InstanceID: f.store.InstanceID(), ProjectID: f.project, WorkerID: f.sender}
-	credential := filepath.Join(t.TempDir(), "admin.token")
-	if err := os.WriteFile(credential, []byte(f.admin), 0600); err != nil {
-		t.Fatal(err)
+	bound := binding
+	bound.ServerURL = server.URL
+	session := reviewControlsStdio(t, profiles(t, map[string]profile.Context{"chosen": bound}, credential(t)), "chosen")
+	var receipt client.ReviewRoundControlReceipt
+	decodeResult(t, call(t, session, "review_rounds_configure", map[string]any{"pull_number": 2, "channel": "cli", "expected_revision": 1, "idempotency_key": "grant-once", "action": "grant", "minimum": 2, "maximum": 5}), &receipt)
+	if receipt.Revision != 2 || receipt.Outcome != "granted" || receipt.Pending != 1 || receipt.MinimumTotal != 3 || receipt.MaximumTotal != 6 {
+		t.Fatal(receipt)
 	}
-	session := reviewControlsStdio(t, profiles(t, map[string]profile.Context{"chosen": binding}, credential), "chosen")
-	var before client.ReviewRoundControl
-	decodeResult(t, call(t, session, "review_rounds_read", map[string]any{"pull_number": 2, "channel": "cli"}), &before)
-	if !before.Configured || before.Revision != 1 || before.Epoch != 1 || before.Minimum != 2 || before.Maximum != 6 || before.Taper != 2 || before.Used != 0 || before.Dry != 0 {
-		t.Fatal("new MCP enrollment lost CLI defaults", before)
-	}
-	var initialHosted client.ReviewRoundControl
-	decodeResult(t, call(t, session, "review_rounds_read", map[string]any{"pull_number": 2, "channel": "hosted"}), &initialHosted)
-	// This fixture enrolls CLI only; defaults do not grant another channel.
-	if initialHosted.Configured || initialHosted.Revision != 0 {
-		t.Fatal("CLI-only enrollment granted Hosted", initialHosted)
-	}
-	grant := map[string]any{"pull_number": 2, "channel": "cli", "expected_revision": 1, "idempotency_key": "mcp-grant-once", "action": "grant", "minimum": 2, "maximum": 5}
-	var receipt, replay client.ReviewRoundControlReceipt
-	decodeResult(t, call(t, session, "review_rounds_configure", grant), &receipt)
-	decodeResult(t, call(t, session, "review_rounds_configure", grant), &replay)
-	if receipt != replay || receipt.Pending != 1 || receipt.MaximumTotal != 6 || receipt.Revision != 2 || receipt.Epoch != 1 || receipt.Outcome != "granted" {
-		t.Fatal("grant replay changed receipt", receipt, replay)
-	}
-	var configured client.ReviewRoundControl
-	decodeResult(t, call(t, session, "review_rounds_read", map[string]any{"pull_number": 2, "channel": "cli"}), &configured)
-	// The enrollment's queued request is pending, so the grant counts beyond it.
-	if !configured.Configured || configured.Minimum != 3 || configured.Maximum != 6 || configured.Pending != 1 || configured.Taper != 2 || configured.Used != 0 {
-		t.Fatal("grant read changed selected policy")
-	}
-	close := map[string]any{"pull_number": 2, "channel": "cli", "expected_revision": 2, "idempotency_key": "mcp-close-once", "action": "close"}
-	decodeResult(t, call(t, session, "review_rounds_configure", close), &receipt)
-	if receipt.Revision != 3 || receipt.Epoch != 1 || receipt.Outcome != "closed" {
-		t.Fatal("close reset grant")
-	}
-	taper := map[string]any{"pull_number": 2, "channel": "cli", "expected_revision": 3, "idempotency_key": "mcp-taper-once", "action": "taper", "taper": 1}
-	decodeResult(t, call(t, session, "review_rounds_configure", taper), &receipt)
-	decodeResult(t, call(t, session, "review_rounds_configure", taper), &replay)
-	if receipt != replay || receipt.Revision != 4 || receipt.Epoch != 1 || receipt.Outcome != "taper_updated" {
-		t.Fatal("taper replay changed receipt", receipt, replay)
-	}
-	var changed client.ReviewRoundControl
-	decodeResult(t, call(t, session, "review_rounds_read", map[string]any{"pull_number": 2, "channel": "cli"}), &changed)
-	if changed.Taper != 1 || !changed.Closed || changed.Minimum != configured.Minimum || changed.Maximum != configured.Maximum || changed.Used != configured.Used || changed.Dry != configured.Dry || changed.Epoch != configured.Epoch {
-		t.Fatal("taper changed explicit closure, grants or progress", changed)
-	}
-	var hosted client.ReviewRoundControl
-	decodeResult(t, call(t, session, "review_rounds_read", map[string]any{"pull_number": 2, "channel": "hosted"}), &hosted)
-	if hosted != initialHosted {
-		t.Fatal("CLI closure changed Hosted defaults", hosted)
-	}
-	ordinary := reviewControlsStdio(t, reviewControlsProfile(t, f, server.URL), "chosen")
-	decodeResult(t, call(t, ordinary, "review_rounds_configure", map[string]any{"pull_number": 2, "channel": "hosted", "expected_revision": 0, "idempotency_key": "nonadmin", "action": "close"}), &receipt)
-	var count int
-	if err := f.store.DB().QueryRowContext(context.Background(), `SELECT count(*) FROM review_operations`).Scan(&count); err != nil || count != 1 {
-		t.Fatal("controls dispatched or queued provider work", err, count)
+	decodeResult(t, call(t, session, "review_rounds_configure", map[string]any{"pull_number": 2, "channel": "cli", "expected_revision": 2, "idempotency_key": "taper-once", "action": "taper", "taper": 1}), &receipt)
+	if posts.Load() != 2 || receipt.Revision != 3 || receipt.Outcome != "taper_updated" {
+		t.Fatal(receipt)
 	}
 }

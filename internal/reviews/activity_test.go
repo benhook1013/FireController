@@ -144,11 +144,38 @@ func TestActivityCurrentIdentitySurvivesAdjudicationVersionsAndIsolation(t *test
 func TestActivityCandidateLimitRefusesWithoutPartialTotals(t *testing.T) {
 	f := newAPIFixture(t)
 	runs, attempts := nativePull(1), nativePull(2)
-	for index := 0; index <= activityRowLimit; index++ {
-		runs.Runs = append(runs.Runs, activityTestRun(fmt.Sprintf("cap-run-%d", index), "cli", "2025-01-02T00:29:00+23:59"))
-		attempts.Attempts = append(attempts.Attempts, activityTestAttempt(fmt.Sprintf("cap-attempt-%d", index), "failed", "", "2025-01-02T00:29:00+23:59"))
+	const finished = "2025-01-02T00:29:00+23:59"
+	runs.Runs = []RunInput{activityTestRun("cap-run", "cli", finished)}
+	attempts.Attempts = []Attempt{activityTestAttempt("cap-attempt", "failed", "", finished)}
+	observation := reviewRequest(0, []PullInput{runs, attempts})
+	historyObservationPost(t, f, observation, "activity-capacity")
+
+	// The ordinary observation creates the workspace and one authoritative
+	// projection per read path. Expand those projected rows for the reader limit.
+	tx := historyWriterTx(t, f)
+	finishSeconds := time.Date(2025, 1, 1, 0, 30, 0, 0, time.UTC).Unix()
+	result, err := tx.ExecContext(t.Context(), `WITH RECURSIVE
+ copies(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM copies WHERE n<?),
+ anchors AS MATERIALIZED (
+  SELECT * FROM review_activity_current
+  WHERE project_id=? AND channel='cli' AND finish_seconds=? AND finish_nanos=0
+  AND ((kind='run' AND pull_number=? AND source='' AND identity=? AND classification='complete')
+    OR (kind='attempt' AND pull_number=? AND source=? AND identity=? AND classification='failed'))
+ )
+ INSERT INTO review_activity_current(project_id,kind,source,identity,pull_number,finish_seconds,finish_nanos,channel,classification)
+ SELECT project_id,kind,source,identity||'-cap-'||n,pull_number,finish_seconds,finish_nanos,channel,classification
+ FROM anchors CROSS JOIN copies`, activityRowLimit, f.project, finishSeconds,
+		runs.Number, runOpaqueID(f.project, observation.Source, runs.Runs[0].SourceRunID),
+		attempts.Number, observation.Source, attempts.Attempts[0].SourceAttemptID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	publicWindowArchive(t, f, 1, []PullInput{runs, attempts})
+	if copied, err := result.RowsAffected(); err != nil || copied != 2*activityRowLimit {
+		t.Fatalf("expected %d copies per projected anchor, inserted %d total: %v", activityRowLimit, copied, err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	query := "?since=2025-01-01T00:00:00Z&until=2025-01-01T01:00:00Z"
 	for i, aggregate := range []func(context.Context, *sql.Tx, string, activityWindow, *ActivityResponse) error{activityRuns, activityAttempts} {
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)

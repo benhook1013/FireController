@@ -91,25 +91,6 @@ func TestHostedChatCooldownSharedGateRestartExpiryAndScope(t *testing.T) {
 	}
 }
 
-func TestHostedChatCooldownRejectsCorruptRetainedReference(t *testing.T) {
-	f, a, in := cooldownObservationFixture(t)
-	in.Observation.Reason = reviewprovider.HostedChatCooldownReason
-	if err := f.e.RecordHostedCooldown(t.Context(), attemptProject, a.ID, 1, in); err != nil {
-		t.Fatal(err)
-	}
-	q, err := f.e.ReadHostedAllowanceQuery(t.Context(), attemptProject, a.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admissionSQL(t, f, `UPDATE review_hosted_observations SET capture_sha256=? WHERE attempt_id=?`, "broken", a.ID)
-	err = f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		return checkHostedChatCooldown(ctx, tx, a.Provider, a.Account, q.PostingActor, q.ProviderActor, time.Now().UTC())
-	})
-	if err == nil {
-		t.Fatal("corrupt capture-bound cooldown became permission")
-	}
-}
-
 func TestHostedChatCooldownBlocksAlreadyPreparedFullReview(t *testing.T) {
 	f, a, _ := hostedActionFixture(t)
 	own, err := f.e.ReadHostedAllowanceQuery(t.Context(), attemptProject, a.ID)

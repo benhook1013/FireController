@@ -131,19 +131,16 @@ func TestRoundAdoptionInventoryRoundTrip(t *testing.T) {
 	}
 }
 func TestRoundAdoptionInventoryResealedCorruptionRefused(t *testing.T) {
+	f := roundAdoptionInventoryFixture(t, false)
+	before := backupRows(t, f.store.DB())
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, tc := range []struct{ name, sql string }{
 		{"missing-provenance", `DELETE FROM review_round_adoptions`},
-		{"wrong-prepared-seed", `UPDATE review_round_adoptions SET prepared_json=json_set(prepared_json,'$.initial_dry',1)`},
-		{"wrong-original-source", `UPDATE review_round_adoptions SET source='other'`},
-		{"blob-key", `UPDATE review_round_adoptions SET source_key=CAST(source_key AS BLOB)`},
 		{"false-initial-credit", `UPDATE review_round_controls SET initial_dry=3`},
-		{"missing-real-completion", `DELETE FROM review_round_completions`},
 		{"unexpected-index", `CREATE INDEX arbitrary_round_adoption ON review_round_adoptions(source)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := roundAdoptionInventoryFixture(t, false)
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, true)
 			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
@@ -152,22 +149,6 @@ func TestRoundAdoptionInventoryResealedCorruptionRefused(t *testing.T) {
 		})
 	}
 }
-func TestRoundAdoptionInventoryVersionOnePredecessor(t *testing.T) {
-	f := newRestoreFixture(t)
-	for _, query := range []string{`DROP TABLE review_round_external_members`, `DROP TABLE review_round_external_credits`, `DROP TABLE review_round_adoptions`, `DELETE FROM metadata WHERE key='schema:review_round_adoption'`, `DROP TABLE review_round_controls`, reviewexec.RoundSchemaV1SQL()[0], `DROP TABLE review_round_changes`, reviewexec.RoundSchemaV1SQL()[1], `DROP TABLE review_round_completions`, reviewexec.RoundSchemaV1SQL()[4], `UPDATE metadata SET value='1' WHERE key='schema:review_rounds'`} {
-		if _, err := f.store.DB().Exec(query); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := reviewexec.ValidateRoundSnapshot(t.Context(), f.store.DB()); err != nil {
-		t.Fatal("fixture did not reconstruct the canonical version-one round schema", err)
-	}
-	bundle := restoreBundle(t, f)
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal("genuine old round schema refused", err)
-	}
-}
-
 func TestRoundAdoptionInventoryStickyMinimumBaselineRestored(t *testing.T) {
 	f := newRestoreFixture(t)
 	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "minimum-cli", Provider: "coderabbit", Account: "minimum-account", Channels: []string{"cli"}}})

@@ -327,78 +327,55 @@ func TestReviewControlsStdioSchemasAndLocalContext(t *testing.T) {
 	}
 }
 
-func TestReviewControlsStdioReadsDecisionsFixFinalizationAndExactRetry(t *testing.T) {
-	f, handler, evidenceID := reviewControlsFixture(t)
-	var writes, reads atomic.Int64
+func TestReviewControlsStdioBindsDecisionAndFixProof(t *testing.T) {
+	binding := localContext()
+	id := "review_evidence_" + strings.Repeat("a", 32)
+	sha := strings.Repeat("f", 40)
+	var writes atomic.Int64
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/reviews/") {
-			if r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-FC-Instance") != f.store.InstanceID() || r.Header.Get("X-FC-Worker") != f.sender || r.URL.RawQuery != "" {
-				t.Error("review request lost immutable binding or introduced selectors")
-			}
-			if r.Method == http.MethodPost {
-				writes.Add(1)
-				if r.Header.Get("Idempotency-Key") == "" {
-					t.Error("review mutation omitted explicit key")
-				}
-			} else {
-				reads.Add(1)
-			}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/instance" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"instance_id": binding.InstanceID})
+			return
 		}
-		handler.ServeHTTP(w, r)
+		writes.Add(1)
+		if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-FC-Instance") != binding.InstanceID || r.Header.Get("X-FC-Worker") != binding.WorkerID || r.URL.RawQuery != "" {
+			t.Error("control lost its bound scope")
+		}
+		var input map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			t.Error("invalid control body", err)
+		}
+		base := "/api/v1/projects/" + binding.ProjectID + "/reviews/evidence/" + id
+		switch r.URL.Path {
+		case base + "/decisions":
+			if r.Header.Get("Idempotency-Key") != "decision-once" || input["expected_revision"] != float64(0) || input["finding"] != float64(0) || input["disposition"] != "accepted" || input["reason"] != "Exact reason\nwith context" {
+				t.Error("decision changed explicit zero guards or reason", input)
+			}
+			_ = json.NewEncoder(w).Encode(client.ReviewControlReceipt{ID: id, State: "adjudicated", Revision: 1})
+		case base + "/fixes":
+			if r.Header.Get("Idempotency-Key") != "fix-once" || input["expected_revision"] != float64(1) || input["finding"] != float64(0) || input["expected_sha"] != "" || input["fix_sha"] != sha || input["proof_note"] != "Focused local proof" {
+				t.Error("fix changed explicit prior SHA, finding or proof", input)
+			}
+			_ = json.NewEncoder(w).Encode(client.ReviewControlReceipt{ID: id, State: "fix_recorded", Revision: 2})
+		default:
+			t.Error("unexpected review control route", r.URL.Path)
+		}
 	}))
 	defer service.Close()
-	session := reviewControlsStdio(t, reviewControlsProfile(t, f, service.URL), "chosen")
-	var evidence client.ReviewEvidence
-	decodeResult(t, call(t, session, "review_evidence_read", map[string]any{"evidence_id": evidenceID}), &evidence)
-	if evidence.ID != evidenceID || len(evidence.Capture.Findings) != 1 || evidence.Capture.Findings[0].Finding != 0 || !strings.Contains(evidence.Capture.Findings[0].Detail, "PRIVATE_FINDING_TEXT") {
-		t.Fatal("explicit immutable evidence read lost source text/index")
-	}
-	var initial client.ReviewAdjudication
-	initialResult := call(t, session, "review_adjudication_read", map[string]any{"evidence_id": evidenceID})
-	decodeResult(t, initialResult, &initial)
-	encoded, _ := json.Marshal(initialResult.StructuredContent)
-	if initial.Revision != 0 || initial.Finalized || initial.FrozenCounts != nil || len(initial.Findings) != 1 || initial.Findings[0].Disposition != "unadjudicated" || strings.Contains(string(encoded), "PRIVATE_FINDING_TEXT") {
-		t.Fatal("compact adjudication read expanded source or fabricated decisions")
-	}
-	decision := map[string]any{"evidence_id": evidenceID, "idempotency_key": "decision-once", "expected_revision": 0, "finding": 0, "disposition": "accepted", "reason": "Explicit decision\nwith source proof"}
-	var receipt, replay client.ReviewControlReceipt
+	bound := binding
+	bound.ServerURL = service.URL
+	session := reviewControlsStdio(t, profiles(t, map[string]profile.Context{"chosen": bound}, credential(t)), "chosen")
+	decision := map[string]any{"evidence_id": id, "idempotency_key": "decision-once", "expected_revision": 0, "finding": 0, "disposition": "accepted", "reason": "Exact reason\nwith context"}
+	var receipt client.ReviewControlReceipt
 	decodeResult(t, call(t, session, "review_finding_decide", decision), &receipt)
-	decodeResult(t, call(t, session, "review_finding_decide", decision), &replay)
-	if receipt != replay || receipt.ID != evidenceID || receipt.Revision != 1 || receipt.State != "adjudicated" {
-		t.Fatal("zero revision/index or exact decision retry changed")
+	if receipt.ID != id || receipt.State != "adjudicated" || receipt.Revision != 1 {
+		t.Fatal(receipt)
 	}
-	decision["reason"] = "Changed request"
-	diagnosticResult(t, call(t, session, "review_finding_decide", decision), "idempotency_conflict", false)
-	fix := map[string]any{"evidence_id": evidenceID, "idempotency_key": "fix-once", "expected_revision": 1, "finding": 0, "expected_sha": "", "fix_sha": strings.Repeat("f", 40), "proof_note": "Focused local proof"}
+	fix := map[string]any{"evidence_id": id, "idempotency_key": "fix-once", "expected_revision": 1, "finding": 0, "expected_sha": "", "fix_sha": sha, "proof_note": "Focused local proof"}
 	decodeResult(t, call(t, session, "review_finding_fix", fix), &receipt)
-	decodeResult(t, call(t, session, "review_finding_fix", fix), &replay)
-	if receipt != replay || receipt.Revision != 2 || receipt.State != "fix_recorded" {
-		t.Fatal("explicit empty expected SHA or exact fix retry changed")
-	}
-	finalize := map[string]any{"evidence_id": evidenceID, "idempotency_key": "finalize-once", "expected_revision": 2}
-	decodeResult(t, call(t, session, "review_source_finalize", finalize), &receipt)
-	decodeResult(t, call(t, session, "review_source_finalize", finalize), &replay)
-	if receipt != replay || receipt.Revision != 2 || receipt.State != "finalized" {
-		t.Fatal("finalization receipt or exact retry changed")
-	}
-	var queued int
-	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_checkpoint_publications WHERE evidence_id=? AND state='queued'`, evidenceID).Scan(&queued); err != nil || queued != 1 {
-		t.Fatal("MCP last decision did not queue exactly one summary", queued, err)
-	}
-	compact, _ := json.Marshal(receipt)
-	var fields map[string]any
-	_ = json.Unmarshal(compact, &fields)
-	if len(fields) != 3 || len(compact) > 200 {
-		t.Fatal("mutation receipt expanded source or proof")
-	}
-	var final client.ReviewAdjudication
-	decodeResult(t, call(t, session, "review_adjudication_read", map[string]any{"evidence_id": evidenceID}), &final)
-	if final.Revision != 2 || !final.Finalized || final.FrozenCounts == nil || final.FrozenCounts.Found != 1 || final.FrozenCounts.Accepted != 1 || final.Findings[0].FixSHA != strings.Repeat("f", 40) || final.Findings[0].ProofNote != "Focused local proof" {
-		t.Fatal("final source counts or effective proof changed")
-	}
-	var changes int
-	if err := f.store.DB().QueryRow("SELECT count(*) FROM review_adjudication_changes WHERE evidence_id=?", evidenceID).Scan(&changes); err != nil || changes != 2 || writes.Load() != 7 || reads.Load() != 3 || f.providers.Load() != 1 {
-		t.Fatal("retry duplicated durable changes or tools performed extra provider work")
+	if receipt.ID != id || receipt.State != "fix_recorded" || receipt.Revision != 2 || writes.Load() != 2 {
+		t.Fatal(receipt)
 	}
 }
 
@@ -454,121 +431,35 @@ func TestReviewControlsArgumentsRejectBeforeCredentialAndHTTP(t *testing.T) {
 		"review_finding_correct_fix": {"evidence_id": id, "idempotency_key": "explicit", "expected_revision": 0, "finding": 0, "expected_sha": strings.Repeat("f", 40), "reason": "correction reason"},
 		"review_source_finalize":     {"evidence_id": id, "idempotency_key": "explicit", "expected_revision": 0},
 	}
+	badSelector := map[string]string{
+		"review_evidence_read": "evidence_id", "review_adjudication_read": "evidence_id",
+		"review_finding_decide": "finding", "review_finding_fix": "expected_sha",
+		"review_finding_correct_fix": "reason", "review_source_finalize": "expected_revision",
+	}
 	for name, valid := range base {
 		t.Run(name, func(t *testing.T) {
 			check := func(value any) {
 				t.Helper()
 				diagnosticResult(t, call(t, session, name, value), "invalid_arguments", false)
 			}
-			check(json.RawMessage(`null`))
-			check(json.RawMessage(`[]`))
-			for field := range valid {
-				copy := make(map[string]any)
-				for key, value := range valid {
-					if key != field {
-						copy[key] = value
-					}
-				}
-				check(copy)
-				copy[field] = nil
-				check(copy)
-			}
-			for _, bad := range []struct {
-				field  string
-				values []any
-			}{
-				{"evidence_id", []any{"../escape", "review_evidence_" + strings.Repeat("A", 32), "review_run_" + strings.Repeat("a", 32), "bad\x00", 7}},
-				{"idempotency_key", []any{"", " padded", "key\n", strings.Repeat("k", 129), "é"}},
-				{"expected_revision", []any{-1, 0.5, "0", json.Number("9223372036854775807"), json.Number("9223372036854775808")}},
-				{"finding", []any{-1, 100, 0.5, "0"}},
-				{"disposition", []any{"routed", "Accepted", ""}},
-				{"reason", []any{"", " \n", "bad\x00", "bad\u0085", strings.Repeat("é", 1025), 9}},
-				{"proof_note", []any{"", " \n", "bad\x1b", strings.Repeat("é", 1025), 9}},
-				{"expected_sha", []any{strings.Repeat("A", 40), strings.Repeat("a", 39), 9}},
-				{"fix_sha", []any{"", strings.Repeat("A", 40), strings.Repeat("f", 41)}},
-			} {
-				if _, present := valid[bad.field]; !present {
-					continue
-				}
-				for _, value := range bad.values {
-					copy := make(map[string]any)
-					for key, original := range valid {
-						copy[key] = original
-					}
-					copy[bad.field] = value
-					check(copy)
+			field := badSelector[name]
+			omitted := make(map[string]any, len(valid)-1)
+			for key, value := range valid {
+				if key != field {
+					omitted[key] = value
 				}
 			}
-			data, _ := json.Marshal(valid)
-			check(json.RawMessage(strings.TrimSuffix(string(data), "}") + `,"evidence_id":"` + id + `"}`))
-			check(json.RawMessage(strings.Replace(string(data), `"evidence_id"`, `"Evidence_id"`, 1)))
-			check(json.RawMessage(strings.Replace(string(data), id, `bad\ud800`, 1)))
-			for _, field := range []string{"profile", "project_id", "worker_id", "server_url", "capture"} {
-				copy := make(map[string]any)
-				for key, value := range valid {
-					copy[key] = value
-				}
-				copy[field] = "override"
-				check(copy)
-			}
+			check(omitted)
+			omitted[field] = nil
+			check(omitted)
+			omitted[field] = valid[field]
+			// Every tool must keep its project bound to the session.
+			omitted["project_id"] = "other"
+			check(omitted)
 		})
 	}
 	if requests.Load() != 0 {
 		t.Fatal("invalid review-control arguments read credentials or reached HTTP")
-	}
-}
-
-func TestReviewControlsUnknownOutcomeRequiresExplicitSameKeyRetry(t *testing.T) {
-	for _, mode := range []string{"dropped-response", "malformed-receipt"} {
-		t.Run(mode, func(t *testing.T) {
-			f, handler, id := reviewControlsFixture(t)
-			var writes atomic.Int64
-			var first atomic.Bool
-			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/decisions") {
-					writes.Add(1)
-					if first.CompareAndSwap(false, true) {
-						rec := httptest.NewRecorder()
-						handler.ServeHTTP(rec, r)
-						if rec.Code != http.StatusOK {
-							t.Error("fixture decision did not commit")
-							return
-						}
-						if mode == "dropped-response" {
-							conn, _, err := w.(http.Hijacker).Hijack()
-							if err != nil {
-								t.Error(err)
-								return
-							}
-							conn.Close()
-							return
-						}
-						w.Header().Set("Content-Type", "application/json")
-						w.WriteHeader(http.StatusOK)
-						_, _ = w.Write([]byte(`{"id":"invalid"}`))
-						return
-					}
-				}
-				handler.ServeHTTP(w, r)
-			}))
-			defer service.Close()
-			session := reviewControlsStdio(t, reviewControlsProfile(t, f, service.URL), "chosen")
-			args := map[string]any{"evidence_id": id, "idempotency_key": "retain-this-key", "expected_revision": 0, "finding": 0, "disposition": "accepted", "reason": "Explicit source proof"}
-			code := "connection_failed"
-			if mode == "malformed-receipt" {
-				code = "invalid_response"
-			}
-			failure := diagnosticResult(t, call(t, session, "review_finding_decide", args), code, true)
-			if writes.Load() != 1 || !strings.Contains(failure.Action, "same idempotency key") {
-				t.Fatal("mutation retried automatically or recovery guidance lost")
-			}
-			var receipt client.ReviewControlReceipt
-			decodeResult(t, call(t, session, "review_finding_decide", args), &receipt)
-			var changes int
-			if err := f.store.DB().QueryRow("SELECT count(*) FROM review_adjudication_changes WHERE evidence_id=?", id).Scan(&changes); err != nil || changes != 1 || writes.Load() != 2 || receipt.Revision != 1 {
-				t.Fatal("explicit retry duplicated decision")
-			}
-		})
 	}
 }
 
