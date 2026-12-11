@@ -255,20 +255,22 @@ func ResolveOperationAttention(ctx context.Context, tx *sql.Tx, project, operati
 // closedPullKinds are notice kinds that only describe review work on an open
 // PR (automatic and explicit stops, Hosted captures); they retire when the PR
 // merges or closes. Evidence notices keep their own rule (active until their
-// findings are handled) and the terminal notice itself stays, so nothing
-// actionable is hidden.
+// findings are handled, or the PR closes unmerged) and the terminal notice
+// itself stays.
 const closedPullKinds = `('automatic_stop','stop','capture')`
 
 // ClosePullAttention retires the open-PR review notices of a PR that merged
-// or closed. Evidence with unhandled findings stays pending.
+// or closed. Evidence notices are refreshed separately: unhandled findings
+// stay pending on a merged PR and retire on one closed unmerged.
 func ClosePullAttention(ctx context.Context, tx *sql.Tx, project string, pull int64) error {
 	_, err := tx.ExecContext(ctx, `UPDATE inbox_attention SET inactive=1
  WHERE project_id=? AND pull_number=? AND kind IN `+closedPullKinds+` AND inactive=0`, project, pull)
 	return attentionWriteError(ctx, tx, err)
 }
 
-// RetireTerminalPullNotices applies ClosePullAttention to every PR already
-// verified merged or closed, so notices from before this rule clear once.
+// RetireTerminalPullNotices applies ClosePullAttention and the evidence
+// refresh to every PR already verified merged or closed, so notices from
+// before these rules clear once.
 // It is idempotent and runs with the startup schema steps.
 func RetireTerminalPullNotices(ctx context.Context, store *core.Store) error {
 	return store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -276,7 +278,7 @@ func RetireTerminalPullNotices(ctx context.Context, store *core.Store) error {
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('review_current_pulls','inbox_attention')`).Scan(&reviews); err != nil || reviews != 2 {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT project_id,pull_number FROM inbox_attention WHERE kind IN `+closedPullKinds+` AND inactive=0`)
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT project_id,pull_number FROM inbox_attention WHERE (kind IN `+closedPullKinds+` OR kind='evidence') AND inactive=0`)
 		if err != nil {
 			return err
 		}
@@ -305,6 +307,10 @@ func RetireTerminalPullNotices(ctx context.Context, store *core.Store) error {
 			}
 			if terminal {
 				if err := ClosePullAttention(ctx, tx, p.project, p.number); err != nil {
+					return err
+				}
+				// Findings notices on PRs closed unmerged retire too.
+				if err := RefreshPullEvidenceAttention(ctx, tx, p.project, p.number); err != nil {
 					return err
 				}
 			}

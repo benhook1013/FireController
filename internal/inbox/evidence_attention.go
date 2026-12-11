@@ -79,15 +79,25 @@ func refreshEvidenceAttention(ctx context.Context, tx *sql.Tx, project string, p
 	if err != nil {
 		return err
 	}
+	// A PR closed without merging retires its findings notices; the findings
+	// keep their dispositions. Reopening re-evaluates them like any open PR.
+	closed := false
+	if terminal {
+		if closed, err = VerifiedPullState(ctx, tx, project, pull, "closed"); err != nil {
+			return err
+		}
+	}
 	for _, n := range notices {
 		// A current open PR's ready result remains visible even when it has no
 		// findings. Reopening a PR does not revive already handled evidence.
 		if !terminal && !n.inactive {
 			continue
 		}
-		handled, err := handledAttentionEvidence(ctx, tx, project, pull, n.id)
-		if err != nil {
-			return err
+		handled := closed
+		if !handled {
+			if handled, err = handledAttentionEvidence(ctx, tx, project, pull, n.id); err != nil {
+				return err
+			}
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE inbox_attention SET inactive=?
  WHERE project_id=? AND pull_number=? AND evidence_id=? AND kind='evidence' AND inactive<>?`,
