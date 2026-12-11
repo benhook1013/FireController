@@ -47,7 +47,7 @@ check-predeploy:
 check-predeploy-steps: workflow-check ci-selection-check browser-check fmt-check test-predeploy docs-check source-converter-check
 
 # actionlint v1.7.12 lacks GitHub concurrency.queue (upstream #657).
-# CI selection validates workflow supersession and every shared job lane; every other lint error remains fatal.
+# CI selection validates workflow supersession and the publication lock; every other lint error remains fatal.
 workflow-check:
 	$(ACTIONLINT) -ignore '^unexpected key "queue" for "concurrency" section[.] expected one of "cancel-in-progress", "group"$$' -shellcheck="" -pyflakes="" .github/workflows/*.yml
 

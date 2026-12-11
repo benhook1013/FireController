@@ -16,7 +16,7 @@ permissions:
 env:
   CHECKOUT_REF: ${{ github.event_name == 'pull_request' && github.run_attempt != '1' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
 
-# Supersede a PR or branch push independently. The jobs below share the runner budget.
+# Supersede a PR or branch push independently. Different PRs and pushes run at once.
 concurrency:
   group: firecontroller-ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -24,10 +24,6 @@ concurrency:
 jobs:
   changes:
     name: Select development checks
-    concurrency:
-      group: firecontroller-ci-slot-6
-      queue: max
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -105,10 +101,6 @@ jobs:
     name: Source and browser checks
     needs: [changes]
     if: needs.changes.outputs.develop_stand_in != 'true'
-    concurrency:
-      group: firecontroller-ci-slot-2
-      queue: max
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -142,44 +134,14 @@ jobs:
     name: Go race (${{ matrix.shard }})
     needs: [changes]
     if: needs.changes.outputs.website_only != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'
-    concurrency:
-      group: firecontroller-ci-slot-${{ matrix.slot }}
-      queue: max
-      cancel-in-progress: false
     runs-on: ubuntu-latest
-    # A shard normally takes 11-19 minutes. Each lane is shared by every run in
-    # FIFO order, so a stuck shard must not hold its lane for hours.
+    # A shard normally takes 11-19 minutes; a stuck shard must not hold a
+    # runner for hours.
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      # Shared job lanes bound admission, including selector and publication.
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
-        include:
-          - shard: 0
-            slot: 0
-          - shard: 1
-            slot: 1
-          - shard: 2
-            slot: 9
-          - shard: 3
-            slot: 10
-          - shard: 4
-            slot: 11
-          - shard: 5
-            slot: 12
-          - shard: 6
-            slot: 13
-          - shard: 7
-            slot: 14
-          - shard: 8
-            slot: 15
-          - shard: 9
-            slot: 16
-          - shard: 10
-            slot: 17
-          - shard: 11
-            slot: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -215,10 +177,6 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'
     # Keep the browser dependency baseline explicit across hosted image rollouts.
-    concurrency:
-      group: firecontroller-ci-slot-3
-      queue: max
-      cancel-in-progress: false
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -291,10 +249,6 @@ jobs:
     name: Container runtime
     needs: [changes]
     if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'
-    concurrency:
-      group: firecontroller-ci-slot-8
-      queue: max
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -343,21 +297,12 @@ jobs:
     name: Native smoke (${{ matrix.os }})
     needs: [changes]
     if: needs.changes.outputs.website_only != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'
-    concurrency:
-      group: firecontroller-ci-slot-${{ matrix.slot }}
-      queue: max
-      cancel-in-progress: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
-        include:
-          - os: windows-latest
-            slot: 4
-          - os: macos-latest
-            slot: 5
     env:
       CGO_ENABLED: "0"
     defaults:
@@ -416,13 +361,6 @@ jobs:
 
   validate:
     name: validate
-    # Reserve one of the existing twenty lanes for ready final gates.
-    # The develop -> main PR waits on the develop push run outside the lanes,
-    # so it can never hold slot 19 while that run's own gate needs it.
-    concurrency:
-      group: ${{ needs.changes.outputs.develop_stand_in == 'true' && format('firecontroller-ci-develop-pr-{0}', github.event.pull_request.number) || 'firecontroller-ci-slot-19' }}
-      queue: max
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     needs: [changes, static, linux, qualification, container, native-smoke]
     if: ${{ always() }}
@@ -497,8 +435,9 @@ jobs:
     needs: [changes, validate]
     # A documentation-only push has no new image to publish.
     if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && needs.changes.outputs.docs_only != 'true'
+    # Publishers of one ref never overlap.
     concurrency:
-      group: firecontroller-ci-slot-7
+      group: container-publication-${{ github.ref }}
       queue: max
       cancel-in-progress: false
     runs-on: ubuntu-latest
