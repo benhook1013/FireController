@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -52,6 +53,12 @@ func TestBatchDiagnosticsBoundedAndPrivate(t *testing.T) {
 	}
 }
 
+type privateReadError struct {
+	transport
+	err error
+}
+
+func (tr privateReadError) read(context.Context, string) ([]byte, error) { return nil, tr.err }
 func TestBatchTimingPreservesTransportErrorAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -66,8 +73,14 @@ func TestBatchTimingPreservesTransportErrorAndCancellation(t *testing.T) {
 	defer slog.SetDefault(old)
 	finish := beginBatchPhase(ctx, 2, "destination")
 	finish(err)
+	providerErr := errors.New("PRIVATE_PROVIDER_ERROR_TEXT")
+	tr.transport = privateReadError{transport: memory(), err: providerErr}
+	if _, err := tr.read(t.Context(), "ordinary"); err != providerErr {
+		t.Fatal(err)
+	}
+	beginBatchPhase(t.Context(), 2, "destination")(providerErr)
 	tr.report(ctx, 2)
-	if strings.Contains(logs.String(), "PRIVATE_REMOTE") || !strings.Contains(logs.String(), `"cancelled":true`) {
+	if strings.Contains(logs.String(), "PRIVATE_REMOTE") || strings.Contains(logs.String(), providerErr.Error()) || !strings.Contains(logs.String(), `"cancelled":true`) {
 		t.Fatal(logs.String())
 	}
 }

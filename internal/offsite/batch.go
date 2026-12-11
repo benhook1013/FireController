@@ -117,6 +117,9 @@ func pathsOverlap(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
+	if pathWithin(a, b) || pathWithin(b, a) {
+		return true
+	}
 	a, b = resolvePrefix(a), resolvePrefix(b)
 	if pathWithin(a, b) || pathWithin(b, a) {
 		return true
@@ -393,6 +396,9 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 	if err := reclaimWorkspace(marker.StateDir, binding(marker), legacy, func(owner string) bool {
 		return ownsLegacyBatchWorkspace(ctx, b.Configs, configs, owner)
 	}); err != nil {
+		if ctx.Err() != nil {
+			return result, failure("offsite_cancelled")
+		}
 		return result, err
 	}
 	if err := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0); err != nil {

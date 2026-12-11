@@ -40,7 +40,22 @@ func (m *Manager) retentionCount(ctx context.Context) (int, bool, error) {
 		if !backupID.MatchString(id) {
 			return 0, false, invalid()
 		}
-		size, err := bundleDiskBytes(ctx, filepath.Join(m.config.Destination, id))
+		path := filepath.Join(m.config.Destination, id)
+		// A missing sole registered copy cannot be pruned. Permit creation
+		// of its replacement without removing the old ledger custody or
+		// translating other read failures into absence.
+		if len(ids) == 1 {
+			if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+				var others bool
+				if err := m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND id<>?)`, m.config.Destination, m.store.InstanceID(), id).Scan(&others); err != nil {
+					return 0, false, unavailable()
+				}
+				if !others {
+					return 1, false, nil
+				}
+			}
+		}
+		size, err := bundleDiskBytes(ctx, path)
 		if err != nil {
 			return 0, false, err
 		}

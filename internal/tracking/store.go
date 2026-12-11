@@ -37,7 +37,7 @@ func readItem(ctx context.Context, tx *sql.Tx, project, key string) (Item, bool,
 	var milestone, parent sql.NullString
 	var position, revision int64
 	var raw sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT status,milestone_key,parent_key,position,revision,CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json ELSE NULL END FROM tracking_items WHERE project_id=? AND key=?`, maxRecordBytes, project, key).Scan(&status, &milestone, &parent, &position, &revision, &raw)
+	err := tx.QueryRowContext(ctx, `SELECT status,milestone_key,parent_key,position,revision,`+recordColumn+` FROM tracking_items WHERE project_id=? AND key=?`, project, key).Scan(&status, &milestone, &parent, &position, &revision, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Item{}, false, nil
 	}
@@ -61,7 +61,7 @@ func readMilestone(ctx context.Context, tx *sql.Tx, project, key string) (Milest
 	var state string
 	var revision int64
 	var raw sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT state,revision,CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json ELSE NULL END FROM tracking_milestones WHERE project_id=? AND key=?`, maxRecordBytes, project, key).Scan(&state, &revision, &raw)
+	err := tx.QueryRowContext(ctx, `SELECT state,revision,`+recordColumn+` FROM tracking_milestones WHERE project_id=? AND key=?`, project, key).Scan(&state, &revision, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Milestone{}, false, nil
 	}
@@ -133,7 +133,7 @@ func writeItem(ctx context.Context, tx *sql.Tx, scope core.Scope, item Item, cre
 func writeMilestone(ctx context.Context, tx *sql.Tx, scope core.Scope, m Milestone, create bool) error {
 	data, err := json.Marshal(m)
 	if err != nil || len(data) > maxRecordBytes {
-		return invalid("The milestone exceeds its 32 KiB stored size.")
+		return invalid("The milestone exceeds its 32 KiB stored size after JSON encoding; shorten the description.")
 	}
 	if create {
 		_, err = tx.ExecContext(ctx, `INSERT INTO tracking_milestones(project_id,key,state,revision,record_json) VALUES(?,?,?,?,?)`, m.ProjectID, m.Key, m.State, m.Revision, string(data))

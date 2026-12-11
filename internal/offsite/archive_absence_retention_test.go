@@ -159,6 +159,30 @@ func TestOffsitePruneHeadroomAllowsOnlyExactArchiveAbsence(t *testing.T) {
 			if len(s.state.Owned) != want || len(state(t, f.c).Owned) != want {
 				t.Fatal("owned custody changed before durable success", s.state.Owned, state(t, f.c).Owned)
 			}
+			if tc.saveFails {
+				held := state(t, f.c)
+				if held.ReceiptRetirement == nil || *held.ReceiptRetirement != candidate {
+					t.Fatal("receipt removal lacked durable exact intent", held)
+				}
+				if _, ok := m.files[receipt]; ok {
+					t.Fatal("fixture did not complete remote receipt removal")
+				}
+				s.close()
+				retry, err := openSession(f.c, tr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer retry.close()
+				retry.batch = &batchPreparation{space: func(string) (uint64, error) { return 24 << 20, nil }}
+				if err := retry.prune(ctx, false); err != nil {
+					t.Fatal(err)
+				}
+				got := state(t, f.c)
+				if len(got.Owned) != 1 || got.ReceiptRetirement != nil || !slices.Equal(tr.probes, []string{archive, archive}) ||
+					!slices.Equal(tr.removes, []string{receipt}) || !slices.Equal(tr.gets, []string{keeperArchive, keeperArchive}) {
+					t.Fatal("restart did not settle only the proven receipt", got, tr.probes, tr.removes, tr.gets)
+				}
+			}
 		})
 	}
 }
@@ -188,7 +212,7 @@ func TestOffsiteRcloneArchiveAbsenceRequiresSuccessfulExactListing(t *testing.T)
 			dir := t.TempDir()
 			bin := filepath.Join(dir, "rclone")
 			const verify = `while [ "$#" -gt 0 ] && [ "$1" != lsjson ]; do shift; done
-[ "$#" = 6 ] && [ "$1" = lsjson ] && [ "$2" = 'cloud:fixture/owned/exact' ] && [ "$3" = --max-depth ] && [ "$4" = 1 ] && [ "$5" = --include ] && [ "$6" = /archive.tar.gz ] || exit 9
+[ "$#" = 8 ] && [ "$1" = lsjson ] && [ "$2" = 'cloud:fixture/owned/exact' ] && [ "$3" = --max-depth ] && [ "$4" = 1 ] && [ "$5" = --include ] && [ "$6" = /archive.tar.gz ] && [ "$7" = --include ] && [ "$8" = /archive.tar.gz/ ] || exit 9
 `
 			body := "'" + strings.ReplaceAll(tc.body, "'", "'\"'\"'") + "'"
 			if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+verify+fmt.Sprintf("printf '%%s' %s; exit %d\n", body, tc.exit)), 0700); err != nil {

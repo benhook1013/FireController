@@ -2,12 +2,15 @@ package backup
 
 import (
 	"context"
-	"github.com/benhook1013/FireController/internal/backupphase"
-	"github.com/benhook1013/FireController/internal/core"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/backupphase"
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func TestManagedPhaseLeaseBlocksGrowthAndReleases(t *testing.T) {
@@ -35,6 +38,8 @@ func TestManagedPhaseLeaseBlocksGrowthAndReleases(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	release = sync.OnceFunc(release)
+	t.Cleanup(release)
 	called := false
 	original := m.create
 	m.create = func(ctx context.Context, s *core.Store, a, b string) (createdBundle, error) {
@@ -53,11 +58,12 @@ func TestManagedPhaseLeaseBlocksGrowthAndReleases(t *testing.T) {
 	removed := false
 	originalRemove := m.remove
 	m.remove = func(ctx context.Context, path string, manifest Manifest) error {
-		wait, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-		defer cancel()
-		if r, e := backupphase.Acquire(wait, p); e == nil {
+		r, err := backupphase.TryAcquire(ctx, p)
+		if r != nil {
 			r()
-			t.Fatal("lease released before retention")
+		}
+		if !errors.Is(err, backupphase.ErrBusy) {
+			t.Fatalf("expected lease to be busy during removal: %v", err)
 		}
 		removed = true
 		return originalRemove(ctx, path, manifest)

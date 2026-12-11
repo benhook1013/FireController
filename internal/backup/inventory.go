@@ -1477,6 +1477,24 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	return versions, nil
 }
 
+// Integrated v10 admitted the frontier early. Both validation paths must
+// enforce the same content contract after inventory has proved its layout.
+func validateIntegratedV10HostedFrontiers(ctx context.Context, tx *sql.Tx, version int) error {
+	if version != 10 {
+		return nil
+	}
+	var present bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_discovery_state')`).Scan(&present); err != nil {
+		return schemaInventoryError(ctx)
+	}
+	if present {
+		if err := reviews.ValidateExternalHostedFrontiers(ctx, tx); err != nil {
+			return schemaInventoryError(ctx)
+		}
+	}
+	return nil
+}
+
 // ValidateSource is a read-only preflight for operator commands before core.Open.
 // Unlike immutable snapshots, a live source must read its current WAL.
 func ValidateSource(ctx context.Context, dataDir string) error {
@@ -1506,16 +1524,8 @@ func ValidateSource(ctx context.Context, dataDir string) error {
 	if err := validateExternalHostedIdentityContent(ctx, tx, versions[reviews.ExternalHostedIdentityDomain]); err != nil {
 		return err
 	}
-	if versions["reviews"] == 10 {
-		var hostedDiscovery bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_discovery_state')`).Scan(&hostedDiscovery); err != nil {
-			return schemaInventoryError(ctx)
-		}
-		if hostedDiscovery {
-			if err = reviews.ValidateExternalHostedFrontiers(ctx, tx); err != nil {
-				return schemaInventoryError(ctx)
-			}
-		}
+	if err = validateIntegratedV10HostedFrontiers(ctx, tx, versions["reviews"]); err != nil {
+		return err
 	}
 	if err = validateReviewOperationalProofSnapshot(ctx, tx, versions["reviews"]); err != nil {
 		return err
@@ -1647,6 +1657,9 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		return invalid()
 	}
 	diagnostics.next(validationReviewHistory)
+	if err := validateIntegratedV10HostedFrontiers(ctx, tx, versions["reviews"]); err != nil {
+		return err
+	}
 	for _, check := range []struct {
 		since    int
 		validate func(context.Context, reviews.HistoryQuery) error
@@ -2352,7 +2365,10 @@ func historyInventoryHasDeliverySelection(ctx context.Context, db sqlReader, ver
 		return version >= 12, nil
 	}
 	var definition sql.NullString
-	if err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE name='review_pull_versions' AND type='table'`).Scan(&definition); err != nil || !definition.Valid {
+	if err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE name='review_pull_versions' AND type='table'`).Scan(&definition); err != nil {
+		return false, classifySchemaInventoryRead(ctx, err)
+	}
+	if !definition.Valid {
 		return false, invalid()
 	}
 	switch historyDefinitionSQL(definition.String) {

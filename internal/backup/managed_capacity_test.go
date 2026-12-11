@@ -331,3 +331,37 @@ func TestManagedBundleCapacityCountsAcrossDirectoryBatches(t *testing.T) {
 		t.Fatal("accepted directory entries beyond the aggregate bound")
 	}
 }
+
+func TestManagedMissingSoleCopyDoesNotPreventReplacement(t *testing.T) {
+	f, m := newManagedFixture(t, 1)
+	if err := m.attempt(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := ReadStatus(t.Context(), f.dir)
+	if err != nil || prior.LastSuccess == nil {
+		t.Fatal(prior, err)
+	}
+	if err := os.Rename(prior.LastSuccess.Path, filepath.Join(t.TempDir(), "old-volume-copy")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.update(t.Context(), func(r *managedRecord, _ *sql.Tx) error {
+		r.Status.Retention = &RetentionStatus{AttemptedAt: managedStamp(m.now()), State: "failed", Reason: "backup_retention_failed"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The post-creation pass may hold old custody, but it must not prevent
+	// creation of a fresh restorable backup or pretend the old copy was deleted.
+	_ = m.attempt(t.Context())
+	current, err := ReadStatus(t.Context(), f.dir)
+	if err != nil || current.LastSuccess == nil || current.LastSuccess.ID == prior.LastSuccess.ID {
+		t.Fatal(current, err)
+	}
+	if _, err := Inspect(t.Context(), current.LastSuccess.Path); err != nil {
+		t.Fatal(err)
+	}
+	var oldState string
+	if err := f.store.DB().QueryRow(`SELECT state FROM managed_backup_bundles WHERE id=?`, prior.LastSuccess.ID).Scan(&oldState); err != nil || oldState == "deleted" {
+		t.Fatal(oldState, err)
+	}
+}

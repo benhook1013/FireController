@@ -44,7 +44,7 @@ func TestLoadBatchConfigurationReadOnlyAndExplicitLimits(t *testing.T) {
 	b.PhaseLease = filepath.Join(filepath.Dir(path), "not-provisioned.lock")
 	savePreflightJSON(t, path, b)
 	got, cs, err := LoadBatchConfiguration(path)
-	if err != nil || got.StateDir != b.StateDir || got.PhaseLease != b.PhaseLease || len(cs) != 1 || cs[0] != c {
+	if err != nil || got.StateDir != b.StateDir || got.PhaseLease != b.PhaseLease || got.MinFreeBytes != b.MinFreeBytes || len(cs) != 1 || cs[0] != c {
 		t.Fatalf("unexpected configuration: %v", err)
 	}
 	// Source, state, transport and credential files deliberately do not exist.

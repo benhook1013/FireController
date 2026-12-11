@@ -37,7 +37,7 @@ func (c *historyScanCancellation) Done() <-chan struct{} {
 	for {
 		frame, more := frames.Next()
 		selected = selected || frame.Function == c.phase
-		nestedPhysical = nestedPhysical || strings.HasSuffix(frame.Function, "backup.validateHistoryPhysicalSchema") || strings.HasSuffix(frame.Function, "backup.validateDomainPhysicalSchema") || strings.HasSuffix(frame.Function, "backup.validateSchedulingPhysicalSchema")
+		nestedPhysical = nestedPhysical || strings.HasSuffix(frame.Function, "backup.validateHistoryPhysicalSchemaForLayout") || strings.HasSuffix(frame.Function, "backup.validateDomainPhysicalSchema") || strings.HasSuffix(frame.Function, "backup.validateSchedulingPhysicalSchema")
 		sqlCall = sqlCall || strings.HasPrefix(frame.Function, "database/sql.")
 		if !more {
 			break

@@ -696,7 +696,10 @@ func scanSummaries(rows *sql.Rows, project string, limit int) ([]ItemSummary, bo
 	return out, more, lastPosition, rows.Err()
 }
 
-const recordColumn = `CASE WHEN length(CAST(record_json AS BLOB))<=` + "32768" + ` THEN record_json ELSE NULL END`
+// SQLite may be UTF-16, where a canonical JSON record uses up to two
+// bytes per UTF-8 byte. Keep the SQL allocation bounded, then enforce the
+// exact UTF-8 storage limit in the shared Go decoder.
+const recordColumn = `CASE WHEN length(CAST(record_json AS BLOB))<=65536 THEN record_json ELSE NULL END`
 
 func listItems(store *core.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

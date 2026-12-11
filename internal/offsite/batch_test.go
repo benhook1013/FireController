@@ -76,8 +76,12 @@ func TestBatchHardlinkReferenceIsolation(t *testing.T) {
 	if !os.SameFile(ai, bi) {
 		t.Fatal("archive copied instead of linked")
 	}
-	os.Remove(a)
-	os.RemoveAll(work)
+	if err := os.Remove(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(work); err != nil {
+		t.Fatal(err)
+	}
 	h, n, err := fileHash(t.Context(), b, f.c.MaxBundleBytes)
 	if err != nil || h != r.ArchiveSHA256 || n != r.ArchiveBytes {
 		t.Fatal("reference cleanup removed pending", err)
