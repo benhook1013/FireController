@@ -280,6 +280,59 @@ func TestPruneRetainedFetchScratchPreservesBusyDeadline(t *testing.T) {
 	}
 }
 
+// waitFetchScratch consults Done after the first lock attempt reports busy.
+type observesFetchScratchWait struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c observesFetchScratchWait) Done() <-chan struct{} {
+	select {
+	case <-c.waiting:
+	default:
+		close(c.waiting)
+	}
+	return c.Context.Done()
+}
+
+func TestFetchScratchWaitRetriesInFlight(t *testing.T) {
+	quarantine := canonicalFetchTempDir(t)
+	owner, err := lockFetchScratch(t.Context(), quarantine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if owner != nil {
+			_ = owner.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	waiting := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		lease, err := waitFetchScratch(observesFetchScratchWait{Context: ctx, waiting: waiting}, quarantine)
+		if lease != nil {
+			err = errors.Join(err, lease.Close())
+		}
+		result <- err
+	}()
+	select {
+	case <-waiting:
+	case err := <-result:
+		t.Fatalf("lease wait exited without contending: %v", err)
+	case <-ctx.Done():
+		t.Fatal("lease wait did not observe contention")
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	owner = nil
+	if err := <-result; err != nil {
+		t.Fatalf("in-flight wait did not take the released lease: %v", err)
+	}
+}
+
 func TestFetchCachedClosureRetriesAfterSharedLeaseRelease(t *testing.T) {
 	f := realFetch(t, true, true)
 	quarantine := filepath.Join(f.manager.root, "fetch-scratch")

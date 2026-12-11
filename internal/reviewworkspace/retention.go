@@ -19,7 +19,7 @@ func (m *Manager) Prune(ctx context.Context, disposable func(context.Context, st
 	if ctx == nil || disposable == nil || m == nil {
 		return 0, errConfiguration
 	}
-	root, err := m.openOwnedPruneRoot()
+	root, err := m.openOwnedCheckoutRoot()
 	if err != nil {
 		return 0, err
 	}
@@ -90,7 +90,7 @@ func (c *pruneCursor) close() {
 	c.identity = nil
 }
 
-func (m *Manager) openOwnedPruneRoot() (*os.Root, error) {
+func (m *Manager) openOwnedCheckoutRoot() (*os.Root, error) {
 	if m.layout() != nil || m.checkoutRootIdentity == nil {
 		return nil, errConfiguration
 	}
@@ -113,7 +113,7 @@ func verifyPruneRootIdentity(root *os.Root, expected os.FileInfo) error {
 }
 
 func (m *Manager) pruneWithCursor(ctx context.Context, c *pruneCursor, disposable func(context.Context, string) (bool, error)) (int, error) {
-	root, err := m.openOwnedPruneRoot()
+	root, err := m.openOwnedCheckoutRoot()
 	if err != nil {
 		c.close()
 		return 0, err

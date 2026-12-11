@@ -147,8 +147,13 @@ func (m *Manager) Prepare(ctx context.Context, repositoryID int64, attemptID, ca
 			return Workspace{}, errMaterialize
 		}
 	}
+	root, err := m.openOwnedCheckoutRoot()
+	if err != nil {
+		return Workspace{}, errMaterialize
+	}
+	defer root.Close()
 	directory := filepath.Join(m.root, "workspaces", attemptID)
-	if err := os.Mkdir(directory, 0o700); err != nil {
+	if err := root.Mkdir(attemptID, 0o700); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return Workspace{}, errConflict
 		}
