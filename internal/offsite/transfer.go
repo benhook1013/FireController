@@ -852,11 +852,7 @@ func (s *session) pruneOwnedArchive(ctx context.Context, r Receipt, index int, a
 	if err == nil && actual != r {
 		return failure("offsite_remote_conflict")
 	}
-	if admitted && errors.Is(err, notFound) {
-		// The absence-only recovery path must bind both remote absences
-		// before settling an admitted receipt that is already gone.
-		return failure("offsite_retention_conflict")
-	}
+	receiptMissing := errors.Is(err, notFound)
 	if err := receiptTransferSize(ctx, r, s.c); err != nil {
 		return err
 	}
@@ -893,7 +889,7 @@ func (s *session) pruneOwnedArchive(ctx context.Context, r Receipt, index int, a
 			return cancelOrFailure(ctx, "offsite_remote_conflict")
 		}
 	}
-	if admitted && len(s.state.Owned) <= s.c.Keep {
+	if admitted && !receiptMissing && len(s.state.Owned) <= s.c.Keep {
 		// A Keep increase may withdraw an unstarted prune, but only
 		// while both exact objects are still proven present.
 		if ctx.Err() != nil {
