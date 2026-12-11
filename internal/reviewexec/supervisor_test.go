@@ -571,7 +571,7 @@ func TestSupervisorReceiptsAndCoordinationRemainFastDuringProviderWait(t *testin
 	}
 }
 
-func TestSupervisorLanesPerLoginSkipBusyAccountAndKeepChannelsIndependent(t *testing.T) {
+func TestSupervisorTwoSlotsSkipBusyAccountAndKeepChannelsIndependent(t *testing.T) {
 	f := templateSupervisorFixture(t)
 	f.configure(t, otherAttemptProject, "other-account", 0, false)
 	entered := make(chan Operation, 8)
@@ -618,29 +618,27 @@ func TestSupervisorLanesPerLoginSkipBusyAccountAndKeepChannelsIndependent(t *tes
 	case <-time.After(3 * time.Second):
 		t.Fatal("independent hosted channel was blocked")
 	}
-	// Each CLI login brings its own lane, so a free second account starts
-	// while the first account and Hosted are both busy.
 	third := f.enqueue(t, otherAttemptProject, "third-free-account", "cli", 2, 1)
+	select {
+	case <-entered:
+		t.Fatal("more than two driver slots became active")
+	case <-time.After(150 * time.Millisecond):
+	}
+	if supervisorOperationState(t, f, busy.ID) != "queued" || supervisorOperationState(t, f, third.ID) != "queued" {
+		t.Fatal("busy or third request left queue before its slot was available")
+	}
+	close(releaseHosted)
 	select {
 	case o := <-entered:
 		if o.ProjectID != otherAttemptProject {
 			t.Fatal("supervisor failed to skip independently busy account")
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("a free login did not get its own lane")
+		t.Fatal("released slot did not serve another account")
 	}
-	if supervisorOperationState(t, f, busy.ID) != "queued" || supervisorOperationState(t, f, third.ID) == "queued" {
-		t.Fatal("busy account left the queue or the free account did not start")
-	}
-	select {
-	case <-entered:
-		t.Fatal("more driver slots became active than logins and Hosted allow")
-	case <-time.After(150 * time.Millisecond):
-	}
-	close(releaseHosted)
 	stop()
-	if peak.Load() != 3 || active.Load() != 0 {
-		t.Fatal("lane bound or cooperative cleanup failed", peak.Load())
+	if peak.Load() != 2 || active.Load() != 0 {
+		t.Fatal("global slot bound or cooperative cleanup failed")
 	}
 }
 

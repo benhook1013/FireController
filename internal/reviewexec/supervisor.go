@@ -105,9 +105,10 @@ func (e *Engine) supervise(ctx context.Context, owned map[string]Driver, skipped
 			cancelWork()
 		}
 	})
-	// One slot for Hosted and draft probes plus one per parallel CLI run on
-	// every configured CLI login, so added logins add lanes.
-	for range 1 + e.cliWorkerSlots() {
+	// One slot for Hosted and draft probes plus one per parallel CLI run.
+	// CLI runs share the controller container's memory limit, so the total
+	// stays at the per-account limit however many logins are listed.
+	for range 1 + e.cliLimit() {
 		workers.Go(func() {
 			timer := time.NewTimer(0)
 			defer timer.Stop()

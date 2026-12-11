@@ -224,23 +224,3 @@ func TestQueuedCLIRequestUsesLoginsConfiguredAtStart(t *testing.T) {
 		t.Fatal("a queued request did not start on the logins configured at start", op.State, op.Reason, driver.dispatched)
 	}
 }
-
-func TestCLIWorkerSlotsGrowWithLogins(t *testing.T) {
-	caps := slices.Clone(attemptCapabilities)
-	caps[0].CLIAccounts = []CLIAccount{
-		{Account: caps[0].Account, Fingerprint: strings.Repeat("a", 64)},
-		{Account: caps[1].Account, Fingerprint: strings.Repeat("f", 64)},
-		{Account: "third-login", Fingerprint: strings.Repeat("c", 64), PublicRepositoryID: 801},
-	}
-	e, err := New(nil, caps, WithCLIParallelLimit(2))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := e.cliWorkerSlots(); got != 6 {
-		t.Fatal("three logins at two runs each need six CLI workers", got)
-	}
-	e, err = New(nil, caps, WithCLIParallelLimit(16))
-	if err != nil || e.cliWorkerSlots() != maxCLIWorkerSlots {
-		t.Fatal("CLI workers must stay bounded", err)
-	}
-}
