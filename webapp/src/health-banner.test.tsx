@@ -56,7 +56,8 @@ describe('health banner', () => {
     const text = html.replace(/<[^>]+>/g, '');
     expect(html).toContain('stuck-work');
     expect(html).not.toContain('health-banner-critical');
-    expect(text).toContain('1 PR at the front of a queue is stuck on its owner');
+    expect(text).toContain('1 PR has stuck work');
+    expect(text).toContain('owner reminded 3+ times');
     expect(text).not.toContain('instance health issue');
     expect(text).toContain('10h 0m ago');
   });

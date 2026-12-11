@@ -509,11 +509,6 @@ func blockedReviews(ctx context.Context, tx *sql.Tx, now time.Time) (finding, er
 		if err != nil {
 			return f, err
 		}
-		if owner == "" {
-			// An agent work wait with no owner has no one to remind and is
-			// never an operator issue; the PR card still shows the hold.
-			continue
-		}
 		lanes := strings.Join(p.Lanes, " and ")
 		detail := fmt.Sprintf("%s PR #%d at %s: the %s review lane is held (%s) and cannot review it.", p.ProjectName, p.PullNumber, p.Head[:12], lanes, p.Reason)
 		if p.Reason == "parent_moved" {
@@ -521,6 +516,11 @@ func blockedReviews(ctx context.Context, tx *sql.Tx, now time.Time) (finding, er
 		}
 		if p.Reason == reviewexec.HostedReplyWaitReason {
 			detail += " CodeRabbit did not answer FireController's rate-limit query through the reply wait and its one re-ask, or the retry chain reached its cap. Check CodeRabbit on the PR, then make one fresh Hosted review request; a newer request, a new push or closing the PR clears this."
+		}
+		if owner == "" {
+			// Nobody to remind: recorded unowned, it goes straight to the
+			// stuck work line, never to a notice, health issue or push.
+			detail = "No review owner is assigned to this PR. " + detail
 		}
 		f.problems = append(f.problems, observation{kind: "review_blocked", subject: fmt.Sprintf("%s #%d %s %s", p.ProjectID, p.PullNumber, p.Head[:12], p.Reason), severity: "warning", detail: detail, project: p.ProjectID, recipient: owner})
 	}

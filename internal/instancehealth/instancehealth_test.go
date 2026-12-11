@@ -716,8 +716,72 @@ VALUES(?,'review_blocked',?,?,'open',?,?,1,'wait','','',?,3,?,?,'',?,?,?)`, id, 
 		t.Fatal(err)
 	}
 	// The owner-idle row may clear (its PR is not in any queue); either way
-	// it is no longer escalated. The ownerless wait is resolved.
+	// it is no longer escalated. The ownerless wait clears: no lane holds it.
 	if severity != "warning" || escalatedAt != "" || ownerlessState != "resolved" {
 		t.Fatal("migration", severity, escalatedAt, state, ownerlessState)
+	}
+}
+
+func TestUnownedWaitsGoStraightToStuckWork(t *testing.T) {
+	f := setup(t)
+	if w := f.do(http.MethodPut, "/api/v1/projects/"+f.home+"/health/settings", f.admin, "", map[string]any{"operations_home_project_id": f.home, "operators": []string{f.operator}}); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	scope := core.Scope{ProjectID: f.other, PrincipalID: "service-lifecycle-sync"}
+	draft := false
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var repo int64
+		if err := tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, f.other).Scan(&repo); err != nil {
+			return err
+		}
+		if _, err := reviews.PublishExecutionQueue(ctx, tx, scope, nil, []int64{7}, 0); err != nil {
+			return err
+		}
+		pins, err := reviews.PinSourceMetadata(ctx, tx, f.other, []int64{7})
+		if err != nil {
+			return err
+		}
+		// Not on main and no queued parent: stuck work for an unowned PR
+		// does not depend on its place in the queue anyway.
+		_, err = reviews.PublishSourceStatus(ctx, tx, scope, repo, pins, []reviews.SourceStatus{
+			{Pull: reviews.PullInput{Number: 7, Title: "No owner", State: "open", HeadSHA: head, BaseSHA: base, BaseRef: "feature", IsDraft: &draft}, CIState: "failure"},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UTC()
+	now := start
+	body := fmt.Sprintf(`{"sequence":0,"phase":"selection","outcome":"held","reason":"parent_moved","candidates":[{"pull_number":7,"head_sha":"%s","outcome":"held","reason":"parent_moved"}],"first_seen_at":"","last_seen_at":"","occurrences":0}`, head)
+	if _, err := f.store.DB().Exec(`INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,'hosted','selection','x',?,?,?,1)`, f.other, body, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	m := instancehealth.New(f.store, instancehealth.Config{DataDir: f.dir, Now: func() time.Time { return now }, Report: func(err error) { t.Errorf("monitor: %v", err) },
+		LocalBackup: func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error) {
+			return backuphealth.LocalRecord{}, nil
+		}})
+	for _, d := range []time.Duration{0, time.Hour + time.Minute, 2 * time.Hour} {
+		now = start.Add(d)
+		if _, err := f.store.DB().Exec(`UPDATE review_selection_decision_history SET last_seen_at=?`, now.Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Check(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var rows, notices int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM instance_health_issues WHERE state='open' AND kind='review_blocked' AND recipient=''`).Scan(&rows); err != nil || rows != 2 {
+		t.Fatal("want an unowned blocked row and an unowned idle row", rows, err, issues(t, f.store))
+	}
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM inbox_messages`).Scan(&notices); err != nil || notices != 0 {
+		t.Fatal("unowned waits must send no notice", notices, err)
+	}
+	var list instancehealth.IssueList
+	if w := f.do(http.MethodGet, "/api/v1/projects/"+f.home+"/health/issues?stuck_work=true", f.admin, "", nil); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if len(list.Issues) != 0 || len(list.StuckWork) != 1 || !list.StuckWork[0].Unowned || list.StuckWork[0].PullNumber != 7 || list.StuckWork[0].ProjectID != f.other {
+		t.Fatalf("stuck work: %+v", list)
 	}
 }

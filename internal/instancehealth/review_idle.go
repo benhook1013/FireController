@@ -35,7 +35,7 @@ func reviewIdleObservation(now time.Time, f reviewIdleFacts) (problem *observati
 		return nil, false
 	}
 	debt := f.undecided || f.missingFix || f.incomingDebt
-	if f.owner == "" || f.paused || ((f.draft || f.closed) && !debt) ||
+	if f.paused || ((f.draft || f.closed) && !debt) ||
 		(!debt && !f.currentRequiredCIFailed) {
 		return nil, true
 	}
@@ -66,12 +66,22 @@ func reviewIdleObservation(now time.Time, f reviewIdleFacts) (problem *observati
 	if f.currentRequiredCIFailed && !f.draft && !f.closed {
 		reasons = append(reasons, reviewIdleCIReason)
 	}
-	// Bind the full head and owner without exceeding the health subject limit.
-	digest := sha256.Sum256(fmt.Appendf(nil, "%q:%d:%d:%q:%q", f.project, f.repository, f.pull, f.head, f.owner))
 	name := f.projectName
 	if name == "" {
 		name = f.project
 	}
+	if f.owner == "" {
+		// Nobody to remind: an unowned row goes straight to the stuck work
+		// line and is never a notice, health issue or push. Its subject
+		// carries the project because unowned rows have no project_id.
+		return &observation{
+			kind: reviewIdleKind, subject: fmt.Sprintf("%s%s #%d %s", reviewUnownedPrefix, f.project, f.pull, f.head),
+			severity: "warning",
+			detail:   fmt.Sprintf("%s PR #%d at %s needs attention and has no review owner: %s.", short(name, 120), f.pull, f.head[:12], strings.Join(reasons, "; ")),
+		}, true
+	}
+	// Bind the full head and owner without exceeding the health subject limit.
+	digest := sha256.Sum256(fmt.Appendf(nil, "%q:%d:%d:%q:%q", f.project, f.repository, f.pull, f.head, f.owner))
 	return &observation{
 		kind: reviewIdleKind, subject: fmt.Sprintf("owner-idle PR #%d %s %x", f.pull, f.head, digest),
 		severity: "warning", project: f.project, recipient: f.owner,

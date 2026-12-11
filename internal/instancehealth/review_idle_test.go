@@ -60,7 +60,7 @@ func TestReviewIdleObservationEligibility(t *testing.T) {
 		{"closed without review debt", func(f *reviewIdleFacts) { f.closed = true }, false},
 		{"paused with debt", func(f *reviewIdleFacts) { f.paused, f.missingFix = true, true }, false},
 		{"draft with debt", func(f *reviewIdleFacts) { f.draft, f.missingFix = true, true }, true},
-		{"no owner", func(f *reviewIdleFacts) { f.owner = "" }, false},
+		{"no owner: recorded unowned for stuck work", func(f *reviewIdleFacts) { f.owner = "" }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			facts := base

@@ -52,17 +52,14 @@ export function HealthBannerView({
 function StuckWorkLine({ stuck }: { stuck: StuckWork[] }) {
   return (
     <details className="health-banner stuck-work" role="status">
-      <summary>
-        {stuck.length === 1
-          ? '1 PR at the front of a queue is stuck on its owner'
-          : `${stuck.length} PRs at the front of a queue are stuck on their owners`}
-      </summary>
+      <summary>{stuck.length === 1 ? '1 PR has stuck work' : `${stuck.length} PRs have stuck work`}</summary>
       <ul>
         {stuck.map((work) => (
           <li key={`${work.project_id}#${work.pull_number}`}>
             {work.detail}{' '}
             <span className="health-banner-meta">
-              Blocked since <RelativeTime value={work.since} />; owner reminded {work.reminders}+ times.
+              Blocked since <RelativeTime value={work.since} />
+              {work.unowned ? '; no review owner to remind.' : `; owner reminded ${work.reminders}+ times.`}
             </span>
           </li>
         ))}

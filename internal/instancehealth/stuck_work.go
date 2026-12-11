@@ -3,6 +3,7 @@ package instancehealth
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"regexp"
 	"strconv"
 
@@ -11,7 +12,8 @@ import (
 
 // StuckWork is one agent work wait the operators should see although it is
 // not a health issue: it blocks the PR at the front of a queue and its owner
-// has ignored several reminders. It is never critical and never pushed.
+// has ignored several reminders, or its PR has no review owner at all (any
+// queued PR, at once: nobody else would notice). Never critical or pushed.
 type StuckWork struct {
 	ProjectID   string `json:"project_id"`
 	ProjectName string `json:"project_name"`
@@ -19,6 +21,7 @@ type StuckWork struct {
 	Detail      string `json:"detail"`
 	Since       string `json:"since"`
 	Reminders   int    `json:"reminders"`
+	Unowned     bool   `json:"unowned,omitempty"`
 }
 
 // stuckWorkReminders is "ignored several reminders": the open notice plus
@@ -27,11 +30,15 @@ const stuckWorkReminders = maxReminders
 
 var stuckWorkPull = regexp.MustCompile(`#([0-9]{1,10}) `)
 
+// stuckWorkProject finds an unowned row's project, which its subject carries.
+var stuckWorkProject = regexp.MustCompile(`\bproject_[0-9a-f]{32}\b`)
+
 // readStuckWork lists open owned waits past the reminder threshold whose PR
-// is at the front of its queue. Read-only and bounded.
+// is at the front of its queue, and unowned waits on any queued PR.
+// Read-only and bounded.
 func readStuckWork(ctx context.Context, tx *sql.Tx) ([]StuckWork, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT i.project_id,p.name,i.subject,i.detail,i.first_seen_at,i.reminders FROM instance_health_issues i JOIN projects p ON p.id=i.project_id
- WHERE i.state='open' AND i.kind='review_blocked' AND i.recipient<>'' AND i.reminders>=? ORDER BY i.first_seen_at LIMIT 50`, stuckWorkReminders)
+	rows, err := tx.QueryContext(ctx, `SELECT i.project_id,i.subject,i.detail,i.first_seen_at,i.reminders FROM instance_health_issues i
+ WHERE i.state='open' AND i.kind='review_blocked' AND (i.recipient<>'' AND i.reminders>=? OR i.recipient='') ORDER BY i.first_seen_at LIMIT 50`, stuckWorkReminders)
 	if err != nil {
 		return nil, err
 	}
@@ -39,9 +46,15 @@ func readStuckWork(ctx context.Context, tx *sql.Tx) ([]StuckWork, error) {
 	for rows.Next() {
 		var w StuckWork
 		var subject string
-		if err = rows.Scan(&w.ProjectID, &w.ProjectName, &subject, &w.Detail, &w.Since, &w.Reminders); err != nil {
+		if err = rows.Scan(&w.ProjectID, &subject, &w.Detail, &w.Since, &w.Reminders); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		if w.ProjectID == "" {
+			w.Unowned, w.ProjectID = true, stuckWorkProject.FindString(subject)
+			if w.ProjectID == "" {
+				continue
+			}
 		}
 		match := stuckWorkPull.FindStringSubmatch(subject + " ")
 		if match == nil {
@@ -70,7 +83,14 @@ func readStuckWork(ctx context.Context, tx *sql.Tx) ([]StuckWork, error) {
 			}
 			queues[w.ProjectID] = queue
 		}
-		if frontOfQueue(queue, w.PullNumber) {
+		_, queued := queue[w.PullNumber]
+		if w.Unowned && queued || frontOfQueue(queue, w.PullNumber) {
+			if err = tx.QueryRowContext(ctx, `SELECT name FROM projects WHERE id=?`, w.ProjectID).Scan(&w.ProjectName); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				return nil, err
+			}
 			seen[key] = true
 			out = append(out, w)
 		}

@@ -15,8 +15,29 @@ import (
 const reviewIdleBatch = 24
 const reviewIdlePrefix = "owner-idle PR #"
 
+// reviewUnownedPrefix marks the same work wait on a PR with no review owner:
+// subject "unowned <project> #<pr> <head>".
+const reviewUnownedPrefix = "unowned "
+
 func isReviewIdle(kind, subject string) bool {
 	return kind == reviewIdleKind && strings.HasPrefix(subject, reviewIdlePrefix)
+}
+
+// reviewIdleRef finds the PR an owner-idle or unowned row is about, and the
+// head its subject names.
+func reviewIdleRef(issue Issue) (ref reviewIdleCursor, head string, ok bool) {
+	fields := strings.Fields(issue.Subject)
+	switch {
+	case strings.HasPrefix(issue.Subject, reviewIdlePrefix) && issue.ProjectID != "" && len(fields) == 5:
+		ref.project, head = issue.ProjectID, fields[3]
+		_, err := fmt.Sscanf(fields[2], "#%d", &ref.pull)
+		ok = err == nil && ref.pull > 0
+	case strings.HasPrefix(issue.Subject, reviewUnownedPrefix) && len(fields) == 4:
+		ref.project, head = fields[1], fields[3]
+		_, err := fmt.Sscanf(fields[2], "#%d", &ref.pull)
+		ok = err == nil && ref.pull > 0
+	}
+	return ref, head, ok
 }
 
 type reviewIdleCursor struct {
@@ -38,15 +59,19 @@ func (m *Monitor) collectReviewIdle(ctx context.Context, tx *sql.Tx, now time.Ti
 	}
 	owners := map[reviewIdleCursor][]Issue{}
 	for _, issue := range open {
-		if !strings.HasPrefix(issue.Subject, reviewIdlePrefix) {
+		if !strings.HasPrefix(issue.Subject, reviewIdlePrefix) && !strings.HasPrefix(issue.Subject, reviewUnownedPrefix) {
 			continue
 		}
 		// Unknown or unvisited episodes must never clear by omission.
 		f.keep[issue.Subject] = true
-		var pull int64
-		if _, err := fmt.Sscanf(issue.Subject, reviewIdlePrefix+"%d ", &pull); err == nil && pull > 0 && issue.ProjectID != "" {
-			ref := reviewIdleCursor{issue.ProjectID, pull}
+		if ref, _, ok := reviewIdleRef(issue); ok {
 			owners[ref] = append(owners[ref], issue)
+		}
+	}
+	var episodes []Issue
+	for _, issue := range open {
+		if _, _, ok := reviewIdleRef(issue); ok {
+			episodes = append(episodes, issue)
 		}
 	}
 
@@ -82,17 +107,13 @@ ORDER BY p.project_id,p.number LIMIT ?`, cursor.project, cursor.pull, reviewIdle
 	if len(refs) == reviewIdleBatch {
 		next = refs[len(refs)-1]
 	}
-	if openOffset >= len(open) {
+	if openOffset >= len(episodes) {
 		openOffset = 0
 	}
-	end := min(len(open), openOffset+reviewIdleBatch)
-	for _, issue := range open[openOffset:end] {
-		if !strings.HasPrefix(issue.Subject, reviewIdlePrefix) || issue.ProjectID == "" {
-			continue
-		}
-		var pull int64
-		if _, err := fmt.Sscanf(issue.Subject, reviewIdlePrefix+"%d ", &pull); err == nil && pull > 0 {
-			refs = append(refs, reviewIdleCursor{issue.ProjectID, pull})
+	end := min(len(episodes), openOffset+reviewIdleBatch)
+	for _, issue := range episodes[openOffset:end] {
+		if ref, _, ok := reviewIdleRef(issue); ok {
+			refs = append(refs, ref)
 		}
 	}
 
@@ -113,8 +134,8 @@ ORDER BY p.project_id,p.number LIMIT ?`, cursor.project, cursor.pull, reviewIdle
 			continue
 		}
 		for _, issue := range owners[ref] {
-			fields := strings.Fields(issue.Subject)
-			changedHead := len(head) == 40 && len(fields) == 5 && fields[3] != head
+			_, oldHead, _ := reviewIdleRef(issue)
+			changedHead := len(head) == 40 && len(oldHead) == 40 && oldHead != head
 			changedOwner := owner != "" && issue.Recipient != owner
 			// An old CI-only condition can clear when that exact reason
 			// is settled even if an unrelated review scan is incomplete.
@@ -155,15 +176,17 @@ func readReviewIdlePR(ctx context.Context, tx *sql.Tx, now time.Time, ref review
 	if err != nil {
 		return nil, false, "", "", false, err
 	}
-	if owner == "" {
-		return nil, true, d.HeadSHA, "", false, nil
-	}
 	if since.IsZero() {
 		return nil, complete, d.HeadSHA, owner, d.CIComplete, nil
 	}
-	activity, known, err := readReviewIdleOwnerActivity(ctx, tx, ref.project, ref.pull, owner)
-	if err != nil || !known {
-		return nil, false, d.HeadSHA, owner, false, err
+	// An unowned PR has no owner activity; its wait counts from the debt.
+	var activity reviewIdleOwnerActivity
+	if owner != "" {
+		var known bool
+		activity, known, err = readReviewIdleOwnerActivity(ctx, tx, ref.project, ref.pull, owner)
+		if err != nil || !known {
+			return nil, false, d.HeadSHA, owner, false, err
+		}
 	}
 	var name string
 	var repository int64

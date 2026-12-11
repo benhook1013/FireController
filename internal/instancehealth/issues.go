@@ -314,11 +314,10 @@ const operatorIssue = `kind<>'review_blocked' AND recipient=''`
 
 // retireOwnedEscalations migrates rows from the removed 24-hour escalation
 // (9c903ab6): an escalated owned condition drops back to a warning and its
-// operator notice is withdrawn, and an ownerless review_blocked row (once an
-// operator issue) resolves. Owner reminders are untouched. Idempotent; after
-// the first pass it matches nothing.
+// operator notice is withdrawn. Owner reminders are untouched. Idempotent;
+// after the first pass it matches nothing.
 func retireOwnedEscalations(ctx context.Context, tx *sql.Tx, ops operators, at string) error {
-	rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE state='open' AND (escalated_at<>'' OR kind='review_blocked' AND recipient='') LIMIT 200`)
+	rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE state='open' AND escalated_at<>'' LIMIT 200`)
 	if err != nil {
 		return err
 	}
@@ -327,12 +326,6 @@ func retireOwnedEscalations(ctx context.Context, tx *sql.Tx, ops operators, at s
 		return err
 	}
 	for _, issue := range stale {
-		if issue.Recipient == "" {
-			if err = resolve(ctx, tx, ops, issue, at, "agent work waits are not health issues"); err != nil {
-				return err
-			}
-			continue
-		}
 		if ops.home != "" && ops.home != issue.ProjectID {
 			if err = inbox.SupersedeHealthAttention(ctx, tx, ops.home, issue.ID); err != nil {
 				return err
@@ -348,6 +341,9 @@ func retireOwnedEscalations(ctx context.Context, tx *sql.Tx, ops operators, at s
 // notifyIssue sends an issue's open or reminder notice to whoever it is
 // currently for: its owner, or the operators.
 func notifyIssue(ctx context.Context, tx *sql.Tx, ops operators, issue Issue, key string, now time.Time) (bool, error) {
+	if issue.Kind == "review_blocked" && issue.Recipient == "" {
+		return false, nil // An unowned work wait is shown as stuck work only.
+	}
 	if issue.Recipient == "" {
 		lead := "issue opened"
 		if key != "open" {

@@ -773,6 +773,8 @@ export interface StuckWork {
   detail: string;
   since: string;
   reminders: number;
+  // No review owner: nobody is reminded, so it is listed at once.
+  unowned?: boolean;
 }
 function validHealthIssueList(value: unknown): value is HealthIssueList {
   if (!value || typeof value !== 'object') return false;
@@ -792,7 +794,8 @@ function validHealthIssueList(value: unknown): value is HealthIssueList {
             typeof work.pull_number === 'number' &&
             typeof work.detail === 'string' &&
             typeof work.since === 'string' &&
-            typeof work.reminders === 'number'
+            typeof work.reminders === 'number' &&
+            (work.unowned === undefined || typeof work.unowned === 'boolean')
           );
         }))) &&
     Array.isArray(list.issues) &&
