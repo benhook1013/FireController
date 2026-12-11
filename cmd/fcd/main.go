@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -190,6 +191,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		diagnosticError(stderr, err)
 		return 3
 	}
+	if err = store.EnsureIncrementalVacuum(ctx); err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
 	backupManager, err := backup.NewManager(store, *dataDir, schedule)
 	if err != nil {
 		diagnosticError(stderr, err)
@@ -303,7 +308,9 @@ func newDaemonRoutes(ctx context.Context, store *core.Store, execution *reviewex
 	mux := apiroutes.New()
 	server.Register(mux, store, options...)
 	apiroutes.RegisterIndex(mux, store)
-	jobs.Register(mux, store)
+	jobs.Register(mux, store, jobs.WithPublicProjection(func(ctx context.Context, tx *sql.Tx, project, job string) error {
+		return publicsite.RefreshForJob(ctx, tx, project, job, reviews.PublicSiteReviewFacts)
+	}))
 	projectmap.Register(mux, store)
 	presentation.Register(mux, store)
 	inbox.Register(mux, store)
