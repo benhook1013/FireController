@@ -194,6 +194,7 @@ func TestAutomaticIdlePlanningDoesNotEnterWriter(t *testing.T) {
 				}
 				reader := &refreshTestReader{}
 				readers := map[string]TargetReader{"test-capability": reader}
+				f.e.decisionHistory.inline = false // The held writer must not delay planning.
 				generate := f.e.generateAutomaticHosted
 				if channel == "cli" {
 					generate = f.e.generateAutomaticCLI
@@ -238,6 +239,7 @@ func TestAutomaticIdlePlanningDoesNotEnterWriter(t *testing.T) {
 					if err := <-done; err != nil {
 						t.Error(err)
 					}
+					f.e.waitDecisionHistory()
 				}()
 				select {
 				case <-entered:

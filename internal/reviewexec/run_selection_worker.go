@@ -1154,20 +1154,15 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 	if err == nil {
 		// The scheduler result is already committed. Diagnostic storage failure
 		// cannot roll back admission, source settlement, or the child operation.
-		telemetryCtx, cancel := e.decisionHistoryContext(ctx)
-		historyErr := e.store.BackgroundWrite(telemetryCtx, func(ctx context.Context, tx *sql.Tx) error {
+		at, id, project, channel, candidates := time.Now(), r.ID, r.ProjectID, r.Channel, choice.decisions
+		e.recordDecisionHistory(project, channel, func(ctx context.Context, tx *sql.Tx) error {
 			var state, reason string
 			var selected int64
-			if err := tx.QueryRowContext(ctx, `SELECT s.state,s.reason,COALESCE(o.pull_number,0) FROM review_selections s LEFT JOIN review_operations o ON o.id=s.operation_id WHERE s.id=? AND s.project_id=?`, r.ID, r.ProjectID).Scan(&state, &reason, &selected); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT s.state,s.reason,COALESCE(o.pull_number,0) FROM review_selections s LEFT JOIN review_operations o ON o.id=s.operation_id WHERE s.id=? AND s.project_id=?`, id, project).Scan(&state, &reason, &selected); err != nil {
 				return err
 			}
-			return writeSelectionDecision(ctx, tx, r.ProjectID, r.Channel, SelectionDecision{Phase: "selection", SelectionID: r.ID, Outcome: state, Reason: reason, SelectedPullNumber: selected, Candidates: choice.decisions}, time.Now())
+			return writeSelectionDecision(ctx, tx, project, channel, SelectionDecision{Phase: "selection", SelectionID: id, Outcome: state, Reason: reason, SelectedPullNumber: selected, Candidates: candidates}, at)
 		})
-		cancel()
-		if historyErr != nil {
-			e.decisionOmissions.add(r.ProjectID, r.Channel)
-			slog.WarnContext(ctx, "scheduler decision history unavailable", "project_id", r.ProjectID, "channel", r.Channel)
-		}
 		e.notifyOperation(r.ID)
 		select {
 		case e.wake <- struct{}{}:

@@ -902,16 +902,10 @@ func (e *Engine) generateAutomaticProject(ctx context.Context, project, channel 
 			slog.WarnContext(ctx, "automatic review planning failed", "project_id", project, "channel", channel, "stage", stage, "reason", reason, "candidate_phase", "preflight", "candidate_count", len(trace.candidates), "elapsed_ms", time.Since(started).Milliseconds())
 		}
 		// A busy writer must not turn an idle scheduler pass into a work-stopping wait.
-		telemetryCtx, cancel := e.decisionHistoryContext(ctx)
-		defer cancel()
-		// Observation failure never authorizes or cancels scheduler work.
-		err := e.store.BackgroundWrite(telemetryCtx, func(ctx context.Context, tx *sql.Tx) error {
-			return writeSelectionDecision(ctx, tx, project, channel, SelectionDecision{Phase: "automatic_plan", Outcome: outcome, Reason: reason, Candidates: trace.candidates}, time.Now())
+		decision, at := SelectionDecision{Phase: "automatic_plan", Outcome: outcome, Reason: reason, Candidates: trace.candidates}, time.Now()
+		e.recordDecisionHistory(project, channel, func(ctx context.Context, tx *sql.Tx) error {
+			return writeSelectionDecision(ctx, tx, project, channel, decision, at)
 		})
-		if err != nil {
-			e.decisionOmissions.add(project, channel)
-			slog.WarnContext(ctx, "scheduler decision history unavailable", "project_id", project, "channel", channel)
-		}
 	}()
 
 	var candidate *automaticProjectPlan

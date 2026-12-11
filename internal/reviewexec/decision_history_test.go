@@ -78,11 +78,9 @@ func TestDecisionTraceCapturesRealCandidateReplacement(t *testing.T) {
 
 func TestSelectionDecisionHistoryRealSettlementAndReadIsolation(t *testing.T) {
 	f := selectionFixture(t)
-	// Best-effort telemetry may be dropped under load. This case exercises
-	// the committed record and its isolation, independent of the live budget.
-	f.e.decisionHistoryBudget = 2 * time.Second
 	receipt, _ := selectionEnqueue(t, f, "history-selected", "cli", nil)
 	selectionNext(t, f, &refreshTestReader{})
+	f.e.waitDecisionHistory()
 	scope := selectionScope(t, f, attemptProject, f.reader, "read")
 	before := selectionCounts(t, f)
 	got, err := f.e.ReadSelectionDecisionHistory(t.Context(), scope, "cli", 0, 50)
@@ -115,12 +113,12 @@ func TestDecisionOmissionBufferBoundedAndScoped(t *testing.T) {
 
 func TestDecisionHistoryStorageFailureDoesNotBlockSelection(t *testing.T) {
 	f := selectionFixture(t)
-	f.e.decisionHistoryBudget = 2 * time.Second // Exercise the trigger, not telemetry expiry.
 	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_decision_history BEFORE INSERT ON review_selection_decision_history BEGIN SELECT RAISE(ABORT,'history-only failure'); END`); err != nil {
 		t.Fatal(err)
 	}
 	receipt, _ := selectionEnqueue(t, f, "history-failure", "cli", nil)
 	selectionNext(t, f, &refreshTestReader{})
+	f.e.waitDecisionHistory()
 	got := selectionRead(t, f, receipt.ID)
 	if got.State != "selected" {
 		t.Fatal(got)
@@ -128,6 +126,39 @@ func TestDecisionHistoryStorageFailureDoesNotBlockSelection(t *testing.T) {
 	history, err := f.e.ReadSelectionDecisionHistory(t.Context(), selectionScope(t, f, attemptProject, f.reader, "read"), "cli", 0, 50)
 	if err != nil || len(history.Items) != 0 || history.OmittedRecentPasses != 1 {
 		t.Fatal(history, err)
+	}
+}
+
+func init() { decisionHistoryInline = true }
+
+func TestDecisionHistoryQueuesBehindBusyWriterAndBoundsBacklog(t *testing.T) {
+	f := selectionFixture(t)
+	f.e.decisionHistory.inline = false
+	release := make(chan struct{})
+	held := make(chan struct{})
+	go f.store.BackgroundWrite(t.Context(), func(context.Context, *sql.Tx) error {
+		close(held)
+		<-release
+		return nil
+	})
+	<-held
+	d := SelectionDecision{Phase: "automatic_plan", Outcome: "no_new_intent"}
+	started := time.Now()
+	for i := 0; i < decisionHistoryQueueLimit+3; i++ {
+		at := started.Add(time.Duration(i) * time.Millisecond)
+		f.e.recordDecisionHistory(attemptProject, "cli", func(ctx context.Context, tx *sql.Tx) error {
+			return writeSelectionDecision(ctx, tx, attemptProject, "cli", d, at)
+		})
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatal("recording waited for the busy writer", elapsed)
+	}
+	close(release)
+	f.e.waitDecisionHistory()
+	history, err := f.e.ReadSelectionDecisionHistory(t.Context(), selectionScope(t, f, attemptProject, f.reader, "read"), "cli", 0, 50)
+	// The writer may already hold the first entry, so the queue keeps one more.
+	if err != nil || len(history.Items) != 1 || history.OmittedRecentPasses < 2 || history.Items[0].Occurrences+int64(history.OmittedRecentPasses) != decisionHistoryQueueLimit+3 {
+		t.Fatal("queued entries were not written after the writer freed, or overflow was not counted", history, err)
 	}
 }
 

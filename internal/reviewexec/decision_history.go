@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/benhook1013/FireController/internal/core"
+	"log/slog"
 	"math"
 	"sync"
 	"time"
@@ -16,15 +17,96 @@ import (
 // This is bounded operational telemetry, never admission authority or review evidence.
 const decisionHistoryLimit = 256
 const decisionHistoryDays = 7
-const decisionHistoryWriteBudget = 10 * time.Millisecond
 
-func (e *Engine) decisionHistoryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+// Each queued entry gets this long for the shared writer. Scheduler passes
+// never wait on it: they hand the entry to the background history writer.
+const decisionHistoryWriteBudget = 2 * time.Second
+
+// At most this many entries wait for the writer; more are counted as omitted.
+const decisionHistoryQueueLimit = 64
+
+type decisionHistoryItem struct {
+	project, channel string
+	write            func(context.Context, *sql.Tx) error
+}
+
+// decisionHistoryInline makes new engines write history in the caller. Package
+// tests set it so their direct database edits never race the writer; the
+// production queue has its own test.
+var decisionHistoryInline bool
+
+// decisionHistoryWriter runs at most one goroutine, only while entries wait.
+type decisionHistoryWriter struct {
+	inline  bool
+	mu      sync.Mutex
+	pending []decisionHistoryItem
+	active  bool
+	idle    sync.WaitGroup
+}
+
+// recordDecisionHistory queues one telemetry write and returns at once. A
+// busy writer delays the entry, never the scheduler pass; a full queue or a
+// failed write is counted in the omission ring and logged.
+func (e *Engine) recordDecisionHistory(project, channel string, write func(context.Context, *sql.Tx) error) {
+	w := &e.decisionHistory
+	if w.inline {
+		e.writeDecisionHistoryItem(decisionHistoryItem{project, channel, write})
+		return
+	}
+	w.mu.Lock()
+	if len(w.pending) >= decisionHistoryQueueLimit {
+		w.mu.Unlock()
+		e.decisionHistoryOmitted(project, channel)
+		return
+	}
+	w.idle.Add(1)
+	w.pending = append(w.pending, decisionHistoryItem{project, channel, write})
+	start := !w.active
+	w.active = true
+	w.mu.Unlock()
+	if start {
+		go e.writeDecisionHistory()
+	}
+}
+
+func (e *Engine) writeDecisionHistory() {
+	w := &e.decisionHistory
+	for {
+		w.mu.Lock()
+		if len(w.pending) == 0 {
+			w.active = false
+			w.mu.Unlock()
+			return
+		}
+		item := w.pending[0]
+		w.pending[0] = decisionHistoryItem{}
+		w.pending = w.pending[1:]
+		w.mu.Unlock()
+		e.writeDecisionHistoryItem(item)
+		w.idle.Done()
+	}
+}
+
+func (e *Engine) writeDecisionHistoryItem(item decisionHistoryItem) {
 	budget := e.decisionHistoryBudget
 	if budget <= 0 {
 		budget = decisionHistoryWriteBudget
 	}
-	return context.WithTimeout(ctx, budget)
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	// Observation failure never authorizes or cancels scheduler work.
+	if e.store.BackgroundWrite(ctx, item.write) != nil {
+		e.decisionHistoryOmitted(item.project, item.channel)
+	}
 }
+
+func (e *Engine) decisionHistoryOmitted(project, channel string) {
+	e.decisionOmissions.add(project, channel)
+	slog.Warn("scheduler decision history unavailable", "project_id", project, "channel", channel)
+}
+
+// waitDecisionHistory waits until every queued entry is written or omitted.
+func (e *Engine) waitDecisionHistory() { e.decisionHistory.idle.Wait() }
 
 const decisionCandidatesLimit = 100
 
