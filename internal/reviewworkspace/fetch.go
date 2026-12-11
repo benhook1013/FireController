@@ -56,21 +56,41 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		return errMaterialize
 	}
 
+	// An exact warm read uses only published immutable objects. Scratch
+	// admission and negotiation pins are needed only for the writer path.
+	tryWarm := func() bool {
+		if operationCtx.Err() != nil ||
+			!m.completeWarmFetchObjects(operationCtx, cache, candidateSHA, baseSHA) ||
+			operationCtx.Err() != nil {
+			return false
+		}
+		verified = true
+		return true
+	}
 	quarantine := filepath.Join(m.root, "fetch-scratch")
+	if _, err := os.Lstat(quarantine); errors.Is(err, os.ErrNotExist) && tryWarm() {
+		return nil
+	}
 	if err := privateDirectory(quarantine, true); err != nil {
+		if tryWarm() {
+			return nil
+		}
 		if fetchDiskFull(err) {
 			return errors.Join(errMaterialize, errFetchScratchDiskFull)
 		}
 		return err
 	}
+	// If the lock has not been provisioned, an invalid scratch layout
+	// should not cause even lock-file creation for a warm reader. The
+	// authoritative layout check for writers remains under the lease.
+	if _, err := os.Lstat(filepath.Join(quarantine, fetchScratchLeaseName)); errors.Is(err, os.ErrNotExist) {
+		if _, layoutErr := fetchScratchDirs(quarantine); layoutErr != nil && tryWarm() {
+			return nil
+		}
+	}
 	lease, err := lockFetchScratch(operationCtx, quarantine)
 	if errors.Is(err, errFetchScratchLeaseBusy) {
-		// The lease protects writers. Existing published objects are
-		// immutable, and the index only becomes visible after publication
-		// completes. A verified warm hit needs neither scratch nor advisory
-		// negotiation pins. Any incomplete read returns to the writer path.
-		if m.completeWarmFetchObjects(operationCtx, cache, candidateSHA, baseSHA) && operationCtx.Err() == nil {
-			verified = true
+		if tryWarm() {
 			return nil
 		}
 		if stop := operationCtx.Err(); stop != nil {
@@ -79,14 +99,19 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		lease, err = waitFetchScratch(operationCtx, quarantine)
 	}
 	if err != nil {
+		if tryWarm() {
+			return nil
+		}
 		return err
 	}
 	defer lease.Close()
 	dirs, err := fetchScratchDirs(quarantine)
 	if err != nil {
+		if tryWarm() {
+			return nil
+		}
 		return err
 	}
-
 	removeScratch := func(path string) error { return m.removeTrackedFetchScratch(operationCtx, path) }
 	// Reclaim only older manager-owned residue under the same lease and
 	// deadline. This assists the next attempt; it does not retry the provider.

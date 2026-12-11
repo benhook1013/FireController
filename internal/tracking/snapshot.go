@@ -71,13 +71,16 @@ func visitSnapshotKeys(ctx context.Context, tx *sql.Tx, table string, visit func
 }
 
 func validHistoryActor(actor sql.NullString) bool {
-	return actor.Valid && actor.String != "" && utf8.ValidString(actor.String)
+	return actor.Valid && actor.String != "" && len(actor.String) <= 128 && utf8.ValidString(actor.String)
 }
 
-const historyActorColumn = `CASE WHEN typeof(actor_id)='text' THEN actor_id END`
+// Generated principal IDs are 42 ASCII bytes. The wider bound leaves room
+// for retained identities and accepts SQLite UTF-8 and UTF-16 storage.
+const historyActorColumn = `CASE WHEN typeof(actor_id)='text' AND length(CAST(actor_id AS BLOB))<=256 THEN actor_id END`
+const historyCreatedColumn = `CASE WHEN typeof(created_at)='text' AND length(CAST(created_at AS BLOB))<=128 THEN created_at END`
 
 func validateHistory(ctx context.Context, tx *sql.Tx, table, column, project, key string, revision int64, current func(int64, string) (string, error)) error {
-	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN typeof(revision)='integer' THEN revision END,`+historyActorColumn+`,created_at,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? ORDER BY revision`, project, key)
+	rows, err := tx.QueryContext(ctx, `SELECT `+integerRevisionColumn+`,`+historyActorColumn+`,`+historyCreatedColumn+`,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? ORDER BY revision`, project, key)
 	if err != nil {
 		return err
 	}
@@ -85,17 +88,16 @@ func validateHistory(ctx context.Context, tx *sql.Tx, table, column, project, ke
 	var want int64 = 1
 	for rows.Next() {
 		var rev sql.NullInt64
-		var actor sql.NullString
-		var created string
+		var actor, created sql.NullString
 		var raw sql.NullString
 		if err = rows.Scan(&rev, &actor, &created, &raw); err != nil {
 			return err
 		}
-		if !rev.Valid || rev.Int64 != want || !validHistoryActor(actor) || !raw.Valid {
+		if !rev.Valid || rev.Int64 != want || !validHistoryActor(actor) || !created.Valid || !raw.Valid {
 			return unavailable()
 		}
 		stamp, err := current(rev.Int64, raw.String)
-		if err != nil || stamp != created {
+		if err != nil || stamp != created.String {
 			return unavailable()
 		}
 		want++

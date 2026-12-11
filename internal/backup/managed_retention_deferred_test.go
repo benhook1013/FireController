@@ -24,7 +24,17 @@ func (s retentionDeadlineSignal) Err() error {
 }
 
 func TestRetentionDeadlineAfterSettledDeleteIsDeferred(t *testing.T) {
-	m, b, _ := retentionCancellationFixture(t)
+	_, m := newManagedFixture(t, 3)
+	if reports := runManaged(t, m, 3); len(reports) != 0 {
+		t.Fatal(reports)
+	}
+	bundles := retainedIntegrityBundles(t, m)
+	if len(bundles) != 3 {
+		t.Fatal("expected a keeper and two excess backups", bundles)
+	}
+	keeper, first, remaining := bundles[0], bundles[1], bundles[2]
+	m.config.Keep = 1
+	originalRemove := m.remove
 	base, cancel := context.WithCancelCause(t.Context())
 	defer cancel(context.Canceled)
 	ctx := retentionDeadlineSignal{base}
@@ -38,11 +48,18 @@ func TestRetentionDeadlineAfterSettledDeleteIsDeferred(t *testing.T) {
 	if e := m.retain(ctx); !errors.Is(e, errManagedRetentionDeferred) {
 		t.Fatal(e)
 	}
-	if retentionBundleState(t, m, b) != "deleted" {
+	if retentionBundleState(t, m, first) != "deleted" {
 		t.Fatal("settled deletion lost")
 	}
+	if retentionBundleState(t, m, remaining) != "retained" {
+		t.Fatal("interrupted pass did not leave an excess backup for retry")
+	}
+	m.remove = originalRemove
 	if e := m.retain(t.Context()); e != nil {
 		t.Fatal("fresh revalidation failed", e)
+	}
+	if retentionBundleState(t, m, remaining) != "deleted" || retentionBundleState(t, m, keeper) != "retained" {
+		t.Fatal("retry did not prune the remaining excess backup and preserve the keeper")
 	}
 }
 

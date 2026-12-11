@@ -284,6 +284,9 @@ func (m *Manager) verifyOwnedBundleForRetention(ctx context.Context, b ownedBund
 		return zero, nil, invalid()
 	}
 	after, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) && !validateRestore {
+		return zero, nil, errManagedCandidateMissing
+	}
 	if err != nil || !os.SameFile(before, after) {
 		return zero, nil, invalid()
 	}

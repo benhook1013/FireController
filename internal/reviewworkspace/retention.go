@@ -214,6 +214,16 @@ func pruneCheckoutsWithOperations(ctx context.Context, root *os.Root, c *pruneCu
 				if stopErr != nil && !errors.Is(err, stopErr) {
 					err = errors.Join(err, stopErr)
 				}
+				var recordErr interface{ CheckoutEligibilityRecordError() }
+				if stopErr == nil && !errors.Is(err, context.Canceled) &&
+					!errors.Is(err, context.DeadlineExceeded) && errors.As(err, &recordErr) {
+					// Eligibility for this name was not established. Protect it,
+					// report the failure, and continue with independent names.
+					if cleanupErr == nil {
+						cleanupErr = err
+					}
+					continue
+				}
 				return removed, withCleanupErr(err)
 			}
 			if !allowed {
