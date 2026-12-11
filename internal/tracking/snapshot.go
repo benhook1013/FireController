@@ -163,7 +163,14 @@ func validateItems(ctx context.Context, tx *sql.Tx) error {
 
 // validateLinkIndex reads at most one row beyond the bounded retained record.
 func validateLinkIndex(ctx context.Context, tx *sql.Tx, k recordKey, links []Link) error {
-	rows, err := tx.QueryContext(ctx, `SELECT target_type,target_ref,role,typeof(target_type),typeof(target_ref),typeof(role) FROM tracking_item_links WHERE project_id=? AND item_key=? ORDER BY target_type,target_ref,role LIMIT ?`, k.project, k.key, len(links)+1)
+	// Bound bytes before the Go driver materializes them. Allow UTF-16
+	// storage for a valid reference (up to 2048 UTF-8 bytes); the exact
+	// canonical tuple is still checked against the retained item.
+	rows, err := tx.QueryContext(ctx, `SELECT
+ CASE WHEN typeof(target_type)='text' AND length(CAST(target_type AS BLOB))<=32 THEN target_type END,
+ CASE WHEN typeof(target_ref)='text' AND length(CAST(target_ref AS BLOB))<=4096 THEN target_ref END,
+ CASE WHEN typeof(role)='text' AND length(CAST(role AS BLOB))<=32 THEN role END
+ FROM tracking_item_links WHERE project_id=? AND item_key=? ORDER BY target_type,target_ref,role LIMIT ?`, k.project, k.key, len(links)+1)
 	if err != nil {
 		return err
 	}
@@ -173,12 +180,12 @@ func validateLinkIndex(ctx context.Context, tx *sql.Tx, k recordKey, links []Lin
 		expected[[3]string{l.Type, l.Ref, l.Role}] = true
 	}
 	for rows.Next() {
-		var key [3]string
-		var kind [3]string
-		if err := rows.Scan(&key[0], &key[1], &key[2], &kind[0], &kind[1], &kind[2]); err != nil {
+		var kind, ref, role sql.NullString
+		if err := rows.Scan(&kind, &ref, &role); err != nil {
 			return err
 		}
-		if kind != [3]string{"text", "text", "text"} || !expected[key] {
+		key := [3]string{kind.String, ref.String, role.String}
+		if !kind.Valid || !ref.Valid || !role.Valid || !expected[key] {
 			return unavailable()
 		}
 		delete(expected, key)

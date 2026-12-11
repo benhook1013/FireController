@@ -404,14 +404,9 @@ func (m *Manager) pinFetchObjects(cache string) func(context.Context, string, st
 				if operationCtx.Err() != nil {
 					return errMaterialize
 				}
-				// An interrupted Git update can leave a loose-ref lock. Its
-				// name does not establish ownership; leave it untouched. The
-				// exact objects are already verified, so a blocked negotiation
-				// hint need not prevent using them.
-				lock, statErr := os.Lstat(filepath.Join(cache, filepath.FromSlash(pin.ref)+".lock"))
-				if statErr != nil || !lock.Mode().IsRegular() {
-					return errMaterialize
-				}
+				// These are negotiation hints only. The exact source
+				// objects have already been verified; an unwritable hint
+				// must not prevent checkout, and any lock is left alone.
 			}
 		}
 		if operationCtx.Err() != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -328,5 +329,66 @@ func TestEffectiveIgnoresRetiredLatestRevisions(t *testing.T) {
 	got := effective(t, f, f.reader, f.project)
 	if len(got) != 1 || got["keep"].Value != "fallback" || got["keep"].Scope != "instance" {
 		t.Fatalf("unexpected effective values: %+v", got)
+	}
+}
+
+func TestVariableChangesAdvanceBackupOrderWithoutPublishingValues(t *testing.T) {
+	f := setup(t)
+	var before, after, unchanged int64
+	maxSeq := func(dst *int64) {
+		t.Helper()
+		if err := f.store.DB().QueryRowContext(t.Context(), "SELECT coalesce(max(sequence),0) FROM events").Scan(dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	maxSeq(&before)
+	const value = "private-fixture-value"
+	receipt(t, f.set(f.manager, f.project, "fixture", "project", value, nil))
+	maxSeq(&after)
+	var payload string
+	if err := f.store.DB().QueryRowContext(t.Context(), "SELECT payload_json FROM events WHERE sequence=?", after).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	receipt(t, f.set(f.manager, f.project, "fixture", "project", value, nil))
+	maxSeq(&unchanged)
+	if after <= before || unchanged != after || payload != "{}" {
+		t.Fatalf("backup order/privacy changed: %d %d %d, payload=%q", before, after, unchanged, payload)
+	}
+}
+
+func TestOperatorVariableReadsAndSnapshotAllowUTF16(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "utf16.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.ExecContext(ctx, "PRAGMA encoding='UTF-16le'; CREATE TABLE projects(id TEXT PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, ddl := range opvars.SchemaSQL() {
+		if _, err = db.ExecContext(ctx, ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var encoding string
+	if err = db.QueryRowContext(ctx, "PRAGMA encoding").Scan(&encoding); err != nil || encoding != "UTF-16le" {
+		t.Fatalf("fixture encoding %q (%v)", encoding, err)
+	}
+	value := strings.Repeat("a", 121)
+	if _, err = db.ExecContext(ctx, "INSERT INTO operator_variable_history VALUES('','fixture',1,?,'actor','2026-01-01T00:00:00Z')", value); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	got, err := opvars.Effective(ctx, tx, "fixture_project")
+	if err != nil || len(got) != 1 || got[0].Value != value {
+		t.Fatalf("did not read valid decoded variable: %v, %v", got, err)
+	}
+	if err = opvars.ValidateSnapshot(ctx, tx); err != nil {
+		t.Fatal(err)
 	}
 }

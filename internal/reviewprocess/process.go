@@ -481,13 +481,16 @@ func (r *Runner) lockVerifiedLaunch(ctx context.Context, verify func(context.Con
 			}
 			return launch()
 		}
-		timer := time.NewTimer(time.Millisecond)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
+		for !r.mu.TryLock() {
+			timer := time.NewTimer(time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
 		}
+		r.mu.Unlock()
 	}
 }
 

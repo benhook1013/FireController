@@ -405,6 +405,9 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 		return result, failure("offsite_storage_unavailable")
 	}
 	defer f.Close()
+	if err := validateBatchLeaseIdentity(b.PhaseLease, f, configs); err != nil {
+		return result, err
+	}
 	if lock(f) != nil {
 		return result, failure("offsite_busy")
 	}
@@ -489,6 +492,37 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 		return result, failure("offsite_batch_failed")
 	}
 	return result, nil
+}
+
+// The optional phase lease must be independent of the mutation locks.
+func validateBatchLeaseIdentity(phase string, batch *os.File, configs []Config) error {
+	if phase == "" {
+		return nil
+	}
+	lease, err := os.Lstat(phase)
+	if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	batchInfo, err := batch.Stat()
+	if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	if os.SameFile(lease, batchInfo) {
+		return failure("offsite_configuration_invalid")
+	}
+	for _, c := range configs {
+		destination, err := os.Lstat(filepath.Join(c.StateDir, "transfer.lock"))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return failure("offsite_storage_unavailable")
+		}
+		if os.SameFile(lease, destination) {
+			return failure("offsite_configuration_invalid")
+		}
+	}
+	return nil
 }
 
 // Prospective phase admission, not an atomic reservation against unrelated
