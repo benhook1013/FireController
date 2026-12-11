@@ -54,7 +54,10 @@ func TestRestoreActivationManagedScheduleKeepsAllProviderWorkHeld(t *testing.T) 
 	if code != 201 {
 		t.Fatal("coordination unavailable during restored backup", code, result)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	// A real restored backup can outlive a short observation timeout under
+	// the race runner. Wait for its terminal retained proof, not a fixed
+	// sleep or cancellation of an otherwise healthy production attempt.
+	deadline := time.Now().Add(time.Minute)
 	for {
 		status, err = backup.ReadStatus(t.Context(), f.dir)
 		if err != nil {
@@ -63,10 +66,13 @@ func TestRestoreActivationManagedScheduleKeepsAllProviderWorkHeld(t *testing.T) 
 		if status.State == "scheduled" && status.LastSuccess != nil && status.Retention != nil {
 			break
 		}
+		if status.State == "scheduled" && status.LastAttempt != nil && status.LastAttempt.State != "complete" {
+			t.Fatal("real restored-generation backup failed", status)
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("real restored-generation backup did not complete", status)
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
 	if status.LastAttempt.State != "complete" || status.LastSuccess.SourceInstanceID != f.instance || status.Retention.State != "complete" {
 		t.Fatal("restored backup did not retain true current-generation success", status)
