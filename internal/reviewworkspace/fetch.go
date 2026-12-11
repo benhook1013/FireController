@@ -71,6 +71,9 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 	if _, err := os.Lstat(quarantine); errors.Is(err, os.ErrNotExist) && tryWarm() {
 		return nil
 	}
+	if err := operationCtx.Err(); err != nil {
+		return err
+	}
 	if err := privateDirectory(quarantine, true); err != nil {
 		if tryWarm() {
 			return nil

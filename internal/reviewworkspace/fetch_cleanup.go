@@ -212,6 +212,9 @@ func removeFetchScratch(ctx context.Context, path string) error {
 	if err != nil || !after.IsDir() || !os.SameFile(before, after) {
 		return errMaterialize
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return owner.Remove(name)
 }
 
