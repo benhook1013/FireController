@@ -302,10 +302,36 @@ func (r *rclone) get(ctx context.Context, name, destination string, limits ...in
 	return err
 }
 
+// archiveStreamCommand uses rclone's literal NewObject path, not a recursive cat of
+// a path that may resolve to a directory between metadata and data operations.
+func (r *rclone) archiveStreamCommand(ctx context.Context, name string) (*exec.Cmd, error) {
+	directory, ok := strings.CutSuffix(name, "/archive.tar.gz")
+	if !ok || directory == "" {
+		return nil, failure("offsite_configuration_invalid")
+	}
+	cmd := r.command(ctx, rcloneReceiptStream, "cat", directory, "--no-traverse", "--files-from-raw", "-")
+	cmd.Stdin = strings.NewReader("archive.tar.gz\n")
+	return cmd, nil
+}
+
 // Receipt downloads own their local file and enforce the admission limit
 // before a write, independently of rclone's transfer accounting. Its HARD
 // cutoff can reject an exact-size valid stream at the buffer boundary.
 func (r *rclone) getReceiptBounded(ctx context.Context, name, destination string, limit int64) error {
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd, err := r.archiveStreamCommand(child, name)
+	if err != nil {
+		return err
+	}
+	absent, err := r.archiveAbsent(ctx, name)
+	if err != nil {
+		return err
+	}
+	if absent {
+		return notFound
+	}
+
 	file, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return failure("offsite_storage_unavailable")
@@ -317,9 +343,6 @@ func (r *rclone) getReceiptBounded(ctx context.Context, name, destination string
 			_ = os.Remove(destination)
 		}
 	}()
-	child, cancel := context.WithCancel(ctx)
-	defer cancel()
-	cmd := r.command(child, rcloneReceiptStream, "cat", name)
 	out := &receiptDownloadWriter{file: file, remaining: limit, cancel: cancel}
 	cmd.Stdout = out
 	err = cmd.Run()
@@ -335,13 +358,26 @@ func (r *rclone) getReceiptBounded(ctx context.Context, name, destination string
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && (exit.ExitCode() == 3 || exit.ExitCode() == 4) {
-			return notFound
+			absent, probeErr := r.archiveAbsent(ctx, name)
+			if probeErr != nil {
+				return probeErr
+			}
+			if absent {
+				return notFound
+			}
+			return failure("offsite_remote_conflict")
 		}
 		return failure("offsite_transport_failed")
 	}
 	if out.remaining == limit {
-		if _, err := r.exactFileSize(ctx, name); err != nil {
+		// A literal selection with no matching object can succeed without bytes.
+		// Only another exact observation can distinguish absence from conflict.
+		absent, err := r.archiveAbsent(ctx, name)
+		if err != nil {
 			return err
+		}
+		if absent {
+			return notFound
 		}
 	}
 	if out.remaining != 0 {
@@ -382,8 +418,19 @@ func (w *receiptDownloadWriter) Write(p []byte) (int, error) {
 
 func (r *rclone) remove(ctx context.Context, name string) error {
 	_, err := r.run(ctx, "deletefile", name)
-	if errors.Is(err, notFound) {
+	if !errors.Is(err, notFound) {
+		return err
+	}
+	if !strings.HasSuffix(name, "/archive.tar.gz") {
 		return nil
 	}
-	return err
+	// A provider's missing-file status alone cannot clear archive custody.
+	absent, err := r.archiveAbsent(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !absent {
+		return failure("offsite_remote_conflict")
+	}
+	return nil
 }
