@@ -271,8 +271,10 @@ func ValidateBlockersSnapshot(ctx context.Context, tx *sql.Tx) error {
 			if err := check(); err != nil {
 				return err
 			}
-			clear(degree)
-			clear(dependents)
+			// Drop the previous project's map storage so checking a small
+			// project does not scan capacity retained from a larger one.
+			degree = make(map[string]int)
+			dependents = make(map[string][]string)
 			currentProject = project
 		}
 		degree[job]++
