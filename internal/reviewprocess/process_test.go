@@ -677,6 +677,11 @@ func TestReviewSourceChangeRetainsCaptureAndDescendantPipeIsBounded(t *testing.T
 		t.Fatalf("source mutation result capture=%+v err=%v", capture, err)
 	}
 
+	if _, err := exec.LookPath("ps"); err != nil {
+		t.Log("inherited-pipe case skipped: process observation requires ps")
+		return
+	}
+
 	f2 := newProcessFixture(t)
 	pidFile := filepath.Join(f2.dir, "descendant.pid")
 	r2 := f2.runner(t, fmt.Sprintf(`if [ "$1" = usage ]; then printf '%%s' %q; else sleep 30 & echo $! > %s; exit 0; fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), shellPath(pidFile)))

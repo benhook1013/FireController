@@ -377,9 +377,15 @@ func (m *Manager) StartPruningWithMaintenance(ctx context.Context, disposable fu
 	done := make(chan error, 1)
 	go func() {
 		defer close(done)
-		defer m.pruning.Store(false)
 		var cursor pruneCursor
-		defer cursor.close()
+		completed := false
+		defer func() {
+			cursor.close()
+			m.pruning.Store(false)
+			if completed {
+				done <- nil
+			}
+		}()
 		for ctx.Err() == nil {
 			pass, cancel := context.WithTimeout(ctx, 20*time.Second)
 			_, checkoutErr := m.pruneWithCursor(pass, &cursor, disposable)
@@ -407,7 +413,7 @@ func (m *Manager) StartPruningWithMaintenance(ctx context.Context, disposable fu
 			case <-timer.C:
 			}
 		}
-		done <- nil
+		completed = true
 	}()
 	return done, nil
 }

@@ -603,6 +603,9 @@ func TestFetchVerifiesExactFetchedCommitsWithoutFallback(t *testing.T) {
 		t.Fatalf("post-fetch validator accepted a different successful rev-parse result: %v", err)
 	}
 	fetch(candidate)
+	fresh, stopFresh := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopFresh()
+	ctx = fresh
 	observed = nil
 	if err := checkFetchObjectClosure(output, checkout, candidate, base); err != nil {
 		t.Fatalf("post-fetch validator refused the exact valid pair: %v", err)

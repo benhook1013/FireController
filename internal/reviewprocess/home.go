@@ -54,7 +54,7 @@ func WithIsolatedHomes(root string) Option {
 		cleanRoot := filepath.Clean(root)
 		info, err := os.Lstat(cleanRoot)
 		if errors.Is(err, fs.ErrNotExist) {
-			if err = os.MkdirAll(cleanRoot, 0o700); err == nil {
+			if err = ensurePrivateHomePath(cleanRoot); err == nil {
 				info, err = os.Lstat(cleanRoot)
 			}
 		}
@@ -452,12 +452,43 @@ func makePrivateRunDirectory(path string) error {
 	return nil
 }
 
+// Like MkdirAll, but apply the required private mode only to directories
+// created by this invocation. An existing operator directory keeps its mode.
+func ensurePrivateHomePath(path string) error {
+	info, err := os.Stat(path)
+	if err == nil {
+		if !info.IsDir() {
+			return fs.ErrInvalid
+		}
+		return nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return err
+	}
+	if err := ensurePrivateHomePath(parent); err != nil {
+		return err
+	}
+	if err := makePrivateRunDirectory(path); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			if existing, statErr := os.Stat(path); statErr == nil && existing.IsDir() {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
+}
+
 func writeAtomic(path string, data []byte) error {
 	return writeHomeFile(path, data, true)
 }
 
 func writeHomeFile(path string, data []byte, replace bool) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := ensurePrivateHomePath(filepath.Dir(path)); err != nil {
 		return err
 	}
 	temp, err := os.CreateTemp(filepath.Dir(path), ".fc-home-*")

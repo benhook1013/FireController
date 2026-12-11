@@ -241,13 +241,18 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	query := r.usageGeneration[key]
-	if generation != query.generation || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return Usage{}, processError("usage_unavailable", false)
 	}
-	// Negative allowance is retained by callers too, so it must share the
-	// same latest-query fence as a positive one-use permit.
-	if usage.Remaining == 0 {
+	// A verified zero can retire older matching permits even when a refresh
+	// superseded this caller. Returning facts still requires its current token.
+	if usage.Remaining == 0 && observedZero != 0 {
 		r.fenceOlderQuotaPermits(key, expectedOrganization, observedZero)
+	}
+	if generation != query.generation {
+		return Usage{}, processError("usage_unavailable", false)
+	}
+	if usage.Remaining == 0 {
 		return usage, processError("rate_limited", false)
 	}
 	if query.positiveFenced {

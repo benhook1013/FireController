@@ -366,9 +366,30 @@ func TestSharedLoginLeaseReusableUnderRestrictiveUmask(t *testing.T) {
 				if err := writeAtomic(filepath.Join(home, ".coderabbit", "auth.json"), []byte("ordinary managed login fixture")); err != nil {
 					t.Fatal(err)
 				}
-				r := &Runner{home: home, homeRoot: t.TempDir()}
+				root := t.TempDir()
+				shared := filepath.Join(root, "nested", "shared")
+				isolated := filepath.Join(root, "nested", "isolated")
+				r := &Runner{home: home}
 				old := unix.Umask(mask)
 				defer unix.Umask(old)
+				if err := WithIsolatedHomes(isolated)(r); err != nil {
+					t.Fatal(err)
+				}
+				fresh, err := acquireSharedLoginLease(t.Context(), shared)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fresh()
+				sharedFile := filepath.Join(shared, ".coderabbit", "machine-id")
+				if err := writeHomeFile(sharedFile, []byte("new private fixture"), false); err != nil {
+					t.Fatal(err)
+				}
+				for _, dir := range []string{filepath.Dir(shared), shared, filepath.Dir(sharedFile), isolated} {
+					info, err := os.Stat(dir)
+					if err != nil || info.Mode().Perm() != 0700 {
+						t.Fatal("wrong directory mode", info, err)
+					}
+				}
 				path := filepath.Join(home, sharedLoginLeaseName)
 				unfinished, err := os.CreateTemp(home, sharedLoginLeaseName+".pending-")
 				if err != nil {

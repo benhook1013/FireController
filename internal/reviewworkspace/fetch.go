@@ -541,7 +541,7 @@ func provisionFetchScratch(ctx context.Context, p scratchFetchPlan, token string
 	}
 	if p.frozenObjects != "" {
 		if err := writeFetchScratchAlternate(scratch, p.frozenObjects); err != nil {
-			return err
+			return sealedFetchSetupError(ctx, err)
 		}
 	}
 	gitDir := "--git-dir=" + scratch
