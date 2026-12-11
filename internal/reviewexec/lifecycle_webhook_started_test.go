@@ -79,3 +79,26 @@ func TestLifecycleHintSkipsChecksThatCannotMoveTheVerdict(t *testing.T) {
 		}
 	}
 }
+
+func TestCIWatchHintSkipsChecksThatCannotMoveTheVerdict(t *testing.T) {
+	required := CIWatchItem{State: "pending", Required: 1, Checks: []SourceCIContext{{Context: "validate"}}}
+	for _, tc := range []struct {
+		name   string
+		result CIWatchItem
+		hint   githubhook.Hint
+		want   bool
+	}{
+		{"other check", required, githubhook.Hint{CheckName: "lint"}, true},
+		{"required check", required, githubhook.Hint{CheckName: "validate"}, false},
+		{"run starting", required, githubhook.Hint{Progress: true}, true},
+		{"required check started while pending", required, githubhook.Hint{CheckName: "validate", Started: true}, true},
+		{"unnamed completion", required, githubhook.Hint{}, false},
+		{"incomplete required set", CIWatchItem{State: "pending", Required: 2, Checks: required.Checks}, githubhook.Hint{CheckName: "lint"}, false},
+		{"unsettled", CIWatchItem{State: "unproven", Required: 1, Checks: required.Checks}, githubhook.Hint{CheckName: "lint"}, false},
+		{"required restarted after failure", CIWatchItem{State: "failed", Required: 1, Checks: required.Checks}, githubhook.Hint{CheckName: "validate", Started: true}, false},
+	} {
+		if got := ciWatchHintIrrelevant(tc.result, tc.hint); got != tc.want {
+			t.Fatalf("%s: irrelevant = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

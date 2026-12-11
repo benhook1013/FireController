@@ -654,6 +654,9 @@ func (s *lifecycleSchedule) hintCIWatchesLocked(hint githubhook.Hint) {
 		}
 		branch := hint.BranchRef != "" && (entry.result.BaseRef == "" || hint.BranchRef == entry.result.BaseRef || hint.BranchRef == entry.result.GateRef)
 		knownCI := hint.HeadSHA != "" && hint.HeadSHA == entry.result.CICommitSHA
+		if !hint.Metadata && !branch && ciWatchHintIrrelevant(entry.result, hint) {
+			continue
+		}
 		if hint.Metadata && explicit || hint.CI && (sameHead || branch || knownCI || explicit) {
 			entry.wanted++
 			if hint.Metadata && explicit {
@@ -676,4 +679,26 @@ func (s *lifecycleSchedule) hintCIWatchesLocked(hint githubhook.Hint) {
 			}
 		}
 	}
+}
+
+// ciWatchHintIrrelevant reports a check event that cannot move the watch's
+// current verdict: a run or suite that is only starting, or a check outside
+// the complete required set the verdict was judged on. The same rule as
+// lifecycle hint admission.
+func ciWatchHintIrrelevant(result CIWatchItem, hint githubhook.Hint) bool {
+	if result.State != "pending" && result.State != "passed" && result.State != "failed" {
+		return false
+	}
+	if hint.Progress || hint.Started && result.State == "pending" {
+		return true
+	}
+	if hint.CheckName == "" || result.Required <= 0 || int64(len(result.Checks)) != result.Required {
+		return false
+	}
+	for _, check := range result.Checks {
+		if check.Context == hint.CheckName {
+			return false
+		}
+	}
+	return true
 }
