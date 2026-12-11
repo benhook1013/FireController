@@ -68,3 +68,66 @@ func HostedCheckOnlyFinished(publication HostedPublication, headSHA, parentSHA, 
 	_, ok := ResolveHostedComparison(publication, headSHA, parentSHA, mergeBaseSHA)
 	return ok
 }
+
+// CodeRabbit lists the files it reviewed in a "Files selected for processing:
+// N" summary. Its presence on a check-only review is the proof of code
+// coverage that a bare check report lacks.
+var hostedFilesSelected = regexp.MustCompile(`Files selected for processing: [1-9][0-9]{0,4}</summary>$`)
+
+func preMergeReviewedFiles(body string) bool {
+	for _, line := range publicationVisibleLines(body) {
+		if hostedFilesSelected.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+var hostedPreMergeItem = regexp.MustCompile("^- `?([A-Za-z0-9][A-Za-z0-9 ._/()-]{0,119}?)`?$")
+
+// preMergeChecks reads a check-only review that reviewed files: it found no
+// code findings. Its failed pre-merge checks are about the PR (such as its
+// description), not code, and have no file or line, so like the pre-merge
+// checks of any other review they are not findings; each is shown on the
+// review as a note with CodeRabbit's fix text.
+func (d *findingDecoder) preMergeChecks(review HostedReview) {
+	lines, ok := findingLines(review.Body)
+	if !ok {
+		d.fail("finding_format_unsupported")
+		return
+	}
+	inList, found := false, 0
+	for _, line := range lines {
+		if line.hidden || line.code {
+			continue
+		}
+		text := strings.TrimSpace(line.text)
+		if hostedFailedPreMergeHeader.MatchString(text) {
+			inList = true
+			continue
+		}
+		if !inList || text == "" && found == 0 {
+			continue
+		}
+		match := hostedPreMergeItem.FindStringSubmatch(text)
+		if match == nil {
+			break
+		}
+		found++
+		note := "CodeRabbit's pre-merge check failed: " + match[1] + "."
+		if i := strings.Index(review.Body, "\n- "+match[1]+":\n"); i >= 0 {
+			detail := review.Body[i+len(match[1])+5:]
+			if j := strings.Index(detail, "\n\n"); j >= 0 {
+				detail = detail[:j]
+			}
+			note += " " + strings.Join(strings.Fields(detail), " ")
+		}
+		if len(note) > 1000 {
+			note = strings.ToValidUTF8(note[:997], "") + "..."
+		}
+		d.addCoverageLimit(note)
+	}
+	if found == 0 {
+		d.fail("finding_format_unsupported")
+	}
+}

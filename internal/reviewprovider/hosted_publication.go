@@ -38,6 +38,8 @@ type HostedPublication struct {
 	// CommandFinished is strictly attributed finish evidence with no inventory or coverage.
 	CommandFinished   bool `json:"-"`
 	preMergeCheckOnly bool
+	// preMergeReviewed is a check-only review that listed the files it reviewed.
+	preMergeReviewed bool
 	markedZero        bool
 	// Warnings name redundant facts (counts, lists) that disagreed with the
 	// roots bound to the review by ID. The roots still count; the card shows these.
@@ -477,22 +479,28 @@ func resolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 			completeInventory = result.markedZero
 		}
 		if !completeInventory {
-			if completePreMergeCheckOnly(snapshot, result, providerAuthor, closing) {
+			checkOnly := completePreMergeCheckOnly(snapshot, result, providerAuthor, closing)
+			if checkOnly && !preMergeReviewedFiles(result.Batches[0].Body) {
 				result.preMergeCheckOnly = true
 				result.State, result.Reason = "uncertain", "hosted_finished_inventory_unproven"
 				return result, nil
 			}
-			if total == 1 && len(result.EligibleReviews) == 1 && publicationCountAbsent(result) &&
-				snapshot.ReviewComments != nil && hostedReportedProcessingFailure(batches[1].Body) &&
-				result.CommandFinished {
-				result.State, result.Reason = "uncertain", "hosted_finished_inventory_unproven"
-				return result, nil
+			// A check-only review that names the files it reviewed proves
+			// code coverage: it is complete, its failed checks the findings.
+			result.preMergeReviewed = checkOnly
+			if !checkOnly {
+				if total == 1 && len(result.EligibleReviews) == 1 && publicationCountAbsent(result) &&
+					snapshot.ReviewComments != nil && hostedReportedProcessingFailure(batches[1].Body) &&
+					result.CommandFinished {
+					result.State, result.Reason = "uncertain", "hosted_finished_inventory_unproven"
+					return result, nil
+				}
+				if !lenient || len(result.Roots) == 0 {
+					result.State, result.Reason = "ambiguous", "invalid_actionable_count"
+					return result, nil
+				}
+				result.Warnings = append(result.Warnings, fmt.Sprintf("FireController could not confirm CodeRabbit's inline finding count; it imported the %d inline comments attached to the review. Check the PR on GitHub for any finding missing here.", len(result.Roots)))
 			}
-			if !lenient || len(result.Roots) == 0 {
-				result.State, result.Reason = "ambiguous", "invalid_actionable_count"
-				return result, nil
-			}
-			result.Warnings = append(result.Warnings, fmt.Sprintf("FireController could not confirm CodeRabbit's inline finding count; it imported the %d inline comments attached to the review. Check the PR on GitHub for any finding missing here.", len(result.Roots)))
 		}
 		count = len(result.Roots)
 	}

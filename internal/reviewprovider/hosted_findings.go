@@ -1193,6 +1193,10 @@ func decodeHostedFindings(publication HostedPublication) HostedFindingInventory 
 		selected[batch.ID] = true
 	}
 	for _, review := range publication.EligibleReviews {
+		if publication.preMergeReviewed && selected[review.ID] {
+			decoder.preMergeChecks(review)
+			continue
+		}
 		decoder.summary(review, selected[review.ID])
 	}
 	for _, warning := range publication.Warnings {
