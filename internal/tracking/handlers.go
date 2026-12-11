@@ -884,7 +884,10 @@ func listMilestones(store *core.Store) http.HandlerFunc {
 			}
 			for _, k := range keys {
 				m, exists, err := readMilestone(ctx, tx, scope.ProjectID, k)
-				if err != nil || !exists {
+				if err != nil {
+					return err
+				}
+				if !exists {
 					return unavailable()
 				}
 				counts, err := countBy(ctx, tx, `SELECT status,count(*) FROM tracking_items WHERE project_id=? AND milestone_key=? GROUP BY status`, scope.ProjectID, k)
@@ -1003,7 +1006,7 @@ func history(store *core.Store, table, column, current string) http.HandlerFunc 
 				if err = rows.Scan(&h.Revision, &actor, &h.CreatedAt); err != nil {
 					return err
 				}
-				if !validHistoryActor(actor) {
+				if !validHistoryActor(actor) || !validStamp(h.CreatedAt) {
 					return unavailable()
 				}
 				h.ActorID = actor.String
