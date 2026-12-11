@@ -316,12 +316,24 @@ func TestCoordinationMessagesBackupRetainedBatchCardinalityRefused(t *testing.T)
 
 func receiptContainsString(t *testing.T, raw []byte, body string) bool {
 	t.Helper()
-	// The first line of each fixture body is a distinctive content marker.
-	// Ignore its padding so even a trimmed body would fail the privacy check.
-	line, _, _ := strings.Cut(body, "\n")
-	marker := strings.TrimSpace(line)
-	if marker == "" {
-		t.Fatal("fixture message body is missing its privacy marker")
+	// Each nonblank fixture line is a distinctive marker. Check individual
+	// lines as well as the full text so trimmed excerpts cannot evade proof.
+	var markers []string
+	for _, line := range strings.Split(body, "\n") {
+		if marker := strings.TrimSpace(line); marker != "" {
+			markers = append(markers, marker)
+		}
+	}
+	if len(markers) == 0 {
+		t.Fatal("fixture message body is missing privacy markers")
+	}
+	match := func(s string) bool {
+		for _, marker := range markers {
+			if strings.Contains(s, marker) {
+				return true
+			}
+		}
+		return false
 	}
 	var value any
 	if err := json.Unmarshal(raw, &value); err != nil {
@@ -331,7 +343,7 @@ func receiptContainsString(t *testing.T, raw []byte, body string) bool {
 	contains = func(v any) bool {
 		switch x := v.(type) {
 		case string:
-			return strings.Contains(x, marker)
+			return match(x)
 		case []any:
 			for _, child := range x {
 				if contains(child) {
@@ -340,7 +352,7 @@ func receiptContainsString(t *testing.T, raw []byte, body string) bool {
 			}
 		case map[string]any:
 			for key, child := range x {
-				if strings.Contains(key, marker) || contains(child) {
+				if match(key) || contains(child) {
 					return true
 				}
 			}

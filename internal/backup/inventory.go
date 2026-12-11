@@ -797,7 +797,8 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	// collision. Tables are inventoried above; indexes and views share the
 	// SQLite namespace but were not part of that inventory.
 	for name, spec := range tables {
-		if spec.domain != "project_map" || versions[spec.domain] >= spec.since {
+		if (spec.domain != "project_map" && spec.domain != "coordination_import") ||
+			versions[spec.domain] >= spec.since {
 			continue
 		}
 		var occupied bool

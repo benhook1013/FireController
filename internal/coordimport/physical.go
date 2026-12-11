@@ -121,7 +121,7 @@ func ValidatePhysicalSchema(ctx context.Context, db SnapshotReader) error {
 		return err
 	}
 	var hasMessages bool
-	if err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='coordination_import_messages' AND type='table')`).Scan(&hasMessages); err != nil {
+	if err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='coordination_import_messages' COLLATE NOCASE AND type='table')`).Scan(&hasMessages); err != nil {
 		return err
 	}
 	if hasMessages != (version == 2) {
