@@ -277,3 +277,21 @@ func TestManagedRetentionNewDestinationPreservesOldCleanupHold(t *testing.T) {
 		t.Fatal("old cleanup hold was cleared", err)
 	}
 }
+
+func TestManagedRetentionRetriesCandidateMissingBeforeUnlink(t *testing.T) {
+	m, b, _ := retentionCancellationFixture(t)
+	path := filepath.Join(b.destination, b.id)
+	parked := filepath.Join(b.destination, "parked-candidate")
+	if err := os.Rename(path, parked); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.retain(t.Context()); err == nil || retentionBundleState(t, m, b) != "retained" {
+		t.Fatal("read-only missing candidate acquired a cleanup hold", err)
+	}
+	if err := os.Rename(parked, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.retain(t.Context()); err != nil || retentionBundleState(t, m, b) != "deleted" {
+		t.Fatal("restored candidate did not pass fresh verification", err)
+	}
+}

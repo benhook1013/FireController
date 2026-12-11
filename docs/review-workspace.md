@@ -20,7 +20,7 @@ If a normal retry cannot recover:
 4. **Set aside the affected cache only after nothing retained depends on it.** Move the derived bare cache (`repositories/<repository-id>.git` under the review root) and keep it for offline recovery. Do not move the evidence store or repair an individual pack in the live cache.
 5. **Restart with the affected cache path empty.** Retry the exact comparison only if GitHub can still serve both pinned commits. Otherwise the source remains unavailable; a different SHA does not recover the original comparison.
 
-Allow space for both the incoming pack/index and an independent sealed copy during a cold fetch, in addition to retained objects and any scratch residue. Hard-link support alone does not guarantee enough space for that copy.
+Allow space for both the incoming pack/index and an independent sealed copy during a cold fetch, in addition to retained objects and any scratch residue. Hard-link support alone does not guarantee enough space for that copy. When Git writer disposal is established, the controller makes a bounded attempt to reclaim the temporary copy before checkout. Maintenance only removes scratch marked disposed while the controller still had the writer's lifetime evidence. An interrupted or older scratch directory without proof remains charged against the slot count; an empty listing or a released lease is not proof. Do not share a review root with an older controller that does not enforce this distinction.
 
 ## API and scope
 

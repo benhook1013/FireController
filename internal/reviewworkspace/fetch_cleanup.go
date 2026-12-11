@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 )
 
 // Retained residue is maintenance, not part of a successful source request.
@@ -39,6 +41,31 @@ func (m *Manager) pruneRetainedFetchScratch(ctx context.Context) (result error) 
 	})
 }
 
+const disposedFetchScratchPrefix = "fetch-disposed-v1-"
+const disposedFetchCleanupBudget = 250 * time.Millisecond
+
+// Transition only this lease holder's freshly created root. The new name
+// records positive disposal independently of recursive cleanup, so a later
+// lease holder can finish a partial removal without trusting absence of files.
+func releaseDisposedFetchScratch(ctx context.Context, path string) {
+	parent, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return
+	}
+	defer parent.Close()
+	name := filepath.Base(path)
+	disposed := disposedFetchScratchPrefix + strings.TrimPrefix(name, "fetch-")
+	if _, err := parent.Lstat(disposed); !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err := parent.Rename(name, disposed); err != nil {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(ctx, disposedFetchCleanupBudget)
+	defer cancel()
+	_ = removeFetchScratch(cleanupCtx, filepath.Join(filepath.Dir(path), disposed))
+}
+
 // removeFetchScratch cooperatively removes one owned, uniquely named scratch
 // tree. Keep work in the lease holder and leave any unfinished tree for a
 // later owner; the lease file is outside this subtree. Individual filesystem
@@ -53,6 +80,9 @@ func removeFetchScratch(ctx context.Context, path string) error {
 	}
 	defer owner.Close()
 	name := filepath.Base(path)
+	if !strings.HasPrefix(name, disposedFetchScratchPrefix) {
+		return errMaterialize
+	}
 	before, err := owner.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

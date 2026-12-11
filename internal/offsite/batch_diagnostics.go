@@ -67,6 +67,15 @@ func (t *batchTimedTransport) archiveAbsent(ctx context.Context, name string) (_
 	defer func() { t.record(4, started, err) }()
 	return probe.archiveAbsent(ctx, name)
 }
+func (t *batchTimedTransport) receiptAbsent(ctx context.Context, name string) (_ bool, err error) {
+	probe, ok := t.transport.(receiptAbsenceProbe)
+	if !ok {
+		return false, nil
+	}
+	started := time.Now()
+	defer func() { t.record(4, started, err) }()
+	return probe.receiptAbsent(ctx, name)
+}
 func (t *batchTimedTransport) report(ctx context.Context, destination int) {
 	for i, op := range []string{"read_receipt", "upload", "download", "delete_owned", "probe_archive_metadata"} {
 		m := t.timings[i]

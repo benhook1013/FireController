@@ -337,3 +337,80 @@ esac
 		t.Fatal("successful exact parent listing did not establish absence", absent, err)
 	}
 }
+
+type completeRetirementProbe struct {
+	*retentionAbsenceFixture
+	receiptMissing bool
+	receipts       []string
+}
+
+func (m *completeRetirementProbe) receiptAbsent(_ context.Context, name string) (bool, error) {
+	m.receipts = append(m.receipts, name)
+	return m.receiptMissing, nil
+}
+
+func TestOffsiteLegacyRetirementSettlesOnlyAfterBothExactAbsences(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		receiptAbsent, archiveAbsent bool
+	}{
+		{"both absent", true, true},
+		{"receipt unproven", false, true},
+		{"archive unproven", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.c.Keep = 2
+			f.c.MaxBundleBytes = 64 << 20
+			first := f.bundle(t)
+			m := memory()
+			if _, err := push(t.Context(), f.c, m); err != nil {
+				t.Fatal(err)
+			}
+			f.bundle(t)
+			if _, err := push(t.Context(), f.c, m); err != nil {
+				t.Fatal(err)
+			}
+			f.c.Keep = 1
+			probe := &completeRetirementProbe{retentionAbsenceFixture: &retentionAbsenceFixture{memoryTransport: m, absent: tc.archiveAbsent}, receiptMissing: tc.receiptAbsent}
+			s, err := openSession(f.c, &batchTimedTransport{transport: probe})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.close()
+			oldIndex := slices.IndexFunc(s.state.Owned, func(r Receipt) bool { return r.ID == first.ID })
+			if oldIndex < 0 {
+				t.Fatal("old receipt missing from fixture")
+			}
+			old := s.state.Owned[oldIndex]
+			old.ArchiveBytes = 40 << 20
+			s.state.Owned[oldIndex] = old
+			if err = s.save(); err != nil {
+				t.Fatal(err)
+			}
+			receipt, archive := s.object(old, "receipt.json"), s.object(old, "archive.tar.gz")
+			delete(m.files, receipt)
+			if tc.archiveAbsent {
+				delete(m.files, archive)
+			}
+			s.batch = &batchPreparation{space: func(string) (uint64, error) { return 24 << 20, nil }}
+			err = s.prune(t.Context(), false)
+			if tc.receiptAbsent && tc.archiveAbsent {
+				if err != nil || len(state(t, f.c).Owned) != 1 {
+					t.Fatal("exact absence did not settle legacy retirement", err)
+				}
+			} else {
+				wantCode(t, err, "offsite_storage_headroom")
+				if len(state(t, f.c).Owned) != 2 {
+					t.Fatal("unproven objects were dropped from custody")
+				}
+			}
+			if len(probe.removes) != 0 || state(t, f.c).ReceiptRetirement != nil {
+				t.Fatal("legacy settlement attempted remote mutation", probe.removes)
+			}
+			if !slices.Equal(probe.receipts, []string{receipt}) {
+				t.Fatal("receipt probe did not target the exact owned key", probe.receipts)
+			}
+		})
+	}
+}

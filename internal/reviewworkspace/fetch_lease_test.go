@@ -73,7 +73,7 @@ func TestFetchScratchLeaseExcludesOtherManagersAndRetainsIdentity(t *testing.T) 
 	if err != nil || !os.SameFile(identity, current) {
 		t.Fatalf("reacquisition did not retain original file identity: %v", err)
 	}
-	scratch := filepath.Join(dir, "fetch-finished")
+	scratch := filepath.Join(dir, disposedFetchScratchPrefix+"fixture")
 	nested := filepath.Join(scratch, "scratch.git", "refs", "heads", "feature")
 	if err := os.MkdirAll(nested, 0o700); err != nil {
 		t.Fatal(err)

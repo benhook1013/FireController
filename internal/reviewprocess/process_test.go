@@ -1451,7 +1451,13 @@ func TestUsageProbeBecomesFenceableOnlyAtLaunch(t *testing.T) {
 		t.Fatal("unlaunched first probe was fenced")
 	}
 	verify := func(context.Context) error { return nil }
-	launch := func() error { return nil }
+	launch := func() error {
+		if !r.mu.TryLock() {
+			t.Fatal("usage process creation held the runner-wide lock")
+		}
+		r.mu.Unlock()
+		return nil
+	}
 	if err := r.startUsageProbe(t.Context(), key, 1, verify, launch); err != nil {
 		t.Fatal(err)
 	}

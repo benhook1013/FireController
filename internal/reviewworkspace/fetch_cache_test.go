@@ -179,47 +179,63 @@ func TestFetchCachedCompleteClosureSkipsNetworkAndPinsExactObjects(t *testing.T)
 	}
 }
 
-func TestFetchLeavesRetainedResidueToLeaseProtectedMaintenance(t *testing.T) {
+func TestFetchReclaimsDisposedCopiesBeforeCheckoutAndKeepsUnprovenResidue(t *testing.T) {
 	f := realFetch(t, false, false)
 	quarantine := filepath.Join(f.manager.root, "fetch-scratch")
-	residue := filepath.Join(quarantine, "fetch-retained")
-	if err := os.MkdirAll(residue, 0700); err != nil {
-		t.Fatal(err)
+	legacy := filepath.Join(quarantine, "fetch-retained")
+	retired := filepath.Join(quarantine, disposedFetchScratchPrefix+"fixture")
+	for _, path := range []string{legacy, retired} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := f.manager.Fetch(t.Context(), 77, "owner/repo", f.candidate, f.base, ""); err != nil {
 		t.Fatal(err)
 	}
 	dirs, err := fetchScratchDirs(quarantine)
-	if err != nil || len(dirs) != 2 {
-		t.Fatalf("foreground fetch did not leave exactly one new scratch tree: %v, %v", dirs, err)
-	}
-	var created string
-	for _, name := range dirs {
-		if name != filepath.Base(residue) {
-			created = filepath.Join(quarantine, name)
-		}
+	if err != nil || len(dirs) != 2 || !slices.Contains(dirs, filepath.Base(legacy)) || !slices.Contains(dirs, filepath.Base(retired)) {
+		t.Fatalf("fetch should reclaim its new scratch before checkout, not unrelated slots: %v, %v", dirs, err)
 	}
 	lease, err := lockFetchScratch(t.Context(), quarantine)
 	if err != nil {
 		t.Fatal(err)
 	}
 	err = f.manager.pruneRetainedFetchScratch(t.Context())
-	closeErr := lease.Close()
-	if err != nil || closeErr != nil {
+	if closeErr := lease.Close(); err != nil || closeErr != nil {
 		t.Fatal(err, closeErr)
 	}
-	for _, path := range []string{residue, created} {
+	for _, path := range []string{legacy, retired} {
 		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("foreground fetch or busy maintenance removed %s: %v", filepath.Base(path), err)
+			t.Fatal("busy maintenance touched scratch", err)
 		}
 	}
-	if err := f.manager.pruneRetainedFetchScratch(t.Context()); err != nil {
-		t.Fatal(err)
+	if err := f.manager.pruneRetainedFetchScratch(t.Context()); !errors.Is(err, errMaterialize) {
+		t.Fatalf("unproven residue was not counted: %v", err)
 	}
-	for _, path := range []string{residue, created} {
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("idle maintenance did not remove %s: %v", filepath.Base(path), err)
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatalf("unproven writer slot was removed: %v", err)
+	}
+	if _, err := os.Stat(retired); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("proved-disposed residue was not removed: %v", err)
+	}
+}
+
+func TestColdFetchDoesNotReuseUnprovenScratchSlots(t *testing.T) {
+	f := realFetch(t, false, false)
+	quarantine := filepath.Join(f.manager.root, "fetch-scratch")
+	for i := range maxQuarantinedFetches {
+		if err := os.MkdirAll(filepath.Join(quarantine, fmt.Sprintf("fetch-retained-%d", i)), 0700); err != nil {
+			t.Fatal(err)
 		}
+	}
+	if err := f.manager.Fetch(t.Context(), 77, "owner/repo", f.candidate, f.base, ""); !errors.Is(err, errMaterialize) || !strings.Contains(err.Error(), "quarantine slots are occupied") {
+		t.Fatalf("unproven writes did not hold the cold-fetch slots: %v", err)
+	}
+	if calls := f.fetchCalls(t); len(calls) != 0 {
+		t.Fatal("fetch started without a proved slot")
+	}
+	if dirs, err := fetchScratchDirs(quarantine); err != nil || len(dirs) != maxQuarantinedFetches {
+		t.Fatalf("slot retention changed: %v, %v", dirs, err)
 	}
 }
 
