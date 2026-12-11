@@ -56,13 +56,13 @@ const importStorageTextScale = `(SELECT CASE encoding WHEN 'UTF-8' THEN 1 WHEN '
 
 func validHash(s string) bool { return len(s) == 64 && strings.Trim(s, "0123456789abcdef") == "" }
 
-// Normalize checks the eventual apply wrapper as well as individual records,
-// so a valid preview cannot produce an oversized follow-up request.
 func validSource(source string) bool {
 	return source != "" && len(source) <= 200 && utf8.ValidString(source) &&
 		strings.TrimSpace(source) == source && strings.IndexFunc(source, unicode.IsControl) < 0
 }
 
+// Normalize checks the eventual apply wrapper as well as individual records,
+// so a valid preview cannot produce an oversized follow-up request.
 func Normalize(batch Batch) (Batch, []byte, error) {
 	if batch.Version != 1 || batch.RepositoryID <= 0 || batch.ExpectedRevision == nil || *batch.ExpectedRevision < 0 || *batch.ExpectedRevision == int64(^uint64(0)>>1) || !validSource(batch.Source) || !validHash(batch.SourceSHA256) || len(batch.Jobs)+len(batch.Messages) < 1 || len(batch.Jobs) > 25 || len(batch.Messages) > 100 {
 		return Batch{}, nil, invalid("Provide a version-one prepared batch, repository identity, expected revision, source and digest, and up to twenty-five jobs and one hundred selected messages.")
@@ -161,10 +161,12 @@ func admit(ctx context.Context, tx *sql.Tx, scope core.Scope, batch Batch) (Coun
 		body, _ := json.Marshal(item)
 		id := resourceID(scope.ProjectID, batch.Source, "job", "", item.SourceKey)
 		var oldID string
-		var oldHash sql.NullString
-		err := tx.QueryRowContext(ctx, `SELECT job_id,CASE WHEN typeof(item_sha256)='text' AND length(CAST(item_sha256 AS BLOB))=64*`+importStorageTextScale+` THEN item_sha256 END FROM coordination_import_records WHERE project_id COLLATE BINARY=? AND source COLLATE BINARY=? AND source_key COLLATE BINARY=?`, scope.ProjectID, batch.Source, item.SourceKey).Scan(&oldID, &oldHash)
+		var oldHash, oldBody sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT job_id,CASE WHEN typeof(item_sha256)='text' AND length(CAST(item_sha256 AS BLOB))=64*`+importStorageTextScale+` THEN item_sha256 END,
+CASE WHEN typeof(item_json)='text' AND length(CAST(item_json AS BLOB))<=262144*`+importStorageTextScale+` THEN item_json END
+FROM coordination_import_records WHERE project_id COLLATE BINARY=? AND source COLLATE BINARY=? AND source_key COLLATE BINARY=?`, scope.ProjectID, batch.Source, item.SourceKey).Scan(&oldID, &oldHash, &oldBody)
 		if err == nil {
-			if oldID != id || !oldHash.Valid || oldHash.String != digest(body) {
+			if oldID != id || !oldHash.Valid || oldHash.String != digest(body) || !oldBody.Valid || oldBody.String != string(body) {
 				return Counts{}, nil, conflict()
 			}
 			counts.UnchangedJobs++
