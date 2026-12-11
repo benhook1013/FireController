@@ -1000,6 +1000,14 @@ describe('queue position, provider retry, and current decisions are independent'
     expect(markup([], [], progress, { text: 'Dependency hold', waitingOn: 138 })).toContain('Waiting for #138 CLI');
   });
 
+  it('shows how long a request has queued, and drops it once the review starts', () => {
+    const queued_since = new Date(Date.now() - 14 * 60_000 - 5_000).toISOString();
+    const waiting = { ...progress, pending: 1, pending_execution: 1, queue: { ahead_count: 0 }, queued_since };
+    expect(markup([], [], waiting)).toContain('1st in CLI queue · 14m');
+    const started = { ...attempt, state: 'active' as const, finished_at: '' };
+    expect(markup([], [started], waiting)).not.toMatch(/queue|14m/u);
+  });
+
   it('puts the exact current findings ahead of a block on a later review', () => {
     const run = { ...completed, finalized: false, found: 26, retained_undecided: 26 };
     const adjudicating = { ...progress, pending: 1, pending_adjudication: 1 };

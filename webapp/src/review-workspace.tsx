@@ -46,7 +46,7 @@ import {
   useReviewQueuePaginationScroll,
 } from './review-queue-navigation';
 export { reviewQueueHashTarget } from './review-queue-navigation';
-import { RelativeTime, relativeAge } from './relative-time';
+import { RelativeTime, relativeAge, useMinuteRefresh } from './relative-time';
 import { ReviewLaneDisplay, ReviewRoundPillDisplay, ReviewRowDisplay, reviewRoundCountText } from './review-display';
 import { EditorialMarkdown } from './editorial-markdown';
 import { githubRepositoryURL } from './github-links';
@@ -2049,6 +2049,9 @@ function ReviewLane({
   previewPending?: boolean;
   announcePreviewLoading?: boolean;
 }) {
+  // A queued lane shows how long it has waited; a started one shows elapsed on its pill instead.
+  const queuedSince = !historical && progress?.queued_since ? progress.queued_since : undefined;
+  useMinuteRefresh(!!queuedSince);
   const hostedHold = channel === 'hosted' && !historical ? hostedLaneHold : undefined;
   const holder = hostedHold?.pull_number === number ? hostedHold.attempt : undefined;
   const attempt = holder ?? [...attempts].reverse().find((item) => item.channel === channel);
@@ -2272,9 +2275,10 @@ function ReviewLane({
   // Queue position and a provider's retry clock are independent facts.
   const queued = (badge?.text === 'Queued' && !progress?.source_retry) || waitIsProviderRetry;
   const waitingLabel = (pull: number) => `Waiting for #${pull}${channelName ? ` ${channelName}` : ''}`;
-  const queueLabel = (queue: ReviewQueueDetails | undefined) => {
+  const queueLabel = (queue: ReviewQueueDetails | undefined, age = true) => {
     const ahead = queue?.ahead_count ?? (queue && !queue.more ? (queue.ahead?.length ?? 0) : undefined);
-    return ahead !== undefined && channelName ? `${ordinal(ahead + 1)} in ${channelName} queue` : 'Queued';
+    const label = ahead !== undefined && channelName ? `${ordinal(ahead + 1)} in ${channelName} queue` : 'Queued';
+    return age && queuedSince ? `${label} · ${relativeAge(queuedSince).replace(/ ago$/u, '')}` : label;
   };
   const blockedBy = waitingOnHosted
     ? hostedHold.pull_number
@@ -2315,7 +2319,7 @@ function ReviewLane({
           <span>{pauseReason || 'New reviews are paused for this PR.'} Issued reviews keep collecting.</span>
         </ReviewLaneDetailsBadge>
       )}
-      {waitIsProviderRetry && !badge && <span>{queueLabel(progress?.queue)}</span>}
+      {waitIsProviderRetry && !badge && <span>{queueLabel(progress?.queue, false)}</span>}
       {waiting && !waitIsProviderRetry && (
         <ReviewOperationWaitBadge wait={waiting} channel={channel} queue={progress?.queue} />
       )}
@@ -2395,7 +2399,13 @@ function ReviewLane({
               {nextStatus ? (
                 <span>{nextStatus}</span>
               ) : (
-                ownAdjudication && queued && !roundStop && <span>{queueLabel(progress?.queue)}</span>
+                ownAdjudication &&
+                queued &&
+                !roundStop && (
+                  <span>
+                    <DetailParts text={queueLabel(progress?.queue)} />
+                  </span>
+                )
               )}
               {providerRetry}
             </span>

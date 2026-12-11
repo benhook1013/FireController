@@ -14,6 +14,7 @@ func TestRoundProgressLaneReadsUseLaneIndex(t *testing.T) {
 		args []any
 	}{
 		"cancelled wait":      {channelCancelledWaitSQL, []any{attemptProject, 1, "cli"}},
+		"queued since":        {channelQueuedSinceSQL, []any{attemptProject, 1, "cli"}},
 		"source retry":        {channelSourceRetrySQL, []any{attemptProject, 1, "cli", sourceRetryReason}},
 		"activity evidence":   {activityEvidenceSQL, []any{attemptProject, 1, "hosted"}},
 		"submission evidence": {submissionEvidenceSQL, []any{attemptProject, 1, HostedFinishedIncompleteReason}},

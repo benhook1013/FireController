@@ -13,6 +13,16 @@ export function relativeAge(value: string, now = Date.now()): string {
   return `${Math.floor(minutes / 1440)}d ${Math.floor((minutes % 1440) / 60)}h ago`;
 }
 
+/** Re-renders the caller once a minute while active, for times written into labels. */
+export function useMinuteRefresh(active: boolean) {
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(() => refresh((tick) => tick + 1), 60000);
+    return () => clearInterval(timer);
+  }, [active]);
+}
+
 export function RelativeTime({ value, label }: { value: string; label?: string }) {
   const [, refresh] = useState(0);
   useEffect(() => {

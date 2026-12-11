@@ -71,6 +71,22 @@ func TestRoundProgressStagesExecutionAdjudicationAndFinalization(t *testing.T) {
 	assertProgressStages(t, progressStageChannel(t, f, "view=stages", 1), 1, 0)
 }
 
+func TestRoundProgressQueuedSinceOnlyWhileUndispatched(t *testing.T) {
+	f := roundFixture(t)
+	roundGrant(t, f, 2, "cli", 0, 0, 8, "grant-queued-since")
+	queued := f.enqueue(t, attemptProject, "queued-since", "cli", 2, 1)
+	if _, ok := progressStageChannel(t, f, "view=stages", 1)["queued_since"]; ok {
+		t.Fatal("queued_since escaped opt-in")
+	}
+	if operation := cliWaitRead(t, f, queued.ID); progressStageChannel(t, f, "view=stages&include_queued_since=true", 1)["queued_since"] != operation.CreatedAt {
+		t.Fatal("queued_since is not the request time", operation.CreatedAt)
+	}
+	f.start(t, attemptProject, queued)
+	if got, ok := progressStageChannel(t, f, "view=stages&include_queued_since=true", 1)["queued_since"]; ok {
+		t.Fatal("running request still reports a queue time", got)
+	}
+}
+
 func TestRoundProgressStagesLegacyEpochAndStrictReadScope(t *testing.T) {
 	f := roundFixture(t)
 	seedLegacyRoundGrant(t, f, 2, "cli", 0, 0, 8, "legacy-stages")

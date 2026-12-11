@@ -41,6 +41,8 @@ type RoundProgressChannel struct {
 	// UnreadReviews marks a Hosted lane held by a finished review that could
 	// not be imported and awaits an agent decision (recover or release).
 	UnreadReviews bool `json:"unread_reviews,omitempty"`
+	// QueuedSince is when the oldest request no attempt has taken was accepted.
+	QueuedSince string `json:"queued_since,omitempty"`
 }
 
 // CancelledWait identifies the unused baseline of an explicitly cancelled queued request.
@@ -90,7 +92,7 @@ func (e *Engine) ReadRoundProgressStages(ctx context.Context, scope core.Scope, 
 }
 
 type roundProgressView struct {
-	stages, queuePriority, queueDetails, queueCount, hostedLaneHold, activity, sourceRetry, sourceRetryTiming, replyWait, fixes, incomingRoutes bool
+	stages, queuePriority, queueDetails, queueCount, hostedLaneHold, activity, sourceRetry, sourceRetryTiming, replyWait, queuedSince, fixes, incomingRoutes bool
 }
 
 func (e *Engine) readRoundProgress(ctx context.Context, scope core.Scope, numbers []int64, view roundProgressView) (RoundProgress, error) {
@@ -178,6 +180,12 @@ func (e *Engine) readRoundProgress(ctx context.Context, scope core.Scope, number
 						return err
 					}
 				}
+				if view.queuedSince && !control.Closed && execution > 0 {
+					progress.QueuedSince, err = readChannelQueuedSince(ctx, tx, scope.ProjectID, number, channel)
+					if err != nil {
+						return err
+					}
+				}
 				if view.sourceRetryTiming && progress.SourceRetry != nil {
 					progress.SourceRetry.TimingState, err = sourceRetryTimingState(ctx, tx, progress.SourceRetry.AttemptID)
 					if err != nil {
@@ -224,6 +232,23 @@ func (e *Engine) readRoundProgress(ctx context.Context, scope core.Scope, number
 		return RoundProgress{}, err
 	}
 	return out, nil
+}
+
+const channelQueuedSinceSQL = `SELECT min(created_at) FROM review_operations INDEXED BY review_round_operations_scope
+	WHERE project_id=? AND pull_number=? AND channel=? AND state='queued' AND attempt_id=''`
+
+// The oldest accepted request that no attempt has taken yet. An empty result
+// leaves the field out rather than inventing a time.
+func readChannelQueuedSince(ctx context.Context, tx *sql.Tx, project string, pull int64, channel string) (string, error) {
+	var since sql.NullString
+	err := tx.QueryRowContext(ctx, channelQueuedSinceSQL, project, pull, channel).Scan(&since)
+	if err != nil {
+		return "", err
+	}
+	if _, parseErr := time.Parse(time.RFC3339Nano, since.String); !since.Valid || parseErr != nil {
+		return "", nil
+	}
+	return since.String, nil
 }
 
 // Match the receiving-policy projection in one bounded, indexed local read.

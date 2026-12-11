@@ -74,6 +74,7 @@ export interface ReviewRoundProgress {
   submission_evidence?: ReviewSubmissionEvidence;
   source_retry?: ReviewSourceRetry;
   reply_wait?: ReviewReplyWait;
+  queued_since?: string;
 }
 export interface HostedLaneHold {
   pull_number: number;
@@ -297,6 +298,14 @@ export function validRoundProgress(value: unknown, channel: string): value is Re
     return false;
   if (Object.hasOwn(value, 'source_retry') && !validSourceRetry(value.source_retry)) return false;
   if (Object.hasOwn(value, 'reply_wait') && (channel !== 'hosted' || !validReplyWait(value.reply_wait))) return false;
+  if (
+    Object.hasOwn(value, 'queued_since') &&
+    (typeof value.queued_since !== 'string' ||
+      !Number.isFinite(Date.parse(value.queued_since)) ||
+      !natural(value.pending_execution) ||
+      value.pending_execution < 1)
+  )
+    return false;
   const numbers = ['revision', 'epoch', 'minimum', 'maximum', 'taper', 'used', 'dry', 'pending'] as const;
   if (!numbers.every((key) => natural(value[key]))) return false;
   if (

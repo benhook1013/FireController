@@ -2750,6 +2750,7 @@ export class Api {
           include_activity_evidence: 'true',
           include_source_retry: 'true',
           include_reply_wait: 'true',
+          include_queued_since: 'true',
         }),
       ),
       signal,
