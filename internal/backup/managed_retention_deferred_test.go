@@ -59,9 +59,9 @@ func deferredFixture(t *testing.T) (*restoreFixture, *Manager) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	e = m.update(t.Context(), func(r *managedRecord, _ *sql.Tx) error {
+	e = m.update(t.Context(), func(r *managedRecord, tx *sql.Tx) error {
 		r.Status.Retention = &RetentionStatus{AttemptedAt: managedStamp(m.now()), State: "failed", Reason: "backup_retention_failed"}
-		return nil
+		return m.storeRetentionScope(t.Context(), tx, true)
 	})
 	if e != nil {
 		t.Fatal(e)
@@ -179,10 +179,11 @@ func TestIncompleteMaintenanceLegacyWithoutCreationHistory(t *testing.T) {
 					t.Fatal(r)
 				}
 			}
-			if e := m.update(t.Context(), func(r *managedRecord, _ *sql.Tx) error {
+			if e := m.update(t.Context(), func(r *managedRecord, tx *sql.Tx) error {
 				r.Status.LastAttempt = nil
 				r.Status.Retention = &RetentionStatus{AttemptedAt: managedStamp(m.now()), State: "failed", Reason: "backup_retention_failed"}
-				return nil
+				_, err := tx.ExecContext(t.Context(), "DELETE FROM managed_backup_retention_scopes WHERE source_instance_id=? AND destination=?", m.store.InstanceID(), m.config.Destination)
+				return err
 			}); e != nil {
 				t.Fatal(e)
 			}
@@ -230,6 +231,28 @@ func TestIncompleteMaintenanceDestinationChangePreservesOldFiles(t *testing.T) {
 	if e = f.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_bundles WHERE destination=? AND state='retained'`, cfg.Destination).Scan(&n); e != nil || n != 1 {
 		t.Fatal(n, e)
 	}
+	// Returning through a new manager must resume A before creation,
+	// even though B's maintenance was newer and completed.
+	returning, e := NewManager(f.store, f.dir, m.config)
+	if e != nil {
+		t.Fatal(e)
+	}
+	originalCreate := returning.create
+	checked := false
+	returning.create = func(ctx context.Context, store *core.Store, source, destination string) (createdBundle, error) {
+		checked = true
+		if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM managed_backup_bundles WHERE destination=? AND state='retained'`, oldDestination).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("return created before settling A debt: retained=%d err=%v", n, err)
+		}
+		return originalCreate(ctx, store, source, destination)
+	}
+	if err := returning.attempt(t.Context()); err != nil || !checked {
+		t.Fatal("could not resume original destination", err, checked)
+	}
+	if err := f.store.DB().QueryRow(`SELECT pending FROM managed_backup_retention_scopes WHERE source_instance_id=? AND destination=?`, m.store.InstanceID(), cfg.Destination).Scan(&n); err != nil || n != 0 {
+		t.Fatal("settling A changed B's state", n, err)
+	}
+
 }
 
 func TestManagedResumesNilMaintenanceAfterSchedulerSettlesStartFailure(t *testing.T) {
