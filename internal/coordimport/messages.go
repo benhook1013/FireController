@@ -55,7 +55,7 @@ func readRetainedMessage(ctx context.Context, q SnapshotReader, project, source,
 	}
 	v.id, v.conversation, v.reply = id.String, conversation.String, reply.String
 	if err := verifyRetainedMapping(project, source, key, body.String, hash.String, &v); err != nil {
-		return v, err
+		return v, retainedMessageValidationError(err)
 	}
 	switch {
 	case snapshotTx != nil:
@@ -68,12 +68,17 @@ func readRetainedMessage(ctx context.Context, q SnapshotReader, project, source,
 	if err != nil {
 		// Only the provenance lookup's ErrNoRows means a new selection. A mapped
 		// message with missing native rows is corruption, never a fresh import.
-		if errors.Is(err, sql.ErrNoRows) {
-			return v, conflict()
-		}
-		return v, err
+		return v, retainedMessageValidationError(err)
 	}
 	return v, nil
+}
+
+func retainedMessageValidationError(err error) error {
+	var failure *core.Error
+	if errors.Is(err, sql.ErrNoRows) || errors.As(err, &failure) && failure.Code == "validation_failed" {
+		return conflict()
+	}
+	return err
 }
 
 func verifyRetainedMapping(project, source, key, body, hash string, v *retainedMessage) error {
@@ -203,12 +208,15 @@ func verifySourceClosure(ctx context.Context, tx *sql.Tx, project, source string
 				break
 			}
 			if err = verifyRetainedMapping(project, source, key.String, body.String, hash.String, &parent); err != nil {
+				err = retainedMessageValidationError(err)
 				break
 			}
 			if err = inbox.ValidatePreparedMessageDestination(project, parent.id, parent.conversation, parent.reply, parent.item); err != nil {
+				err = retainedMessageValidationError(err)
 				break
 			}
 			if err = facts.Validate(parent.conversation, parent.reply, parent.item); err != nil {
+				err = retainedMessageValidationError(err)
 				break
 			}
 			read++

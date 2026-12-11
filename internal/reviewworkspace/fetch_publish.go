@@ -66,12 +66,6 @@ func publishSealedPackWithLink(ctx context.Context, packDir, packSource, indexSo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := verify(ctx, source[0], source[1]); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return errVerification
-	}
 	for i := range destination {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -102,9 +96,17 @@ func publishSealedPackWithLink(ctx context.Context, packDir, packSource, indexSo
 			return err
 		}
 	}
+	if err := verify(ctx, source[0], source[1]); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errVerification
+	}
 	createdPack, complete := false, present[1]
 	defer func() {
-		if createdPack && !complete && ctx.Err() == nil {
+		// The lease is still held. A fixed number of custody checks and
+		// one owned unlink may run even after the request is canceled.
+		if createdPack && !complete {
 			removeUnindexedOwnPack(source[0], destination[0], destination[1])
 		}
 	}()

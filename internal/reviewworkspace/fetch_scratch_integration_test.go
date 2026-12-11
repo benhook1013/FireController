@@ -18,7 +18,7 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 	if err != nil {
 		t.Skip("Git unavailable for local synthetic graph fixture")
 	}
-	for _, mode := range []string{"closed", "missing-reachable", "loose-only", "frozen-only"} {
+	for _, mode := range []string{"closed", "missing-reachable", "missing-blob", "loose-only", "frozen-only"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
@@ -103,6 +103,11 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 				// A valid self-consistent pair holding just the commit;
 				// the tree/blob exist only in the mutable source's loose view.
 				local(candidate+"\n", "--git-dir="+source, "-c", "pack.writeReverseIndex=false", "pack-objects", filepath.Join(incoming, "pack"))
+			case "missing-blob":
+				// The tree is in the sealed pair, so only walking reachable
+				// blobs distinguishes this source from a complete pair.
+				tree := local("", "--git-dir="+source, "rev-parse", candidate+"^{tree}")
+				local(candidate+"\n"+tree+"\n", "--git-dir="+source, "-c", "pack.writeReverseIndex=false", "pack-objects", filepath.Join(incoming, "pack"))
 			}
 			copyFile := func(src, dst string) error {
 				b, err := os.ReadFile(src)
@@ -159,17 +164,27 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 					if mode != "closed" {
 						// The initial scratch verification sees valid loose
 						// objects, but the independent sealed view must not.
-						glob, err := filepath.Glob(filepath.Join(source, "objects", "??", "*"))
+						sourceObjects := filepath.Join(source, "objects")
+						fanout, err := os.ReadDir(sourceObjects)
 						if err != nil {
 							return "", scratchFetchUnknown, err
 						}
-						for _, path := range glob {
-							dst := filepath.Join(directory, "objects", filepath.Base(filepath.Dir(path)), filepath.Base(path))
-							if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+						for _, dir := range fanout {
+							if !dir.IsDir() || len(dir.Name()) != 2 {
+								continue
+							}
+							files, err := os.ReadDir(filepath.Join(sourceObjects, dir.Name()))
+							if err != nil {
 								return "", scratchFetchUnknown, err
 							}
-							if err := copyFile(path, dst); err != nil {
-								return "", scratchFetchUnknown, err
+							for _, file := range files {
+								dst := filepath.Join(directory, "objects", dir.Name(), file.Name())
+								if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+									return "", scratchFetchUnknown, err
+								}
+								if err := copyFile(filepath.Join(sourceObjects, dir.Name(), file.Name()), dst); err != nil {
+									return "", scratchFetchUnknown, err
+								}
 							}
 						}
 					}
@@ -241,7 +256,7 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 				if mode == "loose-only" && !enteredSealed {
 					t.Fatal("missing pack never reached the independent sealed view")
 				}
-				if mode == "missing-reachable" && !attemptedSealed {
+				if (mode == "missing-reachable" || mode == "missing-blob") && !attemptedSealed {
 					t.Fatal("incomplete pack never reached the sealed reachable-object proof")
 				}
 				if errors.Is(err, context.DeadlineExceeded) {

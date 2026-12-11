@@ -85,3 +85,44 @@ func TestOffsiteBinaryPathUpgradeRetainsOwnershipAndPending(t *testing.T) {
 		}
 	}
 }
+
+func TestOffsiteStatusWithDanglingOriginalSource(t *testing.T) {
+	f := newFixture(t)
+	first := f.bundle(t)
+	m := memory()
+	if _, err := push(t.Context(), f.c, m); err != nil {
+		t.Fatal(err)
+	}
+	unavailable := filepath.Join(t.TempDir(), "offline-source")
+	parked := filepath.Join(t.TempDir(), "retained-source")
+	if err := os.Rename(f.c.SourceRoot, parked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(unavailable, f.c.SourceRoot); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+	configPath := filepath.Join(t.TempDir(), "offsite.json")
+	if err := writeJSON(configPath, f.c); err != nil {
+		t.Fatal(err)
+	}
+	report, err := ReadStatus(t.Context(), configPath)
+	if err != nil || report.LastSuccess == nil || report.LastSuccess.ID != first.ID {
+		t.Fatal("source outage blocked offsite status", report, err)
+	}
+	c, err := loadConfig(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := openSession(c, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	got, err := s.fetch(t.Context(), first.ID, filepath.Join(t.TempDir(), "download"))
+	if err != nil || got.ID != first.ID || got.State != "verified" {
+		t.Fatal("source outage blocked verified recovery", got, err)
+	}
+	if !sourcePathOverlaps(f.c.SourceRoot, filepath.Join(unavailable, "unsafe")) {
+		t.Fatal("missing symlink target no longer protects the source path")
+	}
+}

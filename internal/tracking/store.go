@@ -32,26 +32,29 @@ func projectRepository(ctx context.Context, tx *sql.Tx, project string) (string,
 	return repository, err
 }
 
+const integerPositionColumn = `CASE WHEN typeof(position)='integer' THEN position END`
+
 func readItem(ctx context.Context, tx *sql.Tx, project, key string) (Item, bool, error) {
 	var status string
 	var milestone, parent sql.NullString
-	var position, revision int64
+	var position sql.NullInt64
+	var revision int64
 	var raw sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT status,milestone_key,parent_key,position,revision,`+recordColumn+` FROM tracking_items WHERE project_id=? AND key=?`, project, key).Scan(&status, &milestone, &parent, &position, &revision, &raw)
+	err := tx.QueryRowContext(ctx, `SELECT status,milestone_key,parent_key,`+integerPositionColumn+`,revision,`+recordColumn+` FROM tracking_items WHERE project_id=? AND key=?`, project, key).Scan(&status, &milestone, &parent, &position, &revision, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Item{}, false, nil
 	}
 	if err != nil {
 		return Item{}, false, err
 	}
-	if !raw.Valid {
+	if !raw.Valid || !position.Valid {
 		return Item{}, false, unavailable()
 	}
 	item, err := decodeItem(raw.String)
 	if err != nil {
 		return Item{}, false, err
 	}
-	if item.ProjectID != project || item.Key != key || item.Status != status || item.Milestone != milestone.String || item.Parent != parent.String || item.Position != position || item.Revision != revision || milestone.Valid && milestone.String == "" || parent.Valid && parent.String == "" {
+	if item.ProjectID != project || item.Key != key || item.Status != status || item.Milestone != milestone.String || item.Parent != parent.String || item.Position != position.Int64 || item.Revision != revision || milestone.Valid && milestone.String == "" || parent.Valid && parent.String == "" {
 		return Item{}, false, unavailable()
 	}
 	return item, true, nil

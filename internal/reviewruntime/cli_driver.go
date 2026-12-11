@@ -266,6 +266,10 @@ func (d *CLIDriver) Dispatch(ctx context.Context, operation reviewexec.Operation
 		<-startRetained
 	}
 	possibleStart := capture.Started
+	if capture.Started && executionErr != nil {
+		// Keep this with the raw capture, including across restart/replay.
+		capture.Interrupted = true
+	}
 	var processFailure *reviewprocess.Error
 	if errors.As(executionErr, &processFailure) && processFailure.OutcomeUnknown {
 		possibleStart = true

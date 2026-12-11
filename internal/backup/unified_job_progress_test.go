@@ -64,7 +64,7 @@ func TestUnifiedJobProgressBackupRefusesResealedCorruption(t *testing.T) {
 		{"missing-current", `DELETE FROM job_progress`},
 		{"mismatched-current", `UPDATE job_progress SET summary='Not the retained latest state'`},
 		{"future-revision", `UPDATE job_progress SET job_revision=999`},
-		{"null-evidence", `UPDATE job_progress_history SET evidence_json='null'`},
+		{"null-evidence", `UPDATE job_progress_history SET evidence_json='null' WHERE sequence=(SELECT MAX(sequence) FROM job_progress_history); UPDATE job_progress SET evidence_json='null'`},
 		{"cross-job-current", `PRAGMA foreign_keys=OFF;UPDATE job_progress SET job_id='job_missing'`},
 		{"missing-retention-index", `DROP INDEX job_progress_history_retention`},
 		{"unstamped-retention-index", `DELETE FROM metadata WHERE key='schema:job_progress_retention'`},

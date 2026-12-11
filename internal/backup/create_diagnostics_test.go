@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"log/slog"
 	"path/filepath"
 	"reflect"
@@ -16,8 +17,13 @@ func creationLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var b bytes.Buffer
 	old := slog.Default()
+	writer, flags := log.Writer(), log.Flags()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&b, nil)))
-	t.Cleanup(func() { slog.SetDefault(old) })
+	t.Cleanup(func() {
+		slog.SetDefault(old)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	})
 	return &b
 }
 func phaseRecords(t *testing.T, b *bytes.Buffer) []map[string]any {
@@ -73,19 +79,21 @@ func TestCreationDiagnosticsCompletePipeline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var phases []string
+	var started, finished []string
 	records := phaseRecords(t, b)
 	for _, r := range records {
-		if r["msg"] == "Backup creation phase outcome" {
-			phases = append(phases, r["phase"].(string))
+		if r["msg"] == "Backup creation phase started" {
+			started = append(started, r["phase"].(string))
+		} else {
+			finished = append(finished, r["phase"].(string))
 			if r["failed"] != false || r["duration_ms"].(float64) < 0 {
 				t.Fatal(r)
 			}
 		}
 	}
 	want := []string{"preflight", "source_validation", "staging", "snapshot_vacuum", "database_hash", "capture_copy", "snapshot_metadata", "full_validation", "seal", "publication"}
-	if !reflect.DeepEqual(phases, want) || len(records) != 2*len(want) {
-		t.Fatal(phases, len(records))
+	if !reflect.DeepEqual(started, want) || !reflect.DeepEqual(finished, want) {
+		t.Fatalf("unexpected creation phases: starts %v, outcomes %v", started, finished)
 	}
 	last := records[len(records)-1]
 	if last["database_bytes"] != float64(result.DatabaseBytes) || last["captures_copied"] != float64(result.ArtifactCount) {
