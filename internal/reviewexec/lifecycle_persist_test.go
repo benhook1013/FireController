@@ -34,6 +34,7 @@ func TestLifecycleSnapshotRestoresOnlyFinishedUnchangedPRs(t *testing.T) {
 		{"failed CI is finished too", "failure", time.Minute, true, true, true},
 		{"unfinished CI is checked at once", "pending", time.Minute, true, false, true},
 		{"never CI-tracked keeps its schedule", "untracked", time.Minute, true, true, true},
+		{"merged keeps its metadata schedule", "merged", time.Minute, true, true, true},
 		{"stale snapshot is ignored", "success", lifecycleSnapshotMaxAge + time.Second, true, false, false},
 		{"datastore moved", "success", time.Minute, false, false, false},
 	} {
@@ -41,6 +42,10 @@ func TestLifecycleSnapshotRestoresOnlyFinishedUnchangedPRs(t *testing.T) {
 			d := observed
 			d.ciGateState, d.ciError, d.enrichmentError = tc.ciState, "", ""
 			d.enrichmentNext, d.ci, d.next = clock.Now().Add(9*time.Minute), clock.Now().Add(14*time.Minute), clock.Now().Add(9*time.Minute)
+			d.merged = tc.ciState == "merged"
+			if d.merged {
+				d.ciGateState, d.next = "success", clock.Now().Add(30*24*time.Hour)
+			}
 			if tc.ciState == "untracked" {
 				d.ciGateState, d.ciHead, d.ciBaseSHA, d.ciBaseRef, d.ciCommit, d.ci = "", "", "", "", "", time.Time{}
 			}
@@ -65,8 +70,8 @@ func TestLifecycleSnapshotRestoresOnlyFinishedUnchangedPRs(t *testing.T) {
 			if !ok {
 				return
 			}
-			if !got.next.IsZero() {
-				t.Fatal("metadata must be re-read at once after a restart")
+			if d.merged != !got.next.IsZero() || d.merged && !got.next.Equal(d.next) {
+				t.Fatal("only a merged PR may skip its metadata re-read after a restart", got.next)
 			}
 			finished := got.enrichmentHead == pull.HeadSHA && got.enrichmentNext.Equal(d.enrichmentNext) && got.ci.Equal(d.ci)
 			if finished != tc.finished || got.ciGateState != d.ciGateState {
@@ -77,7 +82,7 @@ func TestLifecycleSnapshotRestoresOnlyFinishedUnchangedPRs(t *testing.T) {
 			if err != nil || (enrich != nil) == tc.finished {
 				t.Fatalf("enrichment claimed = %v after restore, finished = %v (%v)", enrich != nil, tc.finished, err)
 			}
-			if tc.finished {
+			if tc.finished && !d.merged {
 				meta, err := f.e.claimLifecycleLane(t.Context(), readers, next, lifecycleMetadata)
 				if err != nil || meta == nil {
 					t.Fatal("metadata was not re-read at once", err)

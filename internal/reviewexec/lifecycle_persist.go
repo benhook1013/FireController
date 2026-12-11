@@ -42,6 +42,8 @@ type lifecycleSnapshotEntry struct {
 	CIRequiredChecks, CIFailedChecks                     int64
 	EnrichmentHead, EnrichmentBaseSHA, EnrichmentBaseRef string
 	EnrichmentError                                      string
+	Merged                                               bool
+	Next                                                 time.Time
 }
 
 func terminalLifecycleCI(state string) bool {
@@ -88,10 +90,15 @@ func (s *lifecycleSchedule) restore(path string) int {
 			ciRequiredChecks: e.CIRequiredChecks, ciFailedChecks: e.CIFailedChecks,
 			enrichmentHead: e.EnrichmentHead, enrichmentBaseSHA: e.EnrichmentBaseSHA, enrichmentBaseRef: e.EnrichmentBaseRef,
 			enrichmentError: e.EnrichmentError,
+			merged:          e.Merged,
 		}
-		// Metadata is always re-read at once: a push or retarget during the
-		// downtime has no webhook to announce it.
+		// Metadata is re-read at once (a push or retarget during the downtime
+		// has no webhook to announce it) except for a merged PR, which cannot
+		// change: it keeps its next check.
 		d.next = time.Time{}
+		if e.Merged {
+			d.next = e.Next
+		}
 		// A PR whose CI was never collected (most of them: only some PRs are
 		// CI-tracked) keeps that state; its CI timing restores unchanged.
 		ciUntracked := d.ciGateState == "" && d.ciHead == "" && d.ciError == "" && d.ci.IsZero()
@@ -135,6 +142,7 @@ func (s *lifecycleSchedule) save(path string) error {
 			CIRequiredChecks: d.ciRequiredChecks, CIFailedChecks: d.ciFailedChecks,
 			EnrichmentHead: d.enrichmentHead, EnrichmentBaseSHA: d.enrichmentBaseSHA, EnrichmentBaseRef: d.enrichmentBaseRef,
 			EnrichmentError: d.enrichmentError,
+			Merged:          d.merged, Next: d.next,
 		})
 	}
 	s.mu.Unlock()

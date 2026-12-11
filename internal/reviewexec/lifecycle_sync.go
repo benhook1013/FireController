@@ -126,6 +126,8 @@ type lifecycleDue struct {
 	ciRequiredNames                                      string
 	enrichmentHead, enrichmentBaseSHA, enrichmentBaseRef string
 	enrichmentError                                      string
+	// merged records the last successful metadata read found the PR merged.
+	merged bool
 }
 type lifecycleAccount struct {
 	lastErrorCode string
@@ -613,6 +615,9 @@ func (s *lifecycleSchedule) finish(target lifecycleTarget, state, head string, c
 	}
 	if target.lane == lifecycleMetadata {
 		due.checkedAt, due.lastErrorCode, due.next = now, errorCode, now.Add(interval)
+		if state != "" && providerErr == nil {
+			due.merged = state == "merged"
+		}
 		if published {
 			due.successAt = target.due.successAt
 			due.head, due.baseSHA, due.baseRef = head, target.due.baseSHA, target.due.baseRef
