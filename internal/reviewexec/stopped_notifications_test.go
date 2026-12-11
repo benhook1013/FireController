@@ -17,7 +17,7 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
-func stoppedQueuedFixture(t *testing.T, channel string) (*attemptFixture, Receipt) {
+func stoppedNoticeFixture(t *testing.T) *attemptFixture {
 	t.Helper()
 	f := newAttemptFixture(t)
 	completionNoticeSchema(t, f)
@@ -27,12 +27,23 @@ func stoppedQueuedFixture(t *testing.T, channel string) (*attemptFixture, Receip
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	raw, err := f.e.Enqueue(t.Context(), followingScope(t, f, "requester"), "stopped-request", Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: channel, HeadSHA: strings.Repeat("a", 40)})
+	return f
+}
+
+func enqueueStoppedNoticeRequest(t *testing.T, f *attemptFixture, channel, key string) Receipt {
+	t.Helper()
+	raw, err := f.e.Enqueue(t.Context(), followingScope(t, f, "requester"), key, Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: channel, HeadSHA: strings.Repeat("a", 40)})
 	var r Receipt
 	if err != nil || json.Unmarshal(raw, &r) != nil {
 		t.Fatal(err)
 	}
-	return f, r
+	return r
+}
+
+func stoppedQueuedFixture(t *testing.T, channel string) (*attemptFixture, Receipt) {
+	t.Helper()
+	f := stoppedNoticeFixture(t)
+	return f, enqueueStoppedNoticeRequest(t, f, channel, "stopped-request")
 }
 
 func stoppedRead(t *testing.T, f *attemptFixture, id string) Operation {
@@ -412,18 +423,27 @@ func TestStoppedNoticeTypedPreparationRateLimitIsActionable(t *testing.T) {
 }
 
 func TestStoppedNoticeTerminalWaitingReasonsAreActionable(t *testing.T) {
+	f := stoppedNoticeFixture(t)
 	for _, state := range []string{"held", "failed", "rate_limited"} {
 		for _, reason := range []string{"provider_rate_limited", "provider_activity_rate_limited", "hosted_allowance_reply_pending", "allowance_exhausted", "hosted_allowance_cooldown"} {
-			t.Run(state+"_"+reason, func(t *testing.T) {
-				f, a := completionNoticeStartedFixture(t, "cli")
+			name := state + "_" + reason
+			if !t.Run(name, func(t *testing.T) {
+				before := completionNoticeCount(t, f)
+				a := f.start(t, attemptProject, enqueueStoppedNoticeRequest(t, f, "cli", "stopped-request-"+name))
+				if followingPreference(t, f, "requester", 2).Mode != "auto" || completionNoticeCount(t, f) != before {
+					t.Fatal("preparing request lost its requester or notified before it stopped")
+				}
 				if _, err := f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, state, reason, ""); err != nil {
 					t.Fatal(err)
 				}
 				o := stoppedRead(t, f, a.OperationID)
-				if o.State != state || o.Wait != nil || completionNoticeCount(t, f) != 1 {
+				if o.State != state || o.Wait != nil || completionNoticeCount(t, f) != before+1 ||
+					attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE project_id=? AND operation_id=? AND kind='stop'`, a.ProjectID, a.OperationID) != 1 {
 					t.Fatal("terminal waiting-sounding result left requester waiting", o)
 				}
-			})
+			}) {
+				return
+			}
 		}
 	}
 }

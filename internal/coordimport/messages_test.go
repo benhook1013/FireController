@@ -417,10 +417,8 @@ func TestPreparedMessagesSnapshotCorruptionAndV1Upgrade(t *testing.T) {
 	})
 }
 
-func TestPreparedMessagesMaximumMixedBatch(t *testing.T) {
-	f := newImportFixture(t)
-	recipient := f.workerFor(f.project, "Recipient")
-	b := messageBatch(f.worker, recipient, 0)
+func maximumMixedMessageBatch(worker, recipient string) coordimport.Batch {
+	b := messageBatch(worker, recipient, 0)
 	m := b.Messages[0]
 	b.Messages = nil
 	for i := 0; i < 100; i++ {
@@ -428,7 +426,7 @@ func TestPreparedMessagesMaximumMixedBatch(t *testing.T) {
 		item.SourceKey = fmt.Sprintf("root-%03d", i)
 		b.Messages = append(b.Messages, item)
 	}
-	job := preparedBatch(f.worker, 0).Jobs[0]
+	job := preparedBatch(worker, 0).Jobs[0]
 	extra := job.Checkpoints[1]
 	extra.SourceKey = "third"
 	job.Checkpoints = append(job.Checkpoints, extra)
@@ -439,17 +437,37 @@ func TestPreparedMessagesMaximumMixedBatch(t *testing.T) {
 		item.SourceKey = fmt.Sprintf("job-%02d", i)
 		b.Jobs = append(b.Jobs, item)
 	}
+	return b
+}
+
+// Keep the public mixed maximum on the actual ordinary-runtime write budget.
+func TestPreparedMessagesMaximumMixedBatchUsesOrdinaryWriteBudget(t *testing.T) {
+	f := newImportFixture(t)
+	b := maximumMixedMessageBatch(f.worker, f.workerFor(f.project, "Recipient"))
+	receipt := checked[coordimport.Receipt](t, f.apply(b, f.preview(b), "maximum-mixed"), 200)
+	if len(receipt.Mappings) != 25 || len(receipt.MessageMappings) != 100 || receipt.Counts.NewMessages != 100 || receipt.Revision != 1 {
+		t.Fatalf("maximum mixed receipt: %+v", receipt)
+	}
+	assertImportSnapshot(t, f)
+}
+
+func TestPreparedMessagesMaximumMixedPreviewAndRetainedBatchBounds(t *testing.T) {
+	f := newImportFixture(t)
+	recipient := f.workerFor(f.project, "Recipient")
+	b := maximumMixedMessageBatch(f.worker, recipient)
 	before := f.snapshot(false)
 	p := f.preview(b)
 	conserved(t, before, f.snapshot(false))
-	if p.Counts.Jobs != 25 || p.Counts.Checkpoints != 100 || p.Counts.Messages != 100 {
-		t.Fatal("maximum preview counts")
+	if p.Counts != (coordimport.Counts{Jobs: 25, Checkpoints: 100, NewJobs: 25, Messages: 100, NewMessages: 100}) {
+		t.Fatalf("maximum preview counts: %+v", p.Counts)
 	}
-	receipt := checked[coordimport.Receipt](t, f.apply(b, p, "maximum"), 200)
-	if len(receipt.Mappings) != 25 || len(receipt.MessageMappings) != 100 || receipt.Counts.NewMessages != 100 || receipt.Revision != 1 {
-		t.Fatal("maximum receipt")
+	// Commit a full message batch here to exercise the retained message limit
+	// under race. The ordinary budget test covers the full mixed apply.
+	b.Jobs = nil
+	receipt := checked[coordimport.Receipt](t, f.apply(b, f.preview(b), "maximum-messages"), 200)
+	if len(receipt.MessageMappings) != 100 || receipt.Counts.NewMessages != 100 || receipt.Revision != 1 {
+		t.Fatal("maximum message batch was not fully admitted")
 	}
-	assertImportSnapshot(t, f)
 	// Retained history can grow through another bounded batch. Reassigning its
 	// extra message to an earlier 100-message batch is invalid provenance even
 	// when the destination native graph and all source hashes remain genuine.
@@ -466,8 +484,12 @@ func TestPreparedMessagesMaximumMixedBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`UPDATE coordination_import_messages SET import_revision=1,created_at=(SELECT created_at FROM coordination_import_batches WHERE project_id=? AND revision=1) WHERE project_id=? AND source_key='additional-root'`, f.project, f.project); err != nil {
+	res, err := tx.Exec(`UPDATE coordination_import_messages SET import_revision=1,created_at=(SELECT created_at FROM coordination_import_batches WHERE project_id=? AND revision=1) WHERE project_id=? AND source_key='additional-root'`, f.project, f.project)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatal("batch corruption fixture did not move the additional message", n, err)
 	}
 	if err = coordimport.ValidateSnapshot(context.Background(), tx); err == nil {
 		t.Fatal("oversized retained batch admitted")

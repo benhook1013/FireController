@@ -55,7 +55,7 @@ func TestNativeCLIProjectionRecoveryPreservesHistory(t *testing.T) {
 func TestNativeCLIProjectionRecoveryRefusesChangedSource(t *testing.T) {
 	for _, kind := range []string{"head", "time", "reviewer", "scope", "decided", "title-bound", "before-count", "before-limits"} {
 		t.Run(kind, func(t *testing.T) {
-			f := newAPIFixture(t)
+			f := newTemplateAPIFixture(t)
 			b := captureFallback()
 			mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Run: &b})
 			a := nativeUndecidedRun(b.SourceRunID, 1)

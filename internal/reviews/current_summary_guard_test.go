@@ -10,7 +10,7 @@ import (
 
 func recentSummaryGuardFixture(t *testing.T) (*apiFixture, string, string) {
 	t.Helper()
-	f := newAPIFixture(t)
+	f := newTemplateAPIFixture(t)
 	pull := nativePull(1)
 	for i := 0; i < 4; i++ {
 		pull.Runs = append(pull.Runs, nativeRun(fmt.Sprintf("recent-guard-%d", i)))
@@ -221,7 +221,7 @@ func TestCurrentRecentSummaryMalformedOrderRefusesWithoutScanningText(t *testing
 
 func currentSummaryGuardFixture(t *testing.T) *apiFixture {
 	t.Helper()
-	f := newAPIFixture(t)
+	f := newTemplateAPIFixture(t)
 	pull := nativePull(1)
 	pull.Attempts = []Attempt{
 		currentSummaryAttempt("cli-older", "cli", "2026-10-01T00:00:00Z", ""),

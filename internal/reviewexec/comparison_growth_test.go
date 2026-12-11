@@ -26,20 +26,6 @@ func comparisonCompleteMissingCapture(t *testing.T, f *attemptFixture, key, chan
 	return completed
 }
 
-func comparisonMissingHistory(t *testing.T, f *attemptFixture, count int, channel, head string) {
-	t.Helper()
-	// This is proof of the native journal comparison, not removal of the separate
-	// stored browser workspace caps. Do not install its optional display projector.
-	var err error
-	f.e, err = New(f.store, attemptCapabilities)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < count; i++ {
-		comparisonCompleteMissingCapture(t, f, fmt.Sprintf("growth-%s-missing-%d", channel, i), channel, head)
-	}
-}
-
 func TestComparisonGrowthOlderPendingAndExactReadyCoexist(t *testing.T) {
 	for _, channel := range []string{"cli", "hosted"} {
 		t.Run(channel, func(t *testing.T) {
@@ -53,9 +39,25 @@ func TestComparisonGrowthOlderPendingAndExactReadyCoexist(t *testing.T) {
 				f, a, evidence, current = hostedComparisonFixture(t, true)
 			}
 			coverageFinalize(t, f, a, evidence, 0)
+			if channel == "hosted" {
+				hostedComparisonRead(t, f, a, current, ComparisonState{Covered: true})
+			}
+			// The separate browser workspace caps do not apply to this native
+			// journal test, so use an engine without the optional display projector.
+			var err error
+			f.e, err = New(f.store, attemptCapabilities)
+			if err != nil {
+				t.Fatal(err)
+			}
 			// One authentic finalized capture plus 102 completed older intents
 			// exceeds the removed all-head ceiling. Missing older captures still hold.
-			comparisonMissingHistory(t, f, 102, channel, strings.Repeat("9", 40))
+			olderHead := strings.Repeat("9", 40)
+			for i := range 102 {
+				if channel == "cli" && i == 100 {
+					coverageComparison(t, f, a, current, ComparisonState{Covered: true, Pending: true})
+				}
+				comparisonCompleteMissingCapture(t, f, fmt.Sprintf("growth-%s-missing-%d", channel, i), channel, olderHead)
+			}
 			before := adjudicationState(t, f, a)
 			state, err := f.e.Comparison(t.Context(), attemptProject, current, channel)
 			if err != nil || state != (ComparisonState{Covered: true, Pending: true}) {
@@ -91,6 +93,10 @@ func TestComparisonGrowthOlderPendingAndExactReadyCoexist(t *testing.T) {
 			got, err := f.e.Comparison(t.Context(), attemptProject, current, other)
 			if err != nil || got != (ComparisonState{}) {
 				t.Fatal("history leaked across channels", got, err)
+			}
+			usable, err = f.e.Coverage(t.Context(), attemptProject, current, other)
+			if err != nil || usable {
+				t.Fatal("coverage leaked across channels", usable, err)
 			}
 			if adjudicationState(t, f, a) != before {
 				t.Fatal("growth reads mutated native authority")

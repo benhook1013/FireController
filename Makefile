@@ -14,11 +14,17 @@ GO_TESTS := GO="$(GO)" python3 tools/ci/go-tests.py
 RCLONE ?= rclone
 REVIEW_TRANSFER_BUDGET_TEST := TestReviewTransferMaximumBatchUsesOrdinaryWriteBudget
 REVIEW_OBSERVATION_BUDGET_TEST := TestCurrentSummaryBulkObservationReplacementUsesOrdinaryWriteBudget
+COORDINATION_IMPORT_BUDGET_TEST := TestPreparedMessagesMaximumMixedBatchUsesOrdinaryWriteBudget
 ADOPTION_OBLIGATIONS_BUDGET_TEST := TestAdoptionObligationsMaximumBatchUsesOrdinaryWriteBudget
 EXTERNAL_HOSTED_BUDGET_TEST := TestExternalHostedMaximumInventoryUsesOrdinaryWriteBudget
 EXECUTION_QUEUE_BUDGET_TEST := TestExecutionQueueMaximumUsesOrdinaryWriteBudget
+ROUND_OCCUPANCY_HISTORY_TEST := TestRoundOccupancyFilterRetainedHistory
+ROUND_OCCUPANCY_PAGES_TEST := TestRoundOccupancyFilterPagesCompleteResults
+PUBLICATION_SIZE_TEST := TestPublishEvidenceOversizedDetailRollsBackInitialProjection
+COMPARISON_MIGRATION_SCALE_TEST := TestComparisonMigrationRetainedHistoryLongerBudgetAndRollback
+HOSTED_POLLING_SCALE_TEST := TestHostedCompletionUnchangedPollingSurvivesJournalLimitAndRestart
 MCP_HISTORY_BUDGET_TEST := TestJobHistoryEncodedPagesAcrossCLIAndSDK
-ORDINARY_BUDGET_TESTS := $(REVIEW_TRANSFER_BUDGET_TEST)|$(REVIEW_OBSERVATION_BUDGET_TEST)|$(ADOPTION_OBLIGATIONS_BUDGET_TEST)|$(EXTERNAL_HOSTED_BUDGET_TEST)|$(EXECUTION_QUEUE_BUDGET_TEST)|$(MCP_HISTORY_BUDGET_TEST)
+ORDINARY_BUDGET_TESTS := $(REVIEW_TRANSFER_BUDGET_TEST)|$(REVIEW_OBSERVATION_BUDGET_TEST)|$(COORDINATION_IMPORT_BUDGET_TEST)|$(ADOPTION_OBLIGATIONS_BUDGET_TEST)|$(EXTERNAL_HOSTED_BUDGET_TEST)|$(EXECUTION_QUEUE_BUDGET_TEST)|$(ROUND_OCCUPANCY_HISTORY_TEST)|$(ROUND_OCCUPANCY_PAGES_TEST)|$(PUBLICATION_SIZE_TEST)|$(COMPARISON_MIGRATION_SCALE_TEST)|$(HOSTED_POLLING_SCALE_TEST)|$(MCP_HISTORY_BUDGET_TEST)
 COHORT_INTEGRATION_TESTS := TestLifecycleBatchedCohortDoesNotCreditLateWatch|TestLifecycleBatchedCohortStopsPartnerAfterProviderLimit|TestLifecycleCohortRealProviderPublication|TestLifecycleMetadataPairActualProviderPublication|TestLifecycleMetadataQualificationActualProvider|TestLifecycleRequiredCIBatchActualPublication|TestLifecycleSuiteQualificationLimitPreservesCooldownAndEvidence|TestLifecycleSuiteQualificationUsesActualCredentialAndReservation
 ACTIONLINT ?= $(GO) run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
@@ -81,9 +87,11 @@ test-budgets:
 	@packages="$$( $(GO) list $(GO_TEST_PACKAGES) )" || exit $$?; \
 	for package in $$packages; do \
 		case "$$package" in \
+			github.com/benhook1013/FireController/internal/coordimport) budget_tests='$(COORDINATION_IMPORT_BUDGET_TEST)' ;; \
 			github.com/benhook1013/FireController/internal/reviews) budget_tests='$(REVIEW_TRANSFER_BUDGET_TEST) $(REVIEW_OBSERVATION_BUDGET_TEST)' ;; \
 			github.com/benhook1013/FireController/internal/adoptionholds) budget_tests='$(ADOPTION_OBLIGATIONS_BUDGET_TEST)' ;; \
-			github.com/benhook1013/FireController/internal/reviewexec) budget_tests='$(EXTERNAL_HOSTED_BUDGET_TEST) $(EXECUTION_QUEUE_BUDGET_TEST)' ;; \
+			github.com/benhook1013/FireController/internal/reviewexec) budget_tests='$(EXTERNAL_HOSTED_BUDGET_TEST) $(EXECUTION_QUEUE_BUDGET_TEST) $(ROUND_OCCUPANCY_HISTORY_TEST) $(ROUND_OCCUPANCY_PAGES_TEST) $(PUBLICATION_SIZE_TEST) $(COMPARISON_MIGRATION_SCALE_TEST)' ;; \
+			github.com/benhook1013/FireController/internal/reviewruntime) budget_tests='$(HOSTED_POLLING_SCALE_TEST)' ;; \
 			github.com/benhook1013/FireController/internal/mcpadapter) budget_tests='$(MCP_HISTORY_BUDGET_TEST)' ;; \
 			*) continue ;; \
 		esac; \

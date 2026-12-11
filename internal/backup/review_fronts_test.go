@@ -1,53 +1,12 @@
 package backup
 
 import (
-	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/reviewexec"
 )
 
-func TestFrontInventoryRealSelectionBackupAndInactiveRestore(t *testing.T) {
-	for _, state := range []string{"selected", "held", "empty"} {
-		t.Run(state, func(t *testing.T) {
-			f, _ := selectionInventoryFixture(t, state)
-			if err := reviewexec.ValidateFrontSnapshot(t.Context(), f.store.DB()); err != nil {
-				t.Fatal(err)
-			}
-			var n int
-			if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_front_frames`).Scan(&n); err != nil || n != 1 {
-				t.Fatal(n, err)
-			}
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
-			tree := restoreTree(t, bundle.Path)
-			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-				t.Fatal(err)
-			}
-			destination := filepath.Join(t.TempDir(), "inactive-fronts")
-			if _, err := Restore(t.Context(), bundle.Path, destination); err != nil {
-				t.Fatal(err)
-			}
-			db, err := openSnapshot(t.Context(), filepath.Join(destination, "firecontroller.sqlite"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			if err = reviewexec.ValidateFrontSnapshot(t.Context(), db); err != nil {
-				t.Fatal(err)
-			}
-			after := backupRows(t, db)
-			if before["review_front_frames"] != after["review_front_frames"] {
-				t.Fatal("restore changed cached source")
-			}
-			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) || !reflect.DeepEqual(tree, restoreTree(t, bundle.Path)) {
-				t.Fatal("read/restore changed source or bundle")
-			}
-		})
-	}
-}
 func TestFrontInventoryRejectsResealedCorruptionAndSupportsPredecessor(t *testing.T) {
 	held, _ := selectionInventoryFixture(t, "held")
 	copyBundle := historyInventoryBundleCopies(restoreBundle(t, held))

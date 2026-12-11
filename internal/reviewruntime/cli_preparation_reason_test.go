@@ -109,6 +109,15 @@ func TestCLIDriverRealUsageHoldSettlesSupervisorWithoutReview(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if mode == "timeout" {
+				// The child deliberately outlasts this fixture's usage deadline.
+				// Keep the real runner and the supervisor's settlement headroom.
+				runner, err := reviewprocess.New(f.manager, f.capability.CLIExecutable, f.capability.AuthenticationEnvironment, reviewprocess.WithUsageTimeout(2*time.Second))
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.driver.usage = runner.Usage
+			}
 			if mode == "not_started" {
 				if err := os.Remove(f.capability.CLIExecutable); err != nil {
 					t.Fatal(err)

@@ -50,7 +50,7 @@ func TestReviewHTTPWaitSurvivesServerReadTimeout(t *testing.T) {
 	}
 	mux := server.New(f.store)
 	f.engine.Register(mux)
-	entered := make(chan context.Context, len(requests))
+	entered := make(chan context.Context, len(requests)+1)
 	srv := newHTTPServer(context.Background(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		entered <- r.Context()
 		mux.ServeHTTP(w, r)
@@ -119,14 +119,14 @@ func TestReviewHTTPWaitSurvivesServerReadTimeout(t *testing.T) {
 			t.Fatal("request did not enter real HTTP server")
 		}
 	}
-	// This is deliberately longer than the actual server timeout, not a
-	// shortened substitute. Both waits must remain attached until journal hold.
-	timer := time.NewTimer(11 * time.Second)
-	defer timer.Stop()
+	// The diagnostic GET must return a still-pending operation after its own
+	// 12-second wait. During that interval both 30-second requests must stay
+	// attached to the journal, beyond the real daemon's 10-second timeouts.
+	assertQuietReviewOperationHTTPWait(t, f, transport, "http://"+listener.Addr().String()+requests[0].path)
 	select {
 	case early := <-results:
 		t.Fatalf("%s ended before terminal transition: status=%d error=%v", early.method, early.status, early.err)
-	case <-timer.C:
+	default:
 	}
 	for _, ctx := range contexts {
 		if ctx.Err() != nil {

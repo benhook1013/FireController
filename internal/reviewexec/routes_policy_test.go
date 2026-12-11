@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -105,6 +106,8 @@ func TestRoutePolicyOver100PendingRemainsExactHold(t *testing.T) {
 	f, source, sourceID := routeFixture(t, 100)
 	adjudicationComplete(t, f, source)
 	a, id, reader := routePolicyReceiver(t, f, sourceID)
+	readiness := newReadinessTestReader()
+	collectReadiness(t, f, readiness, "receiver-capacity-readiness", 4, 2)
 	for i := range 100 {
 		routeCreate(t, f, sourceID, fmt.Sprintf("policy-cap-%d", i), routeRequest(int64(i), int64(i), 4))
 	}
@@ -133,6 +136,12 @@ func TestRoutePolicyOver100PendingRemainsExactHold(t *testing.T) {
 	}
 	routeCreate(t, f, receipt.ID, "policy-cap-101", routeRequest(0, 0, 4))
 	routePolicyBoth(t, f, a, id, reader, "held", "routed_findings_pending", 101, false)
+	t.Run("source-readiness", func(t *testing.T) {
+		got := readReadiness(t, f, readiness, a, 4)
+		if got.State != "held" || got.IncomingRoutesCapacity || got.IncomingRoutesPending != 101 || !slices.Contains(got.Reasons, "routed_findings_pending") || slices.Contains(got.Reasons, "routed_findings_capacity") || len(got.Channels) != 1 || !got.Channels[0].Covered {
+			t.Fatal(got)
+		}
+	})
 }
 
 func TestRoutePolicyCorruptResolvedIncomingRouteFailsClosed(t *testing.T) {

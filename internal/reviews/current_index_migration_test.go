@@ -33,6 +33,48 @@ func currentIndexV10Fixture(t *testing.T) *apiFixture {
 	return f
 }
 
+// Seed the genuine predecessor once, then open each migration case on its own
+// copy. The first opened copy must preserve the predecessor schema and rows.
+func currentIndexV10Copies(t *testing.T, seed *apiFixture) func(*testing.T) *apiFixture {
+	t.Helper()
+	seedDigest := historyMigrationDatabaseDigest(t, seed)
+	snapshot := filepath.Join(t.TempDir(), "review-index-v10.sqlite")
+	if _, err := seed.store.DB().ExecContext(t.Context(), `VACUUM INTO ?`, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	database, err := os.ReadFile(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkedCopy := false
+	return func(t *testing.T) *apiFixture {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "private")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "firecontroller.sqlite"), database, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "bootstrap-admin.token"), []byte(seed.admin+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		store, err := core.Open(t.Context(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		f := &apiFixture{store: store}
+		if !checkedCopy {
+			if historyMigrationDatabaseDigest(t, f) != seedDigest {
+				t.Fatal("V10 copy changed the retained schema or rows")
+			}
+			checkedCopy = true
+		}
+		return f
+	}
+}
+
 func currentIndexForbidRebuild(t *testing.T, f *apiFixture) {
 	t.Helper()
 	for i, table := range []string{"review_current_totals", "review_current_attempt_order", "review_current_run_order"} {
@@ -81,6 +123,7 @@ func TestCurrentIndexMigrationReusesValidV10Caches(t *testing.T) {
 }
 
 func TestCurrentIndexMigrationRepairsOnlyDerivedDamage(t *testing.T) {
+	copyV10 := currentIndexV10Copies(t, currentIndexV10Fixture(t))
 	for _, tc := range []struct{ name, sql string }{
 		{"missing-totals", `DELETE FROM review_current_totals`},
 		{"missing-attempts", `DELETE FROM review_current_attempt_order`},
@@ -102,7 +145,7 @@ func TestCurrentIndexMigrationRepairsOnlyDerivedDamage(t *testing.T) {
 		{"orphan-run", `INSERT INTO review_current_run_order SELECT project_id,'orphan',pull_number,channel,outcome,finalized,run_order FROM review_current_run_order LIMIT 1`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := currentIndexV10Fixture(t)
+			f := copyV10(t)
 			before := metadataLegacyRows(t, f)
 			// Simulate a damaged offline database on one connection. Re-enable
 			// enforcement before production migration, even when setup fails.
@@ -204,42 +247,10 @@ func TestCurrentIndexMigrationValidatesBeyondKeysetPages(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Snapshot the real V10 backfill once. Every migration still starts with
-	// its own database, including both projects and records beyond two pages.
-	seedDigest := historyMigrationDatabaseDigest(t, seed)
-	snapshot := filepath.Join(t.TempDir(), "review-index-v10.sqlite")
-	if _, err := seed.store.DB().ExecContext(t.Context(), `VACUUM INTO ?`, snapshot); err != nil {
-		t.Fatal(err)
-	}
-	database, err := os.ReadFile(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkedCopy := false
+	copyV10 := currentIndexV10Copies(t, seed)
 	for _, damage := range []string{"none", "tail-run", "tail-attempt", "tail-retained"} {
 		t.Run(damage, func(t *testing.T) {
-			dir := filepath.Join(t.TempDir(), "private")
-			if err := os.Mkdir(dir, 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "firecontroller.sqlite"), database, 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "bootstrap-admin.token"), []byte(seed.admin+"\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			store, err := core.Open(t.Context(), dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = store.Close() })
-			f := &apiFixture{store: store}
-			if !checkedCopy {
-				if historyMigrationDatabaseDigest(t, f) != seedDigest {
-					t.Fatal("V10 copy changed the retained schema or rows")
-				}
-				checkedCopy = true
-			}
+			f := copyV10(t)
 			switch damage {
 			case "none":
 				currentIndexForbidRebuild(t, f)
@@ -251,7 +262,7 @@ func TestCurrentIndexMigrationValidatesBeyondKeysetPages(t *testing.T) {
 				historyPhysicalExec(t, f, `UPDATE review_pull_versions SET run_count=run_count+1 WHERE project_id='z-index-other' AND number=129`)
 			}
 			before := historyMigrationDatabaseDigest(t, f)
-			err = EnsureSchema(t.Context(), f.store)
+			err := EnsureSchema(t.Context(), f.store)
 			if damage == "tail-retained" {
 				nativeErrorCode(t, err, "storage_unavailable")
 				if historyMigrationDatabaseDigest(t, f) != before {

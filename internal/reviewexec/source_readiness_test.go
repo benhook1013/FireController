@@ -489,43 +489,6 @@ func TestSourceReadinessCIMergeFactCannotBeOverriddenBySeparateCleanReviewState(
 	}
 }
 
-func TestSourceReadinessOver100IncomingPendingIsExactHold(t *testing.T) {
-	f, source, sourceID := routeFixture(t, 100)
-	adjudicationComplete(t, f, source)
-	receiver, _, _ := routePolicyReceiver(t, f, sourceID)
-	reader := newReadinessTestReader()
-	collectReadiness(t, f, reader, "receiver-capacity-readiness", 4, 2)
-	for i := range 100 {
-		routeCreate(t, f, sourceID, fmt.Sprintf("readiness-capacity-%d", i), routeRequest(int64(i), int64(i), 4))
-	}
-	next := f.start(t, attemptProject, f.enqueue(t, attemptProject, "readiness-extra-source", "cli", 6, 2))
-	anchor := attemptAnchor(attemptProject, 6)
-	var err error
-	next, err = f.e.Admit(t.Context(), attemptProject, next.ID, next.Revision, anchor, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	original, err := f.e.ReadReviewEvidence(t.Context(), sourceCIScope(t, f), sourceID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	capture := evidenceClone(original.Capture)
-	capture.ExpectedAnchor = anchor
-	capture.CaptureSHA256 = strings.Repeat("9", 64)
-	capture.CaptureID = "review_capture_" + capture.CaptureSHA256[:32]
-	capture.Review.Findings = capture.Review.Findings[:1]
-	capture.Review.ReportedFindings = 1
-	evidence, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, next.ID, capture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	routeCreate(t, f, evidence.ID, "readiness-capacity-101", routeRequest(0, 0, 4))
-	got := readReadiness(t, f, reader, receiver, 4)
-	if got.State != "held" || got.IncomingRoutesCapacity || got.IncomingRoutesPending != 101 || !slices.Contains(got.Reasons, "routed_findings_pending") || slices.Contains(got.Reasons, "routed_findings_capacity") || !got.Channels[0].Covered {
-		t.Fatal(got)
-	}
-}
-
 func TestSourceReadinessCollectionUsesOneBoundedBudget(t *testing.T) {
 	f, a, _, reader, _ := readinessFixture(t)
 	reader.ci = func(ctx context.Context, target reviewprovider.CITarget) (reviewprovider.CIObservation, error) {

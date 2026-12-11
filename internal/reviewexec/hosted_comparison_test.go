@@ -179,15 +179,6 @@ func TestHostedComparisonClosedRunCannotMaskUnfinalizedRun(t *testing.T) {
 	hostedComparisonRead(t, f, a, current, ComparisonState{Covered: true})
 }
 
-func TestHostedComparisonCompletedMissingCaptureGrowth(t *testing.T) {
-	f, a, _, current := hostedComparisonFixture(t, true)
-	adjudicationComplete(t, f, a)
-	hostedComparisonRead(t, f, a, current, ComparisonState{Covered: true})
-	comparisonMissingHistory(t, f, 102, "hosted", strings.Repeat("9", 40))
-	hostedComparisonRead(t, f, a, current, ComparisonState{Covered: true, Pending: true})
-	coverageComparison(t, f, a, current, ComparisonState{})
-}
-
 func TestComparisonVersionFourUpgradePreservesJournal(t *testing.T) {
 	f, a, id, current := hostedComparisonFixture(t, true)
 	coverageFinalize(t, f, a, id, 0)

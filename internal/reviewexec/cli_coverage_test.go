@@ -274,19 +274,6 @@ func TestCLICoverageFailedSameHeadHistoryExcluded(t *testing.T) {
 	coverageRead(t, f, a, current, true)
 }
 
-func TestCLICoverageCompletedMissingCaptureGrowth(t *testing.T) {
-	for _, count := range []int{100, 102} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			f, a, _, current := coverageFixture(t, 0, false)
-			// The original clean capture earns coverage at settlement. Older
-			// completed attempts without captures still remain obligations.
-			adjudicationComplete(t, f, a)
-			comparisonMissingHistory(t, f, count, "cli", strings.Repeat("9", 40))
-			coverageComparison(t, f, a, current, ComparisonState{Covered: true, Pending: true})
-		})
-	}
-}
-
 func TestCLICoverageCompletedOperationAttemptMismatch(t *testing.T) {
 	f, a, id, current := coverageFixture(t, 0, false)
 	coverageFinalize(t, f, a, id, 0)

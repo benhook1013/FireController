@@ -6,10 +6,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
 func TestOfflineQueueCostBudgetComparison(t *testing.T) {
@@ -20,69 +22,72 @@ func TestOfflineQueueCostBudgetComparison(t *testing.T) {
 		for _, adaptive := range []bool{false, true} {
 			delay := 450 * time.Millisecond
 			t.Run(fmt.Sprintf("%s/adaptive=%t", channel, adaptive), func(t *testing.T) {
-				t.Parallel()
-				queue := make([]int64, 17)
-				pulls := map[int64]reviewprovider.Pull{}
-				for i := range queue {
-					n := int64(i + 1)
-					queue[i] = n
-					p := reviewprovider.Pull{Number: n, RepositoryID: 801, State: "open", HeadSHA: fmt.Sprintf("%040x", n), HeadRef: fmt.Sprintf("branch-%d", n), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", ChangedFiles: 1, IsDraft: new(false)}
-					if n > 1 {
-						p.BaseRef = fmt.Sprintf("branch-%d", n-1)
-						p.BaseSHA = fmt.Sprintf("%040x", n-1)
+				// The provider delay is synthetic. A virtual clock keeps the
+				// exact budget and boundary assertions independent of scheduler load.
+				synctest.Test(t, func(t *testing.T) {
+					queue := make([]int64, 17)
+					pulls := map[int64]reviewprovider.Pull{}
+					for i := range queue {
+						n := int64(i + 1)
+						queue[i] = n
+						p := reviewprovider.Pull{Number: n, RepositoryID: 801, State: "open", HeadSHA: fmt.Sprintf("%040x", n), HeadRef: fmt.Sprintf("branch-%d", n), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", ChangedFiles: 1, IsDraft: new(false)}
+						if n > 1 {
+							p.BaseRef = fmt.Sprintf("branch-%d", n-1)
+							p.BaseSHA = fmt.Sprintf("%040x", n-1)
+						}
+						pulls[n] = p
 					}
-					pulls[n] = p
-				}
-				f := selectionFixtureWithQueue(t, queue)
-				for n := int64(1); n < 17; n++ {
-					frontClose(t, f, n, channel, fmt.Sprintf("close-%d", n))
-				}
-				revision := int64(1)
-				_, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "adaptive-stack-config", Configuration{ExpectedRevision: &revision, CapabilityID: "test-capability", Mode: "stacked", Queue: queue, Channels: []string{"cli", "hosted"}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				receipt, _ := selectionEnqueue(t, f, "adaptive-stack", channel, nil)
-				r := selectionRead(t, f, receipt.ID)
-				if adaptive {
-					markFairAutomatic(t, f, r.ProjectID, r.ID)
-				}
-				c, err := f.e.configurationRevision(t.Context(), r.ProjectID, r.ConfigurationRevision)
-				if err != nil {
-					t.Fatal(err)
-				}
-				reader := &adaptiveStackReader{actualParentSelectionReader: actualParentSelectionReader{pulls: pulls}, delay: delay}
-				budget := 15 * time.Second
-				if adaptive {
-					budget = defaultSelectionBudgets.automatic.sourceFor(len(queue))
-				}
-				start := time.Now()
-				var choice runChoice
-				if adaptive {
-					choice, err = f.e.chooseRun(t.Context(), r, 801, c, reader)
-				} else {
-					for retry := 0; retry < 3; retry++ {
-						choice, err = f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, fixedSourceBudget(budget))
-						if err != nil || choice.reason != "source_budget_exhausted" {
-							t.Fatal("fixed retry changed result", retry, choice.reason, err)
+					f := selectionFixtureWithQueue(t, queue)
+					for n := int64(1); n < 17; n++ {
+						frontClose(t, f, n, channel, fmt.Sprintf("close-%d", n))
+					}
+					revision := int64(1)
+					_, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "adaptive-stack-config", Configuration{ExpectedRevision: &revision, CapabilityID: "test-capability", Mode: "stacked", Queue: queue, Channels: []string{"cli", "hosted"}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					receipt, _ := selectionEnqueue(t, f, "adaptive-stack", channel, nil)
+					r := selectionRead(t, f, receipt.ID)
+					if adaptive {
+						markFairAutomatic(t, f, r.ProjectID, r.ID)
+					}
+					c, err := f.e.configurationRevision(t.Context(), r.ProjectID, r.ConfigurationRevision)
+					if err != nil {
+						t.Fatal(err)
+					}
+					reader := &adaptiveStackReader{actualParentSelectionReader: actualParentSelectionReader{pulls: pulls}, delay: delay}
+					budget := 15 * time.Second
+					if adaptive {
+						budget = defaultSelectionBudgets.automatic.sourceFor(len(queue))
+					}
+					start := time.Now()
+					var choice runChoice
+					if adaptive {
+						choice, err = f.e.chooseRun(t.Context(), r, 801, c, reader)
+					} else {
+						for retry := 0; retry < 3; retry++ {
+							choice, err = f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, fixedSourceBudget(budget))
+							if err != nil || choice.reason != "source_budget_exhausted" {
+								t.Fatal("fixed retry changed result", retry, choice.reason, err)
+							}
 						}
 					}
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Logf("17 real parent-linked open PRs delay=%s boundaries=%d prefix=%d state=%s reason=%s source=%s wall=%s", delay, reader.boundaries.Load(), len(choice.prefix), choice.state, choice.reason, choice.sourceElapsed, time.Since(start))
-				if adaptive && (choice.state != "selected" || choice.number != 17 || len(choice.prefix) != 17 || reader.boundaries.Load() != 50 || choice.sourceElapsed >= budget) {
-					t.Fatal(choice.state, choice.reason, len(choice.prefix), reader.boundaries.Load())
-				}
-				for _, plan := range choice.prefix {
-					if plan.Pull.Number > 1 && (plan.ParentPullNumber != plan.Pull.Number-1 || plan.ParentSHA != fmt.Sprintf("%040x", plan.Pull.Number-1)) {
-						t.Fatal("parent identity changed", plan)
+					if err != nil {
+						t.Fatal(err)
 					}
-				}
-				if !adaptive && (choice.reason != "source_budget_exhausted" || reader.boundaries.Load() != 147) {
-					t.Fatal(choice.state, choice.reason)
-				}
+					t.Logf("17 real parent-linked open PRs delay=%s boundaries=%d prefix=%d state=%s reason=%s source=%s wall=%s", delay, reader.boundaries.Load(), len(choice.prefix), choice.state, choice.reason, choice.sourceElapsed, time.Since(start))
+					if adaptive && (choice.state != "selected" || choice.number != 17 || len(choice.prefix) != 17 || reader.boundaries.Load() != 50 || choice.sourceElapsed >= budget) {
+						t.Fatal(choice.state, choice.reason, len(choice.prefix), reader.boundaries.Load())
+					}
+					for _, plan := range choice.prefix {
+						if plan.Pull.Number > 1 && (plan.ParentPullNumber != plan.Pull.Number-1 || plan.ParentSHA != fmt.Sprintf("%040x", plan.Pull.Number-1)) {
+							t.Fatal("parent identity changed", plan)
+						}
+					}
+					if !adaptive && (choice.reason != "source_budget_exhausted" || reader.boundaries.Load() != 147) {
+						t.Fatal(choice.state, choice.reason)
+					}
+				})
 			})
 		}
 	}
