@@ -11,9 +11,8 @@ import (
 // each workflow in a complete, bounded head inventory. It preserves pending,
 // failed and manually triggered runs: selection establishes neither event
 // applicability nor required-check success, and does not carry jobs forward.
-// A completed run concluded "skipped" ran nothing, so it never replaces a run
-// that did (a PR title or body edit adds one per workflow); a lone skipped
-// run is still selected.
+// Skipped runs (a PR title or body edit adds one) are newest too: GitHub
+// judges required checks from the newest suite, so they hide earlier runs.
 func LatestActionsRuns(in ActionsHeadInventory) (ActionsHeadInventory, error) {
 	if !validRepositorySelector(in.Repository) || in.RepositoryID <= 0 || !validSHA(in.HeadSHA) || strings.ToLower(in.HeadSHA) != in.HeadSHA {
 		return ActionsHeadInventory{}, invalidSelector()
@@ -35,7 +34,7 @@ func LatestActionsRuns(in ActionsHeadInventory) (ActionsHeadInventory, error) {
 			return ActionsHeadInventory{}, invalidResponse(false, http.StatusOK)
 		}
 		ids[run.ID], suites[run.CheckSuiteID], numbers[number] = true, true, true
-		if previous, exists := latest[run.WorkflowID]; !exists || actionsRunSupersedes(run, previous) {
+		if previous, exists := latest[run.WorkflowID]; !exists || run.RunNumber > previous.RunNumber {
 			latest[run.WorkflowID] = run
 		}
 	}
@@ -46,20 +45,6 @@ func LatestActionsRuns(in ActionsHeadInventory) (ActionsHeadInventory, error) {
 	}
 	sort.Slice(out.Runs, func(i, j int) bool { return out.Runs[i].WorkflowID < out.Runs[j].WorkflowID })
 	return out, nil
-}
-
-func skippedActionsRun(r ActionsHeadRun) bool {
-	return r.Status == "completed" && r.Conclusion == "skipped"
-}
-
-// actionsRunSupersedes orders runs of one workflow: a run that executed beats
-// a skipped one, otherwise the greater run number wins, so a newer pending or
-// failed run still hides an older success.
-func actionsRunSupersedes(run, previous ActionsHeadRun) bool {
-	if skippedActionsRun(run) != skippedActionsRun(previous) {
-		return !skippedActionsRun(run)
-	}
-	return run.RunNumber > previous.RunNumber
 }
 
 func actionsHeadRunWire(run ActionsHeadRun) githubActionsRun {
