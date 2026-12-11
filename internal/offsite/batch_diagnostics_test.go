@@ -140,3 +140,35 @@ func TestBatchDiagnosticsReportDestinationCancellationWithParentStillLive(t *tes
 		}
 	}
 }
+
+func TestBatchMetadataDiagnosticCountsArchiveAndReceiptProbes(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+	fixture := &completeRetirementProbe{retentionAbsenceFixture: &retentionAbsenceFixture{memoryTransport: memory(), absent: true}, receiptMissing: true}
+	tr := &batchTimedTransport{transport: fixture}
+	if ok, err := tr.archiveAbsent(t.Context(), "PRIVATE_ARCHIVE"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := tr.receiptAbsent(t.Context(), "PRIVATE_RECEIPT"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	tr.report(t.Context(), 0)
+	var probes int
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var row map[string]any
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatal(err)
+		}
+		if row["operation"] == "probe_remote_metadata" {
+			probes++
+			if row["calls"] != float64(2) || row["failures"] != float64(0) {
+				t.Fatal("incomplete metadata probe totals", row)
+			}
+		}
+	}
+	if probes != 1 || strings.Contains(logs.String(), "probe_archive_metadata") || strings.Contains(logs.String(), "PRIVATE_") {
+		t.Fatal("mixed probe diagnostic was mislabeled or exposed object keys")
+	}
+}
