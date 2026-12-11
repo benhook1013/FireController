@@ -849,8 +849,12 @@ func TestPreparedImportUTF16ReadsRetainedJobAndMessageDigests(t *testing.T) {
 	if err := predecessor.Close(); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if f.store != nil {
+			_ = f.store.Close()
+		}
+	})
 	f.open()
-	t.Cleanup(func() { _ = f.store.Close() })
 	var encoding string
 	if err := f.store.DB().QueryRowContext(ctx, "PRAGMA encoding").Scan(&encoding); err != nil || encoding != "UTF-16le" {
 		t.Fatalf("native store must retain the actual predecessor encoding: %q, %v", encoding, err)

@@ -53,6 +53,19 @@ describe('live private project views', () => {
     } finally { f.close(); }
   });
 
+  it('refreshes only the scoped Jobs list after a coordination import', async () => {
+    const f = fixture();
+    const jobs = f.add(['jobs', '', false, '']);
+    const inbox = f.add(['inbox', '']);
+    const other = f.add(['jobs', '', false, ''], true, ['fc', 'session', 'instance', 'other', 'worker']);
+    try {
+      await refreshProjectMetadata(f.client, key, page([{ event_type: 'coordination.imported', resource_id: 'project' }]), new AbortController().signal);
+      expect(jobs.reads()).toBe(1);
+      expect(inbox.reads()).toBe(0);
+      expect(other.reads()).toBe(0);
+    } finally { f.close(); }
+  });
+
   it('updates worker, note and current review views while preserving captured history and private inbox scope', async () => {
     const f = fixture();
     const workers = f.add(['workers', '']);
