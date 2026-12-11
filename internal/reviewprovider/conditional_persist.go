@@ -26,7 +26,7 @@ const conditionalSnapshotVersion = 1
 const conditionalSnapshotMaxBytes = conditionalMaxBytes + conditionalMaxEntries*4096
 
 // The header and each entry are separate gob values, so neither side buffers
-// the whole snapshot: transient memory is one entry, not the sixteen MiB.
+// the whole snapshot: transient memory is one entry, not the whole cache.
 type conditionalSnapshot struct {
 	Version    int
 	Credential string

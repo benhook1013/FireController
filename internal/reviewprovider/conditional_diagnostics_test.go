@@ -42,7 +42,7 @@ func TestConditionalDiagnosticsSeparateByteAndEntryEvictions(t *testing.T) {
 			header := http.Header{"Etag": []string{`"same"`}}
 			if mode == "bytes" {
 				count = 4
-				header.Set("X-Budget-Fixture", strings.Repeat("x", 5<<20))
+				header.Set("X-Budget-Fixture", strings.Repeat("x", conditionalMaxBytes*5/16))
 			}
 			for i := 0; i < count; i++ {
 				r, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("https://api.github.com/repos/PRIVATE/repo/actions/runs/%d", i), nil)

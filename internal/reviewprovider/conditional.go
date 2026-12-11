@@ -14,7 +14,10 @@ import (
 // Metadata, publication pages and CI inventories share this adapter's cache.
 // Keep a larger small-response working set without increasing retained bytes.
 const conditionalMaxEntries = 2048
-const conditionalMaxBytes = 16 << 20
+
+// 11 Dec 2026: at 16 MiB the cache evicted under byte pressure every minute
+// and a restart still cost ~1.3k charged reads re-reading every PR.
+const conditionalMaxBytes = 48 << 20
 
 type conditionalEntry struct {
 	etag             string
