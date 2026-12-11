@@ -45,7 +45,12 @@ func TestRunReportsSuccessfulSpawnBeforeWaiting(t *testing.T) {
 	default:
 	}
 	cancel()
-	result := <-finished
+	var result runResult
+	select {
+	case result = <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("spawn fixture did not finish after cancellation")
+	}
 	if at.IsZero() || !result.capture.Started || !result.capture.Exited || ctx.Err() != context.Canceled || result.err == nil || result.capture.ExitCode != -1 {
 		t.Fatal("spawn timestamp lost", result.capture)
 	}
