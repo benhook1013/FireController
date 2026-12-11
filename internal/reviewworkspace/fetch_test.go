@@ -72,6 +72,7 @@ a=sys.argv[1:]
 with open(%q,'a') as log: log.write(json.dumps(a)+'\n')
 if 'init' in a and not Path(%q).exists():
  Path(%q).touch()
+ Path(a[-1], 'setup-progress').touch()
  sys.exit(91)
 if 'fetch' in a:
  i=a.index('fetch')
@@ -313,8 +314,8 @@ func TestFetchUsesFixedURLPinnedObjectsAndPrivateTokenEnvironment(t *testing.T) 
 			fetchCall, scratch, fetchRecord = command, dir, record
 		}
 	}
-	if fetchCall == nil || len(initTargets) != 2 || initTargets[cache] != 1 || initTargets[scratch] != 1 {
-		t.Fatalf("expected one init for the stable cache and one for the fetched scratch: %v, fetch=%q", initTargets, fetchCall)
+	if fetchCall == nil || len(initTargets) != 2 || initTargets[cache] != 0 || initTargets[scratch] != 1 {
+		t.Fatalf("expected a staged cache init and a separate fetched scratch init: %v, fetch=%q", initTargets, fetchCall)
 	}
 	want := []string{"fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", "https://github.com/owner/repo.git", f.candidate, f.base}
 	if !equalStrings(fetchCall, want) {
@@ -702,7 +703,7 @@ func TestFetchCancellationBoundsAndCooperativeSerialization(t *testing.T) {
 	var initCount, fetchCount int
 	for _, call := range f2.calls(t) {
 		joined := strings.Join(call, " ")
-		if strings.Contains(joined, " init --bare") && containsSequence(call, []string{filepath.Join(f2.root, "repositories", "52.git")}) {
+		if strings.Contains(joined, " init --bare") && filepath.Base(call[len(call)-1]) == ".fetch-cache" {
 			initCount++
 		}
 		if strings.Contains(joined, " fetch --no-tags") {
