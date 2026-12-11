@@ -234,14 +234,21 @@ func likelyCause(t *Triage, op *triageOperation, first, now time.Time) string {
 	if op != nil && (op.state == "rate_limited" || strings.Contains(op.reason, "allowance") || strings.Contains(op.reason, "cooldown") || strings.Contains(op.reason, "quota")) {
 		return fmt.Sprintf("CodeRabbit limit: the operation stopped with %s (%s).", op.state, op.reason)
 	}
+	// A class already seen this week is named before a deploy is blamed: a
+	// deploy shortly before one more case of a recurring fault is chance.
+	recurring := len(t.EarlierThisWeek)
+	if op != nil && op.reason == "hosted_finished_incomplete" {
+		cause := "CodeRabbit finished but the parser couldn't read its review (likely a CodeRabbit layout change). Read it with review_hosted_unread_read."
+		if recurring > 0 {
+			cause = fmt.Sprintf("Recurring parser gap: CodeRabbit finished but the parser couldn't read its review (likely a CodeRabbit layout change), %d more time(s) this week. Read it with review_hosted_unread_read.", recurring)
+		}
+		return cause
+	}
+	if recurring > 0 && t.FaultClass != "" {
+		return fmt.Sprintf("Recurring controller fault: %s was reported %d more time(s) this week.", t.FaultClass, recurring)
+	}
 	if recent := recentStart(t.Deploys, first); recent != "" {
 		return "Our deploy or restart at " + recent + " came just before the report; check whether it recovers on its own."
-	}
-	if op != nil && op.reason == "hosted_finished_incomplete" {
-		return "CodeRabbit finished but the parser couldn't read its review (likely a CodeRabbit layout change). Read it with review_hosted_unread_read."
-	}
-	if n := len(t.EarlierThisWeek); n > 0 && t.FaultClass != "" {
-		return fmt.Sprintf("Recurring controller fault: %s was reported %d more time(s) this week.", t.FaultClass, n)
 	}
 	return "Unknown: no GitHub error, CodeRabbit limit, recent deploy or earlier case of this class was found."
 }

@@ -68,7 +68,7 @@ Every `controller_fault` comes with a triage bundle, gathered by plain lookups (
 - Daemon starts (deploys and restarts) in the 24 hours before the report, and whether the previous run stopped cleanly.
 - Other `controller_fault` reports in the 7 days before it with the same fault class: the operation's reason, else the first snake_case code in the detail.
 - Matching log lines: up to 12 lines from the last 24 hours that name the reference, its operation or attempt, or the PR, from the last 4096 lines the daemon wrote.
-- A one-line likely cause from fixed rules, first match wins: GitHub 5xx, GitHub rate limit, a CodeRabbit limit, a deploy or restart in the 30 minutes before, an unreadable Hosted review, a recurring fault class, else "Unknown".
+- A one-line likely cause from fixed rules, first match wins: GitHub 5xx, GitHub rate limit, a CodeRabbit limit, an unreadable Hosted review (named as a recurring parser gap when seen earlier this week), a recurring fault class, a deploy or restart in the 30 minutes before, else "Unknown". A class already seen this week is named before a deploy is blamed.
 
 GitHub answers and log lines are process memory, so after a restart they cover only the new process. The browser shows the bundle under **Triage** on each reported fault in the health banner; the operators' alert carries it as text.
 
