@@ -154,7 +154,7 @@ func (a *GitHubApp) Publish(ctx context.Context, repo string, check Check) error
 	if current.ID != 0 && !a.ownsStatus(current, desired) {
 		// A former synthetic comparison may later appear as a PR head. Its
 		// already-revoked App status supplies the same blocking fallback.
-		if check.Conclusion == "failure" && strings.HasPrefix(check.ExternalID, "fc-head-v1:") &&
+		if check.Conclusion != "success" && strings.HasPrefix(check.ExternalID, "fc-head-v1:") &&
 			current.Creator == a.actor && current.Context == desired.Context && current.State == "failure" {
 			return nil
 		}

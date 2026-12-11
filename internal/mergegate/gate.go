@@ -51,11 +51,16 @@ type Reconciler struct {
 const (
 	pendingEvidence = "Waiting for an exact FireController review and CI proof."
 	unselected      = "FireController no longer has a current approval for this exact comparison."
-	headFallback    = "Stays red on the PR head by design; the FireController decision is posted on GitHub's test-merge commit."
+	headFallback    = "The FireController decision is posted on GitHub's test-merge commit, not this head."
 )
 
+// headCheck only supersedes a red head status posted before 12 Dec 2026, when
+// the gate kept every queued head red. A head with no gate status blocks just
+// the same: GitHub requires the test-merge status when one exists and
+// otherwise shows the head's required context as expected (sandbox-checked
+// with a ruleset, 12 Dec 2026). Pending also blocks if GitHub ever reads it.
 func headCheck(repo int64, sha string) Check {
-	return Check{SHA: sha, ExternalID: fmt.Sprintf("fc-head-v1:%d:%s", repo, sha), Conclusion: "failure", Summary: headFallback}
+	return Check{SHA: sha, ExternalID: fmt.Sprintf("fc-head-v1:%d:%s", repo, sha), Summary: headFallback, OnlyExisting: true}
 }
 
 func comparisonCheck(repo int64, number int64, sha string) Check {
@@ -183,7 +188,7 @@ func evaluate(ctx context.Context, store ReviewStore, source Source, project rev
 	return d
 }
 
-// Reconcile evaluates all currently open source facts, publishes a blocking
+// Reconcile evaluates all currently open source facts, retires any old red
 // head fallback, then publishes comparison-bound results. It never votes green
 // on a PR head, even when exact native CI legitimately used that head.
 func (r *Reconciler) Reconcile(ctx context.Context, store ReviewStore, sources func(string) Source, publisher Publisher, config Project) (err error) {

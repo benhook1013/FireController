@@ -3,6 +3,7 @@ package mergegate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -136,8 +137,8 @@ func TestMergeGateJudgesOnlyTheFrontPROnItsOwn(t *testing.T) {
 	if !slices.Equal(f.ciReads, []int64{1}) {
 		t.Fatalf("CI reads = %v, want just the front PR", f.ciReads)
 	}
-	if f.statuses[gateSHA("a")].Conclusion != "failure" || f.statuses[gateSHA("d")].Conclusion != "success" {
-		t.Fatalf("expected the front exact test-merge commit to pass and its head to fail: %+v", f.statuses)
+	if _, ok := f.statuses[gateSHA("a")]; ok || f.statuses[gateSHA("d")].Conclusion != "success" {
+		t.Fatalf("expected the front exact test-merge commit to pass and no status on its head: %+v", f.statuses)
 	}
 	for _, sha := range []string{gateSHA("b"), gateSHA("e")} {
 		if _, ok := f.statuses[sha]; ok {
@@ -198,5 +199,21 @@ func TestMergeGateHoldsFrontReviewThreadsAndUnqueued(t *testing.T) {
 				t.Fatalf("held proof led to a success: %+v", f.statuses)
 			}
 		})
+	}
+}
+
+// A red head left by the old head fallback is retired to pending once; heads
+// without a gate status stay without one.
+func TestMergeGateRetiresOldRedHeads(t *testing.T) {
+	f := newGateFixture()
+	old := Check{SHA: gateSHA("a"), ExternalID: fmt.Sprintf("fc-head-v1:%d:%s", f.repo.ID, gateSHA("a")), Conclusion: "failure", Summary: "old"}
+	f.statuses[old.SHA] = old
+	gate, err := NewReconciler(filepath.Join(t.TempDir(), "gate.json"), f.repo.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.reconcile(t, gate)
+	if got := f.statuses[old.SHA]; got.Conclusion != "" || got.Summary != headFallback {
+		t.Fatalf("old red head not retired: %+v", got)
 	}
 }
