@@ -70,12 +70,13 @@ func (r *rclone) run(ctx context.Context, args ...string) ([]byte, error) {
 	return r.runCommand(ctx, false, args...)
 }
 
-func (r *rclone) runCommand(ctx context.Context, download bool, args ...string) ([]byte, error) {
-	child, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// rclone SizeSuffix interprets a bare number as KiB. Custody is in bytes.
-	base := []string{"--config", r.c.RcloneConfig, "--ask-password=false", "--retries", "1", "--low-level-retries", "2", "--contimeout", "10s", "--timeout", "30s", "--stats", "0", "--log-level", "ERROR", "--max-transfer", strconv.FormatInt(r.c.MaxBundleBytes, 10) + "B", "--cutoff-mode", "HARD"}
-	cmd := exec.CommandContext(child, r.c.RcloneBinary, append(base, args...)...)
+func (r *rclone) command(ctx context.Context, transferCap bool, args ...string) *exec.Cmd {
+	base := []string{"--config", r.c.RcloneConfig, "--ask-password=false", "--retries", "1", "--low-level-retries", "2", "--contimeout", "10s", "--timeout", "30s", "--stats", "0", "--log-level", "ERROR"}
+	if transferCap {
+		// rclone SizeSuffix interprets a bare number as KiB.
+		base = append(base, "--max-transfer", strconv.FormatInt(r.c.MaxBundleBytes, 10)+"B", "--cutoff-mode", "HARD")
+	}
+	cmd := exec.CommandContext(ctx, r.c.RcloneBinary, append(base, args...)...)
 	cmd.Dir = r.work
 	cmd.WaitDelay = 2 * time.Second
 	processGroup(cmd)
@@ -87,9 +88,16 @@ func (r *rclone) runCommand(ctx context.Context, download bool, args ...string) 
 		}
 	}
 	cmd.Env = append(cmd.Env, "HOME="+r.work, "XDG_CACHE_HOME="+r.work, "TMPDIR="+r.work, "LANG=C.UTF-8", "NO_COLOR=1")
+	cmd.Stderr = io.Discard
+	return cmd
+}
+
+func (r *rclone) runCommand(ctx context.Context, download bool, args ...string) ([]byte, error) {
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := r.command(child, true, args...)
 	out := &boundedOutput{limit: 32 << 10, stop: cancel}
 	cmd.Stdout = out
-	cmd.Stderr = io.Discard
 	err := cmd.Run()
 	if out.exceeded {
 		return nil, failure("offsite_output_limit")
@@ -239,12 +247,12 @@ func (r *rclone) get(ctx context.Context, name, destination string, limits ...in
 		if limits[0] <= 0 || limits[0] > r.c.MaxBundleBytes {
 			return failure("offsite_size_limit")
 		}
-		copy := *r
-		copy.c.MaxBundleBytes = limits[0]
-		r = &copy
 	}
 	if !filepath.IsAbs(destination) {
 		return failure("offsite_configuration_invalid")
+	}
+	if len(limits) == 1 {
+		return r.getReceiptBounded(ctx, name, destination, limits[0])
 	}
 	_, err := r.runCommand(ctx, true, "copyto", name, destination, "--ignore-times", "--local-no-preallocate")
 	if err == nil {
@@ -262,6 +270,85 @@ func (r *rclone) get(ctx context.Context, name, destination string, limits ...in
 	}
 	return err
 }
+
+// Receipt downloads own their local file and enforce the admission limit
+// before a write, independently of rclone's transfer accounting. Its HARD
+// cutoff can reject an exact-size valid stream at the buffer boundary.
+func (r *rclone) getReceiptBounded(ctx context.Context, name, destination string, limit int64) error {
+	file, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	complete := false
+	defer func() {
+		_ = file.Close()
+		if !complete {
+			_ = os.Remove(destination)
+		}
+	}()
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := r.command(child, false, "cat", name)
+	out := &receiptDownloadWriter{file: file, remaining: limit, cancel: cancel}
+	cmd.Stdout = out
+	err = cmd.Run()
+	if out.exceeded {
+		return failure("offsite_size_limit")
+	}
+	if out.failed {
+		return failure("offsite_storage_unavailable")
+	}
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && (exit.ExitCode() == 3 || exit.ExitCode() == 4) {
+			return notFound
+		}
+		return failure("offsite_transport_failed")
+	}
+	if out.remaining == limit {
+		if _, err := r.exactFileSize(ctx, name); err != nil {
+			return err
+		}
+	}
+	if out.remaining != 0 {
+		return failure("offsite_archive_invalid")
+	}
+	if err := file.Close(); err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	complete = true
+	return nil
+}
+
+type receiptDownloadWriter struct {
+	file      io.Writer
+	remaining int64
+	cancel    context.CancelFunc
+	exceeded  bool
+	failed    bool
+}
+
+func (w *receiptDownloadWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.remaining {
+		w.exceeded = true
+		w.cancel()
+		return 0, io.ErrShortBuffer
+	}
+	n, err := w.file.Write(p)
+	w.remaining -= int64(n)
+	if err != nil || n != len(p) {
+		w.failed = true
+		w.cancel()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
+	return n, err
+}
+
 func (r *rclone) remove(ctx context.Context, name string) error {
 	_, err := r.run(ctx, "deletefile", name)
 	if errors.Is(err, notFound) {
