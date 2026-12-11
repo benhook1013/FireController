@@ -298,6 +298,7 @@ var tables = map[string]tableVersion{
 	"review_current_run_order":            {"reviews", 6, "project_id id pull_number channel outcome finalized run_order"},
 	"project_publications":                {"public_site", 1, "project_id revision slug enabled manifest_json round_salt generation public_revision public_updated_at refresh_error"},
 	"public_project_snapshots":            {"public_site", 1, "project_id generation revision content_json created_at"},
+	"managed_backup_retention_scopes":     {managedRetentionDomain, 1, "source_instance_id destination pending"},
 	"managed_backup_publication_holds":    {"managed_backup_publications", 1, "bundle_id destination source_instance_id manifest_sha256 summary_json"},
 	"project_presentations":               {"project_presentation", 1, "project_id revision state_json"},
 	"project_presentation_history":        {"project_presentation", 1, "project_id revision actor_id state_json created_at"},
@@ -320,21 +321,20 @@ var tables = map[string]tableVersion{
 	"project_map_import_initial_captures": {"project_map", 11, "project_id source_key item_key entry_id entry_revision source_revision"},
 	"project_map_import_first_captures":   {"project_map", 10, "project_id source_key item_key entry_revision entry_id source_revision"},
 
-	"notes":                           {"jobs", 6, "project_id id worker_id job_id phase kind body status status_reason revision created_at updated_at"},
-	"note_revisions":                  {"jobs", 6, "project_id note_id revision worker_id job_id phase kind body status status_reason created_at updated_at actor_id actor_worker_id recorded_at"},
-	"worker_pause_state":              {"jobs", 5, "project_id worker_id revision paused reason"},
-	"worker_pause_history":            {"jobs", 5, "project_id worker_id revision paused reason actor_id actor_worker_id created_at"},
-	"worker_primary_jobs":             {"jobs", 4, "project_id worker_id revision job_id"},
-	"worker_primary_job_history":      {"jobs", 4, "project_id worker_id revision job_id actor_id actor_worker_id reason created_at"},
-	"job_updates":                     {"jobs", 3, "sequence id project_id job_id job_revision actor_id worker_id body evidence_json created_at"},
-	"job_checklists":                  {"jobs", 3, "project_id job_id revision job_revision actor_id worker_id items_json created_at"},
-	"job_checklist_history":           {"jobs", 3, "project_id job_id revision job_revision actor_id worker_id items_json created_at"},
-	"restore_history":                 {"recovery_history", 1, "instance_id body_json"},
-	"managed_backup_retention_scopes": {managedRetentionDomain, 1, "source_instance_id destination pending"},
-	"managed_backup_state":            {"managed_backups", 1, "singleton body_json"},
-	"managed_backup_bundles":          {"managed_backups", 1, "sequence id destination source_instance_id manifest_sha256 created_at state"},
-	"project_handles":                 {"project_handles", 1, "project_id handle"},
-	"metadata":                        {"", 1, "key value"}, "projects": {"", 1, "id name github_repository_id repository"}, "workers": {"", 1, "project_id id name"}, "credentials": {"", 1, "id principal_id token_sha256 is_admin revoked"}, "grants": {"", 1, "credential_id project_id can_read can_write"}, "receipts": {"", 1, "principal_id project_id operation target key fingerprint response_json"}, "events": {"", 1, "sequence project_id event_type resource_id revision actor_id payload_json created_at"},
+	"notes":                      {"jobs", 6, "project_id id worker_id job_id phase kind body status status_reason revision created_at updated_at"},
+	"note_revisions":             {"jobs", 6, "project_id note_id revision worker_id job_id phase kind body status status_reason created_at updated_at actor_id actor_worker_id recorded_at"},
+	"worker_pause_state":         {"jobs", 5, "project_id worker_id revision paused reason"},
+	"worker_pause_history":       {"jobs", 5, "project_id worker_id revision paused reason actor_id actor_worker_id created_at"},
+	"worker_primary_jobs":        {"jobs", 4, "project_id worker_id revision job_id"},
+	"worker_primary_job_history": {"jobs", 4, "project_id worker_id revision job_id actor_id actor_worker_id reason created_at"},
+	"job_updates":                {"jobs", 3, "sequence id project_id job_id job_revision actor_id worker_id body evidence_json created_at"},
+	"job_checklists":             {"jobs", 3, "project_id job_id revision job_revision actor_id worker_id items_json created_at"},
+	"job_checklist_history":      {"jobs", 3, "project_id job_id revision job_revision actor_id worker_id items_json created_at"},
+	"restore_history":            {"recovery_history", 1, "instance_id body_json"},
+	"managed_backup_state":       {"managed_backups", 1, "singleton body_json"},
+	"managed_backup_bundles":     {"managed_backups", 1, "sequence id destination source_instance_id manifest_sha256 created_at state"},
+	"project_handles":            {"project_handles", 1, "project_id handle"},
+	"metadata":                   {"", 1, "key value"}, "projects": {"", 1, "id name github_repository_id repository"}, "workers": {"", 1, "project_id id name"}, "credentials": {"", 1, "id principal_id token_sha256 is_admin revoked"}, "grants": {"", 1, "credential_id project_id can_read can_write"}, "receipts": {"", 1, "principal_id project_id operation target key fingerprint response_json"}, "events": {"", 1, "sequence project_id event_type resource_id revision actor_id payload_json created_at"},
 	"jobs": {"jobs", 1, "project_id id title brief worker_id status revision created_at updated_at"}, "job_history": {"jobs", 1, "project_id job_id revision actor_id state_json created_at"}, "job_checkpoints": {"jobs", 2, "sequence id project_id job_id job_revision actor_id worker_id done next blocker evidence_json created_at"},
 	"inbox_conversations": {"inbox", 1, "project_id id root_message_id"}, "inbox_messages": {"inbox", 1, "sequence project_id id conversation_id sender_worker_id recipient_worker_id reply_to_message_id body created_at"}, "inbox_recipient_state": {"inbox", 1, "project_id message_id worker_id seen acknowledged revision"},
 	"inbox_worker_creation": {"inbox", inbox.WorkerCreationSchemaVersion, "message_sequence sent_sequence"},
@@ -1210,7 +1210,10 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	}
 	if err := validateDomainPhysicalSchemaPresence(ctx, db, versions[managedRetentionDomain] > 0,
 		[]string{managedRetentionSchemaSQL}, "managed_backup_retention_scopes"); err != nil {
-		return nil, validatedSchemaInventoryError(ctx, err)
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, err
 	}
 
 	for _, domain := range []struct {
@@ -2760,7 +2763,7 @@ func validateAdministrationContent(ctx context.Context, db sqlReader, versions m
 		var bad int
 		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_retention_scopes
    WHERE typeof(source_instance_id)<>'text' OR octet_length(source_instance_id) NOT BETWEEN 1 AND 128
-      OR typeof(destination)<>'text' OR octet_length(destination) NOT BETWEEN 1 AND 2048
+      OR typeof(destination)<>'text' OR octet_length(destination) NOT BETWEEN 1 AND 4096 OR length(destination)>2048
       OR typeof(pending)<>'integer' OR pending NOT IN (0,1))`).Scan(&bad)
 		if err != nil {
 			return unavailable()
