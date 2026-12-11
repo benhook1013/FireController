@@ -7,6 +7,6 @@ import (
 	"os"
 )
 
-func repairUnreadableLoginDirectory(*os.Root, fs.FileInfo) error {
+func repairUnreadableRunDirectory(*os.Root, string, fs.FileInfo) error {
 	return fs.ErrPermission
 }

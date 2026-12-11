@@ -73,7 +73,7 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		return err
 	}
 
-	removeScratch := func(path string) error { return removeFetchScratch(operationCtx, path) }
+	removeScratch := func(path string) error { return m.removeTrackedFetchScratch(operationCtx, path) }
 	// Reclaim only older manager-owned residue under the same lease and
 	// deadline. This assists the next attempt; it does not retry the provider.
 	reclaimAfterDiskPressure := func() {
@@ -159,14 +159,8 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 			}
 			return errMaterialize
 		}
-		// Lease ownership is not writer disposal. A crash, legacy caller, or
-		// unproven writer leaves the original name charged against the slot cap.
-		disposed := true
-		defer func() {
-			if disposed {
-				releaseDisposedFetchScratch(operationCtx, root)
-			}
-		}()
+		custody := newFetchScratchCustody(root)
+		defer m.finishFetchScratch(operationCtx, root, custody)
 		plan := scratchFetchPlan{
 			scratchRoot: root, frozenObjects: filepath.Join(cache, "objects"),
 			packDir: filepath.Join(cache, "objects", "pack"), repository: canonicalRepository,
@@ -190,9 +184,7 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		}
 		scratchWriteFailed := false
 		runScratch := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
-			var invocationDisposed bool
-			out, completion, err := m.scratchFetchOutputWithCustody(ctx, directory, token, &invocationDisposed, args...)
-			disposed = disposed && invocationDisposed
+			out, completion, err := m.scratchFetchOutputWithCustody(ctx, directory, token, custody, args...)
 			// Git setup and transfer failures do not expose a reliable
 			// ENOSPC classification. Read-only proof failures do not
 			// trigger reclamation.
@@ -220,7 +212,7 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 				// retained scratch, under the current lease and deadline.
 				cleanupCtx, cancelCleanup := context.WithTimeout(operationCtx, time.Second)
 				_ = cleanFetchScratchDirs(cleanupCtx, quarantine, dirs, func(path string) error {
-					return removeFetchScratch(cleanupCtx, path)
+					return m.removeTrackedFetchScratch(cleanupCtx, path)
 				})
 				cancelCleanup()
 			}
@@ -244,12 +236,8 @@ func (m *Manager) initializeFetchCache(ctx context.Context, quarantine, cache st
 		}
 		return errMaterialize
 	}
-	disposed := true
-	defer func() {
-		if disposed {
-			releaseDisposedFetchScratch(ctx, root)
-		}
-	}()
+	custody := newFetchScratchCustody(root)
+	defer m.finishFetchScratch(ctx, root, custody)
 	staged := filepath.Join(root, ".fetch-cache")
 	if err := os.Mkdir(staged, 0o700); err != nil {
 		if fetchDiskFull(err) {
@@ -257,7 +245,7 @@ func (m *Manager) initializeFetchCache(ctx context.Context, quarantine, cache st
 		}
 		return errMaterialize
 	}
-	if _, _, err := m.scratchFetchOutputWithCustody(ctx, m.root, "", &disposed, "init", "--bare", "--template=", "--", staged); err != nil || !disposed {
+	if _, _, err := m.scratchFetchOutputWithCustody(ctx, m.root, "", custody, "init", "--bare", "--template=", "--", staged); err != nil || !custody.confirmed() {
 		return errMaterialize
 	}
 	if privateDirectory(staged, false) != nil || validateFetchCachePackPath(staged) != nil {
@@ -491,12 +479,11 @@ func (m *Manager) fetchOutput(ctx context.Context, directory, token string, args
 // scratchFetchOutput reports the bounded invocation result. Physical writer
 // custody is a separate witness, and never replaces sealed-copy verification.
 func (m *Manager) scratchFetchOutput(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
-	var disposed bool
-	return m.scratchFetchOutputWithCustody(ctx, directory, token, &disposed, args...)
+	return m.scratchFetchOutputWithCustody(ctx, directory, token, &fetchScratchCustody{}, args...)
 }
 
-func (m *Manager) scratchFetchOutputWithCustody(ctx context.Context, directory, token string, disposed *bool, args ...string) (string, scratchFetchCompletion, error) {
-	output, err := m.boundedFetchOutputWithCustody(ctx, directory, token, disposed, args...)
+func (m *Manager) scratchFetchOutputWithCustody(ctx context.Context, directory, token string, custody *fetchScratchCustody, args ...string) (string, scratchFetchCompletion, error) {
+	output, err := m.boundedFetchOutputWithCustody(ctx, directory, token, custody, args...)
 	if err != nil || ctx.Err() != nil {
 		return "", scratchFetchUnknown, errors.Join(err, ctx.Err())
 	}
@@ -507,7 +494,7 @@ func (m *Manager) boundedFetchOutput(ctx context.Context, directory, token strin
 	return m.boundedFetchOutputWithCustody(ctx, directory, token, nil, args...)
 }
 
-func (m *Manager) boundedFetchOutputWithCustody(ctx context.Context, directory, token string, disposed *bool, args ...string) (string, error) {
+func (m *Manager) boundedFetchOutputWithCustody(ctx context.Context, directory, token string, custody *fetchScratchCustody, args ...string) (string, error) {
 	commandCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	fixed := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "fetch.unpackLimit=1", "-c", "pack.writeReverseIndex=false"}
@@ -524,10 +511,19 @@ func (m *Manager) boundedFetchOutputWithCustody(ctx context.Context, directory, 
 	command.Stdout = &boundedWriter{writer: &stdout, remaining: fetchOutputLimit, cancel: cancel}
 	command.Stderr = &boundedWriter{writer: ioDiscard{}, remaining: fetchOutputLimit, cancel: cancel}
 	var err error
-	if disposed == nil {
+	if custody == nil {
 		err = command.Run()
 	} else {
-		*disposed, err = runFetchWithCustody(command)
+		var disposed bool
+		var observe func() bool
+		disposed, observe, err = runFetchWithObservation(command)
+		if !disposed {
+			if observe == nil {
+				custody.unknown = true
+			} else {
+				custody.pending = append(custody.pending, observe)
+			}
+		}
 	}
 	if err != nil || commandCtx.Err() != nil {
 		return "", errMaterialize

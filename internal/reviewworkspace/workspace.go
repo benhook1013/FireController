@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -55,6 +56,8 @@ type Manager struct {
 	git                  string
 	env                  []string
 	fetchGate            chan struct{}
+	fetchCustodyMu       sync.Mutex
+	fetchCustody         map[string]*fetchScratchCustody
 	checkoutRootIdentity os.FileInfo
 }
 
@@ -187,6 +190,9 @@ func (m *Manager) Prepare(ctx context.Context, repositoryID int64, attemptID, ca
 	w.PatchSHA256, err = m.patch(ctx, w)
 	if err != nil || m.verify(ctx, w) != nil || !m.checkoutRootStillCurrent() {
 		return Workspace{}, errMaterialize
+	}
+	if err := ctx.Err(); err != nil {
+		return Workspace{}, errors.Join(errMaterialize, err)
 	}
 	return w, nil
 }

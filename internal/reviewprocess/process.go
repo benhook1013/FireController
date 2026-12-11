@@ -81,6 +81,9 @@ type Capture struct {
 	Started  bool
 	// Exited proves the leader was reaped and the owned process group was absent.
 	Exited bool
+	// Interrupted records that a started review did not establish a clean
+	// execution result even if its process later exited.
+	Interrupted bool
 }
 
 type Runner struct {
@@ -116,7 +119,8 @@ type pendingQuotaZero struct {
 type usagePermit struct {
 	workspace workspaceKey
 	issued    time.Time
-	claimed   bool // guarded by Runner.mu; the permit remains quota-fenceable
+	claimed   bool          // guarded by Runner.mu; the permit remains quota-fenceable
+	withdrawn chan struct{} // closed under Runner.mu when this exact permit leaves the map
 }
 
 type workspaceKey struct {
@@ -194,7 +198,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	r.mu.Lock()
 	for other, permit := range r.permits {
 		if r.now().Sub(permit.issued) > permitLifetime {
-			delete(r.permits, other)
+			r.withdrawReviewPermit(other)
 			delete(r.usageGeneration, other)
 		}
 	}
@@ -203,7 +207,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	// match a newly created entry for the same exact workspace.
 	generation := r.nextGeneration.Add(1)
 	r.usageGeneration[key] = usageQuery{generation: generation, organization: expectedOrganization}
-	delete(r.permits, key)
+	r.withdrawReviewPermit(key)
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -251,13 +255,14 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 			// bounded output. A nonzero or unproven result releases it.
 			observedZero, capturedAt = r.beginPendingQuotaZero(key, expectedOrganization)
 			result, err := parseUsage(stdout, expectedRepository, expectedOrganization)
-			if err != nil || result.Remaining != 0 {
+			if !errors.Is(err, errUsageBillingActive) && (err != nil || result.Remaining != 0) {
 				releaseZero()
 			}
 		})
 	}
 	usage, err := readUsageWithLookupRetry(ctx, commandCtx, read)
-	if err != nil {
+	billingActive := errors.Is(err, errUsageBillingActive)
+	if err != nil && !billingActive {
 		if ctx.Err() != nil {
 			return Usage{}, processError("usage_unavailable", false)
 		}
@@ -275,10 +280,14 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	if ctx.Err() != nil {
 		return Usage{}, processError("usage_unavailable", false)
 	}
-	// A verified zero can retire older matching permits even when a refresh
-	// superseded this caller. Returning facts still requires its current token.
-	if usage.Remaining == 0 && observedZero != 0 {
+	// A verified zero or active billing can retire older matching permits
+	// even when a refresh superseded this caller. Returning usable allowance
+	// still requires its current token.
+	if (billingActive || usage.Remaining == 0) && observedZero != 0 {
 		r.fenceOlderQuotaPermits(key, expectedOrganization, generation, observedZero)
+	}
+	if billingActive {
+		return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageResponseUnproven}
 	}
 	if generation != query.generation {
 		return Usage{}, processError("usage_unavailable", false)
@@ -289,12 +298,23 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	if query.positiveFenced {
 		return Usage{}, processError("usage_unavailable", false)
 	}
-	permit := &usagePermit{workspace: key, issued: capturedAt}
+	permit := &usagePermit{workspace: key, issued: capturedAt, withdrawn: make(chan struct{})}
 	if !freshReviewPermit(permit, key, r.now()) {
 		return Usage{}, processError("usage_unavailable", false)
 	}
 	r.permits[key] = permit
 	return usage, nil
+}
+
+// withdrawReviewPermit is called under r.mu. A waiter may already be sleeping
+// on a different quota observation; wake it without affecting that probe.
+func (r *Runner) withdrawReviewPermit(key workspaceKey) {
+	if permit := r.permits[key]; permit != nil {
+		delete(r.permits, key)
+		if permit.withdrawn != nil {
+			close(permit.withdrawn)
+		}
+	}
 }
 
 // Both probes share the original deadline. A completed retry owns its
@@ -331,7 +351,7 @@ func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, z
 			query.launched != 0 && query.launched < observedZero &&
 			other.repositoryCanonical == key.repositoryCanonical && query.organization == organization {
 			if r.permits[other] != nil {
-				delete(r.permits, other)
+				r.withdrawReviewPermit(other)
 				delete(r.usageGeneration, other)
 			} else {
 				// Do not discard the latest in-flight read for this workspace:
@@ -428,6 +448,9 @@ func classifyUsageRun(result runResult, repository, organization string) (Usage,
 			return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageLookupFailed}
 		}
 		if result.capture.ExitCode == 0 {
+			if errors.Is(err, errUsageBillingActive) {
+				return Usage{}, err
+			}
 			if err != nil {
 				return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageResponseUnproven}
 			}
@@ -479,7 +502,7 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if r.permits[key] == permit {
-			delete(r.permits, key)
+			r.withdrawReviewPermit(key)
 			delete(r.usageGeneration, key)
 		}
 	}()
@@ -521,7 +544,7 @@ func (r *Runner) claimReviewPermit(key workspaceKey) *usagePermit {
 	permit := r.permits[key]
 	if !freshReviewPermit(permit, key, r.now()) {
 		if permit != nil {
-			delete(r.permits, key)
+			r.withdrawReviewPermit(key)
 			delete(r.usageGeneration, key)
 		}
 		return nil
@@ -572,6 +595,13 @@ var errQuotaObservationPending = errors.New("same-quota observation pending veri
 
 func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, expected *usagePermit, verify func(context.Context) error, launch func() error) error {
 	for {
+		select {
+		case <-expected.withdrawn:
+			if ctx.Err() == nil {
+				return processError("permit_required", false)
+			}
+		default:
+		}
 		var wait <-chan struct{}
 		err := r.lockVerifiedLaunch(ctx, func(ctx context.Context) error {
 			if err := verify(ctx); err != nil {
@@ -598,7 +628,7 @@ func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, ex
 			}
 			// Consuming the permit commits this one launch reservation.
 			// No process creation or callback runs under the runner lock.
-			delete(r.permits, key)
+			r.withdrawReviewPermit(key)
 			delete(r.usageGeneration, key)
 			return nil
 		})
@@ -614,6 +644,11 @@ func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, ex
 			case <-wait:
 				timer.Stop()
 				continue
+			case <-expected.withdrawn:
+				timer.Stop()
+				// This channel belongs only to the retired permit. A
+				// replacement requires an entirely new claim.
+				return processError("permit_required", false)
 			case <-timer.C:
 				return processError("permit_required", false)
 			case <-ctx.Done():
@@ -789,6 +824,8 @@ func validRepository(s string) bool {
 
 var errUsageLookupFailed = errors.New("provider reported an unavailable usage lookup")
 
+var errUsageBillingActive = errors.New("verified usage report has active billing")
+
 func parseUsage(data []byte, expectedRepository, expectedOrganization string) (Usage, error) {
 	var zero Usage
 	trimmed := bytes.TrimSpace(data)
@@ -842,7 +879,7 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 		return zero, processError("usage_unavailable", false)
 	}
 	var billingState, billingStatus string
-	if decodeExact(billing, "state", &billingState) != nil || decodeExact(billing, "usageBillingStatus", &billingStatus) != nil || billingState != "available" || billingStatus != "inactive" {
+	if decodeExact(billing, "state", &billingState) != nil || decodeExact(billing, "usageBillingStatus", &billingStatus) != nil || billingState != "available" || (billingStatus != "inactive" && billingStatus != "active") {
 		return zero, processError("usage_unavailable", false)
 	}
 	var raw json.RawMessage
@@ -857,6 +894,11 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 	var u Usage
 	if decodeExact(included, "state", &state) != nil || decodeExact(included, "repository", &repo) != nil || decodeExact(included, "remaining", &u.Remaining) != nil || decodeExact(included, "limit", &u.Limit) != nil || decodeExact(included, "fullCapacityInMs", &u.FullCapacityInMS) != nil || decodeExact(included, "rollingWindowMs", &u.RollingWindowMS) != nil || state != "available" || repo != expectedRepository || u.Remaining < 0 || u.Limit < 1 || u.Limit > 10000 || u.Remaining > u.Limit || u.FullCapacityInMS < 0 || u.FullCapacityInMS > 86400000 || u.RollingWindowMS < 1 || u.RollingWindowMS > 86400000 {
 		return zero, processError("usage_unavailable", false)
+	}
+	if billingStatus == "active" {
+		// This is a refusal, never usable allowance. Only the fully validated
+		// repository and organization witness can fence older permits.
+		return zero, errors.Join(processError("usage_unavailable", false), errUsageBillingActive)
 	}
 	return u, nil
 }

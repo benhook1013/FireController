@@ -104,7 +104,9 @@ func publishSealedPackWithLink(ctx context.Context, packDir, packSource, indexSo
 	}
 	createdPack, complete := false, present[1]
 	defer func() {
-		if createdPack && !complete && ctx.Err() == nil {
+		// The lease is still held. A fixed number of custody checks and
+		// one owned unlink may run even after the request is canceled.
+		if createdPack && !complete {
 			removeUnindexedOwnPack(source[0], destination[0], destination[1])
 		}
 	}()
