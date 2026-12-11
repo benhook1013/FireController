@@ -40,7 +40,7 @@ type HostedPublication struct {
 	preMergeCheckOnly bool
 	// preMergeReviewed is a check-only review that listed the files it reviewed.
 	preMergeReviewed bool
-	markedZero        bool
+	markedZero       bool
 	// Warnings name redundant facts (counts, lists) that disagreed with the
 	// roots bound to the review by ID. The roots still count; the card shows these.
 	Warnings []string `json:"-"`
