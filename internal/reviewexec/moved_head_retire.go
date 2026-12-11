@@ -64,3 +64,42 @@ func (e *Engine) retireMovedAutomatic(ctx context.Context, tx *sql.Tx, project s
 	}
 	return retired, nil
 }
+
+// retireClosedTarget cancels every queued, undispatched review request on a
+// PR the provider reports merged or closed. Dispatch would end each one as
+// target_merged/target_closed anyway (obsoleteTargetReason), but a request
+// behind others is never rechecked, so it kept the PR's queue entry pending
+// and blocked its removal. Started work is untouched; it settles normally.
+func (e *Engine) retireClosedTarget(ctx context.Context, tx *sql.Tx, project string, pull int64, merged bool) (int, error) {
+	reason := "target_closed"
+	if merged {
+		reason = "target_merged"
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM review_operations WHERE project_id=? AND pull_number=? AND state='queued' AND attempt_id='' ORDER BY id LIMIT 32`, project, pull)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err = rows.Close(); err != nil {
+		return 0, err
+	}
+	scope := core.Scope{ProjectID: project, PrincipalID: "service-lifecycle-sync"}
+	for i, id := range ids {
+		o, err := readOperationBase(ctx, tx, project, id)
+		if err != nil {
+			return i, err
+		}
+		if _, err = e.applyQueuedOperationControl(ctx, tx, scope, o, "cancel", reason); err != nil {
+			return i, err
+		}
+	}
+	return len(ids), nil
+}

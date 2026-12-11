@@ -33,7 +33,7 @@ func sourceDisplayPull(plan SourcePlan) reviews.PullInput {
 	if p.Merged {
 		state = "merged"
 	}
-	pull := reviews.PullInput{Number: p.Number, Title: title, State: state, HeadSHA: p.HeadSHA, BaseRef: p.BaseRef, BaseSHA: p.BaseSHA, IsDraft: p.IsDraft, MergedAt: p.MergedAt}
+	pull := reviews.PullInput{Number: p.Number, Title: title, State: state, HeadSHA: p.HeadSHA, BaseRef: p.BaseRef, BaseSHA: p.BaseSHA, IsDraft: p.IsDraft, MergedAt: p.MergedAt, ClosedAt: p.ClosedAt}
 	if p.ChangedFiles >= 0 && p.Additions != nil && p.Deletions != nil {
 		pull.Diff = &reviews.PullDiff{Files: p.ChangedFiles, Additions: *p.Additions, Deletions: *p.Deletions}
 	}

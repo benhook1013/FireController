@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const metadataPairFields = `title number state merged headRefOid headRefName headRepository{fullDatabaseId nameWithOwner defaultBranchRef{name}} baseRefOid baseRefName baseRepository{fullDatabaseId nameWithOwner defaultBranchRef{name}} changedFiles additions deletions isDraft mergedAt mergeable mergeStateStatus autoMergeRequest{enabledAt mergeMethod enabledBy{login}}`
+const metadataPairFields = `title number state merged headRefOid headRefName headRepository{fullDatabaseId nameWithOwner defaultBranchRef{name}} baseRefOid baseRefName baseRepository{fullDatabaseId nameWithOwner defaultBranchRef{name}} changedFiles additions deletions isDraft mergedAt closedAt mergeable mergeStateStatus autoMergeRequest{enabledAt mergeMethod enabledBy{login}}`
 const metadataPairQuery = `query($owner:String!,$repo:String!,$n0:Int!,$n1:Int!){repository(owner:$owner,name:$repo){fullDatabaseId nameWithOwner p0:pullRequest(number:$n0){` + metadataPairFields + `} p1:pullRequest(number:$n1){` + metadataPairFields + `}} rateLimit{cost}}`
 
 type metadataPairRepo struct {
@@ -35,6 +35,7 @@ type metadataPairPull struct {
 	Deletions  int64             `json:"deletions,required"`
 	Draft      bool              `json:"isDraft,required"`
 	MergedAt   *string           `json:"mergedAt,required"`
+	ClosedAt   *string           `json:"closedAt"`
 	Mergeable  string            `json:"mergeable,required"`
 	MergeState string            `json:"mergeStateStatus,required"`
 	AutoMerge  *struct {
@@ -70,7 +71,7 @@ func metadataPull(p metadataPairPull, id int64, name string, number int64) (out 
 	if err != nil || base.ID != id || !strings.EqualFold(base.FullName, name) {
 		return fail()
 	}
-	raw := githubPull{Title: p.Title, Number: p.Number, Merged: p.Merged, ChangedFiles: p.Changed, Additions: &p.Additions, Deletions: &p.Deletions, Draft: &p.Draft, MergedAt: p.MergedAt, MergeState: p.MergeState}
+	raw := githubPull{Title: p.Title, Number: p.Number, Merged: p.Merged, ChangedFiles: p.Changed, Additions: &p.Additions, Deletions: &p.Deletions, Draft: &p.Draft, MergedAt: p.MergedAt, ClosedAt: p.ClosedAt, MergeState: p.MergeState}
 	if a := p.AutoMerge; a != nil && a.EnabledBy != nil {
 		raw.AutoMerge = &githubAutoMerge{MergeMethod: a.MergeMethod, EnabledBy: &struct {
 			Login string `json:"login"`

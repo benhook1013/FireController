@@ -359,3 +359,49 @@ func TestParentDisplayPrefersKnownChildDeliveryRef(t *testing.T) {
 		t.Fatalf("missing child delivery bypassed conservative fallback: %v", parents)
 	}
 }
+
+// Closed PRs finish like merged ones: recent ones sit with merges above the
+// queue in finish-time order, old or untimed ones stay in history only, and a
+// reopened PR is open again in its configured slot.
+func TestClosedPullsFinishLikeMerged(t *testing.T) {
+	cutoff := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) string { return cutoff.Add(d).Format(time.RFC3339Nano) }
+	nodes := []queueNode{
+		{number: 1, position: 0, state: "merged", metadata: PullDisplayMetadata{MergedAt: at(-72 * time.Hour)}},
+		{number: 2, position: 1, state: "closed", metadata: PullDisplayMetadata{ClosedAt: at(2 * time.Hour)}},
+		{number: 3, position: 2, state: "merged", metadata: PullDisplayMetadata{MergedAt: at(time.Hour)}},
+		{number: 4, position: 3, state: "closed"},
+		{number: 5, position: 4, state: "closed", metadata: PullDisplayMetadata{ClosedAt: at(-96 * time.Hour)}},
+		{number: 6, position: 5, state: "open"},
+		{number: 7, position: 6, state: "merged", metadata: PullDisplayMetadata{MergedAt: at(3 * time.Hour)}},
+	}
+	numbers := func(nodes []queueNode) []int64 {
+		out := make([]int64, len(nodes))
+		for i, n := range nodes {
+			out[i] = n.number
+		}
+		return out
+	}
+	if got, want := numbers(mergedQueueNodes(nodes)), []int64{7, 2, 3, 1, 5, 4}; !slices.Equal(got, want) {
+		t.Fatalf("history = %v, want %v", got, want)
+	}
+	ordered, _ := orderedRecentNodesMode(nodes, 701, cutoff, "manual")
+	if got, want := numbers(ordered), []int64{7, 2, 3, 6}; !slices.Equal(got, want) {
+		t.Fatalf("recent = %v, want %v", got, want)
+	}
+	nodes[1].state, nodes[1].metadata = "open", PullDisplayMetadata{}
+	ordered, _ = orderedRecentNodesMode(nodes, 701, cutoff, "manual")
+	if got, want := numbers(ordered), []int64{7, 3, 2, 6}; !slices.Equal(got, want) {
+		t.Fatalf("reopened = %v, want %v", got, want)
+	}
+}
+
+func TestClosedAtBelongsOnlyToClosedPulls(t *testing.T) {
+	m := PullDisplayMetadata{ClosedAt: "2026-12-10T00:00:00Z"}
+	if m.Validate("closed") != nil || m.Validate("merged") == nil || m.Validate("open") == nil {
+		t.Fatal("closed_at must validate only on a closed PR")
+	}
+	if (PullDisplayMetadata{ClosedAt: "yesterday"}).Validate("closed") == nil {
+		t.Fatal("closed_at must be an RFC3339 instant")
+	}
+}

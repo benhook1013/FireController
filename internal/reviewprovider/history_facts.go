@@ -166,5 +166,13 @@ func validPullDisplayMetadata(p Pull) bool {
 			return false
 		}
 	}
+	if p.ClosedAt != "" {
+		if p.Merged || p.State != "closed" || len(p.ClosedAt) > 64 {
+			return false
+		}
+		if _, err := time.Parse(time.RFC3339Nano, p.ClosedAt); err != nil {
+			return false
+		}
+	}
 	return true
 }

@@ -161,6 +161,11 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 					if err = retireErr; retired > 0 {
 						movedHeadRetired = true
 					}
+				} else if err == nil {
+					retired, retireErr := e.retireClosedTarget(ctx, tx, target.project, target.number, pull.Merged)
+					if err = retireErr; retired > 0 {
+						movedHeadRetired = true
+					}
 				}
 				published = err == nil
 				return err

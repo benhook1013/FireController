@@ -1,4 +1,4 @@
-import { recentMergedDisplayOrder, recentMergedDisplayDistances } from './review-merged-order';
+import { finishedAt, recentMergedDisplayOrder, recentMergedDisplayDistances } from './review-merged-order';
 import { validSubmissionEvidence } from './review-progress';
 import { hostedImportIncomplete, reviewAttemptCause, reviewAttemptStatus } from './review-attempt-status';
 import { HostedUnreadReview } from './review-hosted-unread';
@@ -171,10 +171,10 @@ function ReviewNotice({ history = false }: { history?: boolean }) {
         <strong>Reading rounds:</strong> found / accepted / routed. Highlighted zero-accepted rounds have no accepted
         findings.{' '}
         {history ? (
-          'Merged PRs are shown newest first.'
+          'Merged and closed PRs are shown newest first.'
         ) : (
           <>
-            Merged PRs from the last 48 hours and the latest two known merges stay here. Full retained history is in{' '}
+            Merged and closed PRs from the last 48 hours and the latest two stay here. Full retained history is in{' '}
             <Link to={`${home}/reviews/history`}>Queue history</Link>.
           </>
         )}
@@ -337,6 +337,7 @@ export function pullDisplayFingerprint(pull: ReviewPullSummary): string {
     pull.parent_pull_number,
     pull.is_draft,
     pull.merged_at,
+    pull.closed_at,
     pull.complete,
     pull.head_sha,
     pull.run_count,
@@ -735,9 +736,9 @@ export function ReviewPullFacts({ pull, status }: { pull: ReviewPullSummary; sta
   return (
     <div className="review-pull-facts">
       {primaryStatus}
-      {pull.state === 'merged' && pull.merged_at && (
+      {(pull.state === 'merged' || pull.state === 'closed') && finishedAt(pull) && (
         <strong className="review-merged-age">
-          <RelativeTime value={pull.merged_at} />
+          <RelativeTime value={finishedAt(pull)!} />
         </strong>
       )}
       <span className="badge review-fact-pill review-diff" title={diffTitle}>
@@ -764,7 +765,7 @@ export function ReviewPullFacts({ pull, status }: { pull: ReviewPullSummary; sta
           </>
         )}
       </span>
-      {pull.state !== 'merged' && (
+      {pull.state !== 'merged' && pull.state !== 'closed' && (
         <span
           title={ciTitle}
           data-tone={reviewCITone(ci)}

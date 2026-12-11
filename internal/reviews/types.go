@@ -25,6 +25,7 @@ type PullInput struct {
 	Diff              *PullDiff     `json:"diff,omitempty"`
 	IsDraft           *bool         `json:"is_draft,omitempty"`
 	MergedAt          string        `json:"merged_at,omitempty"`
+	ClosedAt          string        `json:"-"` // provider observations only
 	Number            int64         `json:"number"`
 	Title             string        `json:"title"`
 	State             string        `json:"state"`
@@ -190,10 +191,13 @@ type PullSummary struct {
 	MergeStatus      *MergeStatus           `json:"merge_status,omitempty"`
 	Observation      *PullObservationHealth `json:"observation,omitempty"`
 	// QueuePosition is the original zero-based position, only on selected views.
-	QueuePosition  *int             `json:"queue_position,omitempty"`
-	Diff           *PullDiff        `json:"diff,omitempty"`
-	IsDraft        *bool            `json:"is_draft,omitempty"`
-	MergedAt       string           `json:"merged_at,omitempty"`
+	QueuePosition *int      `json:"queue_position,omitempty"`
+	Diff          *PullDiff `json:"diff,omitempty"`
+	IsDraft       *bool     `json:"is_draft,omitempty"`
+	MergedAt      string    `json:"merged_at,omitempty"`
+	// ClosedAt is opt-in with merge status: strict older clients reject it.
+	ClosedAt       string `json:"closed_at,omitempty"`
+	closedAt       string
 	Number         int64            `json:"number"`
 	Title          string           `json:"title"`
 	State          string           `json:"state"`

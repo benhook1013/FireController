@@ -235,23 +235,26 @@ func mergedQueueNodes(nodes []queueNode) []queueNode {
 }
 
 func mergedQueueNodesMode(nodes []queueNode, retainedOrder bool) []queueNode {
+	// Closed PRs finish like merged ones: one history, ordered by when each
+	// left the queue. Reopening makes a PR open again and it rejoins the queue.
 	merged := make([]queueNode, 0)
 	for _, n := range nodes {
-		if n.state == "merged" {
+		if n.state == "merged" || n.state == "closed" {
 			merged = append(merged, n)
 		}
 	}
 	// Equal or missing timestamps keep stored relative order. An unknown
 	// time follows known times without dropping the retained row.
 	slices.SortStableFunc(merged, func(a, b queueNode) int {
-		if a.metadata.MergedAt == "" && b.metadata.MergedAt != "" {
+		af, bf := a.metadata.FinishedAt(), b.metadata.FinishedAt()
+		if af == "" && bf != "" {
 			return 1
 		}
-		if a.metadata.MergedAt != "" && b.metadata.MergedAt == "" {
+		if af != "" && bf == "" {
 			return -1
 		}
-		at, _ := time.Parse(time.RFC3339Nano, a.metadata.MergedAt)
-		bt, _ := time.Parse(time.RFC3339Nano, b.metadata.MergedAt)
+		at, _ := time.Parse(time.RFC3339Nano, af)
+		bt, _ := time.Parse(time.RFC3339Nano, bf)
 		if order := bt.Compare(at); order != 0 || !retainedOrder {
 			return order
 		}
@@ -348,7 +351,7 @@ func orderedRecentNodesWithTie(nodes []queueNode, repository int64, cutoff time.
 	var open, other []queueNode
 	for _, n := range nodes {
 		switch n.state {
-		case "merged":
+		case "merged", "closed":
 		case "open", "unknown":
 			open = append(open, n)
 		default:
@@ -358,8 +361,14 @@ func orderedRecentNodesWithTie(nodes []queueNode, repository int64, cutoff time.
 	merged := mergedQueueNodesMode(nodes, retainedOrder)
 	recent := merged[:0]
 	for i, n := range merged {
-		at, _ := time.Parse(time.RFC3339Nano, n.metadata.MergedAt)
-		if i < 2 || n.metadata.MergedAt == "" || !at.Before(cutoff) {
+		finished := n.metadata.FinishedAt()
+		// A PR closed before closed times were recorded has no time; it stays
+		// in history rather than pinning itself above the queue.
+		if finished == "" && n.state == "closed" {
+			continue
+		}
+		at, _ := time.Parse(time.RFC3339Nano, finished)
+		if i < 2 || finished == "" || !at.Before(cutoff) {
 			recent = append(recent, n)
 		}
 	}

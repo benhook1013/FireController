@@ -49,6 +49,6 @@ func githubMergeStatus(p PullSummary) *MergeStatus {
 
 func includeMergeStatus(items []PullSummary) {
 	for i := range items {
-		items[i].MergeStatus = mergeStatus(items[i])
+		items[i].MergeStatus, items[i].ClosedAt = mergeStatus(items[i]), items[i].closedAt
 	}
 }

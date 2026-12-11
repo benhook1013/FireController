@@ -950,6 +950,7 @@ type githubPull struct {
 	Deletions    *int64           `json:"deletions"`
 	Draft        *bool            `json:"draft"`
 	MergedAt     *string          `json:"merged_at"`
+	ClosedAt     *string          `json:"closed_at"`
 	Mergeable    *bool            `json:"mergeable"`
 	MergeState   string           `json:"mergeable_state"`
 	AutoMerge    *githubAutoMerge `json:"auto_merge"`
@@ -1170,6 +1171,10 @@ func normalizePull(raw githubPull, expectedNumber int64) (Pull, error) {
 	if raw.MergedAt != nil {
 		mergedAt = *raw.MergedAt
 	}
+	closedAt := ""
+	if raw.ClosedAt != nil && raw.State == "closed" && !raw.Merged {
+		closedAt = *raw.ClosedAt
+	}
 	if (raw.Additions == nil) != (raw.Deletions == nil) {
 		return Pull{}, errors.New("GitHub pull request metadata is incomplete.")
 	}
@@ -1199,7 +1204,7 @@ func normalizePull(raw githubPull, expectedNumber int64) (Pull, error) {
 	default:
 		mergeState = "UNKNOWN"
 	}
-	return Pull{Title: raw.Title, Number: raw.Number, RepositoryID: raw.Base.Repo.ID, State: raw.State, Merged: raw.Merged, HeadSHA: raw.Head.SHA, HeadRef: headRef, HeadRepositoryID: headRepositoryID, BaseSHA: raw.Base.SHA, BaseRef: raw.Base.Ref, ChangedFiles: raw.ChangedFiles, Additions: raw.Additions, Deletions: raw.Deletions, IsDraft: raw.Draft, MergedAt: mergedAt, Mergeability: mergeability, MergeStateStatus: mergeState, AutoMerge: normalizeAutoMerge(raw.AutoMerge)}, nil
+	return Pull{Title: raw.Title, Number: raw.Number, RepositoryID: raw.Base.Repo.ID, State: raw.State, Merged: raw.Merged, HeadSHA: raw.Head.SHA, HeadRef: headRef, HeadRepositoryID: headRepositoryID, BaseSHA: raw.Base.SHA, BaseRef: raw.Base.Ref, ChangedFiles: raw.ChangedFiles, Additions: raw.Additions, Deletions: raw.Deletions, IsDraft: raw.Draft, MergedAt: mergedAt, ClosedAt: closedAt, Mergeability: mergeability, MergeStateStatus: mergeState, AutoMerge: normalizeAutoMerge(raw.AutoMerge)}, nil
 }
 
 func normalizeIssueComment(raw githubIssueComment) (IssueComment, error) {

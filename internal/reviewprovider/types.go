@@ -92,6 +92,8 @@ type Pull struct {
 	Deletions        *int64 `json:",omitempty"`
 	IsDraft          *bool  `json:",omitempty"`
 	MergedAt         string `json:",omitempty"`
+	// ClosedAt is set only for a PR closed without merging.
+	ClosedAt         string `json:",omitempty"`
 	Mergeability     string `json:",omitempty"`
 	MergeStateStatus string `json:",omitempty"`
 	// AutoMerge is GitHub's pending auto-merge request; nil means none.

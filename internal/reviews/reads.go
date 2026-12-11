@@ -158,7 +158,7 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 				if err != nil {
 					return err
 				}
-				item.Diff, item.IsDraft, item.MergedAt, item.mergeStateStatus, item.autoMerge = m.Diff, m.IsDraft, m.MergedAt, m.MergeStateStatus, m.AutoMerge
+				item.Diff, item.IsDraft, item.MergedAt, item.closedAt, item.mergeStateStatus, item.autoMerge = m.Diff, m.IsDraft, m.MergedAt, m.ClosedAt, m.MergeStateStatus, m.AutoMerge
 				if movedBases[item.Number] {
 					item.ParentPullNumber = parents[item.Number]
 					item.ParentBaseMoved = true
@@ -261,7 +261,7 @@ func pull(store *core.Store) http.HandlerFunc {
 			if err != nil {
 				return err
 			}
-			response.Pull.Diff, response.Pull.IsDraft, response.Pull.MergedAt, response.Pull.mergeStateStatus, response.Pull.autoMerge = m.Diff, m.IsDraft, m.MergedAt, m.MergeStateStatus, m.AutoMerge
+			response.Pull.Diff, response.Pull.IsDraft, response.Pull.MergedAt, response.Pull.closedAt, response.Pull.mergeStateStatus, response.Pull.autoMerge = m.Diff, m.IsDraft, m.MergedAt, m.ClosedAt, m.MergeStateStatus, m.AutoMerge
 			response.Pull.Complete = complete != 0
 			nodes, repository, err := readQueueNodes(ctx, tx, scope.ProjectID, meta.SnapshotID)
 			if err != nil {
@@ -294,7 +294,7 @@ func pull(store *core.Store) http.HandlerFunc {
 			return
 		}
 		if query.Get("include_merge_status") == "true" {
-			response.Pull.MergeStatus = mergeStatus(response.Pull)
+			response.Pull.MergeStatus, response.Pull.ClosedAt = mergeStatus(response.Pull), response.Pull.closedAt
 		}
 		core.WriteJSON(w, http.StatusOK, response)
 	}

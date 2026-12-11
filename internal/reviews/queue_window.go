@@ -89,10 +89,11 @@ func inspectQueueWindow(ctx context.Context, tx *sql.Tx, project, snapshot strin
 				head = &position
 			}
 		}
-		if metadata.MergedAt == "" {
+		finished := metadata.FinishedAt()
+		if finished == "" {
 			continue
 		}
-		instant, _ := time.Parse(time.RFC3339Nano, metadata.MergedAt)
+		instant, _ := time.Parse(time.RFC3339Nano, finished)
 		candidate := queueMergedTime{position, instant}
 		for index := range newest {
 			// Ascending configured order is the stable tie breaker.
@@ -139,8 +140,9 @@ func queueWindowPositions(ctx context.Context, tx *sql.Tx, project string, curso
 		if err != nil {
 			return nil, err
 		}
-		instant, _ := time.Parse(time.RFC3339Nano, metadata.MergedAt)
-		visible := state != "merged" || metadata.MergedAt == "" || !instant.Before(cutoff) || position == newest[0].position || position == newest[1].position
+		finished := metadata.FinishedAt()
+		instant, _ := time.Parse(time.RFC3339Nano, finished)
+		visible := state != "merged" && state != "closed" || finished == "" && state == "merged" || finished != "" && !instant.Before(cutoff) || position == newest[0].position || position == newest[1].position
 		if visible {
 			positions = append(positions, position)
 			if len(positions) == limit+1 {
@@ -304,7 +306,7 @@ func readQueueWindow(ctx context.Context, store *core.Store, scope core.Scope, v
 			if err != nil {
 				return err
 			}
-			item.Diff, item.IsDraft, item.MergedAt, item.mergeStateStatus, item.autoMerge = metadata.Diff, metadata.IsDraft, metadata.MergedAt, metadata.MergeStateStatus, metadata.AutoMerge
+			item.Diff, item.IsDraft, item.MergedAt, item.closedAt, item.mergeStateStatus, item.autoMerge = metadata.Diff, metadata.IsDraft, metadata.MergedAt, metadata.ClosedAt, metadata.MergeStateStatus, metadata.AutoMerge
 			if displayPositions != nil {
 				position = displayPositions[position]
 				item.ParentPullNumber = parents[item.Number]

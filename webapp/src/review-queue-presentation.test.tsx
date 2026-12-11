@@ -1292,7 +1292,7 @@ describe('truthful stored review presentation', () => {
     expect(html).toContain('href="https://github.com/example/project/pull/2"');
     expect(html).toMatch(/<a\b[^>]*aria-label="Review history for PR #2"[^>]*>Review history ↗<\/a>/u);
     expect(html).not.toContain('review-link-arrow');
-    expect(html).toContain('Merged PRs from the last 48 hours and the latest two known merges stay here.');
+    expect(html).toContain('Merged and closed PRs from the last 48 hours and the latest two stay here.');
     expect(html).toContain('Full retained history is in');
     expect(html).toContain('href="/projects/project/reviews/history"');
     expect(html).not.toContain('Signed positions');
@@ -1316,7 +1316,7 @@ describe('truthful stored review presentation', () => {
     expect(html.indexOf('id="review-pr-9"')).toBeLessThan(html.indexOf('id="review-pr-2"'));
     expect(html).toContain('Queue distance −01');
     expect(html).toContain('Queue distance −08');
-    expect(html).toContain('Merged PRs are shown newest first.');
+    expect(html).toContain('Merged and closed PRs are shown newest first.');
     expect(html).toContain('Next queue history');
     expect(html).not.toContain(
       'Attempt states describe retained history. Limits show current settings; neither grants permission to request another review.',
@@ -1831,14 +1831,14 @@ describe('retained CI explanation', () => {
     }
   });
 
-  it('does not imply active checking for unknown closed history or show current CI after merge', () => {
+  it('shows no current CI after a PR closes or merges', () => {
     for (const ci_error of [undefined, 'ci_merge_pending']) {
       const closed = markup(
         <ReviewPullFacts
           pull={{ ...pull(7, 'closed'), ci_state: 'unknown', observation: { state: 'current', ci_error } }}
         />,
       );
-      expect(closed).toContain('>CI unverified</span>');
+      expect(closed).not.toContain('CI unverified');
       expect(closed).not.toContain('Checking CI');
     }
     const merged = markup(

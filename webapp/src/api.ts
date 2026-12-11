@@ -860,11 +860,15 @@ function assessmentJSON(raw: string): unknown {
 function reviewDisplayJSON(raw: string): unknown {
   const value = assessmentJSON(raw);
   const normalize = (pull: unknown) => {
-    if (!record(pull) || typeof pull.merged_at !== 'string' || !pull.merged_at.includes(',')) return;
-    const normalized = pull.merged_at.replace(',', '.');
-    // Go accepts a fractional comma; display the same retained instant in the
-    // spelling understood by Date without changing history or other fields.
-    if (timestamp(normalized)) pull.merged_at = normalized;
+    if (!record(pull)) return;
+    for (const key of ['merged_at', 'closed_at']) {
+      const value = pull[key];
+      if (typeof value !== 'string' || !value.includes(',')) continue;
+      const normalized = value.replace(',', '.');
+      // Go accepts a fractional comma; display the same retained instant in the
+      // spelling understood by Date without changing history or other fields.
+      if (timestamp(normalized)) pull[key] = normalized;
+    }
   };
   if (record(value)) {
     if (Array.isArray(value.items)) value.items.forEach(normalize);

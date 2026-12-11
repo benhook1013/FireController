@@ -75,7 +75,8 @@ func TestQueueWindowExactInstantsOrderingPositionsAndConservation(t *testing.T) 
 	// is an excluded old merge, so this observes the complete eligible slice.
 	cursor := windowToken(t, f, queueWindowCursor{View: "recent", Snapshot: all.SnapshotID, Position: 0, Cutoff: cutoff.Format(time.RFC3339Nano)})
 	page := windowRead(t, f, "?view=recent&limit=100&cursor="+url.QueryEscape(cursor))
-	if got, want := windowNumbers(page), []int64{3, 4, 6, 7, 8, 9, 10}; !reflect.DeepEqual(got, want) {
+	// A closed PR without a recorded close time stays in history only.
+	if got, want := windowNumbers(page), []int64{3, 4, 6, 7, 9, 10}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("exact cutoff/offset/unknown/future filter: got%v want%v", got, want)
 	}
 	if page.HeadPosition == nil || *page.HeadPosition != 8 {
@@ -87,7 +88,8 @@ func TestQueueWindowExactInstantsOrderingPositionsAndConservation(t *testing.T) 
 		}
 	}
 	merged := windowRead(t, f, "?view=merged&limit=100")
-	if got, want := windowNumbers(merged), []int64{7, 4, 3, 2, 5, 1, 6}; !reflect.DeepEqual(got, want) {
+	// Closed PRs share the history; an untimed close follows known times.
+	if got, want := windowNumbers(merged), []int64{7, 4, 3, 2, 5, 1, 6, 8}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("merged history must follow exact merge times: %v", got)
 	}
 	if merged.HeadPosition != nil {

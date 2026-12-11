@@ -46,6 +46,7 @@ type PullDisplayMetadata struct {
 	Diff             *PullDiff      `json:"diff,omitempty"`
 	IsDraft          *bool          `json:"is_draft,omitempty"`
 	MergedAt         string         `json:"merged_at,omitempty"`
+	ClosedAt         string         `json:"closed_at,omitempty"`
 	MergeStateStatus string         `json:"merge_state_status,omitempty"`
 	AutoMerge        *PullAutoMerge `json:"auto_merge,omitempty"`
 	Branches         *PullBranches  `json:"branches,omitempty"`
@@ -102,10 +103,29 @@ func (m PullDisplayMetadata) Validate(state string) error {
 			return validationError("merged_at must be an RFC3339 instant.")
 		}
 	}
+	if m.ClosedAt != "" {
+		if state != "closed" {
+			return validationError("closed_at belongs only to a pull request closed without merging.")
+		}
+		if len(m.ClosedAt) > 64 {
+			return validationError("closed_at must be an RFC3339 instant.")
+		}
+		if _, err := time.Parse(time.RFC3339Nano, m.ClosedAt); err != nil {
+			return validationError("closed_at must be an RFC3339 instant.")
+		}
+	}
 	return nil
 }
+
+// FinishedAt is when a merged or closed PR left the active queue, if known.
+func (m PullDisplayMetadata) FinishedAt() string {
+	if m.MergedAt != "" {
+		return m.MergedAt
+	}
+	return m.ClosedAt
+}
 func pullMetadata(p PullInput) PullDisplayMetadata {
-	return PullDisplayMetadata{Diff: p.Diff, IsDraft: p.IsDraft, MergedAt: p.MergedAt, MergeStateStatus: p.MergeStateStatus, Branches: p.Branches}
+	return PullDisplayMetadata{Diff: p.Diff, IsDraft: p.IsDraft, MergedAt: p.MergedAt, ClosedAt: p.ClosedAt, MergeStateStatus: p.MergeStateStatus, Branches: p.Branches}
 }
 
 // ReadPullMetadata rejects malformed, oversized or noncanonical retained metadata.
@@ -161,6 +181,12 @@ func inheritedPullMetadata(body []any, p PullInput) (string, error) {
 	}
 	if p.State != "merged" {
 		m.MergedAt = ""
+	}
+	if p.ClosedAt != "" {
+		m.ClosedAt = p.ClosedAt
+	}
+	if p.State != "closed" {
+		m.ClosedAt = ""
 	}
 	if p.Branches != nil {
 		m.Branches = p.Branches
