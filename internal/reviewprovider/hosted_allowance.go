@@ -145,6 +145,24 @@ func hostedAllowanceStatement(reply string) string {
 	return hostedGeneratedReplyMarker + body[cut+2:]
 }
 
+// hostedGeneratedPRCommentPrefix opens every CodeRabbit-generated PR comment
+// ("auto-generated comment: summarize by coderabbit.ai", "...: review in
+// progress...", "...by CodeRabbit for review status"). Chat replies open with
+// the different "auto-generated reply" marker instead.
+const hostedGeneratedPRCommentPrefix = "<!-- This is an auto-generated comment"
+
+// hostedGeneratedPRComment reports a provider comment that is plainly one of
+// CodeRabbit's PR comments rather than a chat reply: it opens (after the
+// optional generated envelope) with the PR-comment marker and carries no reply
+// marker anywhere. Since 11 Dec 2026 the "Review skipped" summary of a freshly
+// opened PR can land between the allowance query and its reply (FireMUD #3536).
+// Unmarked or reply-marked text is never skipped, so unknown reply wording
+// still alerts as unsupported.
+func hostedGeneratedPRComment(body string) bool {
+	rest := strings.TrimPrefix(body, hostedAllowanceGeneratedEnvelope)
+	return strings.HasPrefix(rest, hostedGeneratedPRCommentPrefix) && !strings.Contains(body, strings.TrimSuffix(hostedGeneratedReplyMarker, "\n"))
+}
+
 // HostedChatCooldownReason identifies chat backoff, never review allowance.
 const HostedChatCooldownReason = "provider_chat_cooldown_observed"
 
@@ -239,6 +257,12 @@ func ResolveHostedAllowance(snapshot HostedAllowanceSnapshot, intent HostedTrigg
 	for index := range snapshot.IssueComments {
 		comment := &snapshot.IssueComments[index]
 		if !publicationActor(comment.Author, providerAuthor) || !comment.CreatedAt.After(query.CreatedAt) || !closing.IsZero() && !comment.CreatedAt.Before(closing) {
+			continue
+		}
+		// CodeRabbit's own PR comments (summary, review skipped/status) are
+		// not answers to the query, and it edits them as the review state
+		// moves. Skip them, edited or not; anything else stays a candidate.
+		if hostedGeneratedPRComment(comment.Body) {
 			continue
 		}
 		// Full comment validation and <=ObservedAt were established by recovery.

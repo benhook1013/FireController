@@ -753,3 +753,48 @@ func TestHostedAllowancePrefacedReplyReadsFinalSentence(t *testing.T) {
 		}
 	}
 }
+
+// 11 Dec 2026 (FireMUD #3536): CodeRabbit's "Review skipped" summary for a new
+// PR landed between the query and the real, prefaced cooldown reply. Its PR
+// comments are skipped, edited or not; unmarked or reply-marked text is not.
+func TestHostedAllowanceSkipsGeneratedPRComments(t *testing.T) {
+	const summary = "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n<!-- This is an auto-generated comment: skip review by coderabbit.ai -->\n\n> [!IMPORTANT]\n> ## Review skipped\n> \n> Auto reviews are disabled on this repository.\n\n<!-- end of auto-generated comment: skip review by coderabbit.ai -->"
+	const marker = "<!-- This is an auto-generated reply by CodeRabbit -->\n"
+	const reply = marker + "@poster I’ll check your CodeRabbit review quota.\n\nYour [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). More reviews will be available in 31 minutes."
+	for name, tc := range map[string]struct {
+		status string
+		edited bool
+		want   string
+	}{
+		"enveloped summary":        {hostedAllowanceGeneratedEnvelope + summary, false, "cooldown_observed"},
+		"bare summary":             {summary, false, "cooldown_observed"},
+		"edited summary":           {hostedAllowanceGeneratedEnvelope + summary, true, "cooldown_observed"},
+		"review status comment":    {"<!-- This is an auto-generated comment by CodeRabbit for review status -->\nReview in progress", false, "cooldown_observed"},
+		"summary carrying a reply": {summary + "\n" + marker + "Reviews are available now.", false, "unproven"},
+		"unmarked prose":           {"Review skipped", false, "unproven"},
+		"marker after other text":  {"Note\n" + summary, false, "unproven"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, i, p, b, e := allowanceFixture(t)
+			query := s.IssueComments[0]
+			statusAt := query.CreatedAt.Add(2 * time.Second)
+			status := IssueComment{ID: s.IssueComments[1].ID, Body: tc.status, Author: b, CreatedAt: statusAt, UpdatedAt: statusAt}
+			if tc.edited {
+				status.UpdatedAt = statusAt.Add(time.Second)
+			}
+			s.IssueComments[1].ID++
+			s.IssueComments[1].Body = hostedAllowanceGeneratedEnvelope + strings.ReplaceAll(reply, "@poster", "@"+p.Login)
+			s.IssueComments = []IssueComment{query, status, s.IssueComments[1]}
+			got := resolveAllowance(t, s, i, p, b, e)
+			if got.State != tc.want {
+				t.Fatalf("got %+v, want %s", got, tc.want)
+			}
+			if tc.want == "unproven" && got.Reason != "allowance_reply_unsupported" {
+				t.Fatalf("unknown provider text must alert, got %+v", got)
+			}
+			if tc.want == "cooldown_observed" && (got.ResponseCommentID != s.IssueComments[2].ID || got.RetryNotBefore.Sub(got.ResponseCreatedAt) != 32*time.Minute) {
+				t.Fatalf("wrong reply adopted: %+v", got)
+			}
+		})
+	}
+}
