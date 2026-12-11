@@ -66,11 +66,11 @@ func TestOffsitePruneHeadroomAllowsOnlyExactArchiveAbsence(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.bundle(t)
-			m.failDelete = true
-			if _, err := push(t.Context(), f.c, m); err == nil {
-				t.Fatal("expected old owned retry fixture")
+			f.c.Keep = 2 // Seed two intact copies without starting retirement.
+			if _, err := push(t.Context(), f.c, m); err != nil {
+				t.Fatal(err)
 			}
-			m.failDelete = false
+			f.c.Keep = 1
 			st := state(t, f.c)
 			if len(st.Owned) != 2 {
 				t.Fatal(st)
@@ -264,8 +264,12 @@ func TestOrdinaryOffsiteReceiptRetirementRestartsAfterSettlementFailure(t *testi
 		t.Fatal("missing saved ownership")
 	}
 	archive, receipt := s.object(candidate, "archive.tar.gz"), s.object(candidate, "receipt.json")
-	tr := &retentionAbsenceFixture{memoryTransport: t0, absent: true}
+	tr := &retentionAbsenceFixture{memoryTransport: t0}
 	tr.onRemove = func() {
+		saved := state(t, f.c)
+		if saved.ReceiptRetirement == nil || *saved.ReceiptRetirement != candidate {
+			t.Fatal("remote removal attempted before durable exact intent", saved)
+		}
 		if slices.Equal(tr.removes, []string{archive, receipt}) {
 			s.c.StateDir = filepath.Join(f.c.StateDir, "unavailable-settlement")
 		}
@@ -277,6 +281,8 @@ func TestOrdinaryOffsiteReceiptRetirementRestartsAfterSettlementFailure(t *testi
 	}
 	s.close()
 	tr.onRemove = nil
+	tr.absent = true
+	tr.probes = nil
 	retry, err := openSession(f.c, tr)
 	if err != nil {
 		t.Fatal(err)

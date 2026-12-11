@@ -195,7 +195,9 @@ func scanEntry(value sql.NullString, rev int64, actor, at string) (Entry, error)
 	return e, nil
 }
 
-var storedValue = `CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=` + strconv.Itoa(opvarsmodel.MaxValueBytes) + ` THEN value END, value IS NULL`
+// SQLite stores TEXT as UTF-8 or UTF-16. Bound the raw read at twice the
+// UTF-8 contract; scanEntry and the write comparison validate decoded bytes.
+var storedValue = `CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=` + strconv.Itoa(2*opvarsmodel.MaxValueBytes) + ` THEN value END, value IS NULL`
 
 var currentQuery = `SELECT h.project_id,h.key,typeof(h.key)='text',h.revision,` + storedValue + `,h.actor_id,h.created_at FROM operator_variable_history h
  WHERE h.project_id IN ('',?) AND h.revision=(SELECT max(revision) FROM operator_variable_history m WHERE m.project_id=h.project_id AND m.key=h.key)`
@@ -422,6 +424,12 @@ func write(store *core.Store) http.HandlerFunc {
 				stored = *req.Value
 			}
 			if _, err = tx.ExecContext(ctx, `INSERT INTO operator_variable_history(project_id,key,revision,value,actor_id,created_at) VALUES(?,?,?,?,?,?)`, target, key, rev+1, stored, scope.PrincipalID, at); err != nil {
+				return nil, err
+			}
+			// Backup ordering observes the event allocator before timestamps.
+			// Mark real changes atomically without storing an opaque value in
+			// the event stream. No-op/idempotent retries do not append events.
+			if err := core.AppendEvent(ctx, tx, scope, "operator.variable.updated", key, rev+1, struct{}{}); err != nil {
 				return nil, err
 			}
 			return Receipt{key, body.Scope, rev + 1, "updated"}, nil

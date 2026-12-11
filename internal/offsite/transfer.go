@@ -823,7 +823,12 @@ func (s *session) prune(ctx context.Context, newestVerified bool) (err error) {
 			return err
 		}
 		if !done {
-			return failure("offsite_retention_conflict")
+			// The admission is written before archive deletion. A restart
+			// can therefore find the archive still present. Reverify its
+			// receipt and bytes rather than deleting on the ledger alone.
+			if err := s.pruneOwnedArchive(ctx, *admitted, index, true); err != nil {
+				return err
+			}
 		}
 	}
 	for len(s.state.Owned) > s.c.Keep {
@@ -832,56 +837,83 @@ func (s *session) prune(ctx context.Context, newestVerified bool) (err error) {
 		}
 		index := len(s.state.Owned) - 1
 		r := s.state.Owned[index]
-		actual, e := s.remoteReceipt(ctx, r)
-		if e != nil && !errors.Is(e, notFound) {
-			return e
-		}
-		if e == nil && actual != r {
-			return failure("offsite_remote_conflict")
-		}
-		// Matching ownership alone is insufficient if an archive was replaced.
-		if err := receiptTransferSize(ctx, r, s.c); err != nil {
-			return err
-		}
-		archive := filepath.Join(s.work, "prune.tar.gz")
-		if s.batch != nil {
-			if admissionErr := s.batch.admit(s.work, r.ArchiveBytes); admissionErr != nil {
-				var cause *core.Error
-				if e != nil || !errors.As(admissionErr, &cause) || cause.Code != "offsite_storage_headroom" {
-					return admissionErr
-				}
-				done, probeErr := s.pruneAbsentArchive(ctx, r, index)
-				if probeErr != nil {
-					return probeErr
-				}
-				if !done {
-					return admissionErr
-				}
-				continue
-			}
-		}
-		e = s.transport.get(ctx, s.object(r, "archive.tar.gz"), archive, r.ArchiveBytes)
-		if e != nil && !errors.Is(e, notFound) {
-			return e
-		}
-		if e == nil {
-			h, n, e := fileHash(ctx, archive, s.c.MaxBundleBytes)
-			os.Remove(archive)
-			if e != nil || h != r.ArchiveSHA256 || n != r.ArchiveBytes {
-				return cancelOrFailure(ctx, "offsite_remote_conflict")
-			}
-		}
-		if ctx.Err() != nil {
-			return failure("offsite_cancelled")
-		}
-		if err = s.transport.remove(ctx, s.object(r, "archive.tar.gz")); err != nil {
-			return retentionDeleteFailure(ctx, err)
-		}
-		if err = s.finishReceiptRetirement(ctx, r, index, false); err != nil {
+		if err := s.pruneOwnedArchive(ctx, r, index, false); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *session) pruneOwnedArchive(ctx context.Context, r Receipt, index int, admitted bool) error {
+	actual, err := s.remoteReceipt(ctx, r)
+	if err != nil && !errors.Is(err, notFound) {
+		return err
+	}
+	if err == nil && actual != r {
+		return failure("offsite_remote_conflict")
+	}
+	if admitted && errors.Is(err, notFound) {
+		// The absence-only recovery path must bind both remote absences
+		// before settling an admitted receipt that is already gone.
+		return failure("offsite_retention_conflict")
+	}
+	if err := receiptTransferSize(ctx, r, s.c); err != nil {
+		return err
+	}
+	archive := filepath.Join(s.work, "prune.tar.gz")
+	if s.batch != nil {
+		if admissionErr := s.batch.admit(s.work, r.ArchiveBytes); admissionErr != nil {
+			var cause *core.Error
+			if err != nil || !errors.As(admissionErr, &cause) || cause.Code != "offsite_storage_headroom" {
+				return admissionErr
+			}
+			done, probeErr := s.pruneAbsentArchive(ctx, r, index)
+			if probeErr != nil {
+				return probeErr
+			}
+			if !done {
+				return admissionErr
+			}
+			return nil
+		}
+	}
+	err = s.transport.get(ctx, s.object(r, "archive.tar.gz"), archive, r.ArchiveBytes)
+	if err != nil {
+		if !errors.Is(err, notFound) {
+			return err
+		}
+		if admitted {
+			// A failed download is not successful absence proof.
+			return failure("offsite_retention_conflict")
+		}
+	} else {
+		h, n, err := fileHash(ctx, archive, s.c.MaxBundleBytes)
+		os.Remove(archive)
+		if err != nil || h != r.ArchiveSHA256 || n != r.ArchiveBytes {
+			return cancelOrFailure(ctx, "offsite_remote_conflict")
+		}
+	}
+	if admitted && len(s.state.Owned) <= s.c.Keep {
+		// A Keep increase may withdraw an unstarted prune, but only
+		// while both exact objects are still proven present.
+		if ctx.Err() != nil {
+			return failure("offsite_cancelled")
+		}
+		next := s.state
+		next.ReceiptRetirement = nil
+		if err := s.saveState(next); err != nil {
+			return err
+		}
+		s.state = next
+		return nil
+	}
+	if err := s.admitReceiptRetirement(ctx, r); err != nil {
+		return err
+	}
+	if err := s.transport.remove(ctx, s.object(r, "archive.tar.gz")); err != nil {
+		return retentionDeleteFailure(ctx, err)
+	}
+	return s.finishReceiptRetirement(ctx, r, index, false)
 }
 
 // The caller verified the keeper. This path never downloads or deletes an
@@ -918,9 +950,8 @@ func (s *session) pruneAbsentArchive(ctx context.Context, r Receipt, index int) 
 	return true, nil
 }
 
-// The caller proved exact archive removal or absence. Persist receipt custody
-// before removal, and settle the retained entry only after that step succeeds.
-func (s *session) finishReceiptRetirement(ctx context.Context, r Receipt, index int, missing bool) error {
+// Record the exact candidate before deleting either remote object.
+func (s *session) admitReceiptRetirement(ctx context.Context, r Receipt) error {
 	if ctx.Err() != nil {
 		return failure("offsite_cancelled")
 	}
@@ -933,6 +964,15 @@ func (s *session) finishReceiptRetirement(ctx context.Context, r Receipt, index 
 		s.state = next
 	} else if *s.state.ReceiptRetirement != r {
 		return failure("offsite_retention_conflict")
+	}
+	return nil
+}
+
+// The caller proved exact archive removal or absence. Settle the retained
+// entry only after the receipt is removed or its absence was proven.
+func (s *session) finishReceiptRetirement(ctx context.Context, r Receipt, index int, missing bool) error {
+	if err := s.admitReceiptRetirement(ctx, r); err != nil {
+		return err
 	}
 	if ctx.Err() != nil {
 		return failure("offsite_cancelled")

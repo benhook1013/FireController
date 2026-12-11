@@ -1218,7 +1218,10 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		{tracking.Domain, tracking.SchemaSQL(), tracking.TableNames()},
 	} {
 		installed := versions[domain.version] > 0
-		if installed || versions["reviews"] >= reviews.ReviewSizeCompletionSchemaVersion {
+		// Startup can install these domains even from a supported older
+		// reviews snapshot. Their reserved names must be free if unstamped.
+		addedAtStartup := domain.version == opvars.Domain || domain.version == tracking.Domain
+		if installed || addedAtStartup || versions["reviews"] >= reviews.ReviewSizeCompletionSchemaVersion {
 			if err := validateDomainPhysicalSchemaPresence(ctx, db, installed, domain.definitions, domain.tables...); err != nil {
 				if contextErr := checkContext(ctx); contextErr != nil {
 					return nil, contextErr
