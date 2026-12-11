@@ -157,3 +157,23 @@ func TestReviewLaunchRefusesReplacedPermitDuringVerification(t *testing.T) {
 		t.Fatal("replacement permit was not preserved", err)
 	}
 }
+
+func TestPendingQuotaObservationScopesWaitToOlderMatchingProbes(t *testing.T) {
+	observation := workspaceKey{directory: "observing", repositoryCanonical: "owner/repo"}
+	older := workspaceKey{directory: "older", repositoryCanonical: observation.repositoryCanonical}
+	newer := workspaceKey{directory: "newer", repositoryCanonical: observation.repositoryCanonical}
+	other := workspaceKey{directory: "other", repositoryCanonical: "owner/other"}
+	r := &Runner{usageGeneration: map[workspaceKey]usageQuery{
+		older: {launched: 1, organization: "owner"},
+		other: {launched: 1, organization: "owner"},
+	}}
+	r.nextGeneration.Store(1)
+	order := r.beginPendingQuotaZero(observation, "owner")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.usageGeneration[newer] = usageQuery{launched: order + 1, organization: "owner"}
+	if r.pendingQuotaWait(older) != r.pendingQuotaZeros[order].done ||
+		r.pendingQuotaWait(other) != nil || r.pendingQuotaWait(newer) != nil {
+		t.Fatal("only older matching probes should wait for verification")
+	}
+}

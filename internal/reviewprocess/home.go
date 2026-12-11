@@ -112,7 +112,7 @@ func (r *Runner) prepareHome(ctx context.Context) ([]string, func(clean, removab
 		}
 	}
 	cleanup := func() {
-		if err := removePrivateRunHome(h.dir, runIdentity, len(h.copied) != 0); err != nil {
+		if err := removePrivateRunHome(h.dir, runIdentity); err != nil {
 			slog.Warn("Isolated review home cleanup failed", "reason", "run_cleanup_failed")
 		}
 	}
@@ -449,7 +449,7 @@ func openHomeSnapshot(path string, stat func(string) (fs.FileInfo, error), follo
 // Retry only inside the original run directory, and only for the known
 // private login subtree. Use the opened directory handle to change its mode;
 // a replaced or symlinked entry is never chmod'ed.
-func removePrivateRunHome(path string, identity fs.FileInfo, copiedLogin bool) error {
+func removePrivateRunHome(path string, identity fs.FileInfo) error {
 	current, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -458,7 +458,7 @@ func removePrivateRunHome(path string, identity fs.FileInfo, copiedLogin bool) e
 		return fs.ErrInvalid
 	}
 	err = os.RemoveAll(path)
-	if !errors.Is(err, fs.ErrPermission) || !copiedLogin {
+	if !errors.Is(err, fs.ErrPermission) {
 		return err
 	}
 	root, openErr := os.OpenRoot(path)
