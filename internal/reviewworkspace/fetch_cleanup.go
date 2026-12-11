@@ -123,6 +123,8 @@ func (m *Manager) finishFetchScratch(ctx context.Context, path string, custody *
 	_ = removeFetchScratch(cleanupCtx, retired)
 }
 
+var errFetchScratchWriterUnconfirmed = errors.New("fetch scratch writer exit unconfirmed")
+
 func (m *Manager) removeTrackedFetchScratch(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -134,7 +136,7 @@ func (m *Manager) removeTrackedFetchScratch(ctx context.Context, path string) er
 	custody := m.fetchCustody[path]
 	m.fetchCustodyMu.Unlock()
 	if custody == nil || !custody.confirmed() {
-		return errMaterialize
+		return errFetchScratchWriterUnconfirmed
 	}
 	retired, err := markDisposedFetchScratch(path, custody.identity)
 	if err != nil {

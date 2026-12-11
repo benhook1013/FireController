@@ -401,25 +401,35 @@ func freeFetchScratchSlot(ctx context.Context, quarantine string, dirs []string,
 }
 
 func cleanFetchScratchDirs(ctx context.Context, quarantine string, dirs []string, remove func(string) error) error {
-	left := 0
+	left, unconfirmed, permission, other := 0, 0, 0, 0
 	for _, dir := range dirs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := remove(filepath.Join(quarantine, dir)); err != nil {
 			left++
+			switch {
+			case errors.Is(err, errFetchScratchWriterUnconfirmed):
+				unconfirmed++
+			case errors.Is(err, os.ErrPermission):
+				permission++
+			default:
+				other++
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if left == 0 {
+		return nil
+	}
+	// Report only bounded categories, never filesystem names or raw errors.
+	causes := fmt.Sprintf("%d writer exit unconfirmed, %d permission denied, %d other", unconfirmed, permission, other)
 	if left >= maxQuarantinedFetches {
-		return fmt.Errorf("%w: all %d fetch scratch quarantine slots are occupied", errMaterialize, maxQuarantinedFetches)
+		return fmt.Errorf("%w: all %d fetch scratch quarantine slots are occupied (%s)", errMaterialize, maxQuarantinedFetches, causes)
 	}
-	if left > 0 {
-		return fmt.Errorf("%w: %d fetch scratch quarantine directories could not be removed", errMaterialize, left)
-	}
-	return nil
+	return fmt.Errorf("%w: %d fetch scratch quarantine directories could not be removed (%s)", errMaterialize, left, causes)
 }
 
 func (m *Manager) pinFetchObjects(cache string) func(context.Context, string, string) error {
