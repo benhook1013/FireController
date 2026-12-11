@@ -71,8 +71,8 @@ from pathlib import Path
 a=sys.argv[1:]
 with open(%q,'a') as log: log.write(json.dumps(a)+'\n')
 if 'init' in a and not Path(%q).exists():
- Path(%q).touch()
  Path(a[-1], 'setup-progress').touch()
+ Path(%q).touch()
  sys.exit(91)
 if 'fetch' in a:
  i=a.index('fetch')
@@ -93,6 +93,9 @@ os.execv(%q,[%q]+a)
 	cache, _ := manager.CachePath(77)
 	if err := manager.Fetch(context.Background(), 77, "owner/repo", candidate, base, ""); !errors.Is(err, errMaterialize) {
 		t.Fatalf("injected initialization failure: %v", err)
+	}
+	if _, err := os.Stat(flag); err != nil {
+		t.Fatal("controlled init did not write its partial state")
 	}
 	entries, err := os.ReadDir(cache)
 	if err != nil || len(entries) != 0 {
