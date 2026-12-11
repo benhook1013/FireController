@@ -1360,6 +1360,65 @@ func TestReviewPreStartVerificationOutageDoesNotReportSourceChanged(t *testing.T
 	}
 }
 
+func TestFinalVerificationClassifiesOperationalOutage(t *testing.T) {
+	for _, tc := range []struct {
+		name, usageCode, reviewCode string
+	}{
+		{"local Git unavailable", "usage_unavailable", "process_failed"},
+		{"workspace contents changed", "source_changed", "source_changed"},
+	} {
+		for _, review := range []bool{false, true} {
+			stage := "usage"
+			if review {
+				stage = "review"
+			}
+			t.Run(stage+"/"+tc.name, func(t *testing.T) {
+				f := newProcessFixture(t)
+				git, err := exec.LookPath("git")
+				if err != nil {
+					t.Fatal(err)
+				}
+				localGit := filepath.Join(f.dir, "verification-git")
+				if err := os.Symlink(git, localGit); err != nil {
+					t.Fatal(err)
+				}
+				manager, err := reviewworkspace.New(filepath.Join(f.dir, "private-data"), localGit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.manager = manager
+
+				change := "rm -- " + shellPath(localGit)
+				if tc.usageCode == "source_changed" {
+					change = "echo changed > " + shellPath(filepath.Join(f.workspace.Directory, "source.txt"))
+				}
+				emitUsage := fmt.Sprintf("printf '%%s' %s", shellPath(usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000)))
+				body := change + "\n" + emitUsage
+				if review {
+					body = "if [ \"$1\" = usage ]; then " + emitUsage + "; else " + change +
+						"; printf 'raw capture'; printf 'raw diagnostic' >&2; fi"
+				}
+				r := f.runner(t, body)
+				usage, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
+				if !review {
+					if usage != (Usage{}) || !errorCode(err, tc.usageCode) || outcomeUnknown(err) {
+						t.Fatalf("final usage verification returned %+v, %v; want no facts and %s", usage, err, tc.usageCode)
+					}
+					return
+				}
+				if err != nil || usage.Remaining != 4 {
+					t.Fatalf("initial usage: %+v %v", usage, err)
+				}
+				capture, err := r.Review(t.Context(), f.workspace)
+				if !errorCode(err, tc.reviewCode) || !outcomeUnknown(err) || !capture.Started || !capture.Exited ||
+					string(capture.Stdout) != "raw capture" || string(capture.Stderr) != "raw diagnostic" {
+					t.Fatalf("final review verification returned %+v, %v; want retained capture and uncertain %s", capture, err, tc.reviewCode)
+				}
+			})
+		}
+	}
+}
+
 func TestUsageProbeBecomesFenceableOnlyAtLaunch(t *testing.T) {
 	key := workspaceKey{directory: "prepared", repositoryCanonical: "owner/repo"}
 	newer := workspaceKey{directory: "newer", repositoryCanonical: key.repositoryCanonical}

@@ -112,6 +112,7 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 				return os.WriteFile(dst, b, 0o600)
 			}
 			var enteredSealed, attemptedSealed, sawStableCheck, updated bool
+			stableCheckAttempts := 0
 			var writerPackDir string
 			run := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
 				command := args
@@ -190,8 +191,12 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 						attemptedSealed = true
 					}
 				}
+				stableCheck := directory == stable && command[0] == "rev-list"
+				if stableCheck {
+					stableCheckAttempts++
+				}
 				out, completion, err := m.scratchFetchOutput(ctx, directory, "", args...)
-				if directory == stable && command[0] == "rev-list" {
+				if stableCheck {
 					want := []string{"--git-dir=" + stable, "rev-list", "--objects", "--missing=error", "--quiet", candidate, base}
 					if !reflect.DeepEqual(args, want) {
 						t.Fatalf("stable verification did not check the exact comparison: %q", args)
@@ -201,7 +206,7 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 				return out, completion, err
 			}
 			pins := func(_ context.Context, head, parent string) error {
-				if head != candidate || parent != base || !attemptedSealed || !sawStableCheck {
+				if head != candidate || parent != base || !attemptedSealed || !sawStableCheck || stableCheckAttempts != 1 {
 					t.Fatal("stable pins lacked both preflight and stable exact closure")
 				}
 				updated = true
@@ -230,7 +235,7 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 					t.Fatalf("verified frozen closure did not succeed unchanged: updated=%t stable=%v err=%v", updated, stableNames(), err)
 				}
 			} else {
-				if err == nil || updated || sawStableCheck || !reflect.DeepEqual(stableNames(), stableBefore) {
+				if err == nil || updated || stableCheckAttempts != 0 || !reflect.DeepEqual(stableNames(), stableBefore) {
 					t.Fatalf("incomplete sealed proof changed stable state: updated=%t stable=%v err=%v", updated, stableNames(), err)
 				}
 				if mode == "loose-only" && !enteredSealed {
