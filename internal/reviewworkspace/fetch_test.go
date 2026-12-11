@@ -620,7 +620,16 @@ func TestFetchCancellationBoundsAndCooperativeSerialization(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- f.fetch(ctx, 51, "owner/repo", f.candidate, f.base, "") }()
+	exited := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-exited:
+		case <-time.After(3 * time.Second):
+			t.Error("cancelled fixture fetch did not exit before fixture cleanup")
+		}
+	})
+	go func() { defer close(exited); done <- f.fetch(ctx, 51, "owner/repo", f.candidate, f.base, "") }()
 	startLimit := time.NewTimer(5 * time.Second)
 	defer startLimit.Stop()
 	ticker := time.NewTicker(5 * time.Millisecond)

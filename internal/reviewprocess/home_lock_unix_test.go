@@ -363,6 +363,10 @@ func TestSharedLoginLeaseReusableUnderRestrictiveUmask(t *testing.T) {
 		for _, mask := range []int{0200, 0400} {
 			t.Run(fmt.Sprintf("%04o", mask), func(t *testing.T) {
 				home := t.TempDir()
+				if err := writeAtomic(filepath.Join(home, ".coderabbit", "auth.json"), []byte("ordinary managed login fixture")); err != nil {
+					t.Fatal(err)
+				}
+				r := &Runner{home: home, homeRoot: t.TempDir()}
 				old := unix.Umask(mask)
 				defer unix.Umask(old)
 				path := filepath.Join(home, sharedLoginLeaseName)
@@ -392,10 +396,28 @@ func TestSharedLoginLeaseReusableUnderRestrictiveUmask(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				next = sync.OnceFunc(next)
 				defer next()
 				after, err := os.Stat(path)
 				if err != nil || !os.SameFile(before, after) {
 					t.Fatal("lease did not reuse its original inode", err)
+				}
+				next()
+				env, release, err := r.prepareHome(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release(false, true)
+				private := loginContractHome(t, env)
+				for _, dir := range []string{private, filepath.Join(private, ".coderabbit")} {
+					mode, err := os.Stat(dir)
+					if err != nil || mode.Mode().Perm() != 0700 {
+						t.Fatal("unsafe/unusable private directory mode", mode, err)
+					}
+				}
+				body, err := os.ReadFile(filepath.Join(private, ".coderabbit", "auth.json"))
+				if err != nil || string(body) != "ordinary managed login fixture" {
+					t.Fatal("managed login was not copied", err)
 				}
 			})
 		}
