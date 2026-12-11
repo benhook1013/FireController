@@ -367,7 +367,9 @@ func validateBatchConfiguration(b BatchConfig, configs []Config) error {
 // A credential-file alias must not create a second ownership ledger for the
 // same selector. Keep the persisted binding keyed by its original path.
 func sameRemoteCredential(a, b Config) bool {
-	if a.Remote != b.Remote {
+	an, ap, aok := strings.Cut(a.Remote, ":")
+	bn, bp, bok := strings.Cut(b.Remote, ":")
+	if !aok || !bok || an != bn || !strings.EqualFold(ap, bp) {
 		return false
 	}
 	ai, ae := os.Stat(a.RcloneConfig)

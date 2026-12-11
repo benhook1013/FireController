@@ -88,7 +88,7 @@ func TestLeaseProcessDeath(t *testing.T) {
 	p := leaseFile(t)
 	startup, cancelStartup := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancelStartup()
-	cmd := exec.CommandContext(startup, os.Args[0], "-test.run=^TestLeaseProcessDeath$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestLeaseProcessDeath$")
 	cmd.Env = append(os.Environ(), "FC_PHASE_TEST_CHILD="+p)
 	out, e := cmd.StdoutPipe()
 	if e != nil {
@@ -98,12 +98,23 @@ func TestLeaseProcessDeath(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer func() { cmd.Process.Kill(); cmd.Wait() }()
-	buf := make([]byte, 6)
-	if _, e = io.ReadFull(out, buf); e != nil || string(buf) != "ready\n" {
-		if startup.Err() != nil {
-			t.Fatalf("lease owner readiness: %v", startup.Err())
+	type readiness struct {
+		text string
+		err  error
+	}
+	ready := make(chan readiness, 1)
+	go func() {
+		buf := make([]byte, 6)
+		_, err := io.ReadFull(out, buf)
+		ready <- readiness{string(buf), err}
+	}()
+	select {
+	case result := <-ready:
+		if result.err != nil || result.text != "ready\n" {
+			t.Fatalf("lease owner readiness response %q: %v", result.text, result.err)
 		}
-		t.Fatalf("lease owner readiness response %q: %v", buf, e)
+	case <-startup.Done():
+		t.Fatalf("lease owner readiness: %v", startup.Err())
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer cancel()
