@@ -128,35 +128,37 @@ func removeFetchScratchEntry(ctx context.Context, root *os.Root, name string, de
 
 // Read and remove through the same pinned directory root. A replacement at
 // its original path must never become the parent of this batch's entry names.
-func emptyFetchScratchDir(ctx context.Context, root *os.Root, depth int) error {
+func emptyFetchScratchDir(ctx context.Context, root *os.Root, depth int) (result error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, dir.Close()) }()
+
+	// Retain the cursor so an unremovable first entry cannot keep the
+	// remaining entries from being visited. Store at most one entry error.
+	var first error
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		entries, done, err := readFetchScratchDirBatch(root)
-		if err != nil {
-			return err
+		entries, readErr := dir.ReadDir(32)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return errors.Join(first, readErr)
 		}
 		for _, entry := range entries {
-			if err := removeFetchScratchEntry(ctx, root, entry.Name(), depth); err != nil {
+			if err := removeFetchScratchEntry(ctx, root, entry.Name(), depth); err != nil && first == nil {
+				first = err
+			}
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		if done {
-			return nil
+		if errors.Is(readErr, io.EOF) {
+			return first
 		}
 	}
-}
-
-func readFetchScratchDirBatch(root *os.Root) ([]os.DirEntry, bool, error) {
-	dir, err := root.Open(".")
-	if err != nil {
-		return nil, false, err
-	}
-	entries, readErr := dir.ReadDir(32)
-	done := errors.Is(readErr, io.EOF)
-	if done {
-		readErr = nil
-	}
-	return entries, done, errors.Join(readErr, dir.Close())
 }

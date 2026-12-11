@@ -334,6 +334,13 @@ func (m *Manager) pinFetchObjects(cache string) func(context.Context, string, st
 		// Fixed private refs let a genuinely new pinned fetch negotiate retained
 		// ancestry. They never select source, track a remote branch or store a token.
 		for _, pin := range []struct{ ref, sha string }{{"refs/firecontroller/cache/candidate", candidateSHA}, {"refs/firecontroller/cache/base", baseSHA}} {
+			current, readErr := m.fetchOutput(operationCtx, cache, "", gitDir, "show-ref", "--verify", "--hash", pin.ref)
+			if operationCtx.Err() != nil {
+				return errMaterialize
+			}
+			if readErr == nil && current == pin.sha {
+				continue
+			}
 			if _, err := m.fetchOutput(operationCtx, cache, "", gitDir, "update-ref", pin.ref, pin.sha); err != nil {
 				if operationCtx.Err() != nil {
 					return errMaterialize
