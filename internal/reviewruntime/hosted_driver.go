@@ -368,6 +368,20 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 	if err := retryAllowanceRetention(ctx, d.wait, func() error {
 		return core.NormalizeStorageError(RetainHostedAllowance(ctx, d.captures, d.engine, attempt, anchor, fileCount, observed.Capture))
 	}); err != nil {
+		// CodeRabbit said reviews are available, but retaining that proof
+		// failed. Log the fixed refusal so the hold has a provable cause.
+		code, message := "unknown", ""
+		var refusal *core.Error
+		if errors.As(err, &refusal) {
+			code, message = refusal.Code, refusal.Message
+		}
+		slog.Warn("hosted allowance available but not retained", "operation", operation.ID, "pull", operation.PullNumber,
+			"code", code, "message", message, "anchor_observed_at", anchor.ObservedAt, "capture", observed.Capture.ID)
+		if reviewexec.PreparationStopRefusal(err) {
+			// A lane closed or changed mid-preparation is that deliberate stop,
+			// not an unproven allowance (11 Dec 2026, #140 closed at 23:22:06).
+			return preparation, err
+		}
 		return preparation, reviewHold("hosted_allowance_unproven")
 	}
 	if _, err := retainHostedBaseline(ctx, d.provider, d.captures, d.engine, attempt, anchor, actor, d.providerActor()); err != nil {

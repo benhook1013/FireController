@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -558,4 +559,23 @@ func TestRoundGrantLowersMaximum(t *testing.T) {
 	if c := roundRead(t, f, 2, "cli"); c.Maximum != 1 || c.Minimum != 0 || c.Closed {
 		t.Fatal("grant did not lower the maximum", c)
 	}
+}
+
+// A lane closed mid-preparation keeps its own stop reason (11 Dec 2026, #140).
+func TestPreparationStopRefusalKeepsDeliberateStops(t *testing.T) {
+	for err, want := range map[error]bool{
+		roundDenied("review_round_closed", "closed"):  true,
+		reviewHoldForTest("source_changed"):           true,
+		core.Fail("conflict", "changed", 409):         false,
+		errors.New("plain"):                           false,
+		core.Fail("storage_unavailable", "busy", 503): false,
+	} {
+		if got := PreparationStopRefusal(err); got != want {
+			t.Fatalf("%v: got %v, want %v", err, got, want)
+		}
+	}
+}
+
+func reviewHoldForTest(reason string) error {
+	return &core.Error{Code: "review_held", Message: "held", Status: 409, Details: map[string]string{"reason": reason}}
 }

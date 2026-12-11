@@ -3,6 +3,9 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
+	"errors"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 // RoundAdmission reads the operation-bound local grant before source/workspace
@@ -53,4 +56,13 @@ func roundControlRefusal(code string) bool {
 		return true
 	}
 	return false
+}
+
+// PreparationStopRefusal reports a refusal whose own code or held reason the
+// supervisor records as the stop (preparationReason), such as a lane closed
+// while preparation was running. A caller that would otherwise fold the error
+// into a generic hold returns it unchanged, so a deliberate stop stays one.
+func PreparationStopRefusal(err error) bool {
+	var failure *core.Error
+	return errors.As(err, &failure) && preparationReason(err) != "preparation_failed"
 }
