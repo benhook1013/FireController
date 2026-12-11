@@ -47,7 +47,9 @@ func TestLeaseCancellationAndRelease(t *testing.T) {
 		t.Fatal(e)
 	}
 	release()
-	r, e := Acquire(t.Context(), p)
+	reacquireCtx, stopReacquire := context.WithTimeout(t.Context(), time.Second)
+	defer stopReacquire()
+	r, e := Acquire(reacquireCtx, p)
 	if e != nil {
 		t.Fatal(e)
 	}

@@ -163,7 +163,14 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 		if rows.Scan(&id) != nil || !backupID.MatchString(id) {
 			return false, invalid()
 		}
-		size, err := bundleDiskBytes(ctx, filepath.Join(m.config.Destination, id))
+		path := filepath.Join(m.config.Destination, id)
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			if ctx.Err() != nil {
+				return false, unavailable()
+			}
+			continue
+		}
+		size, err := bundleDiskBytes(ctx, path)
 		if err != nil {
 			return false, err
 		}

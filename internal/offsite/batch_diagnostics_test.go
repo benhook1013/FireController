@@ -62,15 +62,15 @@ func (tr privateReadError) read(context.Context, string) ([]byte, error) { retur
 func TestBatchTimingPreservesTransportErrorAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(old)
 	tr := &batchTimedTransport{transport: memory()}
 	_, err := tr.read(ctx, "PRIVATE_REMOTE_MISSING_RECEIPT")
 	if err != notFound || tr.timings[0].calls != 1 || tr.timings[0].failures != 1 {
 		t.Fatal(err, tr.timings)
 	}
-	var logs bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	defer slog.SetDefault(old)
 	finish := beginBatchPhase(ctx, 2, "destination")
 	finish(err)
 	providerErr := errors.New("PRIVATE_PROVIDER_ERROR_TEXT")

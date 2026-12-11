@@ -59,6 +59,9 @@ func lockSession(c Config) (*session, error) {
 // Inspect only a destination with existing interruption artifacts. The
 // destination lock serializes the check of ledger custody and workspace ownership.
 func reclaimInterruptedDestination(ctx context.Context, c Config) error {
+	if ctx == nil || ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
 	found := false
 	for _, name := range []string{"work", "prepare.tar.gz", "pending.tar.gz"} {
 		if _, err := os.Lstat(filepath.Join(c.StateDir, name)); err == nil {
@@ -79,11 +82,20 @@ func reclaimInterruptedDestination(ctx context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
 	if err = reclaimWork(c); err != nil {
 		return err
 	}
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
 	if err = s.reclaimUncommittedPreparation(s.state.LastAttempt != nil); err != nil {
 		return err
+	}
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
 	}
 	return s.reclaimCompletedSpool(ctx)
 }

@@ -147,7 +147,7 @@ func validateItems(ctx context.Context, tx *sql.Tx) error {
 
 // validateLinkIndex reads at most one row beyond the bounded retained record.
 func validateLinkIndex(ctx context.Context, tx *sql.Tx, k recordKey, links []Link) error {
-	rows, err := tx.QueryContext(ctx, `SELECT target_type,target_ref,role FROM tracking_item_links WHERE project_id=? AND item_key=? ORDER BY target_type,target_ref,role LIMIT ?`, k.project, k.key, len(links)+1)
+	rows, err := tx.QueryContext(ctx, `SELECT target_type,target_ref,role,typeof(target_type),typeof(target_ref),typeof(role) FROM tracking_item_links WHERE project_id=? AND item_key=? ORDER BY target_type,target_ref,role LIMIT ?`, k.project, k.key, len(links)+1)
 	if err != nil {
 		return err
 	}
@@ -158,10 +158,11 @@ func validateLinkIndex(ctx context.Context, tx *sql.Tx, k recordKey, links []Lin
 	}
 	for rows.Next() {
 		var key [3]string
-		if err := rows.Scan(&key[0], &key[1], &key[2]); err != nil {
+		var kind [3]string
+		if err := rows.Scan(&key[0], &key[1], &key[2], &kind[0], &kind[1], &kind[2]); err != nil {
 			return err
 		}
-		if !expected[key] {
+		if kind != [3]string{"text", "text", "text"} || !expected[key] {
 			return unavailable()
 		}
 		delete(expected, key)
