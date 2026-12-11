@@ -34,4 +34,8 @@ func TestManagedDeletionCustodyFollowsDestinationAliases(t *testing.T) {
 	if held, err := m.deletionCustodyHeld(t.Context()); err != nil || held {
 		t.Fatal("a different destination inherited custody", held, err)
 	}
+	m.config.Destination = filepath.Join(t.TempDir(), "not-created-yet")
+	if held, err := m.deletionCustodyHeld(t.Context()); err != nil || held {
+		t.Fatal("a fresh destination inherited custody", held, err)
+	}
 }

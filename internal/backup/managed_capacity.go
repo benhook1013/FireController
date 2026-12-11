@@ -195,7 +195,8 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 // daemon accepts aliases in higher path components and stores the configured
 // spelling, so a reconfigured alias must not reopen a held destination. A
 // stored destination that is gone or is a different directory stays
-// independent; one that cannot be checked counts as held.
+// independent, as does a selected destination not created yet; one that
+// cannot be checked counts as held.
 func (m *Manager) deletionCustodyHeld(ctx context.Context) (bool, error) {
 	rows, err := m.store.DB().QueryContext(ctx, `SELECT DISTINCT destination FROM managed_backup_bundles WHERE source_instance_id=? AND state IN ('deleting','cleanup_failed')`, m.store.InstanceID())
 	if err != nil {
@@ -219,7 +220,12 @@ func (m *Manager) deletionCustodyHeld(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 		if current == nil {
-			if current, err = os.Stat(m.config.Destination); err != nil {
+			current, err = os.Stat(m.config.Destination)
+			if errors.Is(err, os.ErrNotExist) {
+				// A destination not created yet is not an existing held directory.
+				return false, nil
+			}
+			if err != nil {
 				return true, nil
 			}
 		}
