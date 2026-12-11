@@ -31,7 +31,21 @@ The full job can retain a short, clearly labelled resume section identifying sav
 
 A current job must be usable without retrieving an old job revision for missing standing instructions. Bring still-relevant scope, constraints and unresolved obligations into the current brief, checklist or attached record; use an existing authoritative document for genuinely separate maintained detail. Do not hide the current task behind “read revision X.”
 
-Use `jobs revision JOB_ID REVISION` / `job_revision_read` only for explicit historical comparison or provenance; `jobs history` / `job_history` discovers unknown revisions. Historical evidence does not revive superseded instructions or approval gates. Replace outdated current progress: automatic history preserves prior versions. Do not turn job history into a document store or a substitute for the current working record.
+Use `jobs revision JOB_ID REVISION` / `job_revision_read` only for explicit historical comparison or provenance; `jobs history` / `job_history` discovers unknown revisions. Historical evidence does not revive superseded instructions or approval gates. Replace outdated current progress and brief text: automatic history preserves prior versions. Do not turn job history into a document store or a substitute for the current working record.
+
+## Fold in new directions, don't append them
+
+When the human changes how a job is done, edit the brief so it reads as the current rules: change the rule the direction affects, and delete what it supersedes. Do not append dated "OWNER DECISION" or "DIRECT DIRECTION" paragraphs; history already keeps who said what and when. Remove a hold once it is lifted, an approval once it is used, and a temporary rule once its end condition passes. If a rule is still worth its provenance, one short clause (for example "Ben, 9 Dec") is enough.
+
+Put each direction where it belongs:
+
+- A rule for how this job is always done: the brief.
+- A rule for how this worker works on every job: the worker's role brief (`worker_role_replace`), not each job.
+- A one-off for one PR, finding or deadline (an extra round, an over-cap exception, a split): the job or note that owns that piece of work, resolved when used.
+
+## Spawn a job for new work
+
+Create a separate job, linked with `blocked_by` where it gates this one, when new work has its own outcome and its own end: a design, a split, an investigation, a fix outside this job's scope, or anything another worker should own. Keep the original job's brief at its standing scope and put the new job's id in progress while it matters. A long-running or standing job grows only its current position, never a list of every task it has touched. If the brief or progress keeps needing new sections, that is the signal to spawn.
 
 ## Edit only what changed
 
@@ -39,4 +53,4 @@ Use `jobs revision JOB_ID REVISION` / `job_revision_read` only for explicit hist
 
 For one checklist completion/reopen, use `jobs checklist-item JOB_ID ITEM_ID --done true|false --expect-checklist-revision N --key KEY` / `job_checklist_item_update`. The checklist revision and remaining item IDs are in the job read; full replacement is for restructuring. Checklist edits do not advance the job revision.
 
-Update at a material milestone, changed plan, blocker, handoff or completion. There is no required update after each command, test or merge, and no extra end-of-turn ritual. Complete a job when its outcome is achieved and record useful evidence and any actual unproven boundary. A worker's optional primary focus and pause remain separate from job status.
+Update at a material milestone, changed plan, blocker, handoff or completion. There is no required update after each command, test or merge, and no extra end-of-turn ritual. Progress is not a live ticker: several updates an hour mean it is being used as a log. Complete a job when its outcome is achieved and record useful evidence and any actual unproven boundary. A worker's optional primary focus and pause remain separate from job status.
