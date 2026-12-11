@@ -584,8 +584,12 @@ func TestReviewCancellationAndOutputBoundsAreUnknownAfterStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { _, err := r.Review(ctx, f.workspace); done <- err }()
+	type reviewResult struct {
+		capture Capture
+		err     error
+	}
+	done := make(chan reviewResult, 1)
+	go func() { capture, err := r.Review(ctx, f.workspace); done <- reviewResult{capture, err} }()
 	deadline := time.After(3 * time.Second)
 	for {
 		if _, err := os.Stat(started); err == nil {
@@ -599,9 +603,9 @@ func TestReviewCancellationAndOutputBoundsAreUnknownAfterStart(t *testing.T) {
 	}
 	cancel()
 	select {
-	case err := <-done:
-		if !outcomeUnknown(err) {
-			t.Fatalf("canceled process not marked uncertain: %v", err)
+	case outcome := <-done:
+		if !outcomeUnknown(outcome.err) || !outcome.capture.Started || !outcome.capture.Interrupted {
+			t.Fatalf("canceled process not marked interrupted: started=%v interrupted=%v err=%v", outcome.capture.Started, outcome.capture.Interrupted, outcome.err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("canceled process did not return within bound")
@@ -614,7 +618,7 @@ func TestReviewCancellationAndOutputBoundsAreUnknownAfterStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	capture, err := r2.Review(context.Background(), f2.workspace)
-	if !outcomeUnknown(err) || !capture.Started || len(capture.Stdout) > maxReviewOutput {
+	if !outcomeUnknown(err) || !capture.Started || !capture.Interrupted || len(capture.Stdout) > maxReviewOutput {
 		t.Fatalf("output-bound result capture=%d started=%v err=%v", len(capture.Stdout), capture.Started, err)
 	}
 	if strings.Contains(err.Error(), f2.dir) || strings.Contains(err.Error(), "x") {

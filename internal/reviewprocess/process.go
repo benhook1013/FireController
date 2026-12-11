@@ -522,6 +522,7 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 		return result.capture, refusal
 	}
 	if err := r.manager.Verify(ctx, workspace); err != nil {
+		result.capture.Interrupted = result.capture.Started
 		if ctx.Err() != nil || reviewworkspace.IsOperationalError(err) {
 			return result.capture, processError("process_failed", result.capture.Started)
 		}
@@ -530,6 +531,7 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 	// A terminal provider response does not prove that the owned group exited.
 	// Preserve the raw capture and leave the dispatch outcome uncertain.
 	if result.err != nil || result.capture.Started && !result.capture.Exited {
+		result.capture.Interrupted = result.capture.Started
 		return result.capture, processError("process_failed", result.capture.Started)
 	}
 	return result.capture, nil

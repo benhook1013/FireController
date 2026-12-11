@@ -95,3 +95,24 @@ func TestFetchScratchRetainsExactWitnessUntilDispositionRenameCanRetry(t *testin
 		t.Fatalf("retried witness did not reclaim slot: %v, %v", dirs, err)
 	}
 }
+
+func TestFreeFetchScratchSlotRefreshesRenamedResidue(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"fetch-rename", "fetch-free"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := freeFetchScratchSlot(t.Context(), root, []string{"fetch-rename", "fetch-free"}, func(path string) error {
+		if filepath.Base(path) == "fetch-rename" {
+			if err := os.Rename(path, filepath.Join(root, disposedFetchScratchPrefix+"rename")); err != nil {
+				t.Fatal(err)
+			}
+			return errors.New("synthetic transient removal failure")
+		}
+		return os.Remove(path)
+	})
+	if err != nil || len(got) != 1 || got[0] != disposedFetchScratchPrefix+"rename" {
+		t.Fatal("stale scratch inventory", got, err)
+	}
+}
