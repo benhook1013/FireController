@@ -128,6 +128,10 @@ func TestLaunchPermitVerifiesWithoutGlobalLockAndStillMustBeFresh(t *testing.T) 
 			if !verified {
 				t.Fatal("launch ran before verification")
 			}
+			if !r.mu.TryLock() {
+				t.Fatal("process creation held the runner-wide lock")
+			}
+			r.mu.Unlock()
 			launches++
 			return nil
 		}
@@ -171,7 +175,11 @@ func TestPendingQuotaObservationScopesWaitToOlderMatchingProbes(t *testing.T) {
 		other: {launched: 1, organization: "owner"},
 	}}
 	r.nextGeneration.Store(1)
-	order := r.beginPendingQuotaZero(observation, "owner")
+	r.now = time.Now
+	order, observedAt := r.beginPendingQuotaZero(observation, "owner")
+	if observedAt.IsZero() {
+		t.Fatal("quota observation did not retain its registration time")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.usageGeneration[newer] = usageQuery{launched: order + 1, organization: "owner"}

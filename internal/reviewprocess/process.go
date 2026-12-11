@@ -244,13 +244,12 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	read := func() (Usage, error) {
 		releaseZero()
 		return r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization, generation, func(stdout []byte, usable bool) {
-			capturedAt = r.now()
 			if !usable {
 				return
 			}
 			// Register the provisional hold at collection, before parsing
 			// bounded output. A nonzero or unproven result releases it.
-			observedZero = r.beginPendingQuotaZero(key, expectedOrganization)
+			observedZero, capturedAt = r.beginPendingQuotaZero(key, expectedOrganization)
 			result, err := parseUsage(stdout, expectedRepository, expectedOrganization)
 			if err != nil || result.Remaining != 0 {
 				releaseZero()
@@ -344,7 +343,7 @@ func (r *Runner) fenceOlderQuotaPermits(key workspaceKey, organization string, z
 	}
 }
 
-func (r *Runner) beginPendingQuotaZero(key workspaceKey, organization string) uint64 {
+func (r *Runner) beginPendingQuotaZero(key workspaceKey, organization string) (uint64, time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.pendingQuotaZeros == nil {
@@ -352,7 +351,7 @@ func (r *Runner) beginPendingQuotaZero(key workspaceKey, organization string) ui
 	}
 	order := r.nextGeneration.Add(1)
 	r.pendingQuotaZeros[order] = pendingQuotaZero{key.repositoryCanonical, organization, make(chan struct{})}
-	return order
+	return order, r.now()
 }
 
 // pendingQuotaWait is called under r.mu, in the same admission check that
@@ -369,21 +368,37 @@ func (r *Runner) pendingQuotaWait(key workspaceKey) <-chan struct{} {
 }
 
 func (r *Runner) startUsageProbe(ctx context.Context, key workspaceKey, token uint64, verify func(context.Context) error, launch func() error) error {
-	return r.lockVerifiedLaunch(ctx, verify, func() error {
+	var startedOrder uint64
+	if err := r.lockVerifiedLaunch(ctx, verify, func() error {
 		query := r.usageGeneration[key]
 		if query.generation != token {
 			return processError("usage_unavailable", false)
 		}
-		// Order at admission to Start, not after the child can produce output.
-		launched := r.nextGeneration.Add(1)
-		if err := launch(); err != nil {
-			return err
-		}
-		query.launched = launched
+		// Publish the launch reservation before releasing the lock so a
+		// newer observation can fence this probe during OS process creation.
+		startedOrder = r.nextGeneration.Add(1)
+		query.launched = startedOrder
 		query.positiveFenced = false
 		r.usageGeneration[key] = query
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	err := ctx.Err()
+	if err == nil {
+		err = launch()
+	}
+	if err != nil {
+		r.mu.Lock()
+		query := r.usageGeneration[key]
+		if query.generation == token && query.launched == startedOrder {
+			query.launched = 0
+			query.positiveFenced = false
+			r.usageGeneration[key] = query
+		}
+		r.mu.Unlock()
+	}
+	return err
 }
 
 func (r *Runner) readUsage(ctx context.Context, workspace reviewworkspace.Workspace, repository, organization string, token uint64, markCapture func([]byte, bool)) (Usage, error) {
@@ -581,9 +596,11 @@ func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, ex
 			if wait = r.pendingQuotaWait(key); wait != nil {
 				return errQuotaObservationPending
 			}
+			// Consuming the permit commits this one launch reservation.
+			// No process creation or callback runs under the runner lock.
 			delete(r.permits, key)
 			delete(r.usageGeneration, key)
-			return launch()
+			return nil
 		})
 		if err == errQuotaObservationPending {
 			// Never keep the runner mutex or reuse an earlier source
@@ -604,8 +621,11 @@ func (r *Runner) startWithReviewPermit(ctx context.Context, key workspaceKey, ex
 				return processError("process_failed", false)
 			}
 		}
-		if err != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return processError("process_failed", false)
+		}
+		if err == nil {
+			return launch()
 		}
 		return err
 	}

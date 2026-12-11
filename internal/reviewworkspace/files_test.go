@@ -267,11 +267,18 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 				}
 				script = "printf changed > source.txt || exit 73\n" + script
 			}
+			ctx := t.Context()
 			if tc.name == "output_bound" {
-				script = "/bin/cat " + reviewCountShellQuote(output) + "\nexit 73"
+				script = "/bin/cat " + reviewCountShellQuote(output) + "\nexec /bin/sleep 30"
+				waitCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				defer cancel()
+				ctx = waitCtx
 			}
 			m := reviewCountGit(t, f, script)
-			count, err := m.ReviewFileCount(t.Context(), w)
+			count, err := m.ReviewFileCount(ctx, w)
+			if ctx.Err() != nil {
+				t.Fatal("workspace read did not return before its test timeout")
+			}
 			if err == nil || count != 0 || strings.Contains(err.Error(), f.root) || strings.Contains(err.Error(), privatePath) || tc.output != "" && strings.Contains(err.Error(), tc.output) {
 				t.Fatal("invalid comparison count accepted or disclosed private details")
 			}
