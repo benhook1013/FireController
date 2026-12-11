@@ -167,6 +167,7 @@ func (m *Manager) retain(ctx context.Context) (result error) {
 		phase = "next_candidate"
 	}
 }
+
 // verifyKeepersObserved checks the safety floor: the newest retained copy must
 // pass current restore validation before any older copy can be removed. Older
 // keepers are not rehashed: they protect nothing about this deletion, their
