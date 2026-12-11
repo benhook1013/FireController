@@ -89,6 +89,7 @@ The service implements project-scoped jobs, durable messages and native CLI/host
 - [Inherited evidence](inherited-evidence.md) records source provenance and disposition of existing behavior and tests.
 - [Source-pass adjudication](source-review.md) records independent extraction coverage and the main worker's evidence-backed decisions.
 - [Design decisions](decisions.md) records the selected technical direction and remaining implementation selection work.
+- [Behaviour register](behaviour-register.md) lists behaviours Ben decided, each pinned to a test; breaking one needs Ben's OK.
 - [Delivery plan](delivery.md) records implementation sequence and actual validation status.
 - [Proof records](records/) keep each contract's past executed proof, QA upgrades and validation narratives, linked from that contract's last section. They are history, not contract text.
 
