@@ -15,6 +15,7 @@ import { reviewQueueDescription, ReviewOperationWaitBadge, type ReviewQueueDetai
 import { CompactReviewFinding } from './review-finding-display';
 import { ReviewObligations } from './review-obligations';
 import { ReviewRoutedFindings } from './review-routed-findings';
+import { ReviewDeferredFindings } from './review-deferred-findings';
 import {
   useCallback,
   useContext,
@@ -1160,6 +1161,7 @@ function ReviewQueueWindow({
               (page.configured ? (
                 <>
                   {!history && <ReviewRoutedFindings />}
+                  {!history && <ReviewDeferredFindings />}
                   <ReviewNotice history={history} />
                   {!history && fronts.error && <p className="notice">Review position could not be loaded.</p>}
                   {!history && progress.error && (
@@ -1565,6 +1567,7 @@ export function ReviewPullView() {
               />
             </ul>
             <ReviewRoutedFindings number={number} />
+            <ReviewDeferredFindings number={number} />
             <ReviewObligations number={number} excludeRoutes />
             <ReviewRoundHistory
               key={number}

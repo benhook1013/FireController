@@ -65,6 +65,12 @@ type ReviewAdjudication struct {
 	Findings               []FindingDecision                          `json:"findings"`
 }
 
+// A deferred finding is valid but not worth fixing now. Like a rejection it is
+// a closed decision with no fix, so it never blocks a PR, and it stays listable
+// for a later harvest instead of being buried in rejection reasons.
+var decidedFindingDispositions = []string{"accepted", "rejected", "deferred"}
+var storedFindingDispositions = []string{"unadjudicated", "accepted", "rejected", "deferred", "routed"}
+
 func adjudicationStorageError() error {
 	return core.Fail("storage_unavailable", "Stored review adjudication is unavailable.", 500)
 }
@@ -106,7 +112,7 @@ func loadReviewAdjudication(ctx context.Context, tx EvidenceQuery, project, id s
 		if !validOperationalDecision(finding) {
 			return evidence, state, adjudicationStorageError()
 		}
-		if finding.Finding != int64(i) || finding.Disposition != "unadjudicated" && finding.Disposition != "accepted" && finding.Disposition != "rejected" && finding.Disposition != "routed" || !safeText(finding.Reason, 2048) || !safeText(finding.ProofNote, 2048) {
+		if finding.Finding != int64(i) || !slices.Contains(storedFindingDispositions, finding.Disposition) || !safeText(finding.Reason, 2048) || !safeText(finding.ProofNote, 2048) {
 			return evidence, state, adjudicationStorageError()
 		}
 		if finding.Disposition == "routed" {
@@ -347,7 +353,7 @@ func freezeReviewCounts(ctx context.Context, tx *sql.Tx, evidence ReviewEvidence
 				return routeStorageError()
 			}
 			counts.Routed++
-		case "rejected":
+		case "rejected", "deferred":
 		default:
 			return conflict()
 		}
@@ -441,7 +447,7 @@ func (e *Engine) applyFindingDecision(ctx context.Context, tx *sql.Tx, scope cor
 		return "", invalid()
 	}
 	f := &state.Findings[request.Finding]
-	if request.Disposition == "rejected" && (f.FixSHA != "" || f.OperationalProof != nil) {
+	if request.Disposition != "accepted" && (f.FixSHA != "" || f.OperationalProof != nil) {
 		return "", conflict()
 	}
 	var at string
@@ -485,7 +491,7 @@ func applyFindingFix(state *ReviewAdjudication, request FindingFixRequest) (stri
 }
 
 func validFindingDecisionAction(request FindingDecisionRequest) bool {
-	return !(request.Finding < 0 || request.Finding >= 100 || request.ExpectedRouteRevision < 0 || request.ExpectedRouteRevision == math.MaxInt64 || request.Disposition != "accepted" && request.Disposition != "rejected" || !safeText(request.Reason, 2048) || strings.TrimSpace(request.Reason) == "")
+	return !(request.Finding < 0 || request.Finding >= 100 || request.ExpectedRouteRevision < 0 || request.ExpectedRouteRevision == math.MaxInt64 || !slices.Contains(decidedFindingDispositions, request.Disposition) || !safeText(request.Reason, 2048) || strings.TrimSpace(request.Reason) == "")
 }
 
 func validFindingFixAction(request FindingFixRequest) bool {

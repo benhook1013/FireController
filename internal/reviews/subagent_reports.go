@@ -161,7 +161,7 @@ func subagentRun(in SubagentRecordRequest, sourceID, actor, at string) (RunInput
 		if disposition == "" {
 			disposition = "unadjudicated"
 		}
-		if !oneOf(disposition, "unadjudicated", "accepted", "rejected") || !nativeAdjudicationText(f.Reason, 2048, disposition != "unadjudicated") || disposition == "unadjudicated" && (f.Reason != "" || in.Finalized) {
+		if !oneOf(disposition, "unadjudicated", "accepted", "rejected", "deferred") || !nativeAdjudicationText(f.Reason, 2048, disposition != "unadjudicated") || disposition == "unadjudicated" && (f.Reason != "" || in.Finalized) {
 			return run, validationError("Each decided finding requires its own reason; finalize after every decision.")
 		}
 		next := Finding{SourceFindingID: sourceID + ":finding:" + strconv.Itoa(i), Title: f.Title, Detail: f.Detail, Severity: f.Severity, Disposition: disposition, DecisionReason: f.Reason}
@@ -345,7 +345,7 @@ func validateSubagentUpdate(in SubagentUpdateRequest) error {
 	}
 	seen := map[int64]bool{}
 	for _, d := range in.Decisions {
-		if d.Finding < 0 || d.Finding >= 100 || seen[d.Finding] || !oneOf(d.Disposition, "accepted", "rejected") || !nativeAdjudicationText(d.Reason, 2048, true) {
+		if d.Finding < 0 || d.Finding >= 100 || seen[d.Finding] || !oneOf(d.Disposition, "accepted", "rejected", "deferred") || !nativeAdjudicationText(d.Reason, 2048, true) {
 			return validationError("Use unique finding indexes, decisions and explicit reasons.")
 		}
 		seen[d.Finding] = true

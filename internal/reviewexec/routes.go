@@ -130,7 +130,7 @@ func validReviewRoute(r ReviewRoute) bool {
 		if r.Reason != "" || r.ActorID != "" || r.DecidedAt != "" || r.FixSHA != "" {
 			return false
 		}
-	case "accepted", "rejected":
+	case "accepted", "rejected", "deferred":
 		decided, ok := routeTimestamp(r.DecidedAt)
 		if !ok || decided.Before(created) || decided.After(updated) || !identifier.MatchString(r.ActorID) || strings.TrimSpace(r.Reason) == "" {
 			return false
@@ -404,13 +404,13 @@ func (e *Engine) mutateFindingRoute(ctx context.Context, scope core.Scope, key, 
 	})
 }
 func (e *Engine) DecideFindingRoute(ctx context.Context, scope core.Scope, key, id string, request FindingRouteDecisionRequest) (json.RawMessage, error) {
-	if ctx == nil || e == nil || e.store == nil || !validFindingRouteID(id) || request.ExpectedRevision == nil || *request.ExpectedRevision < 1 || *request.ExpectedRevision == math.MaxInt64 || request.Disposition != "accepted" && request.Disposition != "rejected" || !safeText(request.Reason, 2048) || strings.TrimSpace(request.Reason) == "" {
+	if ctx == nil || e == nil || e.store == nil || !validFindingRouteID(id) || request.ExpectedRevision == nil || *request.ExpectedRevision < 1 || *request.ExpectedRevision == math.MaxInt64 || !slices.Contains(decidedFindingDispositions, request.Disposition) || !safeText(request.Reason, 2048) || strings.TrimSpace(request.Reason) == "" {
 		return nil, invalid()
 	}
 	expected := *request.ExpectedRevision
 	request.ExpectedRevision = &expected
 	return e.mutateFindingRoute(ctx, scope, key, id, "adjudicated", expected, request, func(r *ReviewRoute, at string) error {
-		if r.FixSHA != "" && request.Disposition == "rejected" {
+		if r.FixSHA != "" && request.Disposition != "accepted" {
 			return conflict()
 		}
 		r.Disposition, r.Reason, r.ActorID, r.DecidedAt = request.Disposition, request.Reason, scope.PrincipalID, at

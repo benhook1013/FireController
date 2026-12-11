@@ -14,7 +14,7 @@ export type ReviewRoutedFindingsOptions = { pullNumber?: number; cursor?: string
 export type ReviewRoutedFindingItem = {
   id: string;
   kind: 'native' | 'carried';
-  state: 'open' | 'fixed' | 'rejected' | 'resolved';
+  state: 'open' | 'fixed' | 'rejected' | 'deferred' | 'resolved';
   source_pull_numbers: number[];
   target_pull_number?: number;
   target_state: 'open' | 'closed' | 'merged' | 'unknown' | 'unassigned';
@@ -27,7 +27,7 @@ export type ReviewRoutedFindingsPage = {
   project_id: string;
   view: 'pull' | 'attention';
   pull_number: number;
-  counts: { open: number; fixed: number; rejected: number; resolved: number };
+  counts: { open: number; fixed: number; rejected: number; deferred?: number; resolved: number };
   items: ReviewRoutedFindingItem[];
   cursor?: string;
   has_more: boolean;
@@ -44,7 +44,7 @@ export type ReviewRoutedFindingDetail = {
     target_pull_number: number;
     state: 'active' | 'superseded';
     revision: number;
-    disposition: 'unadjudicated' | 'accepted' | 'rejected';
+    disposition: 'unadjudicated' | 'accepted' | 'rejected' | 'deferred';
     routing_reason: string;
     routing_actor_id: string;
     reason: string;
@@ -237,7 +237,7 @@ function RoutedFindingRow({ item, number }: { item: ReviewRoutedFindingItem; num
         : item.source_pull_numbers.includes(number)
           ? 'Outgoing'
           : 'Carried route';
-  const states = { open: 'Open', fixed: 'Fixed', rejected: 'Rejected', resolved: 'Resolved' };
+  const states = { open: 'Open', fixed: 'Fixed', rejected: 'Rejected', deferred: 'Deferred', resolved: 'Resolved' };
   const issue =
     item.target_state === 'closed'
       ? 'Receiving PR is closed; this route remains open.'
@@ -352,6 +352,11 @@ function RoutedFindingsList({ number }: { number?: number }) {
             <span className="review-routed-count review-routed-count-rejected">
               Rejected: <strong>{page.counts.rejected}</strong>
             </span>
+            {(page.counts.deferred ?? 0) > 0 && (
+              <span className="review-routed-count review-routed-count-deferred">
+                Deferred: <strong>{page.counts.deferred}</strong>
+              </span>
+            )}
             {page.counts.resolved > 0 && (
               <span className="review-routed-count review-routed-count-resolved">
                 Resolved: <strong>{page.counts.resolved}</strong>

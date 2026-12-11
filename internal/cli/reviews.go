@@ -32,6 +32,11 @@ func parseReview(call invocation, args []string) (invocation, bool) {
 		call.reviewScheduling, ok = parseReviewScheduling(args)
 		return call, ok
 	}
+	if call.subcommand == "deferred" {
+		var ok bool
+		call.reviewDeferred, ok = parseReviewDeferred(args)
+		return call, ok
+	}
 	if call.subcommand == "activity" {
 		var ok bool
 		call.reviewActivity, ok = parseReviewActivity(args)
@@ -209,6 +214,8 @@ func executeReview(ctx context.Context, service *client.Client, call invocation)
 		return executeReviewScheduling(ctx, service, call.reviewScheduling)
 	case "activity":
 		return service.ReviewActivity(ctx, call.reviewActivity)
+	case "deferred":
+		return service.ReviewDeferred(ctx, call.reviewDeferred)
 	case "operations":
 		return service.ReviewOperations(ctx, call.reviewOperations)
 	case "ci-wait":

@@ -86,6 +86,7 @@ import type {
   ReviewRoutedFindingsPage,
   ReviewRoutedFindingDetail,
 } from './review-routed-findings';
+import type { ReviewDeferredOptions, ReviewDeferredPage } from './review-deferred-findings';
 
 // The service owns response sizes: list pages stop at their item and byte
 // budgets and every JSON response is capped at 16 MiB (core.MaxResponseBytes).
@@ -541,7 +542,8 @@ const reviewOutcomes = new Set([
 ]);
 const reviewAttemptStates = new Set([...reviewOutcomes, 'preparing', 'held']);
 const severities = ['info', 'low', 'medium', 'high', 'critical', 'unknown'];
-const findingDispositions = ['unadjudicated', 'accepted', 'routed', 'rejected'];
+const findingDispositions = ['unadjudicated', 'accepted', 'routed', 'rejected', 'deferred'];
+const routeDispositions = ['unadjudicated', 'accepted', 'rejected', 'deferred'];
 const noteKinds = ['reminder', 'source'];
 const noteStatuses = ['pending', 'consumed', 'dismissed'];
 const mapKinds = ['workstream', 'return_point', 'section'];
@@ -913,8 +915,7 @@ function validReviewFinding(value: unknown): value is ReviewFinding {
     (value.display_severity === undefined || severities.includes(value.display_severity)) &&
     findingDispositions.includes(value.disposition) &&
     (value.route === undefined ||
-      (['active', 'superseded'].includes(value.route.state) &&
-        ['unadjudicated', 'accepted', 'rejected'].includes(value.route.disposition)))
+      (['active', 'superseded'].includes(value.route.state) && routeDispositions.includes(value.route.disposition)))
   );
 }
 function reviewQuery(snapshot?: string): URLSearchParams {
@@ -2784,6 +2785,28 @@ export class Api {
       throw new ApiError('invalid_response', 'The service returned invalid current review fronts.');
     return value as ReviewFronts;
   }
+  async reviewDeferredFindings(options: ReviewDeferredOptions = {}, signal?: AbortSignal): Promise<ReviewDeferredPage> {
+    if (options.pullNumber !== undefined && !pullNumber(options.pullNumber))
+      throw new ApiError('invalid_request', 'Select a PR.');
+    const query = pageOptions(options);
+    if (options.pullNumber !== undefined) query.set('pull_number', String(options.pullNumber));
+    const value = await this.finiteGet(withQuery(this.projectRoute('reviews/deferred'), query), signal);
+    if (
+      !validPage(value) ||
+      value.project_id !== this.projectId ||
+      typeof value.total !== 'number' ||
+      !value.items.every(
+        (item) =>
+          record(item) &&
+          typeof item.title === 'string' &&
+          typeof item.reason === 'string' &&
+          typeof item.run_id === 'string' &&
+          pullNumber(Number(item.pull_number)),
+      )
+    )
+      throw new ApiError('invalid_response', 'The service returned invalid deferred findings.');
+    return value as unknown as ReviewDeferredPage;
+  }
   async reviewRoutedFindings(
     options: ReviewRoutedFindingsOptions = {},
     signal?: AbortSignal,
@@ -3357,7 +3380,7 @@ function validRoutedFindingsPage(
         typeof item.id === 'string' &&
         typeof item.title === 'string' &&
         ['native', 'carried'].includes(String(item.kind)) &&
-        ['open', 'fixed', 'rejected', 'resolved'].includes(String(item.state)) &&
+        ['open', 'fixed', 'rejected', 'deferred', 'resolved'].includes(String(item.state)) &&
         ['open', 'closed', 'merged', 'unknown', 'unassigned'].includes(String(item.target_state)) &&
         numbers(item.source_pull_numbers),
     )
@@ -3376,7 +3399,7 @@ function validRoutedFindingDetail(
     value.route.id === selected &&
     value.route.project_id === project &&
     ['active', 'superseded'].includes(String(value.route.state)) &&
-    ['unadjudicated', 'accepted', 'rejected'].includes(String(value.route.disposition)) &&
+    routeDispositions.includes(String(value.route.disposition)) &&
     ['info', 'low', 'medium', 'high', 'critical', 'unknown'].includes(String(value.source_finding.severity)) &&
     typeof value.source_finding.title === 'string'
   );

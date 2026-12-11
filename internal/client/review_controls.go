@@ -192,7 +192,7 @@ func controlHex(value string, length int) bool {
 	return err == nil
 }
 func ValidateReviewDecisionRequest(r ReviewDecisionRequest) error {
-	if !validControlRevision(r.ExpectedRevision) || !validControlRevision(r.ExpectedRouteRevision) || r.Finding < 0 || r.Finding >= 100 || !oneReviewOf(r.Disposition, "accepted", "rejected") || !controlText(r.Reason, 2048, true) {
+	if !validControlRevision(r.ExpectedRevision) || !validControlRevision(r.ExpectedRouteRevision) || r.Finding < 0 || r.Finding >= 100 || !oneReviewOf(r.Disposition, "accepted", "rejected", "deferred") || !controlText(r.Reason, 2048, true) {
 		return mutationValidation()
 	}
 	return nil
@@ -393,7 +393,7 @@ func (c *Client) ReviewAdjudication(ctx context.Context, id string) (ReviewAdjud
 		return ReviewAdjudication{}, invalidResponse()
 	}
 	for i, f := range value.Findings {
-		if f.Finding != int64(i) || !oneReviewOf(f.Disposition, "unadjudicated", "accepted", "routed", "rejected") || !controlText(f.Reason, 2048, false) || !controlText(f.ProofNote, 2048, false) {
+		if f.Finding != int64(i) || !oneReviewOf(f.Disposition, "unadjudicated", "accepted", "routed", "rejected", "deferred") || !controlText(f.Reason, 2048, false) || !controlText(f.ProofNote, 2048, false) {
 			return ReviewAdjudication{}, invalidResponse()
 		}
 		if (f.Disposition == "routed") != (f.RouteID != "") || f.RouteID != "" && ValidateReviewRouteID(f.RouteID) != nil {

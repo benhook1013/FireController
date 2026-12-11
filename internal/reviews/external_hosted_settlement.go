@@ -170,7 +170,7 @@ func ExternalHostedFinalizedRunAccepted(ctx context.Context, q HistoryQuery, pro
 	}
 	rows, err := q.QueryContext(ctx, `SELECT disposition,fix_sha,proof_note,resolved_at, `+proofColumn+`,
  disposition='accepted' AND length(fix_sha)=40 AND fix_sha NOT GLOB '*[^0-9a-f]*' AND trim(proof_note)!='' AND resolved_at!='',
- disposition='rejected' AND fix_sha='' AND proof_note='' AND resolved_at=''
+ disposition IN ('rejected','deferred') AND fix_sha='' AND proof_note='' AND resolved_at=''
  FROM review_finding_versions WHERE project_id=? AND run_id=? AND run_version_revision=? LIMIT ?`, project, id, revision, found+1)
 	if err != nil {
 		return 0, err

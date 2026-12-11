@@ -4,6 +4,7 @@ import { useWorkspace } from './workspace';
 import { githubRepositoryURL } from './github-links';
 import { RelativeTime } from './relative-time';
 import type { ReviewFinding } from './types';
+import './review-deferred-findings.css';
 
 function label(value: string): string {
   const text = value.replaceAll('_', ' ');
@@ -36,7 +37,9 @@ export function CompactReviewFinding({ finding }: { finding: ReviewFinding }) {
         <h4 className="review-finding-compact-title">{finding.title}</h4>
         <span className="review-finding-badges">
           <span className={`badge review-severity-${severity}`}>{severityLabel}</span>
-          <span className="badge neutral">{label(finding.disposition)}</span>
+          <span className={`badge ${finding.disposition === 'deferred' ? 'review-disposition-deferred' : 'neutral'}`}>
+            {label(finding.disposition)}
+          </span>
         </span>
       </div>
       {rationale.text && (
@@ -140,7 +143,9 @@ export function CompactReviewFinding({ finding }: { finding: ReviewFinding }) {
               <p>
                 {route?.disposition === 'rejected'
                   ? 'Receiving finding rejected; no fix claimed.'
-                  : 'No fix commit recorded.'}
+                  : route?.disposition === 'deferred' || finding.disposition === 'deferred'
+                    ? 'Deferred: valid but not fixed now; no fix claimed.'
+                    : 'No fix commit recorded.'}
               </p>
             )}
             <EditorialMarkdown compact>{proof || 'No proof note recorded.'}</EditorialMarkdown>

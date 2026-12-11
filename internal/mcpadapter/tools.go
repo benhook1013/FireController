@@ -128,6 +128,7 @@ type arguments struct {
 	evidenceView               client.ReviewEvidenceViewOptions
 	ciWatchTargets             []client.CIWatchTarget
 	reviewActivity             client.ReviewActivityOptions
+	reviewDeferred             client.ReviewDeferredOptions
 	reviewScheduling           client.ConfigureReviewSchedulingRequest
 	reviewPullScheduling       client.ConfigureReviewPullSchedulingRequest
 	reviewOperations           client.ReviewOperationsOptions
@@ -174,7 +175,7 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 	definitions = append(definitions, trackingDefinitions()...)
 	definitions = append(definitions, messageWaitDefinition())
 	definitions = append(definitions, ciWatchDefinition())
-	definitions = append(definitions, reviewActivityDefinition())
+	definitions = append(definitions, reviewActivityDefinition(), reviewDeferredDefinition())
 	definitions = append(definitions, actionsDiagnosticDefinition(), actionsRunDiagnosticDefinition(), actionsJobLogDefinition())
 	definitions = append(definitions, reviewSchedulingDefinitions()...)
 	definitions = append(definitions, operationListDefinition(), reviewWatchDefinition())
@@ -426,6 +427,8 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 					value, err = service.ActionsLiveness(ctx, args.actionsDiagnostic)
 				case "review_activity_read":
 					value, err = service.ReviewActivity(ctx, args.reviewActivity)
+				case "review_deferred_list":
+					value, err = service.ReviewDeferred(ctx, args.reviewDeferred)
 				case "review_selection_decision_history":
 					value, err = service.ReviewSelectionDecisionHistory(ctx, args.roundChannel, args.decisionBefore, args.limit)
 				case "review_lane_diagnostic":

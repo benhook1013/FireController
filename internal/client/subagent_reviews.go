@@ -137,17 +137,17 @@ func ValidateSubagentRecordRequest(in SubagentRecordRequest) error {
 		switch f.Disposition {
 		case "", "unadjudicated":
 			if f.Reason != "" {
-				return field("reason", "Leave reason empty until the finding is accepted or rejected.")
+				return field("reason", "Leave reason empty until the finding is decided.")
 			}
 			if in.Finalized {
 				return field("disposition", "Accept or reject each finding before finalized:true.")
 			}
-		case "accepted", "rejected":
+		case "accepted", "rejected", "deferred":
 			if !controlText(f.Reason, 2048, true) {
 				return field("reason", "Supply a nonblank decision reason of at most 2048 UTF-8 bytes.")
 			}
 		default:
-			return field("disposition", "Use unadjudicated, accepted or rejected.")
+			return field("disposition", "Use unadjudicated, accepted, rejected or deferred.")
 		}
 	}
 	body, err := json.Marshal(in)
@@ -165,7 +165,7 @@ func ValidateSubagentUpdateRequest(in SubagentUpdateRequest) error {
 	}
 	seen := map[int64]bool{}
 	for _, d := range in.Decisions {
-		if d.Finding < 0 || d.Finding >= 100 || seen[d.Finding] || !oneReviewOf(d.Disposition, "accepted", "rejected") || !controlText(d.Reason, 2048, true) {
+		if d.Finding < 0 || d.Finding >= 100 || seen[d.Finding] || !oneReviewOf(d.Disposition, "accepted", "rejected", "deferred") || !controlText(d.Reason, 2048, true) {
 			return mutationValidation()
 		}
 		seen[d.Finding] = true

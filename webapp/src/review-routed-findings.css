@@ -49,6 +49,12 @@
   border-color: #88c89a;
   color: #236239;
 }
+.review-routed-count-deferred,
+.review-routed-deferred .review-routed-state {
+  background: var(--fc-parked_background, #e5e0d4);
+  border-color: #c9bb98;
+  color: var(--fc-parked_text, #82704c);
+}
 .review-routed-count-rejected,
 .review-routed-rejected .review-routed-state {
   background: #edf0f4;

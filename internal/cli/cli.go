@@ -87,6 +87,7 @@ type invocation struct {
 	reviewCIDiagnostics   bool
 	ciWatch               *ciWatchInvocation
 	reviewActivity        client.ReviewActivityOptions
+	reviewDeferred        client.ReviewDeferredOptions
 	reviewScheduling      *reviewSchedulingInvocation
 
 	reviewQueueChange   *reviewQueueChangeInvocation

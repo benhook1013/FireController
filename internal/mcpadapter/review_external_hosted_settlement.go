@@ -45,7 +45,7 @@ func externalHostedSettlementDefinition() definition {
 	}
 	finding := object(map[string]any{
 		"finding_id":  boundedText(256),
-		"disposition": map[string]any{"type": "string", "enum": []string{"accepted", "rejected"}},
+		"disposition": map[string]any{"type": "string", "enum": []string{"accepted", "rejected", "deferred"}},
 		"reason":      boundedText(2048),
 		"fix_sha":     map[string]any{"type": "string", "pattern": "^[a-f0-9]{40}$"},
 		"proof_note":  boundedText(2048),

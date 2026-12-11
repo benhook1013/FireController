@@ -78,7 +78,7 @@ func validateNativeAdjudication(input NativeAdjudication) (map[string]NativeFind
 	counts := NativeCounts{Found: int64(len(input.Findings))}
 	var fixed int64
 	for _, finding := range input.Findings {
-		if !nativeAdjudicationText(finding.SourceFindingID, 256, true) || !oneOf(finding.Disposition, "unadjudicated", "accepted", "routed", "rejected") || !nativeAdjudicationText(finding.DecisionReason, 2048, false) || !nativeAdjudicationText(finding.Actor, 128, false) || !nativeAdjudicationText(finding.ProofNote, 2048, false) {
+		if !nativeAdjudicationText(finding.SourceFindingID, 256, true) || !oneOf(finding.Disposition, "unadjudicated", "accepted", "routed", "rejected", "deferred") || !nativeAdjudicationText(finding.DecisionReason, 2048, false) || !nativeAdjudicationText(finding.Actor, 128, false) || !nativeAdjudicationText(finding.ProofNote, 2048, false) {
 			return nil, counts, 0, validationError("Use valid native finding identities, decisions and bounded proof.")
 		}
 		if finding.Disposition == "routed" && !validFindingRoute(finding.Route, 0, true) || finding.Disposition != "routed" && finding.Route != nil {

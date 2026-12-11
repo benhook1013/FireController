@@ -116,7 +116,7 @@ func ValidateReviewRouteRequest(r ReviewRouteRequest) error {
 	return nil
 }
 func ValidateReviewRouteDecisionRequest(r ReviewRouteDecisionRequest) error {
-	if r.ExpectedRevision < 1 || !validControlRevision(r.ExpectedRevision) || !oneReviewOf(r.Disposition, "accepted", "rejected") || !controlText(r.Reason, 2048, true) {
+	if r.ExpectedRevision < 1 || !validControlRevision(r.ExpectedRevision) || !oneReviewOf(r.Disposition, "accepted", "rejected", "deferred") || !controlText(r.Reason, 2048, true) {
 		return mutationValidation()
 	}
 	return nil
@@ -177,7 +177,7 @@ func validRouteSourceFinding(f ReviewEvidenceFinding) bool {
 	return controlText(f.Title, reviewprovider.MaxFindingTitleBytes, true) && controlText(f.Detail, reviewprovider.MaxFindingDetailBytes, false) && oneReviewOf(f.Severity, "info", "low", "medium", "high", "critical", "unknown") && (f.Path == "" || controlPath(f.Path)) && f.StartLine >= 0 && f.EndLine >= 0 && (f.StartLine == 0 || f.EndLine == 0 || f.EndLine >= f.StartLine)
 }
 func validFindingRoute(r ReviewFindingRoute) bool {
-	if ValidateReviewRouteID(r.ID) != nil || !(r.TargetPullNumber == 0 || validPullNumber(r.TargetPullNumber)) || r.Revision < 1 || !oneReviewOf(r.State, "active", "superseded") || !oneReviewOf(r.Disposition, "unadjudicated", "accepted", "rejected") || !controlText(r.Reason, 2048, false) || !controlText(r.ProofNote, 2048, false) {
+	if ValidateReviewRouteID(r.ID) != nil || !(r.TargetPullNumber == 0 || validPullNumber(r.TargetPullNumber)) || r.Revision < 1 || !oneReviewOf(r.State, "active", "superseded") || !oneReviewOf(r.Disposition, "unadjudicated", "accepted", "rejected", "deferred") || !controlText(r.Reason, 2048, false) || !controlText(r.ProofNote, 2048, false) {
 		return false
 	}
 	if r.Disposition == "unadjudicated" {
@@ -210,7 +210,7 @@ func (c *Client) ReviewFindingRoutes(ctx context.Context, number int64, options 
 	}
 	seen := map[string]bool{}
 	for _, r := range value.Items {
-		if ValidateReviewRouteID(r.ID) != nil || seen[r.ID] || r.Revision < 1 || ValidateReviewEvidenceID(r.SourceEvidenceID) != nil || r.Finding < 0 || r.Finding >= 100 || !validPullNumber(r.SourcePullNumber) || r.SourcePullNumber == number || r.TargetPullNumber != number || !oneReviewOf(r.Disposition, "unadjudicated", "accepted", "rejected") || r.HasFix && r.Disposition != "accepted" || !controlTime(r.CreatedAt) {
+		if ValidateReviewRouteID(r.ID) != nil || seen[r.ID] || r.Revision < 1 || ValidateReviewEvidenceID(r.SourceEvidenceID) != nil || r.Finding < 0 || r.Finding >= 100 || !validPullNumber(r.SourcePullNumber) || r.SourcePullNumber == number || r.TargetPullNumber != number || !oneReviewOf(r.Disposition, "unadjudicated", "accepted", "rejected", "deferred") || r.HasFix && r.Disposition != "accepted" || !controlTime(r.CreatedAt) {
 			return ReviewRoutePage{}, invalidResponse()
 		}
 		seen[r.ID] = true

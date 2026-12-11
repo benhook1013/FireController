@@ -149,7 +149,7 @@ func receivingRouteResolved(route *reviews.FindingRoute) (bool, error) {
 		if route.Disposition == "accepted" {
 			return false, nil
 		}
-		if route.Disposition == "rejected" {
+		if route.Disposition == "rejected" || route.Disposition == "deferred" {
 			return true, nil
 		}
 		return false, adjudicationStorageError()

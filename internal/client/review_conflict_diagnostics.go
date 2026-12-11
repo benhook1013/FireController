@@ -26,7 +26,7 @@ func safeReviewConflictDetails(value map[string]any) map[string]any {
 	finding, ok := value["finding"].(float64)
 	sha, shaOK := value["current_fix_sha"].(string)
 	disposition, dispositionOK := value["current_disposition"].(string)
-	if !ok || finding < 0 || finding >= 100 || finding != float64(int64(finding)) || !shaOK || sha != "" && !controlHex(sha, 40) || !dispositionOK || !oneReviewOf(disposition, "unadjudicated", "accepted", "rejected", "routed") {
+	if !ok || finding < 0 || finding >= 100 || finding != float64(int64(finding)) || !shaOK || sha != "" && !controlHex(sha, 40) || !dispositionOK || !oneReviewOf(disposition, "unadjudicated", "accepted", "rejected", "deferred", "routed") {
 		return nil
 	}
 	out["finding"], out["current_fix_sha"], out["current_disposition"] = int64(finding), sha, disposition

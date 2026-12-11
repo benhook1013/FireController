@@ -651,7 +651,7 @@ export interface ReviewFindingRoute {
   target_pull_number: number;
   revision: number;
   state: 'active'|'superseded';
-  disposition: 'unadjudicated'|'accepted'|'rejected';
+  disposition: 'unadjudicated'|'accepted'|'rejected'|'deferred';
   reason: string;
   actor: string;
   decided_at: string;
@@ -674,7 +674,7 @@ export interface ReviewFinding {
   title: string;
   detail: string;
   severity: 'info'|'low'|'medium'|'high'|'critical'|'unknown';
-  disposition: 'unadjudicated'|'accepted'|'routed'|'rejected';
+  disposition: 'unadjudicated'|'accepted'|'routed'|'rejected'|'deferred';
   decision_reason: string;
   actor: string;
   decided_at: string;

@@ -198,7 +198,7 @@ func handledAttentionEvidence(ctx context.Context, tx *sql.Tx, project string, p
 			return false, nil
 		}
 		switch finding.Disposition {
-		case "rejected":
+		case "rejected", "deferred":
 		case "accepted":
 			if !finding.hasProof() {
 				return false, nil
