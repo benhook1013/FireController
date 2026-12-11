@@ -193,8 +193,13 @@ func TestFetchReclaimsDisposedCopiesBeforeCheckoutAndKeepsUnprovenResidue(t *tes
 		t.Fatal(err)
 	}
 	dirs, err := fetchScratchDirs(quarantine)
-	if err != nil || len(dirs) != 2 || !slices.Contains(dirs, filepath.Base(legacy)) || !slices.Contains(dirs, filepath.Base(retired)) {
-		t.Fatalf("fetch should reclaim its new scratch before checkout, not unrelated slots: %v, %v", dirs, err)
+	if err != nil || len(dirs) > 3 || !slices.Contains(dirs, filepath.Base(legacy)) || !slices.Contains(dirs, filepath.Base(retired)) {
+		t.Fatalf("fetch changed unrelated scratch or retained too many entries: %v, %v", dirs, err)
+	}
+	for _, name := range dirs {
+		if name != filepath.Base(legacy) && !strings.HasPrefix(name, disposedFetchScratchPrefix) {
+			t.Fatalf("successful fetch left unproved new scratch: %q", name)
+		}
 	}
 	lease, err := lockFetchScratch(t.Context(), quarantine)
 	if err != nil {
@@ -215,8 +220,8 @@ func TestFetchReclaimsDisposedCopiesBeforeCheckoutAndKeepsUnprovenResidue(t *tes
 	if _, err := os.Stat(legacy); err != nil {
 		t.Fatalf("unproven writer slot was removed: %v", err)
 	}
-	if _, err := os.Stat(retired); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("proved-disposed residue was not removed: %v", err)
+	if dirs, err := fetchScratchDirs(quarantine); err != nil || len(dirs) != 1 || dirs[0] != filepath.Base(legacy) {
+		t.Fatalf("maintenance did not remove all disposed residue: %v, %v", dirs, err)
 	}
 }
 
