@@ -12,7 +12,7 @@ import (
 // one, no repeated consecutive state, a set first revision, known projects and
 // the per-scope set-variable bound.
 func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT project_id,key,typeof(key)='text',revision,`+storedValue+`,actor_id,created_at
+	rows, err := tx.QueryContext(ctx, `SELECT project_id,key,typeof(key)='text',CASE WHEN typeof(revision)='integer' THEN revision END,`+storedValue+`,actor_id,created_at
         FROM operator_variable_history ORDER BY project_id,key,revision`)
 	if err != nil {
 		return err
@@ -33,15 +33,16 @@ func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 		var p, k, actor, at string
-		var rev int64
+		var storedRevision sql.NullInt64
 		var value sql.NullString
 		var textKey, unset bool
-		if err = rows.Scan(&p, &k, &textKey, &rev, &value, &unset, &actor, &at); err != nil {
+		if err = rows.Scan(&p, &k, &textKey, &storedRevision, &value, &unset, &actor, &at); err != nil {
 			return err
 		}
-		if !textKey || !opvarsmodel.ValidKey(k) || !value.Valid && !unset {
+		if !textKey || !storedRevision.Valid || !opvarsmodel.ValidKey(k) || !value.Valid && !unset {
 			return unavailable()
 		}
+		rev := storedRevision.Int64
 		if _, err = scanEntry(value, rev, actor, at); err != nil {
 			return err
 		}
