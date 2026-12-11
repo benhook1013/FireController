@@ -119,17 +119,22 @@ func pathsOverlap(a, b string) bool {
 	return pathsOverlapResolved(a, b, resolveBatchPrefix, resolveBatchPrefix)
 }
 
-// Only the configured source may be a dangling symlink. Read its target
-// and prove it disjoint without weakening validation of mutation paths.
+// Only the configured source may have one dangling symlink boundary. Prove
+// its intended target disjoint without weakening mutation-path validation.
 func sourcePathOverlaps(source, other string) bool {
 	return pathsOverlapResolved(source, other, resolveSourcePrefix, resolveBatchPrefix)
 }
 
 func resolveSourcePrefix(path string) (string, bool) {
-	if resolved, ok := resolveBatchPrefix(path); ok {
-		return resolved, true
+	return resolveBatchPrefixWithSourceLink(path, true)
+}
+
+func resolveDanglingSourceLink(path string) (string, bool) {
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return "", false
 	}
-	target, err := os.Readlink(path)
+	target, err := os.Readlink(filepath.Join(parent, filepath.Base(path)))
 	if err != nil {
 		return "", false
 	}
@@ -148,14 +153,12 @@ func resolveSourcePrefix(path string) (string, bool) {
 		return "", false
 	}
 	if !filepath.IsAbs(target) {
-		parent, err := filepath.EvalSymlinks(filepath.Dir(path))
-		if err != nil {
+		if filepath.VolumeName(target) != "" || os.IsPathSeparator(target[0]) {
 			return "", false
 		}
 		target = filepath.Join(parent, target)
 	}
-	// No recursive interpretation of another dangling link or cycle.
-	// The current supported case is the original link to a removed volume.
+	// Keep the target walker strict: no second dangling link or cycle.
 	return resolveBatchPrefix(filepath.Clean(target))
 }
 
@@ -200,27 +203,41 @@ func pathsOverlapResolved(a, b string, resolveA, resolveB func(string) (string, 
 }
 
 func resolveBatchPrefix(path string) (string, bool) {
+	return resolveBatchPrefixWithSourceLink(path, false)
+}
+
+func resolveBatchPrefixWithSourceLink(path string, allowSourceLink bool) (string, bool) {
 	var tail []string
 	for {
 		resolved, err := filepath.EvalSymlinks(path)
-		if err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", false
 			}
-			return resolved, true
+			info, statErr := os.Lstat(path)
+			switch {
+			case errors.Is(statErr, os.ErrNotExist):
+				parent := filepath.Dir(path)
+				if parent == path {
+					return "", false
+				}
+				tail = append(tail, filepath.Base(path))
+				path = parent
+				continue
+			case statErr == nil && allowSourceLink && info.Mode()&os.ModeSymlink != 0:
+				var ok bool
+				resolved, ok = resolveDanglingSourceLink(path)
+				if !ok {
+					return "", false
+				}
+			default:
+				return "", false
+			}
 		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", false
+		for i := len(tail) - 1; i >= 0; i-- {
+			resolved = filepath.Join(resolved, tail[i])
 		}
-		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
-			return "", false
-		}
-		parent := filepath.Dir(path)
-		if parent == path {
-			return "", false
-		}
-		tail = append(tail, filepath.Base(path))
-		path = parent
+		return resolved, true
 	}
 }
 
