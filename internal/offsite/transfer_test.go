@@ -323,11 +323,12 @@ func TestOffsiteUnknownOrChangedRemoteObjectsNeverPruned(t *testing.T) {
 	}
 	m.files[f.c.Remote+"/unrelated-important-object"] = []byte("preserve")
 	old := f.c.Remote + "/" + f.c.InstanceID + "/" + first.ID + "/archive.tar.gz"
-	m.files[old] = []byte("changed foreign data")
+	foreign := bytes.Repeat([]byte("Z"), len(m.files[old]))
+	m.files[old] = foreign
 	f.bundle(t)
 	_, err := push(t.Context(), f.c, m)
 	wantCode(t, err, "offsite_remote_conflict")
-	if m.deletes != 0 || string(m.files[old]) != "changed foreign data" || string(m.files[f.c.Remote+"/unrelated-important-object"]) != "preserve" {
+	if m.deletes != 0 || !bytes.Equal(m.files[old], foreign) || string(m.files[f.c.Remote+"/unrelated-important-object"]) != "preserve" {
 		t.Fatal("deleted unproven objects")
 	}
 }
