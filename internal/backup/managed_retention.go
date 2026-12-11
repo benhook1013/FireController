@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func manifestHash(m Manifest) (string, error) {
@@ -36,7 +38,124 @@ var errManagedRetentionDeferred = errors.New("managed retention deferred")
 // budget. This result is emitted only once all eligible pruning has settled.
 var errManagedRetentionSafetyFloor = errors.New("managed retention safety copy exceeds byte budget")
 
-func (m *Manager) retain(ctx context.Context) (result error) {
+// errManagedRetentionKeeperDropped reports a completed pass that dropped a
+// protected copy proven missing or corrupt. Retention and growth continue; the
+// one failed retention status is the operator alert, cleared by the next pass.
+var errManagedRetentionKeeperDropped = errors.New("managed retention dropped an unusable keeper")
+
+// managedKeeperUnusable is a protected copy proven missing or corrupt.
+type managedKeeperUnusable struct{ id, reason string }
+
+func (e *managedKeeperUnusable) Error() string { return "managed keeper " + e.reason }
+
+// classifyKeeperFailure separates proof of a bad protected copy from a check
+// that could not finish. Only a missing root or a definite validation failure
+// is proof; cancellation, deadlines and other errors remain unknown.
+func classifyKeeperFailure(ctx context.Context, path, id string, err error) error {
+	if ctx.Err() != nil || errors.Is(err, errManagedVerificationInterrupted) && !isBackupInvalid(err) {
+		return err
+	}
+	if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+		return &managedKeeperUnusable{id: id, reason: "missing"}
+	}
+	if isBackupInvalid(err) {
+		return &managedKeeperUnusable{id: id, reason: "corrupt"}
+	}
+	return err
+}
+
+func isBackupInvalid(err error) bool {
+	var e *core.Error
+	return errors.As(err, &e) && e.Code == "backup_invalid"
+}
+
+// retain runs retention passes, dropping each protected copy a pass proves
+// missing or corrupt so fresh copies can take its place. Bad copies' bytes
+// are never deleted here and still count against the byte budget.
+func (m *Manager) retain(ctx context.Context) error {
+	dropped := false
+	for i := 0; i < 8; i++ {
+		err := m.retainPass(ctx)
+		var bad *managedKeeperUnusable
+		if !errors.As(err, &bad) {
+			if err == nil && dropped {
+				return errManagedRetentionKeeperDropped
+			}
+			return err
+		}
+		if err := m.recordUnusableKeeper(ctx, bad); err != nil {
+			return err
+		}
+		slog.WarnContext(context.WithoutCancel(ctx), "Managed backup keeper dropped", "bundle_id", bad.id, "reason", bad.reason)
+		dropped = true
+	}
+	return unavailable()
+}
+
+func (m *Manager) recordUnusableKeeper(ctx context.Context, bad *managedKeeperUnusable) error {
+	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), managedSettlementTimeout)
+	defer cancel()
+	return m.store.BackgroundWrite(settle, func(ctx context.Context, tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO managed_backup_unusable(bundle_id,destination,source_instance_id,manifest_sha256,reason,recorded_at) SELECT id,destination,source_instance_id,manifest_sha256,?,? FROM managed_backup_bundles WHERE id=? AND destination=? AND source_instance_id=? AND state='retained'`, bad.reason, managedStamp(m.now()), bad.id, m.config.Destination, m.store.InstanceID())
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return invalid()
+		}
+		return nil
+	})
+}
+
+// unusableBytes is the disk space still held by dropped copies. A missing
+// copy holds none; a corrupt one is measured leniently since its layout is
+// no longer trusted. Both count against the retained-byte budget.
+func (m *Manager) unusableBytes(ctx context.Context) (int64, error) {
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT bundle_id FROM managed_backup_unusable WHERE destination=? AND source_instance_id=?`, m.config.Destination, m.store.InstanceID())
+	if err != nil {
+		return 0, unavailable()
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil || !backupID.MatchString(id) {
+			rows.Close()
+			return 0, invalid()
+		}
+		ids = append(ids, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return 0, unavailable()
+	}
+	var total int64
+	for _, id := range ids {
+		entries := 0
+		walkErr := filepath.WalkDir(filepath.Join(m.config.Destination, id), func(_ string, d os.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			entries++
+			if entries > maxArtifacts+10 {
+				return errors.New("too many entries")
+			}
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if info, e := d.Info(); e == nil && info.Mode().IsRegular() {
+				total += info.Size()
+			}
+			return nil
+		})
+		if walkErr != nil && !errors.Is(walkErr, os.ErrNotExist) {
+			return 0, unavailable()
+		}
+	}
+	return total, nil
+}
+
+func (m *Manager) retainPass(ctx context.Context) (result error) {
 	started := time.Now()
 	phase := "admission"
 	keepers, candidates, deleted := 0, 0, 0
@@ -62,7 +181,7 @@ func (m *Manager) retain(ctx context.Context) (result error) {
 		return err
 	}
 	var candidate int
-	if err := m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT 1 OFFSET ?)`, m.config.Destination, m.store.InstanceID(), keep).Scan(&candidate); err != nil {
+	if err := m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id) ORDER BY sequence DESC LIMIT 1 OFFSET ?)`, m.config.Destination, m.store.InstanceID(), keep).Scan(&candidate); err != nil {
 		return unavailable()
 	}
 	if candidate == 0 {
@@ -88,7 +207,7 @@ func (m *Manager) retain(ctx context.Context) (result error) {
 			return unavailable()
 		}
 		var b ownedBundle
-		err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT 1 OFFSET ?`, m.config.Destination, m.store.InstanceID(), keep).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
+		err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id) ORDER BY sequence DESC LIMIT 1 OFFSET ?`, m.config.Destination, m.store.InstanceID(), keep).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
 		if errors.Is(err, sql.ErrNoRows) {
 			if oversized {
 				return errManagedRetentionSafetyFloor
@@ -179,7 +298,7 @@ func (m *Manager) verifyKeepersObserved(ctx context.Context, keep int, verified 
 		return invalid()
 	}
 	var b ownedBundle
-	err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT 1`, m.config.Destination, m.store.InstanceID()).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
+	err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id) ORDER BY sequence DESC LIMIT 1`, m.config.Destination, m.store.InstanceID()).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return invalid()
 	}
@@ -187,7 +306,7 @@ func (m *Manager) verifyKeepersObserved(ctx context.Context, keep int, verified 
 		return unavailable()
 	}
 	if _, _, err := m.verifyOwnedBundleForRetention(ctx, b, true); err != nil {
-		return err
+		return classifyKeeperFailure(ctx, filepath.Join(b.destination, b.id), b.id, err)
 	}
 	if verified != nil {
 		verified()

@@ -86,24 +86,56 @@ func TestDeferredMaintenanceCompletesBeforeNewSnapshot(t *testing.T) {
 	}
 }
 
-func TestDeferredMaintenanceTrueErrorBlocksNewGrowth(t *testing.T) {
+// A corrupt keeper is set aside, never deleted, and fresh copies replace it.
+// This replaces 56ff5d49's rule that a failed keeper stopped all growth.
+func TestCorruptKeeperIsReplacedByFreshBackups(t *testing.T) {
 	f, m := deferredFixture(t)
+	bundles := retainedIntegrityBundles(t, m)
+	corrupt := filepath.Join(bundles[0].destination, bundles[0].id, "manifest.json")
+	if e := os.WriteFile(corrupt, []byte("corrupt keeper"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	created := 0
+	original := m.create
+	m.create = func(ctx context.Context, s *core.Store, dir, dest string) (createdBundle, error) {
+		created++
+		return original(ctx, s, dir, dest)
+	}
+	_ = m.attempt(t.Context())
+	if created != 1 {
+		t.Fatal("corrupt keeper stopped a fresh backup", created)
+	}
+	if body, e := os.ReadFile(corrupt); e != nil || string(body) != "corrupt keeper" {
+		t.Fatal("set-aside copy was changed or deleted", e)
+	}
+	var reason string
+	if e := f.store.DB().QueryRow(`SELECT reason FROM managed_backup_unusable WHERE bundle_id=?`, bundles[0].id).Scan(&reason); e != nil || reason != "corrupt" {
+		t.Fatal("corrupt keeper not recorded", reason, e)
+	}
+	if e := m.attempt(t.Context()); e != nil {
+		t.Fatal("retention did not recover after the replacement", e)
+	}
+	status, e := ReadStatus(t.Context(), f.dir)
+	if e != nil || status.Retention.State != "complete" {
+		t.Fatal("alert did not clear", status, e)
+	}
+}
+
+// Unfinished maintenance lets growth continue only under the byte budget,
+// counting set-aside copies; at the budget it stops with the alert.
+func TestFailedMaintenanceStopsGrowthAtBudget(t *testing.T) {
+	_, m := deferredFixture(t)
 	bundles := retainedIntegrityBundles(t, m)
 	if e := os.WriteFile(filepath.Join(bundles[0].destination, bundles[0].id, "manifest.json"), []byte("corrupt keeper"), 0600); e != nil {
 		t.Fatal(e)
 	}
+	m.config.MaxBytes = 1
 	m.create = func(context.Context, *core.Store, string, string) (createdBundle, error) {
-		t.Fatal("created despite failed keeper proof")
+		t.Fatal("grew past the byte budget")
 		return createdBundle{}, nil
 	}
-	for i := 0; i < 2; i++ {
-		if e := m.attempt(t.Context()); e == nil {
-			t.Fatal("true corruption masked")
-		}
-	}
-	status, e := ReadStatus(t.Context(), f.dir)
-	if e != nil || status.Retention.State != "failed" || status.Retention.Reason != "backup_retention_failed" {
-		t.Fatal(status, e)
+	if e := m.attempt(t.Context()); e == nil {
+		t.Fatal("budget stop not reported")
 	}
 }
 

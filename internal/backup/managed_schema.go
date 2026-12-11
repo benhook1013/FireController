@@ -19,8 +19,18 @@ func EnsureManagedSchema(ctx context.Context, store *core.Store) error {
 	}); err != nil {
 		return err
 	}
+	// A protected copy proven missing or corrupt leaves the keeper set so a
+	// fresh copy can replace it. Its row stays retained for older binaries,
+	// which then fall back to stopping growth; its bytes are never deleted.
+	if err := store.EnsureSchema(ctx, managedUnusableDomain, []string{
+		`CREATE TABLE managed_backup_unusable(bundle_id TEXT PRIMARY KEY,destination TEXT NOT NULL,source_instance_id TEXT NOT NULL,manifest_sha256 TEXT NOT NULL,reason TEXT NOT NULL CHECK(reason IN ('missing','corrupt')),recorded_at TEXT NOT NULL)`,
+	}); err != nil {
+		return err
+	}
 	return store.EnsureSchema(ctx, "managed_backup_publications", []string{
 		`CREATE TABLE managed_backup_publication_holds(bundle_id TEXT PRIMARY KEY,destination TEXT NOT NULL,source_instance_id TEXT NOT NULL,manifest_sha256 TEXT NOT NULL,summary_json TEXT NOT NULL)`,
 		`CREATE INDEX managed_backup_publication_destination ON managed_backup_publication_holds(destination,source_instance_id)`,
 	})
 }
+
+const managedUnusableDomain = "managed_backup_unusable"

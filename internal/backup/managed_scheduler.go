@@ -402,7 +402,19 @@ func (m *Manager) attempt(parent context.Context) error {
 				return core.Fail("backup_retention_failed", "Managed maintenance requires retained creation history; existing owned bundles are preserved.", 503)
 			}
 		} else if err := m.maintain(parent); err != nil {
-			return err
+			// Unfinished or failed maintenance deletes nothing more, but it no
+			// longer stops fresh copies while the retained bytes, bad copies
+			// included, are under budget. This replaces 56ff5d49's rule that
+			// any maintenance debt blocked growth (Ben, 11 Dec 2026).
+			if parent.Err() != nil {
+				return err
+			}
+			check, done := context.WithTimeout(parent, m.config.Timeout)
+			exhausted, budgetErr := m.retainedByteBudgetReached(check)
+			done()
+			if budgetErr != nil || exhausted {
+				return err
+			}
 		}
 	}
 	ctx, cancel := context.WithTimeout(parent, m.config.Timeout)
@@ -507,6 +519,9 @@ func (m *Manager) maintain(parent context.Context) error {
 	})
 	if saveErr != nil {
 		return saveErr
+	}
+	if errors.Is(err, errManagedRetentionKeeperDropped) {
+		return core.Fail("backup_retention_failed", "A protected backup was missing or corrupt; it was set aside without deletion and newer backups replace it.", 503)
 	}
 	if err != nil {
 		return core.Fail("backup_retention_failed", "Managed retention failed; the newest verified backup remains retained.", 503)

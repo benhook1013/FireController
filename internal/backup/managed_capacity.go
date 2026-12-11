@@ -15,8 +15,12 @@ import (
 // Count only this instance's registered copies. Stat sizes select a capacity
 // boundary; they never substitute for verified ownership and usable keepers.
 func (m *Manager) retentionCount(ctx context.Context) (int, bool, error) {
-	budget := m.retainedByteBudget()
-	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT ?`, m.config.Destination, m.store.InstanceID(), m.config.Keep)
+	held, err := m.unusableBytes(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	budget := max(m.retainedByteBudget()-held, 0)
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id) ORDER BY sequence DESC LIMIT ?`, m.config.Destination, m.store.InstanceID(), m.config.Keep)
 	if err != nil {
 		return 0, false, unavailable()
 	}
@@ -40,8 +44,12 @@ func (m *Manager) retentionCount(ctx context.Context) (int, bool, error) {
 		if !backupID.MatchString(id) {
 			return 0, false, invalid()
 		}
-		size, err := bundleDiskBytes(ctx, filepath.Join(m.config.Destination, id))
+		path := filepath.Join(m.config.Destination, id)
+		size, err := bundleDiskBytes(ctx, path)
 		if err != nil {
+			if _, statErr := os.Lstat(path); ctx.Err() == nil && errors.Is(statErr, os.ErrNotExist) {
+				return 0, false, &managedKeeperUnusable{id: id, reason: "missing"}
+			}
 			return 0, false, err
 		}
 		if size > budget-used {
@@ -141,12 +149,19 @@ func boundedBundleDiskBytes(ctx context.Context, path string, limit int) (int64,
 // Count all retained copies (not just the newest Keep) until their cumulative
 // bytes meet the budget. Count overflow alone does not exhaust the byte budget.
 func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
-	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC`, m.config.Destination, m.store.InstanceID())
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' AND NOT EXISTS(SELECT 1 FROM managed_backup_unusable u WHERE u.bundle_id=managed_backup_bundles.id) ORDER BY sequence DESC`, m.config.Destination, m.store.InstanceID())
 	if err != nil {
 		return false, unavailable()
 	}
 	defer rows.Close()
-	remaining := m.retainedByteBudget()
+	held, err := m.unusableBytes(ctx)
+	if err != nil {
+		return false, err
+	}
+	remaining := m.retainedByteBudget() - held
+	if remaining <= 0 {
+		return true, nil
+	}
 	for rows.Next() {
 		var id string
 		if rows.Scan(&id) != nil || !backupID.MatchString(id) {

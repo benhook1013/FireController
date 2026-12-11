@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -82,9 +83,17 @@ func TestManagedRetentionRequiresKeeperCurrentRestoreValidation(t *testing.T) {
 	registerLegacySemanticKeeper(t, m, bundles[0])
 	before := restoreTree(t, m.config.Destination)
 	m.config.Keep = 1
-	backupCode(t, m.retain(t.Context()), "backup_invalid")
+	// The invalid newest keeper is set aside, never deleted, and the older
+	// valid copy becomes the protected keeper instead of a deletion candidate.
+	if err := m.retain(t.Context()); !errors.Is(err, errManagedRetentionKeeperDropped) {
+		t.Fatal("invalid keeper not set aside", err)
+	}
+	var reason string
+	if err := m.store.DB().QueryRow(`SELECT reason FROM managed_backup_unusable WHERE bundle_id=?`, bundles[0].id).Scan(&reason); err != nil || reason != "corrupt" {
+		t.Fatal("invalid keeper not recorded", reason, err)
+	}
 	if !reflect.DeepEqual(before, restoreTree(t, m.config.Destination)) ||
-		retentionBundleState(t, m, bundles[1]) != "retained" {
+		retentionBundleState(t, m, bundles[1]) != "retained" || retentionBundleState(t, m, bundles[0]) != "retained" {
 		t.Fatal("invalid keeper changed managed history or the fallback copy")
 	}
 	if _, err := Restore(t.Context(), candidate, filepath.Join(t.TempDir(), "fallback")); err != nil {
