@@ -69,9 +69,19 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		return err
 	}
 
+	removeScratch := func(path string) error { return removeFetchScratch(operationCtx, path) }
+	// Reclaim only older manager-owned residue under the same lease and
+	// deadline. This assists the next attempt; it does not retry the provider.
+	reclaimAfterDiskPressure := func() {
+		_ = cleanFetchScratchDirs(operationCtx, quarantine, dirs, removeScratch)
+	}
 	_, statErr := os.Lstat(cache)
 	if errors.Is(statErr, os.ErrNotExist) {
 		if err = os.Mkdir(cache, 0o700); err != nil {
+			if fetchDiskFull(err) {
+				reclaimAfterDiskPressure()
+				return errors.Join(errMaterialize, errFetchScratchDiskFull)
+			}
 			return errMaterialize
 		}
 	} else if statErr != nil {
@@ -112,7 +122,6 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		if err := operationCtx.Err(); err != nil {
 			return err
 		}
-		removeScratch := func(path string) error { return removeFetchScratch(operationCtx, path) }
 		if len(dirs) >= maxQuarantinedFetches {
 			// Free only the slot provisioning needs. Retrying the rest now
 			// could exhaust the operation budget after space is available.
@@ -124,12 +133,6 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		}
 		if err := operationCtx.Err(); err != nil {
 			return err
-		}
-		// A filesystem pressure failure can recur below the slot cap. Reclaim
-		// older residue under the same lease and deadline, without retrying
-		// the provider or adding cleanup to a successful fetch.
-		reclaimAfterDiskPressure := func() {
-			_ = cleanFetchScratchDirs(operationCtx, quarantine, dirs, removeScratch)
 		}
 		root, err := os.MkdirTemp(quarantine, "fetch-")
 		if err != nil {

@@ -97,7 +97,7 @@ func TestReviewRechecksPreparedAdmissionAfterHomeLease(t *testing.T) {
 					other := key
 					other.directory += "-second"
 					r.mu.Lock()
-					r.fenceOlderQuotaPermits(other, "owner", r.usageGeneration[key].launched+1)
+					r.fenceOlderQuotaPermits(other, "owner", 0, r.usageGeneration[key].launched+1)
 					r.mu.Unlock()
 				}
 				unlock()
