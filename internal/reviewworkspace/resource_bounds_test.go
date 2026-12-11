@@ -152,7 +152,7 @@ func TestPruneReportsExpiredPassBeforeScratch(t *testing.T) {
 type checkoutFixtureRecordError struct{ error }
 
 func (checkoutFixtureRecordError) CheckoutEligibilityRecordError() {}
-func (e checkoutFixtureRecordError) Unwrap() error { return e.error }
+func (e checkoutFixtureRecordError) Unwrap() error                 { return e.error }
 
 func TestPruneContinuesPastIndependentEligibilityFailure(t *testing.T) {
 	root, err := os.OpenRoot(t.TempDir())

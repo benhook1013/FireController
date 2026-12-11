@@ -11,8 +11,8 @@ import (
 // attempt. Transaction, query, and cancellation failures are not item-local.
 type workspaceEligibilityRecordError struct{ cause error }
 
-func (e workspaceEligibilityRecordError) Error() string { return e.cause.Error() }
-func (e workspaceEligibilityRecordError) Unwrap() error { return e.cause }
+func (e workspaceEligibilityRecordError) Error() string                 { return e.cause.Error() }
+func (e workspaceEligibilityRecordError) Unwrap() error                 { return e.cause }
 func (workspaceEligibilityRecordError) CheckoutEligibilityRecordError() {}
 
 func workspaceEligibilityRecordFailure() error {
