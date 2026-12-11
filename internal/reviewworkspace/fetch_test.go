@@ -647,6 +647,15 @@ func TestFetchCancellationBoundsAndCooperativeSerialization(t *testing.T) {
 	if !errors.Is(waitErr, context.DeadlineExceeded) || !errors.Is(waitErr, errMaterialize) {
 		t.Fatalf("waiting fetch returned before the cache was usable: %v", waitErr)
 	}
+	waitingFetches := 0
+	for _, call := range f.calls(t) {
+		if containsSequence(call, []string{"fetch", "--no-tags"}) {
+			waitingFetches++
+		}
+	}
+	if waitingFetches != 1 {
+		t.Fatalf("a waiting caller started a transfer: got %d fetch invocations", waitingFetches)
+	}
 	select {
 	case err := <-done:
 		t.Fatalf("first fetch stopped before its explicit cancellation: %v", err)
