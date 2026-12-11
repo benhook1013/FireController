@@ -53,7 +53,7 @@ func (g *GitHub) observeCIGateSourceCohortMode(ctx context.Context, targets []CI
 		stages[i] = "authority"
 		caches[i] = make(map[string]githubCIMerge, 2)
 	}
-	authority, authorityErr := g.RequiredCheckAuthority(ctx, targets[0].Repository, gateRef)
+	authority, authorityErr := g.initialRequiredCheckAuthority(ctx, targets[0].Repository, gateRef)
 	for i := range out {
 		out[i].Observation.Authority = authority
 		out[i].Observation.Authority.Checks = slices.Clone(authority.Checks)

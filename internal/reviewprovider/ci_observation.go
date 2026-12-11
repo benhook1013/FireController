@@ -84,7 +84,7 @@ func (g *GitHub) observeCIWithInitialAuthority(ctx context.Context, target CITar
 	ctx, cancel := context.WithTimeout(ctx, CIObservationTimeout)
 	defer cancel()
 	if initial == nil {
-		out.Authority, err = g.RequiredCheckAuthority(ctx, target.Repository, gateRef)
+		out.Authority, err = g.initialRequiredCheckAuthority(ctx, target.Repository, gateRef)
 	} else {
 		out.Authority = *initial
 		out.Authority.Checks = slices.Clone(initial.Checks)

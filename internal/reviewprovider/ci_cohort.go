@@ -100,7 +100,7 @@ func (c *CIGateCohort) ObserveCIGate(ctx context.Context, target CITarget, gateR
 	}
 	if c.started.IsZero() {
 		c.started = time.Now().UTC()
-		authority, err := c.g.RequiredCheckAuthority(readCtx, target.Repository, gateRef)
+		authority, err := c.g.initialRequiredCheckAuthority(readCtx, target.Repository, gateRef)
 		c.initial, c.initialErr = &authority, err
 	}
 	if c.initialErr != nil {

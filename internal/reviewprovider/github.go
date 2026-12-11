@@ -48,6 +48,11 @@ type GitHub struct {
 	cachePath         string
 	conditionalNext   time.Time
 	conditionalCounts map[string]conditionalCount
+	authorityMu       sync.Mutex
+	authority         map[string]RequiredCheckAuthority
+	// authorityReuse is initialAuthorityReuse for production adapters; zero
+	// (every initial authority read live) for adapters built directly.
+	authorityReuse time.Duration
 }
 
 // NewGitHub creates the production GitHub API adapter. An empty token permits
@@ -71,7 +76,7 @@ func NewGitHub(token string) (*GitHub, error) {
 			return http.ErrUseLastResponse
 		},
 	}
-	return &GitHub{token: token, baseURL: githubAPIURL, httpClient: client}, nil
+	return &GitHub{token: token, baseURL: githubAPIURL, httpClient: client, authorityReuse: initialAuthorityReuse}, nil
 }
 
 func validToken(token string) bool {

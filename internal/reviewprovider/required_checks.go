@@ -194,6 +194,47 @@ func sortRequiredChecks(checks []RequiredCheck) {
 // See https://docs.github.com/en/rest/branches/branch-protection and
 // https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch .
 func (g *GitHub) RequiredCheckAuthority(ctx context.Context, repository, branch string) (RequiredCheckAuthority, error) {
+	result, err := g.requiredCheckAuthority(ctx, repository, branch)
+	if err == nil && result.State == "complete" && g != nil && g.authorityReuse > 0 {
+		g.authorityMu.Lock()
+		if g.authority == nil || len(g.authority) >= initialAuthorityEntries {
+			g.authority = map[string]RequiredCheckAuthority{}
+		}
+		stored := result
+		stored.Checks = slices.Clone(result.Checks)
+		g.authority[repository+"\x00"+branch] = stored
+		g.authorityMu.Unlock()
+	}
+	return result, err
+}
+
+// A collection's initial authority may come from another collection's live
+// read of the same repository and branch at most this long ago. Every PR of a
+// repository shares its default branch's rules, and those were re-read about
+// every 12 s (all 304s) on 11 Dec 2026. A green verdict still re-reads the
+// authority live and must match, so a rule change inside the window can only
+// withhold green, never grant it. The cohort path shares one read the same way.
+const initialAuthorityReuse = 40 * time.Second
+
+const initialAuthorityEntries = 256
+
+// initialRequiredCheckAuthority returns a recent complete authority for the
+// branch, or reads it live.
+func (g *GitHub) initialRequiredCheckAuthority(ctx context.Context, repository, branch string) (RequiredCheckAuthority, error) {
+	if g != nil {
+		g.authorityMu.Lock()
+		cached, ok := g.authority[repository+"\x00"+branch]
+		g.authorityMu.Unlock()
+		age := time.Since(cached.ObservedAt)
+		if ok && age >= 0 && age <= g.authorityReuse {
+			cached.Checks = slices.Clone(cached.Checks)
+			return cached, nil
+		}
+	}
+	return g.RequiredCheckAuthority(ctx, repository, branch)
+}
+
+func (g *GitHub) requiredCheckAuthority(ctx context.Context, repository, branch string) (RequiredCheckAuthority, error) {
 	result := RequiredCheckAuthority{State: "unproven", Reason: "authority_unavailable"}
 	if !validRepositorySelector(repository) || !validRequiredBranch(branch) {
 		return result, invalidSelector()
