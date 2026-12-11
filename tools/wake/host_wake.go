@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
@@ -27,23 +28,37 @@ type hostWakePending struct {
 	notifier   *notifier
 }
 
+// hostWakeRelist is how often a manager login's project list is read again,
+// so a project it starts managing is followed without a restart.
+const hostWakeRelist = 15 * time.Minute
+
+// hostWakeProjects stops two manager logins on one machine following the same
+// project twice.
+var hostWakeProjects = struct {
+	sync.Mutex
+	held map[string]bool
+}{held: map[string]bool{}}
+
+func holdHostWakeProject(key string) bool {
+	hostWakeProjects.Lock()
+	defer hostWakeProjects.Unlock()
+	if hostWakeProjects.held[key] {
+		return false
+	}
+	hostWakeProjects.held[key] = true
+	return true
+}
+
+func releaseHostWakeProject(key string) {
+	hostWakeProjects.Lock()
+	defer hostWakeProjects.Unlock()
+	delete(hostWakeProjects.held, key)
+}
+
 func listenHostWake(ctx context.Context, config *Config, source profileRef) {
 	retry := time.Second
 	for ctx.Err() == nil {
-		binding, profileErr := profile.LoadBinding(source.file, source.name)
-		var err error
-		if profileErr != nil {
-			err = profileErr
-		} else {
-			connectCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			c, connectErr := client.New(connectCtx, binding)
-			cancel()
-			err = connectErr
-			if err == nil {
-				err = followHostWake(ctx, config, binding.Context, c)
-				c.Close()
-			}
-		}
+		err := superviseHostWake(ctx, config, source)
 		if ctx.Err() != nil {
 			return
 		}
@@ -52,6 +67,120 @@ func listenHostWake(ctx context.Context, config *Config, source profileRef) {
 			return
 		}
 		retry = min(retry*2, time.Minute)
+	}
+}
+
+// hostWakeProjectClient is the part of the client a supervisor needs.
+type hostWakeProjectClient interface {
+	ListProjects(context.Context, bool, client.PageOptions) (client.ProjectList, error)
+}
+
+// listHostWakeProjects reads every active project the login can see.
+func listHostWakeProjects(ctx context.Context, c hostWakeProjectClient) ([]client.ProjectSummary, error) {
+	var projects []client.ProjectSummary
+	cursor := ""
+	for range 100 {
+		call, cancel := context.WithTimeout(ctx, 30*time.Second)
+		page, err := c.ListProjects(call, false, client.PageOptions{Limit: 100, Cursor: cursor})
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		projects = append(projects, page.Items...)
+		if !page.HasMore || page.Cursor == "" {
+			return projects, nil
+		}
+		cursor = page.Cursor
+	}
+	return projects, nil
+}
+
+type hostWakeEnded struct {
+	project string
+	err     error
+}
+
+// superviseHostWake follows every project the source's manager login can see,
+// so one login per machine covers all of its projects. A project it does not
+// manage refuses the feed; it is logged once and tried again at the next
+// listing.
+func superviseHostWake(ctx context.Context, config *Config, source profileRef) error {
+	binding, profileErr := profile.LoadBinding(source.file, source.name)
+	if profileErr != nil {
+		return profileErr
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	c, err := client.New(connectCtx, binding)
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	running := map[string]context.CancelFunc{}
+	refused := map[string]bool{}
+	ended := make(chan hostWakeEnded)
+	var wg sync.WaitGroup
+	defer func() {
+		for _, stop := range running {
+			stop()
+		}
+		go func() {
+			for range ended {
+			}
+		}()
+		wg.Wait()
+		close(ended)
+	}()
+	ticker := time.NewTicker(hostWakeRelist)
+	defer ticker.Stop()
+	for {
+		projects, err := listHostWakeProjects(ctx, c)
+		if err != nil {
+			return err
+		}
+		for _, project := range projects {
+			if _, ok := running[project.ID]; ok {
+				continue
+			}
+			held := binding.Context.InstanceID + "/" + project.ID
+			if !holdHostWakeProject(held) {
+				continue
+			}
+			pc, err := c.ForProject(project.ID)
+			if err != nil {
+				releaseHostWakeProject(held)
+				return err
+			}
+			identity := binding.Context
+			identity.ProjectID = project.ID
+			projectCtx, stop := context.WithCancel(ctx)
+			running[project.ID] = stop
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				err := followHostWake(projectCtx, config, identity, pc)
+				releaseHostWakeProject(held)
+				ended <- hostWakeEnded{project: project.ID, err: err}
+			}()
+			if !refused[project.ID] {
+				log.Printf("host wake profile %s: following project %s", source.name, project.Handle)
+			}
+		}
+		for waiting := true; waiting; {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case end := <-ended:
+				running[end.project]()
+				delete(running, end.project)
+				if ctx.Err() == nil && !refused[end.project] {
+					refused[end.project] = true
+					log.Printf("host wake profile %s: project %s stopped: %s (tried again in %s)", source.name, end.project, describe(end.err), hostWakeRelist)
+				}
+			case <-ticker.C:
+				waiting = false
+			}
+		}
 	}
 }
 
@@ -181,17 +310,30 @@ func hostWakeLocation(ctx context.Context, service hostWakeService, host string,
 	return client.WakeLocation{Revision: item.ClaimGeneration, Kind: claim.Kind, Host: host, Target: claim.Target}, nil
 }
 
-func checkHostWake(ctx context.Context, host string, source profileRef) error {
+// checkHostWake probes the feed of every project the source's login can see
+// and reports which ones it may follow.
+func checkHostWake(ctx context.Context, host string, source profileRef) (map[string]error, error) {
 	binding, profileErr := profile.LoadBinding(source.file, source.name)
 	if profileErr != nil {
-		return profileErr
+		return nil, profileErr
 	}
 	c, err := client.New(ctx, binding)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer c.Close()
-	// Empty cursor snapshots the head without reading pending attention.
-	_, err = c.HostWakeAttention(ctx, host, "", 1)
-	return err
+	projects, err := listHostWakeProjects(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]error{}
+	for _, project := range projects {
+		pc, err := c.ForProject(project.ID)
+		if err == nil {
+			// Empty cursor snapshots the head without reading pending attention.
+			_, err = pc.HostWakeAttention(ctx, host, "", 1)
+		}
+		result[project.Handle] = err
+	}
+	return result, nil
 }

@@ -30,7 +30,7 @@ On a `message.sent` or `job.ready` event it waits for the burst to settle (`sett
 
 `host` overrides the machine name (default `hostname`), and `skip` lists profile names not to watch. Quiet hours use the machine's local time zone.
 
-`host_wake_profiles` is optional. List the name of one existing local manager profile per project you want this host to watch. It authorizes a metadata-only feed for explicitly enrolled Codex claims on this host, so plugin-only Codex workers need no local profile. A project manager must opt in the exact worker and chat with `host_wake: true`. The ordinary local profile takes priority when present. `-check` probes project authorization without waking a chat; `-test-wake` remains a manual test for named local worker profiles only.
+`host_wake_profiles` is optional. List one existing local manager profile; it covers every project that login manages, so plugin-only Codex workers need no local profile. Each worker's own Codex claim is served automatically. A second profile is only needed for projects the first login does not manage; a project is never followed twice. `-check` lists each project as ready or skipped without waking a chat; `-test-wake` remains a manual test for named local worker profiles only.
 
 ## Run
 

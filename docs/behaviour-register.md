@@ -87,3 +87,10 @@ Add an entry when Ben decides how something should behave. Keep it to: what the 
 - **Why:** a request authorizes one comparison (overrides, quota baselines and markers are bound to it); waiting for its turn lost the lane's slot, and stale explicit requests went unnoticed.
 - **Origin:** pinning 61e982b4 and e3e52656 (1-2 Nov 2026); retire and notice added 12 Dec 2026.
 - **Pinned by:** `internal/reviewexec/moved_head_retire_test.go`: `TestMovedHeadRetiresOnlyQueuedAutomaticRequests`; `internal/instancehealth/instancehealth_test.go`: `TestStaleExplicitRequestTellsItsRequesterOnce`.
+
+### B12 Wakes are on for every worker, with no manager step
+
+- **Rule:** a worker's own Codex wake claim is served to the machine's host wake helper with no manager opt-in, and one manager login on a machine covers every project it manages. A location claimed for a worker by another worker is never served. Worker rename needs the same write access as worker creation.
+- **Why:** worker identity under a shared plugin login is honour-based, so a gate that only stops a dishonest worker adds onboarding friction and no safety. Gates stay where an honest mistake does real damage (credentials, paid reviews, project delete, health settings).
+- **Origin:** manager opt-in added in 26f35964 (10 Dec 2026); removed 12 Dec 2026.
+- **Pinned by:** `internal/jobs/host_wake_test.go`: `TestHostWakeAttention` (self-claim enrolled without host_wake, claim made for another worker excluded); `internal/server/worker_rename_test.go`: `TestWorkerRenamePreservesIdentityAndRequiresProjectWrite`. Gap: the helper following every managed project is proven live with `fc-wake -check`, not by a test.

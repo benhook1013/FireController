@@ -220,7 +220,10 @@ func (c *Client) waitOnStream(ctx context.Context, cursor string, limit, waitSec
 		r.Header.Set("X-FC-Inbox-Origin", "controller-v1")
 		r.Header.Set("Authorization", "Bearer "+c.token)
 		r.Header.Set("X-FC-Instance", c.identity.InstanceID)
-		r.Header.Set("X-FC-Worker", c.identity.WorkerID)
+		// A manager's ForProject client has no acting worker there.
+		if c.identity.WorkerID != "" {
+			r.Header.Set("X-FC-Worker", c.identity.WorkerID)
+		}
 		r.Header.Set("X-FC-Session", c.sessionID)
 		response, err := ownedClient.Do(r)
 		if err != nil {

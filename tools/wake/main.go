@@ -61,7 +61,7 @@ func main() {
 		wg.Add(1)
 		go func() { defer wg.Done(); listenHostWake(ctx, config, source) }()
 	}
-	log.Printf("watching %d local workers and %d host wake projects as host %s", len(config.Workers), len(config.hostWakeSources), config.Host)
+	log.Printf("watching %d local workers and %d host wake logins as host %s", len(config.Workers), len(config.hostWakeSources), config.Host)
 	wg.Wait()
 }
 
@@ -112,13 +112,24 @@ func oneShot(config *Config, check bool, name string) int {
 		for _, source := range config.hostWakeSources {
 			found = true
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			err := checkHostWake(ctx, config.Host, source)
+			results, err := checkHostWake(ctx, config.Host, source)
 			cancel()
 			if err != nil {
 				fmt.Printf("host wake profile %s: %s\n", source.name, describe(err))
 				code = 1
-			} else {
-				fmt.Printf("host wake profile %s: ready on %s\n", source.name, config.Host)
+				continue
+			}
+			ready := 0
+			for handle, err := range results {
+				if err != nil {
+					fmt.Printf("host wake profile %s: project %s skipped: %s\n", source.name, handle, describe(err))
+				} else {
+					ready++
+					fmt.Printf("host wake profile %s: project %s ready on %s\n", source.name, handle, config.Host)
+				}
+			}
+			if ready == 0 {
+				code = 1
 			}
 		}
 	}

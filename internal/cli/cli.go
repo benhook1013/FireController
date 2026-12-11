@@ -431,6 +431,8 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 		value, err = executeReview(requestCtx, service, call)
 	case call.command == "workers" && call.subcommand == "pause-state":
 		value, err = service.WorkerPause(requestCtx, call.worker)
+	case call.command == "workers" && call.subcommand == "role":
+		value, err = service.RoleBrief(requestCtx, call.worker)
 	case call.command == "workers" && call.subcommand == "pause-history":
 		value, err = service.WorkerPauseHistory(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, call.worker)
 	case call.command == "workers":
@@ -720,11 +722,11 @@ func parseInvocation(args []string) (invocation, bool) {
 		call.unack = true
 	case "inbox events":
 		allowed["--cursor"], allowed["--limit"], allowed["--wait-ms"] = true, true, true
-	case "workers pause-state", "jobs primary", "jobs status", "jobs read", "jobs checklist", "jobs summary", "inbox read", "inbox delivery":
+	case "workers pause-state", "workers role", "jobs primary", "jobs status", "jobs read", "jobs checklist", "jobs summary", "inbox read", "inbox delivery":
 	default:
 		return call, false
 	}
-	if call.command == "workers" && (call.subcommand == "pause-state" || call.subcommand == "pause-history") || call.command == "jobs" && (call.subcommand == "primary" || call.subcommand == "primary-history") {
+	if call.command == "workers" && (call.subcommand == "pause-state" || call.subcommand == "pause-history" || call.subcommand == "role") || call.command == "jobs" && (call.subcommand == "primary" || call.subcommand == "primary-history") {
 		allowed["--worker"] = true
 	}
 	if call.command == "workers" && call.subcommand == "list" {

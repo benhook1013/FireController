@@ -25,6 +25,7 @@ type mutationInvocation struct {
 	checklist                client.ReplaceChecklistRequest
 	primary                  client.ReplacePrimaryJobRequest
 	pause                    client.ReplaceWorkerPauseRequest
+	roleBrief                client.ReplaceRoleBriefRequest
 	messageIDs               []string
 	throughID                string
 	batch                    bool
@@ -49,7 +50,7 @@ func isMutation(command, operation string) bool {
 	if command == "jobs" && operation == "summary-set" {
 		return true
 	}
-	if command == "workers" && (operation == "pause" || operation == "resume") {
+	if command == "workers" && (operation == "pause" || operation == "resume" || operation == "role-set") {
 		return true
 	}
 	if command == "jobs" && (operation == "primary-set" || operation == "primary-clear") {
@@ -79,6 +80,9 @@ func parseMutation(command, operation string, args []string) (*mutationInvocatio
 	}
 	if command == "workers" && (operation == "pause" || operation == "resume") {
 		return parseWorkerPause(operation, args)
+	}
+	if command == "workers" && operation == "role-set" {
+		return parseWorkerRoleSet(args)
 	}
 	if command == "jobs" && (operation == "primary-set" || operation == "primary-clear") {
 		return parsePrimaryJob(operation, args)
@@ -230,6 +234,8 @@ func executeMutation(ctx context.Context, service *client.Client, call *mutation
 		return service.SetJobSummary(ctx, call.key, call.id, call.summary)
 	case "workers pause", "workers resume":
 		return service.ReplaceWorkerPause(ctx, call.key, call.pause, call.targetWorker)
+	case "workers role-set":
+		return service.ReplaceRoleBrief(ctx, call.key, call.roleBrief, call.targetWorker)
 	case "jobs primary-set", "jobs primary-clear":
 		return service.ReplacePrimaryJob(ctx, call.key, call.primary, call.targetWorker)
 	case "jobs create":

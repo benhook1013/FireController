@@ -75,12 +75,12 @@ func TestHostWakeAttention(t *testing.T) {
 			t.Fatalf("claim %+v", result)
 		}
 	}
-	claim(writer, scout, "no-manage", "BenDesktop", "test-thread", true, 403)
-	progressOK(t, a.callWorker("PUT", location(scout), manager, dispatch, "no-other-worker", map[string]any{"kind": "codex", "host": "BenDesktop", "target": "test-thread", "host_wake": true}), 403)
-	claim(manager, scout, "scout-self-claim", "BenDesktop", "test-thread", false, 200)
-	progressOK(t, a.callWorker("PUT", location(scout), manager, dispatch, "cannot-replace", map[string]any{"kind": "codex", "host": "BenDesktop", "target": "other-thread", "host_wake": true}), 403)
-	progressOK(t, a.callWorker("PUT", location(scout), manager, dispatch, "activate", map[string]any{"kind": "codex", "host": "BenDesktop", "target": "test-thread", "host_wake": true}), 200)
-	claim(writer, dispatch, "legacy", "BenDesktop", "dispatch-thread", false, 200)
+	// A worker's own Codex claim is enrolled with no manager step, whatever
+	// host_wake says; a repeat by another client keeps that self-claim.
+	claim(writer, scout, "scout-self-claim", "BenDesktop", "test-thread", false, 200)
+	progressOK(t, a.callWorker("PUT", location(scout), manager, dispatch, "repeat-by-other", map[string]any{"kind": "codex", "host": "BenDesktop", "target": "test-thread", "host_wake": true}), 200)
+	// A location set for another worker is never enrolled.
+	progressOK(t, a.callWorker("PUT", location(dispatch), writer, scout, "claimed-for-other", map[string]any{"kind": "codex", "host": "BenDesktop", "target": "dispatch-thread"}), 200)
 	other := a.createWorker(p, "Other Host")
 	claim(manager, other, "foreign-host", "OtherHost", "other-thread", true, 200)
 	msg("preexisting", scout)
@@ -129,7 +129,7 @@ func TestHostWakeAttention(t *testing.T) {
 		t.Fatalf("reclaim delivered old attention: %+v", reclaimed)
 	}
 	check("BenDesktop", reclaimed.Items[0].ClaimGeneration, 200)
-	claim(writer, scout, "return-to-legacy", "BenDesktop", "new-thread", false, 200)
+	claim(writer, scout, "move-chat", "BenDesktop", "new-thread", false, 200)
 	check("BenDesktop", reclaimed.Items[0].ClaimGeneration, 404)
 	retiring := a.createWorker(p, "Disposable")
 	claim(manager, retiring, "enroll-retired", "BenDesktop", "retiring-thread", true, 200)
@@ -145,7 +145,6 @@ func TestHostWakeAttention(t *testing.T) {
 		t.Fatalf("retired worker appeared %+v", retired)
 	}
 	progressOK(t, a.call("PUT", base+"/credentials/"+credential.ID, a.admin, "remove-manager", map[string]any{"expected_permissions": permissions, "permissions": []string{"read", "write"}}), 200)
-	progressOK(t, a.callWorker("PUT", location(scout), manager, dispatch, "activate", map[string]any{"kind": "codex", "host": "BenDesktop", "target": "test-thread", "host_wake": true}), 403)
 	feed(p, manager, "BenDesktop", reclaimed.NextCursor, 10, 403)
 }
 

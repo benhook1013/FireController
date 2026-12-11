@@ -272,7 +272,7 @@ func lifecycleHelp(operation string) (operationHelpResponse, bool) {
 		out.Semantics = append(out.Semantics, "Project writer: undo a worker retirement if no active worker has its name.")
 	case "workers wake-claim":
 		out.Usage += " [WORKER_ID] --kind codex|claude|routine [--host HOST] --target TARGET [--host-wake] [--project PROJECT_ID] --key KEY"
-		out.Required, out.Optional = []string{"--kind codex|claude|routine", "--target (Codex thread ID, Claude Code session ID, or trig_ routine ID)", "--key KEY"}, []string{"--host HOST (hostname; required for codex and claude, omitted for routine)", "WORKER_ID (default: the bound worker; required with --project)", "--host-wake (Codex only; project manager opt-in for an enrolled host helper)", project}
+		out.Required, out.Optional = []string{"--kind codex|claude|routine", "--target (Codex thread ID, Claude Code session ID, or trig_ routine ID)", "--key KEY"}, []string{"--host HOST (hostname; required for codex and claude, omitted for routine)", "WORKER_ID (default: the bound worker; required with --project)", "--host-wake (accepted and ignored: a worker's own Codex claim is served to host wake helpers automatically)", project}
 		out.Semantics = []string{"Project writer: say which chat this worker's agent lives in, so the local wake helper wakes it. The newest claim wins. See docs/worker-wake.md."}
 		out.Documentation = "docs/worker-wake.md"
 	case "workers wake-clear":

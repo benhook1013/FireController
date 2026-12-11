@@ -22,8 +22,9 @@ func checkWorkerNameAvailable(ctx context.Context, tx *sql.Tx, projectID, name s
 	return nil
 }
 
+// renameWorker needs the same project write access as creating a worker.
 func (a *api) renameWorker(w http.ResponseWriter, r *http.Request) {
-	scope, err := a.store.AdminScope(r)
+	scope, err := a.store.Scope(r, "write")
 	if err != nil {
 		core.WriteError(w, err)
 		return

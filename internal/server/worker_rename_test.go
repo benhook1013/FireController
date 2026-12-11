@@ -6,17 +6,18 @@ import (
 	"testing"
 )
 
-func TestWorkerRenamePreservesIdentityAndRequiresProjectManagement(t *testing.T) {
+func TestWorkerRenamePreservesIdentityAndRequiresProjectWrite(t *testing.T) {
 	f, project, actor, target := retirementFixture(t)
-	manager, writer := "rename-manager", "rename-writer"
+	manager, writer, reader := "rename-manager", "rename-writer", "rename-reader"
 	projectManagerGrant(t, f, project, manager)
 	f.grant(t, project, writer, true)
+	f.grant(t, project, reader, false)
 	base := "/api/v1/projects/" + project
 	path := base + "/workers/" + target
 	rename := path + "/rename"
 	job := retirementJSON(t, f, "POST", base+"/jobs", writer, actor, map[string]any{"title": "Assigned work", "worker_id": target}, 201)["id"].(string)
 	body := `{"expected_name":"Retiring","name":"New name"}`
-	require(t, request(f.handler, "POST", rename, writer, "writer-rename", actor, body), http.StatusForbidden)
+	require(t, request(f.handler, "POST", rename, reader, "reader-rename", actor, body), http.StatusForbidden)
 
 	sessionID := strings.Repeat("a", 32)
 	cookie := browserActionsLogin(t, f, project, manager, sessionID, true)

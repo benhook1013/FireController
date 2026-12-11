@@ -157,15 +157,6 @@ func claimWakeLocation(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		if req.HostWake {
-			// AdminScope causes Mutate to reauthorize management before both
-			// receipt replay and the callback in the same write transaction.
-			scope, err = store.WakeManagerScope(r)
-			if err != nil {
-				core.WriteError(w, err)
-				return
-			}
-		}
 		if !validWakeClaim(req) {
 			core.WriteError(w, core.Fail("validation_failed", "Supply kind codex or claude with host and chat target, or kind routine with a trig_ target and no host. Host wakes are for Codex only. Use letters, digits and . _ - : only.", 400))
 			return
@@ -175,6 +166,10 @@ func claimWakeLocation(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
+		// A worker's own Codex claim is enrolled for host wakes automatically.
+		// host_wake in the request is still accepted from older clients and
+		// changes nothing. A claim made for another worker is never enrolled.
+		enroll := req.Kind == "codex" && scope.WorkerID == worker
 		result, err := store.Mutate(r.Context(), scope, core.Mutation{Operation: "workers.wake_location", Target: worker, Key: key, Request: req}, func(ctx context.Context, tx *sql.Tx) (any, error) {
 			if err := activePrimaryWorker(ctx, tx, scope.ProjectID, worker); err != nil {
 				return nil, err
@@ -183,30 +178,25 @@ func claimWakeLocation(store *core.Store) http.HandlerFunc {
 			if err != nil {
 				return nil, err
 			}
-			managerApproval := req.HostWake && scope.WorkerID != worker
-			if managerApproval && (current.ActorWorkerID != worker || current.Kind != req.Kind ||
-				current.Host != req.Host || current.Target != req.Target) {
-				return nil, core.Fail("forbidden", "A manager may enroll only the worker's matching current self-claimed location.", http.StatusForbidden)
-			}
 			value := receipt{ID: worker, Revision: current.Revision, Outcome: "unchanged"}
-			// Re-registering the same self-claimed chat with an ordinary client
-			// keeps enrollment. Clearing or moving it revokes the old routing.
+			// Repeating the current location changes nothing, so an enrolled
+			// self-claim keeps its attribution when another client repeats it.
 			sameLocation := current.Kind == req.Kind && current.Host == req.Host && current.Target == req.Target
-			if sameLocation && (current.HostWake == req.HostWake || current.HostWake && scope.WorkerID == worker) {
+			if sameLocation && (current.HostWake || !enroll) {
 				return value, nil
 			}
 			value.Revision = current.Revision + 1
 			value.Outcome = "updated"
-			if managerApproval {
-				// Keep the worker's original location and its attribution intact.
-				_, err = tx.ExecContext(ctx, `UPDATE worker_wake_locations SET revision=? WHERE project_id=? AND worker_id=?`, value.Revision, scope.ProjectID, worker)
+			if sameLocation {
+				// An older self-claim made before enrollment was automatic.
+				_, err = tx.ExecContext(ctx, `UPDATE worker_wake_locations SET revision=?,actor_id=?,actor_worker_id=? WHERE project_id=? AND worker_id=?`, value.Revision, scope.PrincipalID, scope.WorkerID, scope.ProjectID, worker)
 			} else {
 				_, err = tx.ExecContext(ctx, `INSERT INTO worker_wake_locations(project_id,worker_id,revision,kind,host,target,actor_id,actor_worker_id,claimed_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,worker_id) DO UPDATE SET revision=excluded.revision,kind=excluded.kind,host=excluded.host,target=excluded.target,actor_id=excluded.actor_id,actor_worker_id=excluded.actor_worker_id,claimed_at=excluded.claimed_at`, scope.ProjectID, worker, value.Revision, req.Kind, req.Host, req.Target, scope.PrincipalID, scope.WorkerID, timestamp())
 			}
 			if err != nil {
 				return nil, err
 			}
-			if !req.HostWake {
+			if !enroll {
 				if current.HostWake {
 					_, err = tx.ExecContext(ctx, `DELETE FROM worker_host_wake_claims WHERE project_id=? AND worker_id=?`, scope.ProjectID, worker)
 				}

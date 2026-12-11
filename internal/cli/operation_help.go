@@ -51,7 +51,7 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 	switch operation {
 	case "workers help":
 		out.Usage = "<bound launcher> workers help"
-		out.Optional = []string{"workers create --help", "workers retirement --help", "workers retire --help", "workers restore --help", "workers wake-claim --help", "workers wake-clear --help", "workers list --help", "workers pause-state --help", "workers pause --help", "workers resume --help", "workers pause-history --help"}
+		out.Optional = []string{"workers create --help", "workers retirement --help", "workers retire --help", "workers restore --help", "workers wake-claim --help", "workers wake-clear --help", "workers list --help", "workers pause-state --help", "workers pause --help", "workers resume --help", "workers pause-history --help", "workers role --help", "workers role-set --help"}
 		out.Semantics = []string{"Worker discovery stays in the bound project. Pause reads and changes target the bound worker, independently of job status, primary focus and review execution.", "All help is local; no profile, credential or network reads."}
 		out.Example = "<bound launcher> workers list --help"
 		out.Documentation = "docs/worker-pause.md"
@@ -61,6 +61,17 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 		out.Semantics = []string{"Returns one compact active-worker page in the bound project by default; --include-retired includes active and retired workers. Names do not select an authenticated identity or change the current binding.", "Check has_more and continue with the returned cursor. No automatic pagination, pause/history fanout, provider work or writes."}
 		out.Example = "<bound launcher> workers list --limit 20"
 		out.Documentation = "docs/development.md"
+	case "workers role":
+		out.Usage = "<bound launcher> workers role"
+		out.Semantics = []string{"Reads the worker's role brief: who it is and how it works, with its revision (0 when none is set). Doctor shows the bound worker's brief too."}
+		out.Example = "<bound launcher> workers role --worker WORKER_ID"
+		out.Documentation = "docs/worker-role.md"
+	case "workers role-set":
+		out.Usage = "<bound launcher> workers role-set --expect-revision N (--body TEXT | --body-file PATH) --key KEY"
+		out.Required = []string{"--expect-revision N (current role brief revision, including 0)", "--body TEXT or --body-file PATH (owner-private UTF-8 file, at most 8 KiB)", "--key KEY"}
+		out.Semantics = []string{"Project writer: replaces the whole role brief. Read workers role for the current revision; record standing instructions there, merged tidily rather than appended.", recovery}
+		out.Example = "<bound launcher> workers role-set --worker WORKER_ID --expect-revision 0 --body-file /private/role.md --key role-1"
+		out.Documentation = "docs/worker-role.md"
 	case "workers pause-state":
 		out.Usage = "<bound launcher> workers pause-state"
 		out.Semantics = []string{"Reads the bound worker's current worker_id, revision, paused flag and private reason. Initially revision 0, paused false and empty reason.", "Coordination pause does not stop a chat, deny writes or change jobs, primary focus or review execution. No history, provider work or writes."}
@@ -761,7 +772,7 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 		return discoveryOperationHelp(operation)
 	}
 	switch operation {
-	case "inbox list", "inbox sent", "workers pause-state", "workers pause-history", "workers pause", "workers resume", "jobs primary", "jobs primary-history", "jobs primary-set", "jobs primary-clear":
+	case "inbox list", "inbox sent", "workers pause-state", "workers pause-history", "workers pause", "workers resume", "workers role", "workers role-set", "jobs primary", "jobs primary-history", "jobs primary-set", "jobs primary-clear":
 		out.Optional = append(out.Optional, "--worker WORKER_ID (same-project target; omitted uses bound worker)")
 		out.Semantics = append(out.Semantics, "The target worker is a resource selector. The selected profile's acting worker and project remain unchanged.")
 	}
