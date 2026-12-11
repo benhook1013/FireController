@@ -268,6 +268,15 @@ describe('current review position badges', () => {
       channels: [{ ...control('hosted', true), pending_adjudication: 1 }, control('cli', true)],
     };
     expect(reviewQueueBadges(pull(2), snapshot, value(), undecided)[0]?.text).toBe('Review queue');
+    // A review already running on a closed lane keeps the PR out of Review closed.
+    const running = {
+      ...progress,
+      channels: [{ ...control('hosted', true), pending: 1, pending_execution: 1 }, control('cli', true)],
+    };
+    expect(reviewQueueBadges(pull(2), snapshot, value(), running)[0]).toMatchObject({
+      kind: 'queued',
+      text: 'Review running',
+    });
     progress.channels[1] = { ...control('cli'), configured: false, revision: 0, epoch: 0, maximum: 0, taper: 0 };
     expect(reviewQueueBadges(pull(2), snapshot, value(), progress)).toEqual([]);
   });

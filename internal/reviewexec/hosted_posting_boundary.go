@@ -48,7 +48,7 @@ func readHostedPostingAttempt(ctx context.Context, tx *sql.Tx, project, attemptI
 	switch a.State {
 	case "posting", "active", "uncertain", "completed", "rate_limited":
 	case "failed":
-		if o.Reason != "hosted_review_skipped" && o.Reason != HostedFinishedIncompleteReason {
+		if o.Reason != "hosted_review_skipped" && o.Reason != "target_superseded" && o.Reason != HostedFinishedIncompleteReason {
 			return Attempt{}, Operation{}, conflict()
 		}
 	default:

@@ -422,6 +422,43 @@ func TestFaultStopAlertsOnlyForRealFaults(t *testing.T) {
 	}
 }
 
+// TestStuckHostedActiveAlertsAfterAnHour: a triggered Hosted review alerts
+// after an hour without a result, while other active work keeps the two-hour
+// bound (FireMUD #3544 sat two hours unnoticed).
+func TestStuckHostedActiveAlertsAfterAnHour(t *testing.T) {
+	f := setup(t)
+	worker := f.create("/api/v1/projects/"+f.home+"/workers", map[string]any{"name": "Reviewer"})
+	now := time.Now().UTC()
+	if _, err := f.store.DB().Exec(`INSERT INTO review_execution_config(project_id,revision,body_json) VALUES (?,1,'{}')`, f.home); err != nil {
+		t.Fatal(err)
+	}
+	insert := func(id, channel string, age time.Duration) {
+		t.Helper()
+		at := now.Add(-age).Format(time.RFC3339Nano)
+		if _, err := f.store.DB().Exec(`INSERT INTO review_operations (id,project_id,actor_id,worker_id,configuration_revision,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,capability_fingerprint,policy_revision) VALUES (?,?,'',?,1,1,?,?,'active',1,'trigger_recovered','',?,?,'',1)`,
+			id, f.home, worker, channel, strings.Repeat("a", 40), at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("op-hosted", "hosted", 70*time.Minute)
+	insert("op-hosted-fresh", "hosted", 30*time.Minute)
+	insert("op-cli", "cli", 70*time.Minute)
+	insert("op-cli-old", "cli", 3*time.Hour)
+	m := instancehealth.New(f.store, instancehealth.Config{DataDir: f.dir, LocalBackup: func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error) {
+		return backuphealth.LocalRecord{}, nil
+	}})
+	_ = m.Check(t.Context())
+	open := map[string]bool{}
+	for name, issue := range issues(t, f.store) {
+		if issue.Kind == "stuck_review_operation" && strings.HasSuffix(name, "/open") {
+			open[issue.Subject] = true
+		}
+	}
+	if len(open) != 2 || !open["op-hosted"] || !open["op-cli-old"] {
+		t.Fatal("want the hour-old Hosted review and the three-hour CLI review", open)
+	}
+}
+
 // A review lane held on parent_moved is an owned condition: the PR's owner
 // is told at once, reminded after an hour and then every four hours with the
 // time blocked, and the operators never hear of it. A new head

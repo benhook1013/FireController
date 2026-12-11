@@ -27,7 +27,11 @@ const (
 	crashLoopWindow     = time.Hour
 	crashLoopCount      = 3
 	stuckAfter          = 2 * time.Hour
-	stuckLimit          = 50
+	// A triggered Hosted review normally publishes in minutes. Its observer
+	// keeps checking, so an unpublished one would otherwise wait the full
+	// stuckAfter unnoticed (FireMUD #3544, 11 Dec).
+	hostedActiveStuckAfter = time.Hour
+	stuckLimit             = 50
 	// An unread Hosted review is a controller fault the PR's owner cannot
 	// fix, so it is reported to the operators on the next check and pushed once its issue has been open
 	// unreadEscalate.
@@ -435,8 +439,11 @@ func cgroupMemory(dir string) (uint64, uint64, error) {
 // stuckOperations reads only the pending-state index and per-operation keys.
 func stuckOperations(ctx context.Context, tx *sql.Tx, now time.Time) (finding, error) {
 	f := finding{kind: "stuck_review_operation", ok: true}
-	cutoff := now.Add(-stuckAfter)
-	rows, err := tx.QueryContext(ctx, `SELECT o.id,p.name,o.pull_number,o.channel,o.state,o.updated_at FROM review_operations o INDEXED BY review_operations_pending JOIN projects p ON p.id=o.project_id
+	// Select on the shorter Hosted active bound, then hold every other
+	// state to stuckAfter using its latest transition.
+	cutoff, long := now.Add(-hostedActiveStuckAfter), now.Add(-stuckAfter)
+	rows, err := tx.QueryContext(ctx, `SELECT o.id,p.name,o.pull_number,o.channel,o.state,o.updated_at,
+ COALESCE((SELECT max(t.created_at) FROM review_execution_transitions t WHERE t.attempt_id=o.attempt_id),'') FROM review_operations o INDEXED BY review_operations_pending JOIN projects p ON p.id=o.project_id
  WHERE o.state IN ('preparing','posting','active','uncertain') AND o.updated_at<?
  AND NOT EXISTS(SELECT 1 FROM review_execution_transitions t WHERE t.attempt_id=o.attempt_id AND t.created_at>=?)
  AND NOT EXISTS(SELECT 1 FROM review_hosted_reply_waits w WHERE w.operation_id=o.id AND w.state='waiting' AND w.deadline_at>?)
@@ -446,12 +453,20 @@ func stuckOperations(ctx context.Context, tx *sql.Tx, now time.Time) (finding, e
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, project, channel, state, updated string
+		var id, project, channel, state, updated, transitioned string
 		var pull int64
-		if err = rows.Scan(&id, &project, &pull, &channel, &state, &updated); err != nil {
+		if err = rows.Scan(&id, &project, &pull, &channel, &state, &updated, &transitioned); err != nil {
 			return f, err
 		}
-		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", detail: fmt.Sprintf("%s PR #%d: the %s review has been %s with no change for %s and no live observer activity.", project, pull, channelName(channel), state, duration(now.Sub(parse(updated))))})
+		age := duration(now.Sub(parse(updated)))
+		if channel == "hosted" && (state == "active" || state == "uncertain") {
+			f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", detail: fmt.Sprintf("%s PR #%d: the Hosted review has been %s for %s without a readable CodeRabbit result. Check CodeRabbit on the PR; if it dropped the review, settle the operation and request a new one.", project, pull, state, age)})
+			continue
+		}
+		if !parse(updated).Before(long) || transitioned != "" && !parse(transitioned).Before(long) {
+			continue
+		}
+		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", detail: fmt.Sprintf("%s PR #%d: the %s review has been %s with no change for %s and no live observer activity.", project, pull, channelName(channel), state, age)})
 	}
 	if err = rows.Err(); err != nil {
 		return f, err

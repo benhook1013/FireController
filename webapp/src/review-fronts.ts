@@ -333,6 +333,15 @@ export function reviewQueueBadges(
             'Review rounds are used up, but findings routed here from other PRs still need a decision, and a fix if accepted.',
         },
       ];
+    // Closing a lane stops new rounds, not a review already running on it.
+    if (lanes.some((lane) => (lane?.pending_execution ?? 0) > 0))
+      return [
+        {
+          kind: 'queued',
+          text: 'Review running',
+          description: 'Review rounds are closed, but a review already started is still running.',
+        },
+      ];
     if (
       lanes.some(
         (lane) => (lane?.pending_adjudication ?? 0) > 0 || lane?.retained_adjudication_pending || lane?.fixes_pending,

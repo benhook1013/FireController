@@ -650,3 +650,54 @@ func TestHostedRecoveryObserverReasonPreservesSuccessfulAndKnownStates(t *testin
 		}
 	}
 }
+
+type hostedSupersedeReader struct {
+	*hostedRecoveryReader
+	pull reviewprovider.Pull
+	err  error
+}
+
+func (r *hostedSupersedeReader) Pull(context.Context, string, int64) (reviewprovider.Pull, error) {
+	return r.pull, r.err
+}
+
+// A confirmed trigger that never published while the PR moved on (FireMUD
+// #3544) settles as superseded after the grace, releasing the lane. The same
+// head, or an unreadable PR, keeps observing.
+func TestRecoverHostedUnpublishedTriggerSupersededByNewHead(t *testing.T) {
+	saved := hostedSupersededGrace
+	hostedSupersededGrace = 0
+	t.Cleanup(func() { hostedSupersededGrace = saved })
+	for name, tc := range map[string]struct {
+		head, state string
+		err         error
+		want        string
+	}{
+		"moved head":   {head: strings.Repeat("7", 40), state: "open", want: "failed"},
+		"closed":       {state: "closed", want: "failed"},
+		"same head":    {state: "open", want: "active"},
+		"read failure": {state: "open", err: errors.New("offline"), want: "active"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, captures, attempt, base := recoveryRuntimeFixture(t, "active")
+			base.record.Snapshot.Reviews = []reviewprovider.HostedReview{}
+			base.record.Snapshot.ReviewComments = []reviewprovider.ReviewComment{}
+			head := tc.head
+			if head == "" {
+				head = attempt.Anchor.CandidateSHA
+			}
+			reader := &hostedSupersedeReader{hostedRecoveryReader: base, pull: reviewprovider.Pull{Number: 2, State: tc.state, HeadSHA: head}, err: tc.err}
+			got, err := RecoverHosted(t.Context(), reader, captures, f.engine, f.project, attempt.ID, "runtime-capability", base.record.PostingActor, base.record.ProviderActor)
+			if err != nil || got.State != tc.want {
+				t.Fatalf("got %+v %v, want %s", got, err, tc.want)
+			}
+			reservations := recoveryRuntimeCount(t, f, "review_execution_reservations")
+			if tc.want == "failed" && (got.Reason != "target_superseded" || reservations != 0 || recoveryRuntimeCount(t, f, "review_execution_evidence") != 0) {
+				t.Fatalf("superseded trigger kept its lane or gained evidence: %+v reservations=%d", got, reservations)
+			}
+			if tc.want == "active" && reservations != 1 {
+				t.Fatalf("waiting trigger lost its reservation: %+v", got)
+			}
+		})
+	}
+}

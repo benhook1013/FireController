@@ -53,6 +53,32 @@ func recordHostedCheck(ctx context.Context, reader HostedRecoveryReader, engine 
 	})
 }
 
+// hostedSupersededGrace is how long a triggered Hosted review may stay
+// unpublished after the PR moved on before it counts as abandoned. CodeRabbit
+// drops an in-flight full review when a new commit lands (FireMUD #3544, 11 Dec:
+// pushed 2 min after the trigger, nothing published, the lane showed running
+// for 2 h); a review it does finish for the old head posts well within this.
+var hostedSupersededGrace = 40 * time.Minute
+
+type hostedPullReader interface {
+	Pull(context.Context, string, int64) (reviewprovider.Pull, error)
+}
+
+// hostedTriggerSuperseded reports a trigger that can no longer publish: past
+// the grace, the PR's head moved off the reviewed commit or the PR is no longer
+// open. A failed or unavailable read proves nothing and keeps observing.
+func hostedTriggerSuperseded(ctx context.Context, reader HostedRecoveryReader, repository string, anchor reviewexec.Anchor, trigger reviewprovider.HostedTriggerRecovery, observedAt time.Time) bool {
+	pulls, ok := reader.(hostedPullReader)
+	if !ok || trigger.CreatedAt.IsZero() || observedAt.Sub(trigger.CreatedAt) < hostedSupersededGrace {
+		return false
+	}
+	pull, err := pulls.Pull(ctx, repository, anchor.PullNumber)
+	if err != nil || pull.Number != anchor.PullNumber || pull.HeadSHA == "" {
+		return false
+	}
+	return pull.HeadSHA != anchor.CandidateSHA || pull.State != "open"
+}
+
 // RecoveredHosted reports one bounded recovery pass, not policy sufficiency or
 // finalization. Pending findings remain pending after execution completes.
 type RecoveredHosted struct {
@@ -89,7 +115,7 @@ func observeHostedAttempt(ctx context.Context, reader HostedRecoveryReader, capt
 		result.Reason = "already_completed"
 		return result, nil
 	}
-	if attempt.State == "rate_limited" || attempt.State == "failed" && (bound.Operation.Reason == "hosted_review_skipped" || bound.Operation.Reason == reviewexec.HostedFinishedIncompleteReason) {
+	if attempt.State == "rate_limited" || attempt.State == "failed" && (bound.Operation.Reason == "hosted_review_skipped" || bound.Operation.Reason == "target_superseded" || bound.Operation.Reason == reviewexec.HostedFinishedIncompleteReason) {
 		result.Reason = bound.Operation.Reason
 		return result, nil
 	}
@@ -245,6 +271,11 @@ func observeHostedAttempt(ctx context.Context, reader HostedRecoveryReader, capt
 	captured, err := RetainHosted(ctx, captures, engine, attempt, retained)
 	if err != nil || !captured.Complete {
 		if err == nil && captured.rejectionState == "" && !captured.commandFinished && !captured.publicationFinished {
+			if settle && attempt.State == "active" && captured.Reason == "publication_not_proven" && hostedTriggerSuperseded(ctx, reader, repository.FullName, anchor, trigger, retained.Snapshot.ObservedAt) {
+				result.State, result.Reason = "failed", "target_superseded"
+				_, err = engine.Advance(ctx, project, attempt.ID, attempt.Revision, result.State, result.Reason, externalID)
+				return result, err
+			}
 			recordHostedCheck(ctx, reader, engine, project, attempt, repository.FullName, trigger)
 		}
 		// On a pending result, backfill even when this pass reused identical
