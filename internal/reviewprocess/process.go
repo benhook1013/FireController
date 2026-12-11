@@ -117,8 +117,9 @@ type workspaceKey struct {
 // Option configures an operator-owned process runner.
 type Option func(*Runner) error
 
-// WithUsageTimeout selects only the allowance subprocess deadline. It neither
-// extends the caller context nor grants permission to start a review.
+// WithUsageTimeout selects the allowance probe deadline shared by HOME preparation,
+// the final prelaunch workspace verification, and up to two subprocess attempts.
+// It neither extends the caller context nor grants permission to start a review.
 func WithUsageTimeout(timeout time.Duration) Option {
 	return func(r *Runner) error {
 		if timeout < time.Second || timeout > time.Minute {
