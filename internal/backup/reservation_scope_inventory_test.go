@@ -11,7 +11,7 @@ import (
 func TestReservationScopeBackupRestoreAndPhysicalGuards(t *testing.T) {
 	f := newRestoreFixture(t)
 	var version int
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_execution'`).Scan(&version); err != nil || version != 10 {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_execution'`).Scan(&version); err != nil || version != 11 {
 		t.Fatalf("reservation schema not current: %d %v", version, err)
 	}
 	before := backupRows(t, f.store.DB())
