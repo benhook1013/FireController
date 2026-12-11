@@ -180,9 +180,16 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		if err := operationCtx.Err(); err != nil {
 			return err
 		}
+		transferFailed := false
 		runScratch := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
 			startedScratch = true
-			return m.scratchFetchOutput(ctx, directory, token, args...)
+			out, completion, err := m.scratchFetchOutput(ctx, directory, token, args...)
+			// The pinned scratch transfer uses --git-dir followed by fetch.
+			// Other Git steps must not trigger failure-path reclamation.
+			if len(args) >= 2 && args[1] == "fetch" {
+				transferFailed = err != nil || completion != scratchFetchCompleted
+			}
+			return out, completion, err
 		}
 		if err := provisionVerifiedFetchScratch(operationCtx, plan, token, runScratch, m.pinFetchObjects(cache)); err != nil {
 			if operationCtx.Err() == nil && errors.Is(err, errRetainedUnindexedPackLimit) {
@@ -191,6 +198,16 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 			if operationCtx.Err() == nil && errors.Is(err, errFetchSealDiskFull) {
 				reclaimAfterDiskPressure()
 				return errors.Join(errMaterialize, errFetchSealDiskFull)
+			}
+			if transferFailed && len(dirs) != 0 && operationCtx.Err() == nil {
+				// Git failures do not reliably identify disk pressure. Give
+				// the next attempt some headroom by reclaiming only previously
+				// retained scratch, under the current lease and deadline.
+				cleanupCtx, cancelCleanup := context.WithTimeout(operationCtx, time.Second)
+				_ = cleanFetchScratchDirs(cleanupCtx, quarantine, dirs, func(path string) error {
+					return removeFetchScratch(cleanupCtx, path)
+				})
+				cancelCleanup()
 			}
 			return errors.Join(errMaterialize, operationCtx.Err())
 		}

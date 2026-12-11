@@ -233,7 +233,7 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 		return Usage{}, err
 	}
 	if err := r.manager.Verify(ctx, workspace); err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || reviewworkspace.IsOperationalError(err) {
 			return Usage{}, processError("usage_unavailable", false)
 		}
 		return Usage{}, processError("source_changed", false)
@@ -417,7 +417,7 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 		return result.capture, refusal
 	}
 	if err := r.manager.Verify(ctx, workspace); err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || reviewworkspace.IsOperationalError(err) {
 			return result.capture, processError("process_failed", result.capture.Started)
 		}
 		return result.capture, processError("source_changed", result.capture.Started)
