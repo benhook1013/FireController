@@ -59,6 +59,9 @@ func (m *Manager) retain(ctx context.Context) (result error) {
 	phase = "capacity"
 	keep, oversized, err := m.retentionCount(ctx)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return errManagedRetentionDeferred
+		}
 		return err
 	}
 	var candidate int

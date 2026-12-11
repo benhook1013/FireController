@@ -1098,6 +1098,11 @@ func TestHistoryInventoryBothV11LineagesRetainExactTablesOnRestore(t *testing.T)
 			store, dir := historyInventoryFixture(t)
 			historyInventorySeedPull(t, store)
 			reconstructReviewV11LineageForFixture(t, store, selected)
+			if selected {
+				if _, err := store.DB().Exec(`UPDATE review_pull_versions SET delivery_selected=0 WHERE number=7`); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if _, err := store.DB().Exec(`UPDATE metadata SET value='11' WHERE key='schema:reviews'`); err != nil {
 				t.Fatal(err)
 			}
@@ -1134,6 +1139,12 @@ func TestHistoryInventoryBothV11LineagesRetainExactTablesOnRestore(t *testing.T)
 			err = db.QueryRow(`SELECT count(*) FROM pragma_table_info('review_pull_versions') WHERE name='delivery_selected'`).Scan(&delivery)
 			if err != nil || (delivery == 1) != selected {
 				t.Fatal("inactive restore changed selected lineage", delivery, err)
+			}
+			if selected {
+				var retained, unselected int
+				if err := db.QueryRow(`SELECT count(*), coalesce(sum(delivery_selected=0),0) FROM review_pull_versions WHERE number=7`).Scan(&retained, &unselected); err != nil || retained == 0 || unselected != retained {
+					t.Fatal("inactive restore changed retained Delivery selection", retained, unselected, err)
+				}
 			}
 			if !reflect.DeepEqual(before, backupRows(t, store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
 				t.Fatal("source or bundle was modified")

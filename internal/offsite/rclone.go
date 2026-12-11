@@ -144,10 +144,18 @@ func (r *rclone) archiveAbsent(ctx context.Context, name string) (bool, error) {
 	if i <= 0 || name[i+1:] != "archive.tar.gz" {
 		return false, failure("offsite_configuration_invalid")
 	}
-	// Match the exact leaf in its retained backup scope. Do not discard
+	// Include case aliases in the scoped listing so a backend's case
+	// semantics cannot turn an existing entry into false absence. Do not discard
 	// directory-shaped responses: a matching directory is a conflict, not
 	// affirmative evidence that no archive exists.
-	body, err := r.run(ctx, "lsjson", name[:i], "--max-depth", "1", "--include", "/archive.tar.gz", "--include", "/archive.tar.gz/")
+	directory := name[:i]
+	body, err := r.run(ctx, "lsjson", directory, "--max-depth", "1", "--ignore-case", "--include", "/archive.tar.gz", "--include", "/archive.tar.gz/")
+	if errors.Is(err, notFound) {
+		// A missing directory cannot tell us whether the command read
+		// the right scope. Establish its absence by a successful list
+		// of the enclosing, instance-owned directory instead.
+		return r.retainedDirectoryAbsent(ctx, directory)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -166,6 +174,34 @@ func (r *rclone) archiveAbsent(ctx context.Context, name string) (bool, error) {
 	}
 	if len(entries) != 1 || entries[0].Name != "archive.tar.gz" || entries[0].IsDir == nil ||
 		*entries[0].IsDir || entries[0].Size == nil || *entries[0].Size < 0 {
+		return false, failure("offsite_remote_conflict")
+	}
+	return false, nil
+}
+
+func (r *rclone) retainedDirectoryAbsent(ctx context.Context, directory string) (bool, error) {
+	i := strings.LastIndexByte(directory, '/')
+	if i <= 0 || !bundleID.MatchString(directory[i+1:]) ||
+		directory[:i] != r.c.Remote+"/"+r.c.InstanceID || !instanceID.MatchString(r.c.InstanceID) {
+		return false, notFound
+	}
+	leaf := "/" + directory[i+1:]
+	body, err := r.run(ctx, "lsjson", directory[:i], "--max-depth", "1", "--ignore-case", "--include", leaf, "--include", leaf+"/")
+	if err != nil {
+		return false, err
+	}
+	var entries []struct {
+		Name  string
+		IsDir *bool
+	}
+	if strictjson.Validate(body) != nil || json.Unmarshal(body, &entries) != nil || entries == nil {
+		return false, failure("offsite_remote_conflict")
+	}
+	if len(entries) == 0 {
+		return true, nil
+	}
+	if len(entries) != 1 || entries[0].Name != directory[i+1:] ||
+		entries[0].IsDir == nil || !*entries[0].IsDir {
 		return false, failure("offsite_remote_conflict")
 	}
 	return false, nil

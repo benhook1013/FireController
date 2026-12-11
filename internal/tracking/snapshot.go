@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"unicode/utf8"
 )
 
 // ValidateSnapshot checks retained tracking records inside a backup or restore
@@ -35,8 +36,14 @@ func keys(ctx context.Context, tx *sql.Tx, table string) ([]recordKey, error) {
 	return out, rows.Err()
 }
 
+func validHistoryActor(actor sql.NullString) bool {
+	return actor.Valid && actor.String != "" && utf8.ValidString(actor.String)
+}
+
+const historyActorColumn = `CASE WHEN typeof(actor_id)='text' THEN actor_id END`
+
 func validateHistory(ctx context.Context, tx *sql.Tx, table, column, project, key string, revision int64, current func(int64, string) (string, error)) error {
-	rows, err := tx.QueryContext(ctx, `SELECT revision,actor_id,created_at,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? ORDER BY revision`, project, key)
+	rows, err := tx.QueryContext(ctx, `SELECT revision,`+historyActorColumn+`,created_at,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? ORDER BY revision`, project, key)
 	if err != nil {
 		return err
 	}
@@ -44,12 +51,13 @@ func validateHistory(ctx context.Context, tx *sql.Tx, table, column, project, ke
 	var want int64 = 1
 	for rows.Next() {
 		var rev int64
-		var actor, created string
+		var actor sql.NullString
+		var created string
 		var raw sql.NullString
 		if err = rows.Scan(&rev, &actor, &created, &raw); err != nil {
 			return err
 		}
-		if rev != want || actor == "" || !raw.Valid {
+		if rev != want || !validHistoryActor(actor) || !raw.Valid {
 			return unavailable()
 		}
 		stamp, err := current(rev, raw.String)

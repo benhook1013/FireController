@@ -986,7 +986,7 @@ func history(store *core.Store, table, column, current string) http.HandlerFunc 
 			if n == 0 {
 				return notFound()
 			}
-			query := `SELECT revision,actor_id,created_at FROM ` + table + ` WHERE project_id=? AND ` + column + `=?`
+			query := `SELECT revision,` + historyActorColumn + `,created_at FROM ` + table + ` WHERE project_id=? AND ` + column + `=?`
 			args := []any{scope.ProjectID, key}
 			if before > 0 {
 				query += ` AND revision<?`
@@ -999,9 +999,14 @@ func history(store *core.Store, table, column, current string) http.HandlerFunc 
 			defer rows.Close()
 			for rows.Next() {
 				var h HistorySummary
-				if err = rows.Scan(&h.Revision, &h.ActorID, &h.CreatedAt); err != nil {
+				var actor sql.NullString
+				if err = rows.Scan(&h.Revision, &actor, &h.CreatedAt); err != nil {
 					return err
 				}
+				if !validHistoryActor(actor) {
+					return unavailable()
+				}
+				h.ActorID = actor.String
 				if len(result.Items) == limit {
 					result.HasMore = true
 					break
@@ -1028,19 +1033,19 @@ func milestoneHistory(store *core.Store) http.HandlerFunc {
 }
 
 func readHistoryRow(ctx context.Context, tx *sql.Tx, table, column, project, key string, rev int64) (string, string, string, error) {
-	var actor, created string
-	var raw sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT actor_id,created_at,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? AND revision=?`, project, key, rev).Scan(&actor, &created, &raw)
+	var created string
+	var actor, raw sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT `+historyActorColumn+`,created_at,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? AND revision=?`, project, key, rev).Scan(&actor, &created, &raw)
 	if err == sql.ErrNoRows {
 		return "", "", "", notFound()
 	}
 	if err != nil {
 		return "", "", "", err
 	}
-	if !raw.Valid {
+	if !validHistoryActor(actor) || !raw.Valid {
 		return "", "", "", unavailable()
 	}
-	return actor, created, raw.String, nil
+	return actor.String, created, raw.String, nil
 }
 
 func itemRevision(store *core.Store) http.HandlerFunc {

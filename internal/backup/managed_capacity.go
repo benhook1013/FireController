@@ -80,45 +80,51 @@ func bundleDiskBytes(ctx context.Context, path string) (int64, error) {
 
 func boundedBundleDiskBytes(ctx context.Context, path string, limit int) (int64, error) {
 	if ctx.Err() != nil {
-		return 0, unavailable()
+		return 0, errors.Join(unavailable(), ctx.Err())
 	}
 	var total int64
 	count := 1 // Count the root, as well as the bounded descendants.
 	pending := []string{path}
 	for len(pending) > 0 {
 		if ctx.Err() != nil {
-			return 0, unavailable()
+			return 0, errors.Join(unavailable(), ctx.Err())
 		}
 		last := len(pending) - 1
 		dir := pending[last]
 		pending = pending[:last]
 		before, err := os.Lstat(dir)
-		if err != nil || !before.IsDir() {
+		if err != nil {
+			return 0, capacityReadError(err)
+		}
+		if !before.IsDir() {
 			return 0, invalid()
 		}
 		handle, err := os.Open(dir)
 		if err != nil {
-			return 0, invalid()
+			return 0, capacityReadError(err)
 		}
 		err = func() error {
 			defer handle.Close()
 			opened, err := handle.Stat()
-			if err != nil || !os.SameFile(before, opened) {
+			if err != nil {
+				return capacityReadError(err)
+			}
+			if !os.SameFile(before, opened) {
 				return invalid()
 			}
 			// Limit both allocations and the time between cancellation
 			// checks; ReadDir(-1) and WalkDir sort the whole directory.
 			for {
 				if ctx.Err() != nil {
-					return unavailable()
+					return errors.Join(unavailable(), ctx.Err())
 				}
 				entries, readErr := handle.ReadDir(128)
 				if ctx.Err() != nil {
-					return unavailable()
+					return errors.Join(unavailable(), ctx.Err())
 				}
 				for _, entry := range entries {
 					if ctx.Err() != nil {
-						return unavailable()
+						return errors.Join(unavailable(), ctx.Err())
 					}
 					count++
 					if count > limit || entry.Type()&fs.ModeSymlink != 0 {
@@ -129,7 +135,10 @@ func boundedBundleDiskBytes(ctx context.Context, path string, limit int) (int64,
 						continue
 					}
 					info, err := entry.Info()
-					if err != nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > math.MaxInt64-total {
+					if err != nil {
+						return capacityReadError(err)
+					}
+					if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > math.MaxInt64-total {
 						return invalid()
 					}
 					total += info.Size()
@@ -138,7 +147,7 @@ func boundedBundleDiskBytes(ctx context.Context, path string, limit int) (int64,
 					return nil
 				}
 				if readErr != nil {
-					return invalid()
+					return capacityReadError(readErr)
 				}
 			}
 		}()
@@ -147,6 +156,15 @@ func boundedBundleDiskBytes(ctx context.Context, path string, limit int) (int64,
 		}
 	}
 	return total, nil
+}
+
+// Absence within the owned bundle violates the admitted shape. Failure to
+// inspect a present path is an operational outage, not evidence of corruption.
+func capacityReadError(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return invalid()
+	}
+	return unavailable()
 }
 
 // Count all retained copies (not just the newest Keep) until their cumulative

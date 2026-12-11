@@ -14,18 +14,25 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
+type retentionDeadlineSignal struct{ context.Context }
+
+func (s retentionDeadlineSignal) Err() error {
+	if errors.Is(context.Cause(s.Context), context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return s.Context.Err()
+}
+
 func TestRetentionDeadlineAfterSettledDeleteIsDeferred(t *testing.T) {
 	m, b, _ := retentionCancellationFixture(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	base, cancel := context.WithCancelCause(t.Context())
+	defer cancel(context.Canceled)
+	ctx := retentionDeadlineSignal{base}
 	m.remove = func(c context.Context, p string, v Manifest) error {
 		if e := removeManagedBundle(c, p, v); e != nil {
 			return e
 		}
-		<-ctx.Done()
-		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			t.Fatal(ctx.Err())
-		}
+		cancel(context.DeadlineExceeded)
 		return nil
 	}
 	if e := m.retain(ctx); !errors.Is(e, errManagedRetentionDeferred) {
