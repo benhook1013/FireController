@@ -312,15 +312,18 @@ func TestManagedHeldGrowthCountsAllRetainedBytesNotKeep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backupCode(t, m.admitSnapshotGrowth(t.Context()), "backup_retention_failed")
+	if reached, err := m.retainedByteBudgetReached(t.Context()); err != nil || reached {
+		t.Fatalf("byte budget above all retained copies: reached=%v err=%v", reached, err)
+	}
 	cfg.MaxBytes = total
 	m, err = NewManager(f.store, f.dir, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.admitSnapshotGrowth(t.Context()); err == nil {
-		t.Fatal("over-count retained bytes must still exhaust the exact byte budget")
+	if reached, err := m.retainedByteBudgetReached(t.Context()); err != nil || !reached {
+		t.Fatalf("exact byte budget across all retained copies: reached=%v err=%v", reached, err)
 	}
+	backupCode(t, m.admitSnapshotGrowth(t.Context()), "backup_retention_failed")
 }
 
 func TestManagedBundleCapacityCountsAcrossDirectoryBatches(t *testing.T) {

@@ -20,7 +20,7 @@ func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
 type recordKey struct{ project, key string }
 
 func keys(ctx context.Context, tx *sql.Tx, table string) ([]recordKey, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT project_id,key FROM `+table+` ORDER BY project_id,key`)
+	rows, err := tx.QueryContext(ctx, `SELECT typeof(project_id),typeof(key),project_id,key FROM `+table+` ORDER BY project_id,key`)
 	if err != nil {
 		return nil, err
 	}
@@ -28,8 +28,12 @@ func keys(ctx context.Context, tx *sql.Tx, table string) ([]recordKey, error) {
 	var out []recordKey
 	for rows.Next() {
 		var k recordKey
-		if err = rows.Scan(&k.project, &k.key); err != nil {
+		var projectType, keyType string
+		if err = rows.Scan(&projectType, &keyType, &k.project, &k.key); err != nil {
 			return nil, err
+		}
+		if projectType != "text" || keyType != "text" {
+			return nil, unavailable()
 		}
 		out = append(out, k)
 	}
