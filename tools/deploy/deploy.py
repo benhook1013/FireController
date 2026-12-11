@@ -114,9 +114,43 @@ def main(argv=None):
     a.remote_root = settings.get("deploy_root", REMOTE_ROOT)
     a.data_root = settings.get("data_root", DATA_ROOT)
     a.host_settings = {k: v for k, v in settings.items() if k in HOST_ONLY_SETTINGS}
+    args = sys.argv[1:] if argv is None else argv
+    pinned = os.environ.get(PINNED_ENV)
+    if not pinned:
+        return run_pinned(require_clean_develop(), args)
+    if out(["git", "-C", str(REPO), "rev-parse", "HEAD"]) != pinned:
+        raise SystemExit("refusing: pinned deploy tree is not at " + pinned)
     # Image builds and rollouts queue behind other heavy local work and deploys.
-    with local_machine_lock().held("deploy.py " + " ".join(sys.argv[1:] if argv is None else argv)):
-        return deploy(a)
+    with local_machine_lock().held("deploy.py " + " ".join(args)):
+        return deploy(a, pinned)
+
+
+PINNED_ENV = "FIRECONTROLLER_DEPLOY_PINNED"
+
+
+def run_pinned(source, args):
+    """Run this deploy from a private detached worktree of the commit validated now.
+
+    The caller's checkout is checked once, before the machine lock wait, so edits
+    or commits made there while the deploy queues neither abort it nor leak into
+    the build: every file the deploy reads, its own code included, comes from
+    the pinned worktree, which is removed afterwards.
+    """
+    work = Path(tempfile.mkdtemp(prefix="fc-deploy-source-"))
+    tree = work / "FireController"
+    run(["git", "-C", str(REPO), "worktree", "add", "--quiet", "--detach", str(tree), source])
+    try:
+        print("deploying", source, "from a pinned worktree; later changes to this checkout do not affect it", flush=True)
+        child = subprocess.Popen([sys.executable, str(tree / "tools" / "deploy" / "deploy.py"), *args],
+                                 env={**os.environ, PINNED_ENV: source})
+        while True:
+            try:
+                return child.wait()
+            except KeyboardInterrupt:
+                continue  # the child got the same signal; let it finish its own cleanup
+    finally:
+        subprocess.run(["git", "-C", str(REPO), "worktree", "remove", "--force", str(tree)], stdout=subprocess.DEVNULL)
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def local_machine_lock():
@@ -131,8 +165,7 @@ def local_machine_lock():
     return module
 
 
-def deploy(a):
-    source = require_clean_develop()
+def deploy(a, source):
     tag = "localhost/firecontroller:" + source
     print("building", tag, flush=True)
     sys.path.insert(0, str(HERE))

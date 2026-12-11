@@ -163,9 +163,10 @@ class RemoteMCPForwardingTests(unittest.TestCase):
         for mode, imported, dry_run in cases:
             with self.subTest(mode=mode, imported=imported, dry_run=dry_run), contextlib.ExitStack() as stack:
                 listing = "REF TYPE DIGEST\nlocalhost/firecontroller:" + revision + " type " + imported + "\n"
-                stack.enter_context(mock.patch.object(deploy, "require_clean_develop", return_value=revision))
+                # Run as the pinned child that main() starts after validating the checkout.
+                stack.enter_context(mock.patch.dict(os.environ, {deploy.PINNED_ENV: revision}))
                 wrapper_run = stack.enter_context(mock.patch.object(deploy, "run", side_effect=run_command))
-                outputs = ["fixture-container", "e" * 64, json.dumps({"package_sha256": package_sha})]
+                outputs = [revision, "fixture-container", "e" * 64, json.dumps({"package_sha256": package_sha})]
                 if not dry_run:
                     outputs.extend([stage, listing])
                 stack.enter_context(mock.patch.object(deploy, "out", side_effect=outputs))

@@ -1,5 +1,6 @@
 import fcntl
 import hashlib
+import io
 import contextlib
 import os
 import sqlite3
@@ -939,3 +940,34 @@ class ScriptEntry(unittest.TestCase):
         guard = [i for i, node in enumerate(tree.body) if isinstance(node, ast.If)
                  and isinstance(node.test, ast.Compare) and getattr(node.test.left, "id", "") == "__name__"]
         self.assertEqual(guard, [len(tree.body) - 1])
+
+
+class PinnedSource(unittest.TestCase):
+    def test_queued_deploy_ships_the_commit_validated_before_the_wait(self):
+        # The child stands in for a deploy that waited on the lock: meanwhile the
+        # caller's checkout gets an edit and a new commit. The child must still
+        # run its own pinned code and see the pinned files.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, report = Path(tmp) / "repo", Path(tmp) / "report"
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            child = repo / "tools/deploy/deploy.py"
+            child.parent.mkdir(parents=True)
+            child.write_text(
+                "import os, pathlib, subprocess, sys\n"
+                "caller = pathlib.Path(%r)\n"
+                "(caller / 'payload').write_text('edited while queued')\n"
+                "subprocess.run(['git', '-C', str(caller), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',"
+                " 'commit', '-qam', 'later'], check=True)\n"
+                "here = pathlib.Path(__file__).resolve().parents[2]\n"
+                "pathlib.Path(%r).write_text(' '.join([(here / 'payload').read_text(), os.environ['%s'], *sys.argv[1:]]))\n"
+                % (str(repo), str(report), deploy.PINNED_ENV))
+            (repo / "payload").write_text("validated")
+            subprocess.run(git + ["add", "."], check=True)
+            subprocess.run(git + ["commit", "-qm", "validated"], check=True)
+            source = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            with patch.object(deploy, "REPO", repo), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(deploy.run_pinned(source, ["--dry-run"]), 0)
+            self.assertEqual(report.read_text(), "validated " + source + " --dry-run")
+            worktrees = subprocess.run(git + ["worktree", "list"], check=True, capture_output=True, text=True).stdout
+            self.assertEqual(len(worktrees.splitlines()), 1, worktrees)
