@@ -1488,7 +1488,7 @@ func validateIntegratedV10HostedFrontiers(ctx context.Context, tx *sql.Tx, versi
 	}
 	var present bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_discovery_state')`).Scan(&present); err != nil {
-		return schemaInventoryError(ctx)
+		return classifySchemaInventoryRead(ctx, err)
 	}
 	if present {
 		if err := reviews.ValidateExternalHostedFrontiers(ctx, tx); err != nil {
