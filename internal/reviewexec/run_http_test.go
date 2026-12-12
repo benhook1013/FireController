@@ -132,7 +132,7 @@ func TestRunHTTPStrictOptionalAssertionsAndOriginalReceipt(t *testing.T) {
 	after := selectionCounts(t, f)
 	replay := runHTTPCall(t, f, mux, "POST", path, `{"channel":"cli"}`, "strict-once", "wait=1")
 	if replay.Code != 202 || !bytes.Equal(first.Body.Bytes(), replay.Body.Bytes()) || after != selectionCounts(t, f) {
-		t.Fatal("wait preference changed accepted action", replay.Code)
+		t.Fatal("wait preference changed accepted action", replay.Code, replay.Body.String())
 	}
 }
 
