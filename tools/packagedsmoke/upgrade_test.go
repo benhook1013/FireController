@@ -314,7 +314,10 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 	if tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&out.version) != nil {
 		t.Fatal("upgrade base version unavailable")
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT key,value FROM metadata ORDER BY key`)
+	// instance_health:boot_stage: keys belong to instance_boots rows, so they
+	// change on every daemon start like the excluded instance_boots table below.
+	const bootStages = `key NOT LIKE 'instance\_health:boot\_stage:%' ESCAPE '\'`
+	rows, err := tx.QueryContext(ctx, `SELECT key,value FROM metadata WHERE `+bootStages+` ORDER BY key`)
 	if err != nil {
 		t.Fatal("upgrade metadata unavailable")
 	}
@@ -382,7 +385,11 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 			}
 			order = strings.Join(columns, ",")
 		}
-		rows, err = tx.QueryContext(ctx, `SELECT * FROM `+quote(name)+` ORDER BY `+order)
+		where := ""
+		if name == "metadata" {
+			where = ` WHERE ` + bootStages
+		}
+		rows, err = tx.QueryContext(ctx, `SELECT * FROM `+quote(name)+where+` ORDER BY `+order)
 		if err != nil {
 			t.Fatal("upgrade retained table unavailable", name, err)
 		}
