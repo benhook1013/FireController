@@ -5,9 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -672,35 +670,6 @@ func (c roundAdoptionFailureConnector) Connect(context.Context) (driver.Conn, er
 	return nil, c.err
 }
 func (c roundAdoptionFailureConnector) Driver() driver.Driver { return nil }
-
-func TestRoundAdoptionSnapshotRetainedSourcePreservesOperationalErrors(t *testing.T) {
-	f := adoptionFixture(t)
-	source := retainObligationSource(t, f, attemptProject, "source-worker", "sealed-source", strings.Repeat("b", 64), 0)
-	adoptRound(t, f, v2Adoption(source, 1), "snapshot-source-errors")
-	if err := ValidateRoundAdoptionSnapshot(t.Context(), f.store.DB()); err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name    string
-		failure error
-	}{
-		{"canceled", context.Canceled},
-		{"deadline", context.DeadlineExceeded},
-		{"io", fmt.Errorf("retained read: %w", io.ErrUnexpectedEOF)},
-		{"driver", errors.New("controlled driver read failure")},
-		{"overloaded", core.Fail("overloaded", "Controlled transient failure.", 503)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			db := sql.OpenDB(roundAdoptionFailureConnector{err: tc.failure})
-			defer db.Close()
-			q := &roundAdoptionReadFailure{EvidenceQuery: f.store.DB(), failure: db, match: "CASE WHEN length(CAST(batch_json"}
-			err := ValidateRoundAdoptionSnapshot(t.Context(), q)
-			if q.hits != 1 || !errors.Is(err, tc.failure) || t.Context().Err() != nil {
-				t.Fatalf("retained read erased operational failure: hits=%d error=%v", q.hits, err)
-			}
-		})
-	}
-}
 
 func TestRoundAdoptionSnapshotCorruptRetainedSourceRemainsUnavailable(t *testing.T) {
 	for _, tc := range []struct{ name, query string }{

@@ -17,7 +17,7 @@ func setRuntimeDraft(f *cliDriverFixture, draft bool) {
 	f.reader.pulls[2] = pull
 }
 
-func waitRuntimeDraftState(t *testing.T, f *cliDriverFixture, driver reviewexec.Driver, id, channel string) reviewexec.Operation {
+func waitRuntimeHostedDraftHold(t *testing.T, f *cliDriverFixture, driver reviewexec.Driver, id string) reviewexec.Operation {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	done, err := f.engine.Start(ctx, map[string]reviewexec.Driver{f.capability.ID: driver})
@@ -25,33 +25,7 @@ func waitRuntimeDraftState(t *testing.T, f *cliDriverFixture, driver reviewexec.
 		cancel()
 		t.Fatal(err)
 	}
-	var operation reviewexec.Operation
-	var terminal bool
-	var readErr error
-	if channel == "cli" {
-		deadline := time.NewTimer(5 * time.Second)
-		ticker := time.NewTicker(20 * time.Millisecond)
-		defer deadline.Stop()
-		defer ticker.Stop()
-	probe:
-		for {
-			operation, readErr = f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), id)
-			if readErr != nil || operation.Reason == "cli_draft_wait" {
-				break
-			}
-			select {
-			case <-deadline.C:
-				readErr = context.DeadlineExceeded
-				break probe
-			case <-t.Context().Done():
-				readErr = t.Context().Err()
-				break probe
-			case <-ticker.C:
-			}
-		}
-	} else {
-		operation, terminal, readErr = f.engine.WaitOperation(t.Context(), f.scope(t, f.writer, false), id, 3)
-	}
+	operation, terminal, readErr := f.engine.WaitOperation(t.Context(), f.scope(t, f.writer, false), id, 3)
 	cancel()
 	select {
 	case err := <-done:
@@ -64,19 +38,20 @@ func waitRuntimeDraftState(t *testing.T, f *cliDriverFixture, driver reviewexec.
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
-	if channel == "cli" {
-		if terminal || operation.State != "queued" || operation.Reason != "cli_draft_wait" || operation.AttemptID != "" {
-			t.Fatal("explicit CLI request did not wait for Draft readiness", operation, terminal)
-		}
-	} else if !terminal || operation.State != "held" || operation.Reason != "pull_draft" {
+	if !terminal || operation.State != "held" || operation.Reason != "pull_draft" {
 		t.Fatal("native Hosted draft hold lost its original reason", operation, terminal)
 	}
+	assertDraftNoRuntimeEffects(t, f)
+	return operation
+}
+
+func assertDraftNoRuntimeEffects(t *testing.T, f *cliDriverFixture) {
+	t.Helper()
 	for _, table := range []string{"review_execution_reservations", "review_execution_evidence", "review_round_completions"} {
 		if cliCount(t, f.store, `SELECT count(*) FROM `+table) != 0 {
 			t.Fatal("draft spent capacity or credited a review", table)
 		}
 	}
-	return operation
 }
 
 func TestDraftNativeDirectAndFinalAdmissionRefuseBothChannels(t *testing.T) {
@@ -93,19 +68,33 @@ func TestDraftNativeDirectAndFinalAdmissionRefuseBothChannels(t *testing.T) {
 				driver = f.driver
 			}
 			setRuntimeDraft(f, true)
-			raw, err := f.engine.Enqueue(t.Context(), f.scope(t, f.writer, false), "draft-direct", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: channel, HeadSHA: f.headSHA})
-			if err != nil {
-				t.Fatal(err)
-			}
-			var receipt reviewexec.Receipt
-			if err := json.Unmarshal(raw, &receipt); err != nil {
-				t.Fatal(err)
-			}
-			requested := waitRuntimeDraftState(t, f, driver, receipt.ID, channel)
 			if channel == "cli" {
+				// Exercise the actual driver and persisted wait transition
+				// directly. The scheduler's requeue is covered in reviewexec.
+				op, attempt, config := f.start(t, 2, 1, "draft-direct")
+				_, err := driver.Prepare(t.Context(), op, config, attempt)
+				sourceHoldReason(t, err, "pull_draft")
+				if _, err = f.engine.Advance(t.Context(), f.project, attempt.ID, attempt.Revision, "held", "cli_draft_wait", ""); err != nil {
+					t.Fatal(err)
+				}
+				requested, err := f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), op.ID)
+				if err != nil || requested.State != "queued" || requested.Reason != "cli_draft_wait" || requested.AttemptID != "" {
+					t.Fatal("explicit CLI request did not wait for Draft readiness", requested, err)
+				}
+				assertDraftNoRuntimeEffects(t, f)
 				if _, err := f.engine.ControlOperation(t.Context(), f.scope(t, f.writer, false), "cancel-draft-wait", requested.ID, reviewexec.OperationControl{ExpectedRevision: requested.Revision, Action: "cancel"}); err != nil {
 					t.Fatal(err)
 				}
+			} else {
+				raw, err := f.engine.Enqueue(t.Context(), f.scope(t, f.writer, false), "draft-direct", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: channel, HeadSHA: f.headSHA})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var receipt reviewexec.Receipt
+				if err := json.Unmarshal(raw, &receipt); err != nil {
+					t.Fatal(err)
+				}
+				waitRuntimeHostedDraftHold(t, f, driver, receipt.ID)
 			}
 			if _, err := os.Stat(f.log); !os.IsNotExist(err) || f.fetches.Load() != 0 || hosted != nil && (hosted.provider.queries != 0 || hosted.provider.reviews != 0) {
 				t.Fatal("initial draft guard ran an allowance command, query or review", err)
@@ -150,7 +139,7 @@ func TestDraftHostedTimerRetryHoldsOriginalWithoutFreshProviderQuery(t *testing.
 	}
 	*now = due.Add(time.Millisecond)
 	setRuntimeDraft(f.cliDriverFixture, true)
-	held := waitRuntimeDraftState(t, f.cliDriverFixture, f.hosted, op.ID, "hosted")
+	held := waitRuntimeHostedDraftHold(t, f.cliDriverFixture, f.hosted, op.ID)
 	if held.ID != op.ID || held.AttemptID == first.ID || f.provider.queries != 1 || f.provider.reviews != 0 {
 		t.Fatal("draft retry rebound intent or repeated provider work", held, f.provider.queries, f.provider.reviews)
 	}

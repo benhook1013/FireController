@@ -70,7 +70,7 @@ func TestSnapshotReuseValidCorruptAndCancellationParity(t *testing.T) {
 		{"job-original", "UPDATE job_history SET state_json='{}' WHERE revision=1", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tx, err := f.store.DB().BeginTx(t.Context(), nil)
+			tx, err := f.store.DB().BeginTx(t.Context(), &sql.TxOptions{ReadOnly: tc.valid})
 			if err != nil {
 				t.Fatal(err)
 			}

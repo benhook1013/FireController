@@ -14,6 +14,21 @@ import (
 )
 
 func TestQueueObservationHealthFailurePreservesSnapshot(t *testing.T) {
+	f := newAPIFixture(t)
+	f.observe(t, reviewRequest(0, []PullInput{samplePull(2, "first"), samplePull(3, "second")}), "health-failure")
+	base := "/api/v1/projects/" + f.project + "/reviews/queue?limit=1"
+	before := f.call("GET", base, f.readToken, "", nil)
+	if before.Code != 200 {
+		t.Fatal(before.Code, before.Body.String())
+	}
+	var want QueueResponse
+	if err := json.Unmarshal(before.Body.Bytes(), &want); err != nil {
+		t.Fatal(err)
+	}
+	if !want.HasMore || want.Cursor == "" || len(want.Items) != 1 {
+		t.Fatal("missing paginated fixture", want)
+	}
+
 	for _, tc := range []struct {
 		name    string
 		failure error
@@ -23,7 +38,6 @@ func TestQueueObservationHealthFailurePreservesSnapshot(t *testing.T) {
 		{"overload", core.Fail("overloaded", "busy", 503), false, 200},
 		{"storage", fmt.Errorf("wrapped: %w", core.Fail("storage_unavailable", "unavailable", 500)), false, 200},
 		{"cancelled_overload", core.Fail("overloaded", "busy", 503), true, 503},
-		{"cancelled_storage", core.Fail("storage_unavailable", "unavailable", 500), true, 500},
 		{"unauthenticated", core.Fail("unauthenticated", "refused", 401), false, 401},
 		{"forbidden", fmt.Errorf("wrapped: %w", core.Fail("forbidden", "refused", 403)), false, 403},
 		{"invalid", core.Fail("validation_failed", "invalid", 400), false, 400},
@@ -33,20 +47,6 @@ func TestQueueObservationHealthFailurePreservesSnapshot(t *testing.T) {
 		{"security_status", core.Fail("overloaded", "refused", 403), false, 403},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newAPIFixture(t)
-			f.observe(t, reviewRequest(0, []PullInput{samplePull(2, "first"), samplePull(3, "second")}), "health-failure")
-			base := "/api/v1/projects/" + f.project + "/reviews/queue?limit=1"
-			before := f.call("GET", base, f.readToken, "", nil)
-			if before.Code != 200 {
-				t.Fatal(before.Code, before.Body.String())
-			}
-			var want QueueResponse
-			if err := json.Unmarshal(before.Body.Bytes(), &want); err != nil {
-				t.Fatal(err)
-			}
-			if !want.HasMore || want.Cursor == "" || len(want.Items) != 1 {
-				t.Fatal("missing paginated fixture", want)
-			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			called := 0

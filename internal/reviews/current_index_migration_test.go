@@ -4,8 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 // These are the actual released v10 migrations, not a current database with a
@@ -26,6 +30,48 @@ func currentIndexV10Fixture(t *testing.T) *apiFixture {
 		t.Fatal(err)
 	}
 	return f
+}
+
+// Seed the genuine predecessor once, then open each migration case on its own
+// copy. The first opened copy must preserve the predecessor schema and rows.
+func currentIndexV10Copies(t *testing.T, seed *apiFixture) func(*testing.T) *apiFixture {
+	t.Helper()
+	seedDigest := historyMigrationDatabaseDigest(t, seed)
+	snapshot := filepath.Join(t.TempDir(), "review-index-v10.sqlite")
+	if _, err := seed.store.DB().ExecContext(t.Context(), `VACUUM INTO ?`, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	database, err := os.ReadFile(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkedCopy := false
+	return func(t *testing.T) *apiFixture {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "private")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "firecontroller.sqlite"), database, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "bootstrap-admin.token"), []byte(seed.admin+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		store, err := core.Open(t.Context(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		f := &apiFixture{store: store}
+		if !checkedCopy {
+			if historyMigrationDatabaseDigest(t, f) != seedDigest {
+				t.Fatal("V10 copy changed the retained schema or rows")
+			}
+			checkedCopy = true
+		}
+		return f
+	}
 }
 
 func currentIndexForbidRebuild(t *testing.T, f *apiFixture) {
@@ -76,6 +122,7 @@ func TestCurrentIndexMigrationReusesValidV10Caches(t *testing.T) {
 }
 
 func TestCurrentIndexMigrationRepairsOnlyDerivedDamage(t *testing.T) {
+	copyV10 := currentIndexV10Copies(t, currentIndexV10Fixture(t))
 	for _, tc := range []struct{ name, sql string }{
 		{"missing-totals", `DELETE FROM review_current_totals`},
 		{"missing-attempts", `DELETE FROM review_current_attempt_order`},
@@ -97,7 +144,7 @@ func TestCurrentIndexMigrationRepairsOnlyDerivedDamage(t *testing.T) {
 		{"orphan-run", `INSERT INTO review_current_run_order SELECT project_id,'orphan',pull_number,channel,outcome,finalized,run_order FROM review_current_run_order LIMIT 1`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := currentIndexV10Fixture(t)
+			f := copyV10(t)
 			before := metadataLegacyRows(t, f)
 			// Simulate a damaged offline database on one connection. Re-enable
 			// enforcement before production migration, even when setup fails.
@@ -178,27 +225,31 @@ func TestCurrentIndexMigrationOlderSchemasBackfill(t *testing.T) {
 }
 
 func TestCurrentIndexMigrationValidatesBeyondKeysetPages(t *testing.T) {
+	seed := newLegacyAPIFixture(t)
+	tx := historyWriterTx(t, seed)
+	for i, project := range []string{seed.project, "z-index-other"} {
+		if i == 1 {
+			historyMigrationExec(t, tx, `INSERT INTO projects VALUES(?,'Other',702,'owner/index-other')`, project)
+			historyMigrationExec(t, tx, `INSERT INTO project_handles VALUES(?,'index-other')`, project)
+		}
+		snapshot := fmt.Sprintf("index-%d", i)
+		historyMigrationSnapshot(t, tx, project, snapshot, 1)
+		for n := 1; n <= 128+i; n++ {
+			historyMigrationPull(t, tx, project, snapshot, 1, n, n-1, fmt.Sprintf("producer-%03d", n), true, false)
+		}
+		historyMigrationExec(t, tx, `INSERT INTO review_workspace VALUES(?,1,?)`, project, snapshot)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.store.EnsureSchemaWithBackfill(t.Context(), "reviews", currentIndexV10Migrations(), backfillCurrentReviewIndexes); err != nil {
+		t.Fatal(err)
+	}
+
+	copyV10 := currentIndexV10Copies(t, seed)
 	for _, damage := range []string{"none", "tail-run", "tail-attempt", "tail-retained"} {
 		t.Run(damage, func(t *testing.T) {
-			f := newLegacyAPIFixture(t)
-			tx := historyWriterTx(t, f)
-			for i, project := range []string{f.project, "z-index-other"} {
-				if i == 1 {
-					historyMigrationExec(t, tx, `INSERT INTO projects VALUES(?,'Other',702,'owner/index-other')`, project)
-				}
-				snapshot := fmt.Sprintf("index-%d", i)
-				historyMigrationSnapshot(t, tx, project, snapshot, 1)
-				for n := 1; n <= 128+i; n++ {
-					historyMigrationPull(t, tx, project, snapshot, 1, n, n-1, fmt.Sprintf("producer-%03d", n), true, false)
-				}
-				historyMigrationExec(t, tx, `INSERT INTO review_workspace VALUES(?,1,?)`, project, snapshot)
-			}
-			if err := tx.Commit(); err != nil {
-				t.Fatal(err)
-			}
-			if err := f.store.EnsureSchemaWithBackfill(t.Context(), "reviews", currentIndexV10Migrations(), backfillCurrentReviewIndexes); err != nil {
-				t.Fatal(err)
-			}
+			f := copyV10(t)
 			switch damage {
 			case "none":
 				currentIndexForbidRebuild(t, f)

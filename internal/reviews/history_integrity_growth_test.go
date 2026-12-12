@@ -65,36 +65,35 @@ func historyIntegrityGrowthFixture(t *testing.T, count int) *sql.Tx {
 }
 
 func TestHistoryReferencesGrowthAndCancellation(t *testing.T) {
-	for _, count := range []int{1000, 3000} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			tx := historyIntegrityGrowthFixture(t, count)
-			var before, after int64
-			if err := tx.QueryRowContext(t.Context(), "SELECT total_changes()").Scan(&before); err != nil {
-				t.Fatal(err)
-			}
-			start := time.Now()
-			if err := ValidateHistoryReferences(t.Context(), tx); err != nil {
-				t.Fatal(err)
-			}
-			t.Logf("validated %d intervals in each of three canonical membership tables in %s", count, time.Since(start))
-			if err := tx.QueryRowContext(t.Context(), "SELECT total_changes()").Scan(&after); err != nil {
-				t.Fatal(err)
-			}
-			if before != after {
-				t.Fatal("validation wrote retained state")
-			}
-			ctx, cancel := context.WithCancel(t.Context())
-			cancel()
-			if err := ValidateHistoryReferences(ctx, tx); !errors.Is(err, context.Canceled) {
-				t.Fatalf("cancellation lost: %v", err)
-			}
-			ctx, cancel = context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
-			defer cancel()
-			if err := ValidateHistoryReferences(ctx, tx); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("deadline lost: %v", err)
-			}
-		})
-	}
+	const count = 3000
+	t.Run(fmt.Sprint(count), func(t *testing.T) {
+		tx := historyIntegrityGrowthFixture(t, count)
+		var before, after int64
+		if err := tx.QueryRowContext(t.Context(), "SELECT total_changes()").Scan(&before); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if err := ValidateHistoryReferences(t.Context(), tx); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("validated %d intervals in each of three canonical membership tables in %s", count, time.Since(start))
+		if err := tx.QueryRowContext(t.Context(), "SELECT total_changes()").Scan(&after); err != nil {
+			t.Fatal(err)
+		}
+		if before != after {
+			t.Fatal("validation wrote retained state")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := ValidateHistoryReferences(ctx, tx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancellation lost: %v", err)
+		}
+		ctx, cancel = context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		if err := ValidateHistoryReferences(ctx, tx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("deadline lost: %v", err)
+		}
+	})
 }
 
 // Isolate the logical SQL predicates from physical FK validation (which has

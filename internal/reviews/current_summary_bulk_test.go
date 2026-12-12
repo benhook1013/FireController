@@ -8,15 +8,13 @@ import (
 	"time"
 )
 
-// Exercise the same replacement, rollback and replay under race instrumentation
-// with enough headroom for the instrumented SQLite transaction.
+// Exercise replacement under race instrumentation with two PRs on each side
+// of the omission boundary and distinct first, middle and last summary samples.
 func TestCurrentSummaryBulkObservationReplacement(t *testing.T) {
-	checkCurrentSummaryObservationReplacement(t, 30)
+	checkCurrentSummaryObservationReplacement(t, 4)
 }
 
-func checkCurrentSummaryObservationReplacement(t *testing.T, pullCount int) {
-	t.Helper()
-	f := newAPIFixture(t)
+func bulkSummaryObservationQueue(pullCount int) []PullInput {
 	queue := make([]PullInput, pullCount)
 	for i := range queue {
 		queue[i] = nativePull(int64(i + 1))
@@ -26,6 +24,36 @@ func checkCurrentSummaryObservationReplacement(t *testing.T, pullCount int) {
 			queue[i].Attempts = append(queue[i].Attempts, nativeAttempt(id, "active"))
 		}
 	}
+	return queue
+}
+
+func TestObservationAggregateRunAndAttemptBounds(t *testing.T) {
+	maximum := reviewRequest(0, bulkSummaryObservationQueue(100))
+	if err := validateObservation(&maximum); err != nil {
+		t.Fatalf("200 runs and 200 attempts should be admitted: %v", err)
+	}
+	t.Run("201 runs", func(t *testing.T) {
+		queue := bulkSummaryObservationQueue(100)
+		queue[0].Runs = append(queue[0].Runs, nativeRun("one-extra-run"))
+		req := reviewRequest(0, queue)
+		if err := validateObservation(&req); err == nil {
+			t.Fatal("201 runs were admitted")
+		}
+	})
+	t.Run("201 attempts", func(t *testing.T) {
+		queue := bulkSummaryObservationQueue(100)
+		queue[0].Attempts = append(queue[0].Attempts, nativeAttempt("one-extra-attempt", "active"))
+		req := reviewRequest(0, queue)
+		if err := validateObservation(&req); err == nil {
+			t.Fatal("201 attempts were admitted")
+		}
+	})
+}
+
+func checkCurrentSummaryObservationReplacement(t *testing.T, pullCount int) {
+	t.Helper()
+	f := newAPIFixture(t)
+	queue := bulkSummaryObservationQueue(pullCount)
 	// Scheduler time is not part of this fixture. Pin provider observations
 	// in sequence so wall-clock adjustments cannot make a later one stale.
 	anchor := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)

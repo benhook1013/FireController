@@ -60,11 +60,20 @@ func TestRoundOccupancyFilterAuthorityAndScope(t *testing.T) {
 }
 
 func TestRoundOccupancyFilterRetainedHistory(t *testing.T) {
+	// Exercise more than two former pages of retained history.
+	checkRoundOccupancyFilterHistory(t, 130)
+}
+
+func TestRoundOccupancyFilterMixedTerminalHistory(t *testing.T) {
+	checkRoundOccupancyFilterHistory(t, 6)
+}
+
+func checkRoundOccupancyFilterHistory(t *testing.T, count int) {
+	t.Helper()
 	f := roundFixture(t)
 	roundGrant(t, f, 2, "cli", 0, 0, 1000, "first")
-	// More than two former pages of valid bound terminal history. Missing,
-	// incomplete, and failed captures must never reach full canonical decoding.
-	for i := 0; i < 130; i++ {
+	// Missing, incomplete, and failed captures must never reach full decoding.
+	for i := 0; i < count; i++ {
 		a := f.start(t, attemptProject, f.enqueue(t, attemptProject, fmt.Sprintf("history-%d", i), "cli", 2, 1))
 		anchor := attemptAnchor(attemptProject, 2)
 		anchor.ParentSHA = anchor.BaseSHA

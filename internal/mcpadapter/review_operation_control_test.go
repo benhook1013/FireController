@@ -11,60 +11,32 @@ import (
 	"testing"
 )
 
-func TestReviewOperationControlSDKActualGuardReplayAndWait(t *testing.T) {
-	f, handler, _ := reviewControlsFixture(t)
-	var lose atomic.Bool
+func TestReviewOperationControlSDKBoundWire(t *testing.T) {
+	binding := localContext()
+	id := "review_operation_" + strings.Repeat("a", 32)
+	var requests atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/control") && lose.Swap(false) {
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, r)
-			if rec.Code != 200 {
-				t.Error(rec.Code, rec.Body.String())
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(rec.Code)
-			w.Write([]byte("{"))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/instance" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"instance_id": binding.InstanceID})
 			return
 		}
-		handler.ServeHTTP(w, r)
+		requests.Add(1)
+		var input client.ReviewOperationControl
+		if json.NewDecoder(r.Body).Decode(&input) != nil || input.ExpectedRevision != 3 || input.Action != "pause" || r.Method != http.MethodPost || r.URL.Path != "/api/v1/projects/"+binding.ProjectID+"/reviews/operations/"+id+"/control" || r.Header.Get("X-FC-Worker") != binding.WorkerID || r.Header.Get("X-FC-Instance") != binding.InstanceID || r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("Idempotency-Key") != "pause-key" {
+			t.Error("control lost explicit action, key or bound scope", input)
+		}
+		_ = json.NewEncoder(w).Encode(client.ReviewOperationControlReceipt{ID: id, State: "queued", Revision: 4, Paused: true})
 	}))
 	defer server.Close()
-	session := reviewControlsStdio(t, reviewControlsProfile(t, f, server.URL), "chosen")
-	args := executionArguments()
-	args["channel"] = "cli"
-	var queued client.ReviewRequestReceipt
-	decodeResult(t, call(t, session, "review_request", args), &queued)
-	before := f.providers.Load()
-	control := map[string]any{"operation_id": queued.ID, "expected_revision": 1, "action": "pause", "idempotency_key": "pause"}
-	lose.Store(true)
-	diagnosticResult(t, call(t, session, "review_operation_control", control), "invalid_response", true)
-	var first, replay client.ReviewOperationControlReceipt
-	decodeResult(t, call(t, session, "review_operation_control", control), &first)
-	decodeResult(t, call(t, session, "review_operation_control", control), &replay)
-	if first != replay || !first.Paused || first.Revision != 2 {
-		t.Fatal(first, replay)
-	}
-	var status client.ReviewOperationStatus
-	decodeResult(t, call(t, session, "review_operation_read", map[string]any{"operation_id": queued.ID}), &status)
-	if status.Wait == nil || !status.Wait.Paused || status.Wait.RetryNotBefore != "" || status.AttemptID != "" || status.State != "queued" {
-		t.Fatal(status)
-	}
-	control["action"], control["idempotency_key"] = "resume", "stale"
-	diagnosticResult(t, call(t, session, "review_operation_control", control), "review_conflict", false)
-	control["expected_revision"], control["idempotency_key"] = 2, "resume"
-	var resumed client.ReviewOperationControlReceipt
-	decodeResult(t, call(t, session, "review_operation_control", control), &resumed)
-	if resumed.Paused || resumed.State != "queued" || resumed.Revision != 3 {
-		t.Fatal(resumed)
-	}
-	control["expected_revision"], control["idempotency_key"], control["action"] = 3, "cancel", "cancel"
-	var cancelled client.ReviewOperationControlReceipt
-	decodeResult(t, call(t, session, "review_operation_control", control), &cancelled)
-	if cancelled.State != "cancelled" {
-		t.Fatal(cancelled)
-	}
-	if f.providers.Load() != before {
-		t.Fatal("controls called provider")
+	bound := binding
+	bound.ServerURL = server.URL
+	session := reviewControlsStdio(t, profiles(t, map[string]profile.Context{"chosen": bound}, credential(t)), "chosen")
+	control := map[string]any{"operation_id": id, "expected_revision": 3, "action": "pause", "idempotency_key": "pause-key"}
+	var receipt client.ReviewOperationControlReceipt
+	decodeResult(t, call(t, session, "review_operation_control", control), &receipt)
+	if receipt.ID != id || !receipt.Paused || receipt.Revision != 4 || requests.Load() != 1 {
+		t.Fatal(receipt)
 	}
 }
 

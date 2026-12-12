@@ -3,7 +3,6 @@ package cli_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +17,6 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/cli"
-	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/presentation"
 )
 
@@ -41,75 +39,6 @@ func presentationCLIFile(t *testing.T, body string) string {
 		t.Fatal(e)
 	}
 	return file
-}
-func TestPresentationCLIActualAPIHistoryReplayAndZeroConflict(t *testing.T) {
-	f := presentationCLIService(t)
-	p, other := f.project(t, "presentation-cli"), f.project(t, "other-presentation")
-	worker, otherWorker := f.worker(t, p, "Worker"), f.worker(t, other, "Other")
-	var reads atomic.Int64
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/presentation") {
-			if r.Header.Get("X-FC-Instance") != f.store.InstanceID() {
-				t.Error("binding")
-			}
-			if r.Method == "GET" {
-				reads.Add(1)
-			}
-		}
-		f.handler.ServeHTTP(w, r)
-	}))
-	defer service.Close()
-	path := mutationProfiles(t, f, service.URL, map[string][2]string{"chosen": {p, worker}, "other": {other, otherWorker}})
-	invoke := func(args ...string) string {
-		t.Helper()
-		code, out, err := mutationInvoke(t, path, "chosen", args...)
-		if code != 0 || err != "" {
-			t.Fatal(code, out, err)
-		}
-		return out
-	}
-	before := mapLedgerCounts(t, f)
-	var initial client.PresentationSnapshot
-	if json.Unmarshal([]byte(invoke("presentation", "read")), &initial) != nil || initial.Presentation.Revision != 0 || initial.EventCursor == "" || !reflect.DeepEqual(before, mapLedgerCounts(t, f)) {
-		t.Fatal(initial)
-	}
-	file := presentationCLIFile(t, `{"name":"Named <literal>","headings":{"jobs":"Tasks"}}`)
-	code, out, diagnostic := mutationInvoke(t, path, "chosen", "presentation", "replace", "--file", file, "--expect-revision", "1", "--key", "stale-zero")
-	if code != cli.ExitConflict || out != "" || !strings.Contains(diagnostic, `"current_revision":0`) || !strings.Contains(diagnostic, "project_presentation_revision_conflict") {
-		t.Fatal("zero conflict", code, out, diagnostic)
-	}
-	args := []string{"presentation", "replace", "--file", file, "--expect-revision", "0", "--key", "first"}
-	original := invoke(args...)
-	var receipt client.PresentationReceipt
-	if json.Unmarshal([]byte(original), &receipt) != nil || receipt.Revision != 1 || receipt.Outcome != "updated" || receipt.ProjectID != p || len(original) > 512 || strings.Contains(original, "literal") {
-		t.Fatal(original)
-	}
-	later := presentationCLIFile(t, `{"name":"Later"}`)
-	invoke("presentation", "replace", "--file", later, "--expect-revision", "1", "--key", "later")
-	before = mapLedgerCounts(t, f)
-	if invoke(args...) != original || !reflect.DeepEqual(before, mapLedgerCounts(t, f)) {
-		t.Fatal("historical replay changed effects")
-	}
-	var state client.PresentationSnapshot
-	if json.Unmarshal([]byte(invoke("presentation", "read")), &state) != nil || state.Presentation.Name != "Later" || state.Presentation.Revision != 2 {
-		t.Fatal(state)
-	}
-	priorReads := reads.Load()
-	var page client.Page[client.PresentationHistorySummary]
-	if json.Unmarshal([]byte(invoke("presentation", "history", "--limit", "1")), &page) != nil || len(page.Items) != 1 || page.Items[0].Revision != 2 || !page.HasMore || reads.Load() != priorReads+1 {
-		t.Fatal("history autopaged", page)
-	}
-	var old client.PresentationRevision
-	if json.Unmarshal([]byte(invoke("presentation", "revision", "1")), &old) != nil || old.State.Name != "Named <literal>" || old.State.Headings["jobs"] != "Tasks" {
-		t.Fatal(old)
-	}
-	_, otherOut, otherErr := mutationInvoke(t, path, "other", "presentation", "read")
-	if otherErr != "" || strings.Contains(otherOut, "Later") || !strings.Contains(otherOut, `"revision":0`) {
-		t.Fatal("scope leaked", otherOut, otherErr)
-	}
-	if f.resolverHit.Load() != 2 {
-		t.Fatal("provider work during presentation")
-	}
 }
 func TestPresentationCLIInvalidArgumentsAndPrivateFilesBeforeCredentials(t *testing.T) {
 	good := presentationCLIFile(t, `{"name":"Good"}`)

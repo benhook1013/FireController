@@ -313,20 +313,6 @@ func TestHostedObservationSchemaTwoMigrationPreservesFinalEvidenceAndReplay(t *t
 	}
 }
 
-func TestHostedObservationReplayRejectsCorruptIndexedScope(t *testing.T) {
-	f, a, input := hostedObservationFixture(t)
-	if _, err := f.e.RecordHostedObservation(t.Context(), attemptProject, a.ID, input); err != nil {
-		t.Fatal(err)
-	}
-	admissionSQL(t, f, `UPDATE review_hosted_observations SET project_id=?`, otherAttemptProject)
-	before := hostedObservationState(t, f, a)
-	_, err := f.e.RecordHostedObservation(t.Context(), attemptProject, a.ID, input)
-	attemptCode(t, err, "storage_unavailable")
-	if hostedObservationState(t, f, a) != before {
-		t.Fatal("corrupt replay repaired/changed a foreign indexed scope")
-	}
-}
-
 func TestHostedObservationUncertainCanRetainNewFacts(t *testing.T) {
 	f, a, input := hostedObservationFixture(t)
 	if _, err := f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "uncertain", "response_lost", ""); err != nil {

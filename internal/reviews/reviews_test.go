@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/fixturestore"
 )
 
 type apiFixture struct {
@@ -26,6 +27,13 @@ type apiFixture struct {
 func newAPIFixture(t *testing.T) *apiFixture {
 	t.Helper()
 	return newAPIFixtureWithSchema(t, EnsureSchema)
+}
+
+func newTemplateAPIFixture(t *testing.T) *apiFixture {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "private")
+	store := fixturestore.Open(t, dir, "reviews-api", EnsureSchema)
+	return seedAPIFixture(t, store, dir)
 }
 
 func newLegacyAPIFixture(t *testing.T) *apiFixture {
@@ -46,6 +54,11 @@ func newAPIFixtureWithSchema(t *testing.T, install func(context.Context, *core.S
 	if err := install(context.Background(), store); err != nil {
 		t.Fatal(err)
 	}
+	return seedAPIFixture(t, store, dir)
+}
+
+func seedAPIFixture(t *testing.T, store *core.Store, dir string) *apiFixture {
+	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +119,7 @@ func samplePull(number int64, title string) PullInput {
 }
 
 func TestQueueImportReplayAndSnapshotStableCursor(t *testing.T) {
-	f := newAPIFixture(t)
+	f := newTemplateAPIFixture(t)
 	base := "/api/v1/projects/" + f.project + "/reviews"
 	initial := f.call("GET", base+"/queue", f.readToken, "", nil)
 	if initial.Code != 200 {
@@ -157,7 +170,7 @@ func TestQueueImportReplayAndSnapshotStableCursor(t *testing.T) {
 }
 
 func TestReviewDetailsKeepCompactAndFullBoundaries(t *testing.T) {
-	f := newAPIFixture(t)
+	f := newTemplateAPIFixture(t)
 	base := "/api/v1/projects/" + f.project + "/reviews"
 	run := RunInput{SourceRunID: "run-1", Channel: "manual", Scope: "focused", Outcome: "completed", Complete: true, StartedAt: "2026-01-01T00:00:00Z", FinishedAt: "2026-01-01T00:01:00Z", Found: 1, Accepted: 1, Finalized: true, CoverageLimits: []string{"source-only"}, Findings: []Finding{{SourceFindingID: "finding-1", Title: "Safe title", Detail: "private finding body", Severity: "high", Disposition: "accepted", FixSHA: strings.Repeat("a", 40)}}}
 	p := samplePull(2, "PR 2")
@@ -208,7 +221,7 @@ func TestReviewDetailsKeepCompactAndFullBoundaries(t *testing.T) {
 func TestRunOriginRetainedAcrossPublisherAndOldCompactReadFallback(t *testing.T) {
 	for _, oldCompact := range []bool{false, true} {
 		t.Run(strconv.FormatBool(oldCompact), func(t *testing.T) {
-			f := newAPIFixture(t)
+			f := newTemplateAPIFixture(t)
 			pull := samplePull(1, "Retained source")
 			pull.Runs = []RunInput{{SourceRunID: "original-run", Channel: "manual", Scope: "stored", Outcome: "unknown", Found: 1, Findings: []Finding{{SourceFindingID: "finding", Title: "Retained finding", Detail: "Original detail", Severity: "unknown", Disposition: "unadjudicated"}}}}
 			request := reviewRequest(0, []PullInput{pull})
@@ -280,7 +293,7 @@ func TestRunOriginRetainedAcrossPublisherAndOldCompactReadFallback(t *testing.T)
 }
 
 func TestReviewObservationCASRetirementAndAuthorization(t *testing.T) {
-	f := newAPIFixture(t)
+	f := newTemplateAPIFixture(t)
 	base := "/api/v1/projects/" + f.project + "/reviews"
 	for _, number := range []string{"01", "+1"} {
 		if response := f.call("GET", base+"/pulls/"+number, f.readToken, "", nil); response.Code != http.StatusBadRequest {
@@ -315,7 +328,7 @@ func TestReviewObservationCASRetirementAndAuthorization(t *testing.T) {
 }
 
 func TestReviewImportRepositoryFinalizedCountsAndAtomicRetry(t *testing.T) {
-	f := newAPIFixture(t)
+	f := newTemplateAPIFixture(t)
 	base := "/api/v1/projects/" + f.project + "/reviews"
 	badRepository := reviewRequest(0, []PullInput{samplePull(8, "PR 8")})
 	badRepository.RepositoryID = 702
@@ -367,7 +380,7 @@ func TestReviewImportRepositoryFinalizedCountsAndAtomicRetry(t *testing.T) {
 }
 
 func TestFinalizedRunIdentityAndFindingTextAreImmutableButProofCanImprove(t *testing.T) {
-	f := newAPIFixture(t)
+	f := newTemplateAPIFixture(t)
 	base := "/api/v1/projects/" + f.project + "/reviews"
 	run := RunInput{SourceRunID: "stable-run", Channel: "manual", HeadSHA: strings.Repeat("a", 40), Reviewer: "reviewer", Scope: "focused", Outcome: "completed", Complete: true,
 		StartedAt: "2026-02-01T00:00:00Z", FinishedAt: "2026-02-01T00:01:00Z", Found: 1, Accepted: 1, Finalized: true,
@@ -417,7 +430,7 @@ func TestFinalizedRunIdentityAndFindingTextAreImmutableButProofCanImprove(t *tes
 }
 
 func TestPartialFinalizedRunRetainsOnlySuppliedSourceFindings(t *testing.T) {
-	f := newAPIFixture(t)
+	f := newTemplateAPIFixture(t)
 	base := "/api/v1/projects/" + f.project + "/reviews"
 	run := RunInput{SourceRunID: "partial-finalized", Channel: "subagent", HeadSHA: strings.Repeat("d", 40), Scope: "bounded", Outcome: "unknown", Complete: false,
 		Found: 2, Accepted: 0, Finalized: true, Findings: []Finding{{SourceFindingID: "observed-one", Title: "Observed title", Detail: "Observed detail", Severity: "unknown", Disposition: "unadjudicated"}}}

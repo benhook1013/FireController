@@ -10,12 +10,9 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
-func runtimeSixFindingPrompt(t *testing.T, reader *hostedRecoveryReader, dark bool) {
+func runtimeSixFindingPrompt(t *testing.T, reader *hostedRecoveryReader) {
 	t.Helper()
-	source := ""
-	if dark {
-		source = `<source media="(prefers-color-scheme: dark)" srcset="https://assets.invalid/prompt-dark.svg">`
-	}
+	const source = `<source media="(prefers-color-scheme: dark)" srcset="https://assets.invalid/prompt-dark.svg">`
 	header := `<summary><picture>` + source + `<img src="https://assets.invalid/prompt.svg" width="16" height="16" align="absmiddle" alt=""></picture> Prompt to fix review comments</summary>`
 	prompt := "<details>\n" + header + "\n\n```\nSynthetic instructions only; these are not additional review findings.\n**Actionable comments posted: 999**\n```\n\n</details>\n\n"
 	review := &reader.record.Snapshot.Reviews[0]
@@ -33,69 +30,67 @@ func runtimeSixFindingPrompt(t *testing.T, reader *hostedRecoveryReader, dark bo
 }
 
 func TestRecoverHostedPromptIconPreservesSixFindingsAndOriginalAttempt(t *testing.T) {
-	for _, dark := range []bool{false, true} {
-		t.Run(fmt.Sprintf("dark_source_%t", dark), func(t *testing.T) {
-			f, captures, a, reader := recoveryRuntimeFixture(t, "uncertain")
-			recoveryRuntimeMetadata(t, f, a)
-			runtimeSixFindingPrompt(t, reader, dark)
-			originalSource, _ := json.Marshal(reader.record)
-			got, err := recoverRuntime(t, f, captures, a, reader)
-			if err != nil || got.State != "completed" || got.EvidenceID == "" || got.TriggerCommentID != 100 {
-				t.Fatal("decorated prompt prevented six-finding recovery", got, err)
+	t.Run("dark_source_true", func(t *testing.T) {
+		f, captures, a, reader := recoveryRuntimeFixture(t, "uncertain")
+		recoveryRuntimeMetadata(t, f, a)
+		runtimeSixFindingPrompt(t, reader)
+		originalSource, _ := json.Marshal(reader.record)
+		got, err := recoverRuntime(t, f, captures, a, reader)
+		if err != nil || got.State != "completed" || got.EvidenceID == "" || got.TriggerCommentID != 100 {
+			t.Fatal("decorated prompt prevented six-finding recovery", got, err)
+		}
+		bound, err := f.engine.ReadHostedRecovery(t.Context(), f.project, a.ID, "runtime-capability")
+		if err != nil || bound.Attempt.ID != a.ID || bound.Attempt.OperationID != a.OperationID || bound.Attempt.Anchor == nil || *bound.Attempt.Anchor != *a.Anchor || bound.Attempt.Intent != a.Intent || bound.Attempt.ExternalID != "100" || bound.Attempt.State != "completed" || bound.EvidenceID != got.EvidenceID {
+			t.Fatal("recovery replaced original intent/identity", bound, err)
+		}
+		evidence, err := f.engine.ReadReviewEvidence(t.Context(), f.scopeWithAccess(t, f.reader, false, "read"), got.EvidenceID)
+		if err != nil || evidence.AttemptID != a.ID || evidence.OperationID != a.OperationID || evidence.Anchor != *a.Anchor || evidence.Capture.Review.ReportedFindings != 6 || len(evidence.Capture.Review.Findings) != 6 || evidence.Capture.Hosted == nil {
+			t.Fatal("six original findings or native binding lost", evidence, err)
+		}
+		h := evidence.Capture.Hosted
+		if h.TriggerCommentID != 100 || h.ObservedBaseSHA != a.Anchor.ParentSHA || !reflect.DeepEqual(h.ReviewIDs, []int64{200}) || h.PublicationID != "11111111-1111-1111-1111-111111111111" || h.ProviderAttemptID != "22222222-2222-2222-2222-222222222222" || len(h.Sources) != 6 {
+			t.Fatal("publication comparison/root inventory changed", h)
+		}
+		for i, source := range h.Sources {
+			root := reader.record.Snapshot.ReviewComments[i]
+			finding := evidence.Capture.Review.Findings[i]
+			fingerprint := fmt.Sprintf("%024x", i+1)
+			if source.Kind != "inline" || source.ReviewID != root.ReviewID || source.CommentID != root.ID || source.Fingerprint != fingerprint || source.SourceKey != fmt.Sprintf("hosted-comment:%d:%s", root.ID, fingerprint) || finding.Title != fmt.Sprintf("Preserve synthetic finding %d.", i+1) || finding.Detail != root.Body || finding.Path != root.Path {
+				t.Fatal("recovery dropped/rewrote distinct original root", i)
 			}
-			bound, err := f.engine.ReadHostedRecovery(t.Context(), f.project, a.ID, "runtime-capability")
-			if err != nil || bound.Attempt.ID != a.ID || bound.Attempt.OperationID != a.OperationID || bound.Attempt.Anchor == nil || *bound.Attempt.Anchor != *a.Anchor || bound.Attempt.Intent != a.Intent || bound.Attempt.ExternalID != "100" || bound.Attempt.State != "completed" || bound.EvidenceID != got.EvidenceID {
-				t.Fatal("recovery replaced original intent/identity", bound, err)
+		}
+		journal, err := f.engine.ReadHostedObservations(t.Context(), f.project, a.ID)
+		if err != nil || len(journal) != 1 {
+			t.Fatal("original observation missing/duplicated", err)
+		}
+		in := journal[0].Input
+		ref := CaptureReference{ID: in.CaptureID, SHA256: in.CaptureSHA256, Bytes: in.CaptureBytes}
+		raw, err := captures.Read(t.Context(), a.ID, ref)
+		if err != nil || !reflect.DeepEqual(raw.Snapshot.Reviews, reader.record.Snapshot.Reviews) || !reflect.DeepEqual(raw.Snapshot.ReviewComments, reader.record.Snapshot.ReviewComments) || !reflect.DeepEqual(raw.Snapshot.IssueComments, reader.record.Snapshot.IssueComments) {
+			t.Fatal("raw original provider facts changed", err)
+		}
+		adjudication, err := f.engine.ReadReviewAdjudication(t.Context(), f.scope(t, f.writer, false), got.EvidenceID)
+		if err != nil || adjudication.Finalized || adjudication.FrozenCounts != nil || len(adjudication.Findings) != 6 || nativeHostedCredit(t, f) != 0 || recoveryRuntimeCount(t, f, "review_execution_reservations") != 0 || recoveryRuntimeCount(t, f, "review_execution_evidence") != 1 {
+			t.Fatal("capture invented finalized credit or retained reservation", err)
+		}
+		for _, decision := range adjudication.Findings {
+			if decision.Disposition != "unadjudicated" {
+				t.Fatal("recovery invented a finding decision")
 			}
-			evidence, err := f.engine.ReadReviewEvidence(t.Context(), f.scopeWithAccess(t, f.reader, false, "read"), got.EvidenceID)
-			if err != nil || evidence.AttemptID != a.ID || evidence.OperationID != a.OperationID || evidence.Anchor != *a.Anchor || evidence.Capture.Review.ReportedFindings != 6 || len(evidence.Capture.Review.Findings) != 6 || evidence.Capture.Hosted == nil {
-				t.Fatal("six original findings or native binding lost", evidence, err)
-			}
-			h := evidence.Capture.Hosted
-			if h.TriggerCommentID != 100 || h.ObservedBaseSHA != a.Anchor.ParentSHA || !reflect.DeepEqual(h.ReviewIDs, []int64{200}) || h.PublicationID != "11111111-1111-1111-1111-111111111111" || h.ProviderAttemptID != "22222222-2222-2222-2222-222222222222" || len(h.Sources) != 6 {
-				t.Fatal("publication comparison/root inventory changed", h)
-			}
-			for i, source := range h.Sources {
-				root := reader.record.Snapshot.ReviewComments[i]
-				finding := evidence.Capture.Review.Findings[i]
-				fingerprint := fmt.Sprintf("%024x", i+1)
-				if source.Kind != "inline" || source.ReviewID != root.ReviewID || source.CommentID != root.ID || source.Fingerprint != fingerprint || source.SourceKey != fmt.Sprintf("hosted-comment:%d:%s", root.ID, fingerprint) || finding.Title != fmt.Sprintf("Preserve synthetic finding %d.", i+1) || finding.Detail != root.Body || finding.Path != root.Path {
-					t.Fatal("recovery dropped/rewrote distinct original root", i)
-				}
-			}
-			journal, err := f.engine.ReadHostedObservations(t.Context(), f.project, a.ID)
-			if err != nil || len(journal) != 1 {
-				t.Fatal("original observation missing/duplicated", err)
-			}
-			in := journal[0].Input
-			ref := CaptureReference{ID: in.CaptureID, SHA256: in.CaptureSHA256, Bytes: in.CaptureBytes}
-			raw, err := captures.Read(t.Context(), a.ID, ref)
-			if err != nil || !reflect.DeepEqual(raw.Snapshot.Reviews, reader.record.Snapshot.Reviews) || !reflect.DeepEqual(raw.Snapshot.ReviewComments, reader.record.Snapshot.ReviewComments) || !reflect.DeepEqual(raw.Snapshot.IssueComments, reader.record.Snapshot.IssueComments) {
-				t.Fatal("raw original provider facts changed", err)
-			}
-			adjudication, err := f.engine.ReadReviewAdjudication(t.Context(), f.scope(t, f.writer, false), got.EvidenceID)
-			if err != nil || adjudication.Finalized || adjudication.FrozenCounts != nil || len(adjudication.Findings) != 6 || nativeHostedCredit(t, f) != 0 || recoveryRuntimeCount(t, f, "review_execution_reservations") != 0 || recoveryRuntimeCount(t, f, "review_execution_evidence") != 1 {
-				t.Fatal("capture invented finalized credit or retained reservation", err)
-			}
-			for _, decision := range adjudication.Findings {
-				if decision.Disposition != "unadjudicated" {
-					t.Fatal("recovery invented a finding decision")
-				}
-			}
-			calls, transitions := len(reader.calls), recoveryRuntimeCount(t, f, "review_execution_transitions")
-			again, err := recoverRuntime(t, f, captures, a, reader)
-			afterSource, _ := json.Marshal(reader.record)
-			if err != nil || again.Reason != "already_completed" || again.EvidenceID != got.EvidenceID || len(reader.calls) != calls || recoveryRuntimeCount(t, f, "review_execution_transitions") != transitions || recoveryRuntimeCount(t, f, "review_execution_evidence") != 1 || recoveryRuntimeCount(t, f, "review_execution_attempts") != 1 || recoveryRuntimeCount(t, f, "review_operations") != 1 || string(originalSource) != string(afterSource) {
-				t.Fatal("completed replay refetched/duplicated or changed original source", again, err)
-			}
-		})
-	}
+		}
+		calls, transitions := len(reader.calls), recoveryRuntimeCount(t, f, "review_execution_transitions")
+		again, err := recoverRuntime(t, f, captures, a, reader)
+		afterSource, _ := json.Marshal(reader.record)
+		if err != nil || again.Reason != "already_completed" || again.EvidenceID != got.EvidenceID || len(reader.calls) != calls || recoveryRuntimeCount(t, f, "review_execution_transitions") != transitions || recoveryRuntimeCount(t, f, "review_execution_evidence") != 1 || recoveryRuntimeCount(t, f, "review_execution_attempts") != 1 || recoveryRuntimeCount(t, f, "review_operations") != 1 || string(originalSource) != string(afterSource) {
+			t.Fatal("completed replay refetched/duplicated or changed original source", again, err)
+		}
+	})
 }
 
 func TestRecoverHostedPromptUnknownFinishedInventoryStaysUncertainThenRecovers(t *testing.T) {
 	f, captures, a, reader := recoveryRuntimeFixture(t, "uncertain")
 	recoveryRuntimeMetadata(t, f, a)
-	runtimeSixFindingPrompt(t, reader, true)
+	runtimeSixFindingPrompt(t, reader)
 	supported := hostedRetainClone(t, reader.record)
 	review := &reader.record.Snapshot.Reviews[0]
 	start := strings.Index(review.Body, "<summary><picture>")

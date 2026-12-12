@@ -75,6 +75,22 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(ordinary.timeout, "20m")
         self.assertEqual(call.command("go")[:6], ["go", "test", "-race", "-p=1", "-count=1", "-json"])
 
+    def test_ordinary_budget_exclusions_do_not_drop_other_race_tests(self):
+        budget = GO.ordinary_budget_tests()
+        self.assertIn("TestCurrentSummaryBulkObservationReplacementUsesOrdinaryWriteBudget", budget)
+        package = GO.MODULE + "/internal/reviews"
+        unsharded = GO.MODULE + "/internal/coordimport"
+        omitted = "TestCurrentSummaryBulkObservationReplacementUsesOrdinaryWriteBudget"
+        durations = {package: (20, {omitted: 15, "TestRegular": 1})}
+        units = list(GO.units_for([package, unsharded], durations, budget))
+        self.assertNotIn(omitted, [u.test for u in units])
+        calls = GO.invocations(units, durations, budget)
+        for name in (package, unsharded):
+            call, = [c for c in calls if c.package == name]
+            self.assertIsNotNone(re.fullmatch(call.skip, omitted))
+            self.assertIsNone(re.fullmatch(call.skip, omitted + "Other"))
+            self.assertIsNotNone(re.search(call.run, "TestRegular"))
+
     def test_package_inventory_refuses_empty_invalid_and_duplicate_inputs(self):
         for raw in ["", "other.example/package\n", f"{GO.MODULE}/cmd/fcd\n{GO.MODULE}/cmd/fcd\n"]:
             with self.subTest(inventory=raw), mock.patch.object(GO.subprocess, "check_output", return_value=raw):
@@ -160,7 +176,13 @@ func TestNew(t *testing.T) { t.Log("remainder case passed") }
         self.assertIn("test -race -p=2 -timeout='$(GO_TEST_TIMEOUT)' -run '$(GO_TEST_RUN)' $(GO_TEST_PACKAGES)", makefile)
         self.assertIn("GO_TEST_PACKAGES ?= ./...", makefile)
         self.assertIn("GO_TEST_RUN ?= .", makefile)
-        self.assertNotIn("-skip", makefile)
+        self.assertIn(" -skip '^($(ORDINARY_BUDGET_TESTS))$$'", makefile)
+        budget_target = makefile.split("\ntest-budgets:\n", 1)[1].split("\nvet:\n", 1)[0]
+        for test in re.search(r"(?m)^ORDINARY_BUDGET_TESTS := (.+)$", makefile)[1].split("|"):
+            self.assertRegex(test, r"^\$\([A-Z_]+\)$")
+            self.assertIn(test, budget_target)
+        qualification = workflow.split("\n  qualification:\n", 1)[1].split("\n  native-smoke:\n", 1)[0]
+        self.assertIn("run: make test-budgets", qualification)
         self.assertNotIn("cache: true", workflow)
         # Only the selector reads earlier Actions runs, and only that.
         body = workflow.split("\njobs:\n", 1)[1]

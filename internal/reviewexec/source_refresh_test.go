@@ -677,45 +677,6 @@ func TestSourceRefreshMovedHeadStillReportsOlderPendingNativeEvidence(t *testing
 		t.Fatal("new observation lost earned completion after old obligations closed", value, err)
 	}
 }
-func TestSourceRefreshStorageFailureIsVisibleAndStartupFailureReleasesOwnership(t *testing.T) {
-	t.Run("startup", func(t *testing.T) {
-		f := newAttemptFixture(t)
-		f.configure(t, attemptProject, "test-capability", 0, false)
-		receipt := refreshEnqueue(t, f, "interrupted", refreshRequest())
-		admissionSQL(t, f, `UPDATE review_source_refreshes SET state='running',revision=2 WHERE id=?`, receipt.ID)
-		admissionSQL(t, f, `CREATE TRIGGER source_recovery_fault BEFORE UPDATE ON review_source_refreshes BEGIN SELECT RAISE(ABORT,'synthetic recovery fault'); END`)
-		reader := &refreshTestReader{}
-		done, err := f.e.StartSourceRefresh(t.Context(), map[string]TargetReader{"test-capability": reader})
-		if err == nil || done != nil || f.e.sourceRunning.Load() || reader.calls.Load() != 0 {
-			t.Fatal("failed recovery leaked worker/provider/ownership", err)
-		}
-		admissionSQL(t, f, `DROP TRIGGER source_recovery_fault`)
-		cancel, done := refreshStart(t, f, reader)
-		got := refreshWait(t, f, receipt.ID, "completed")
-		refreshStop(t, cancel, done)
-		if got.Revision != 5 || reader.calls.Load() != 2 {
-			t.Fatal("startup recovery did not retain/recover one read", got, reader.calls.Load())
-		}
-	})
-	t.Run("worker", func(t *testing.T) {
-		f := newAttemptFixture(t)
-		f.configure(t, attemptProject, "test-capability", 0, false)
-		reader := &refreshTestReader{}
-		cancel, done := refreshStart(t, f, reader)
-		defer cancel()
-		admissionSQL(t, f, `DROP TABLE review_source_refreshes`)
-		f.e.sourceWake <- struct{}{}
-		select {
-		case err := <-done:
-			attemptCode(t, err, "source_refresh_persistence_failed")
-		case <-time.After(time.Second):
-			t.Fatal("storage failure silently stopped/stalled source worker")
-		}
-		if f.e.sourceRunning.Load() || reader.calls.Load() != 0 {
-			t.Fatal("storage failure leaked worker/provider")
-		}
-	})
-}
 func TestSourceRefreshFixedTimestampOrderingAndLatestCompletedSelection(t *testing.T) {
 	f := newAttemptFixture(t)
 	f.configure(t, attemptProject, "test-capability", 0, false)

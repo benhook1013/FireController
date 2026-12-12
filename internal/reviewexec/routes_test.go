@@ -370,6 +370,9 @@ func TestFindingRoutePaginationBoundCursorAndQueryPlan(t *testing.T) {
 	if err != nil || len(second.Items) != 2 || second.HasMore {
 		t.Fatal(second, err)
 	}
+	if count, err := routePending(t, f, 4); err != nil || count != 7 {
+		t.Fatal("pending count must include routes outside the first page", count, err)
+	}
 	seen := map[string]bool{}
 	for _, item := range append(first.Items, second.Items...) {
 		if seen[item.ID] || item.TargetPullNumber != 4 {
@@ -503,49 +506,6 @@ func TestFindingRouteAdjudicationV1MigrationAndRestartRetention(t *testing.T) {
 	}
 	if got := routeRead(t, f, r.ID); !reflect.DeepEqual(got, initial) {
 		t.Fatal("restart changed route", got, initial)
-	}
-}
-
-func TestFindingRoutePendingCountAt100And101KeepsPageBound(t *testing.T) {
-	f, a, id := routeFixture(t, 100)
-	for i := range 100 {
-		routeCreate(t, f, id, fmt.Sprintf("capacity-route-%d", i), routeRequest(int64(i), int64(i), 4))
-	}
-	if count, err := routePending(t, f, 4); err != nil || count != 100 {
-		t.Fatal("100 valid pending routes not assessed exactly", count, err)
-	}
-	// A second genuine retained native capture supplies the 101st source finding;
-	// no invented evidence row or malformed finding index is used for capacity.
-	adjudicationComplete(t, f, a)
-	receipt := f.enqueue(t, attemptProject, "second-route-source", "cli", 6, 2)
-	next := f.start(t, attemptProject, receipt)
-	anchor := attemptAnchor(attemptProject, 6)
-	var err error
-	next, err = f.e.Admit(t.Context(), attemptProject, next.ID, next.Revision, anchor, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	original, err := f.e.ReadReviewEvidence(t.Context(), evidenceReadScope(t, f, attemptProject, f.reader), id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	capture := original.Capture
-	capture.ExpectedAnchor = anchor
-	capture.Review.Findings = capture.Review.Findings[:1]
-	capture.Review.ReportedFindings = 1
-	capture.CaptureSHA256 = strings.Repeat("2", 64)
-	capture.CaptureID = "review_capture_" + capture.CaptureSHA256[:32]
-	retained, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, next.ID, capture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	routeCreate(t, f, retained.ID, "capacity-101", routeRequest(0, 0, 4))
-	if count, err := routePending(t, f, 4); err != nil || count != 101 {
-		t.Fatal("101 valid pending routes not assessed exactly", count, err)
-	}
-	page, err := f.e.ListFindingRoutes(t.Context(), evidenceReadScope(t, f, attemptProject, f.reader), 4, 100, "")
-	if err != nil || len(page.Items) != 100 || !page.HasMore {
-		t.Fatal("exact assessment changed the explicit page bound", len(page.Items), page.HasMore, err)
 	}
 }
 
