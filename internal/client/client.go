@@ -422,6 +422,7 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		}
 		if wait.operationWait {
 			r.Header.Set("X-FC-Operation-Wait", "3")
+			r.Header.Set("X-FC-Operation-Source-Retry", "1")
 		}
 		if wait.hostedObserver && method == http.MethodGet {
 			r.Header.Set("X-FC-Hosted-Observer", "1")

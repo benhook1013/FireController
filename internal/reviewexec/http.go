@@ -101,6 +101,7 @@ func reviewRequestResponseDeadline(now time.Time, waitSeconds int) time.Time {
 
 func (e *Engine) enqueueHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", operationWaitHeader)
+	w.Header().Add("Vary", operationSourceRetryHeader)
 	w.Header().Add("Vary", "Prefer")
 	scope, err := e.store.Scope(r, "write")
 	if err != nil {
@@ -169,7 +170,7 @@ func (e *Engine) enqueueHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if terminal {
-			operation = operationForResponse(operation, r.Header.Get(operationWaitHeader))
+			operation = operationForResponse(operation, r.Header.Get(operationWaitHeader), operationSourceRetryRequested(r))
 			core.WriteJSON(w, http.StatusOK, operation)
 			return
 		}
@@ -179,6 +180,7 @@ func (e *Engine) enqueueHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (e *Engine) readOperationHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", operationWaitHeader)
+	w.Header().Add("Vary", operationSourceRetryHeader)
 	w.Header().Add("Vary", "X-FC-Hosted-Observer")
 	w.Header().Add("Vary", "Prefer")
 	scope, err := e.store.Scope(r, "read")
@@ -213,7 +215,7 @@ func (e *Engine) readOperationHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("X-FC-Hosted-Observer") == "1" {
 		operation.Observer = e.observerStatus(operation)
 	}
-	operation = operationForResponse(operation, r.Header.Get(operationWaitHeader))
+	operation = operationForResponse(operation, r.Header.Get(operationWaitHeader), operationSourceRetryRequested(r))
 	e.queuedResponseHeader(w, r, scope, operation.ID, operation.State, operation.Channel, operation.Revision)
 	core.WriteJSON(w, http.StatusOK, operation)
 }

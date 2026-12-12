@@ -14,12 +14,18 @@ import (
 )
 
 const operationWaitHeader = "X-FC-Operation-Wait"
+const operationSourceRetryHeader = "X-FC-Operation-Source-Retry"
+
+func operationSourceRetryRequested(r *http.Request) bool {
+	values := r.Header.Values(operationSourceRetryHeader)
+	return len(values) == 1 && values[0] == "1"
+}
 
 // Version 1 advertised Hosted cooldown baselines only. Keep its existing CLI
 // queued/pause shape; version 2 additionally understands CLI quota baselines.
 // Version 3 adds the retained provider allowance estimate, never a retry clock.
 // Version 5 extends version 3 with current same-project Hosted queue priority.
-func operationWaitForResponse(wait *OperationWait, channel, version string) *OperationWait {
+func operationWaitForResponse(wait *OperationWait, channel, version string, sourceRetry bool) *OperationWait {
 	if wait == nil || version != "1" && version != "2" && version != "3" && version != "5" {
 		return nil
 	}
@@ -27,7 +33,7 @@ func operationWaitForResponse(wait *OperationWait, channel, version string) *Ope
 		return &OperationWait{Paused: wait.Paused}
 	}
 	visible := *wait
-	if version == "1" {
+	if version == "1" || !sourceRetry {
 		visible.SourceRetry = nil
 		if wait.SourceRetry != nil && !visible.Paused && visible.BaselineAttemptID == "" && visible.RetryNotBefore == "" {
 			return nil
@@ -47,11 +53,11 @@ func operationWaitForResponse(wait *OperationWait, channel, version string) *Ope
 }
 
 // Keep engine-level held facts intact while preserving older strict HTTP shapes.
-func operationForResponse(operation Operation, version string) Operation {
+func operationForResponse(operation Operation, version string, sourceRetry bool) Operation {
 	// These columns preserve later-schema storage, but none of this slice's
 	// response capabilities negotiates their public request/response contract.
 	operation.AllowOutOfOrder, operation.OverrideFileLimit = false, false
-	operation.Wait = operationWaitForResponse(operation.Wait, operation.Channel, version)
+	operation.Wait = operationWaitForResponse(operation.Wait, operation.Channel, version, sourceRetry)
 	if version != "3" && version != "5" {
 		operation.Allowance = nil
 	}

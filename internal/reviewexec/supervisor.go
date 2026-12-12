@@ -982,13 +982,6 @@ func (e *Engine) persistAdvance(a Attempt, state, reason, externalID string, ref
 			if lookupErr == nil {
 				lookupErr = tx.QueryRowContext(ctx, `SELECT reason,source_refusal_json FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, current.Revision).Scan(&recordedReason, &recordedFacts)
 			}
-			if lookupErr == nil && facts != nil {
-				var proof string
-				lookupErr = tx.QueryRowContext(ctx, `SELECT source_refusal_json FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, current.Revision).Scan(&proof)
-				if lookupErr == nil && proof != sourceRefusalJSON(facts) {
-					lookupErr = conflict()
-				}
-			}
 			_ = tx.Rollback()
 			wantID := externalID
 			if wantID == "" {

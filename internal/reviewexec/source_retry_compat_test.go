@@ -198,10 +198,13 @@ func TestSourceRetryRefusesMissingSchemaMarker(t *testing.T) {
 func TestSourceRetryTimingStaysOutOfOrdinaryOperationWait(t *testing.T) {
 	internal := &OperationWait{SourceRetry: &SourceRetry{Sequence: 2, TimingState: "conservative"}}
 	for _, version := range []string{"1", "2", "3", "5"} {
-		visible := operationWaitForResponse(internal, "hosted", version)
+		if legacy := operationWaitForResponse(internal, "hosted", version, false); legacy != nil {
+			t.Fatalf("version %s gained a source-retry-only wait without opt-in", version)
+		}
+		visible := operationWaitForResponse(internal, "hosted", version, true)
 		if version == "1" {
 			if visible != nil {
-				t.Fatal("old Hosted shape gained a source-retry-only wait")
+				t.Fatal("version 1 gained a source-retry-only wait")
 			}
 		} else if visible.SourceRetry == nil || visible.SourceRetry.Sequence != 2 || visible.SourceRetry.TimingState != "" {
 			t.Fatalf("incorrect version %s projection: %+v", version, visible.SourceRetry)
