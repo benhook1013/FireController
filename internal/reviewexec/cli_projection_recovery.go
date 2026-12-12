@@ -72,7 +72,7 @@ func (e *Engine) RecoverInvalidCLIProjection(ctx context.Context, project, attem
 			receipt = Receipt{ID: id, State: "captured", Revision: 1}
 			return nil
 		}
-		if a.Revision != expectedRevision || a.State != "uncertain" || o.State != a.State || o.Reason != "capture_invalid" || o.Channel != "cli" || o.AttemptID != a.ID || a.Intent != "" || a.ExternalID != "" || a.Anchor == nil || *a.Anchor != input.ExpectedAnchor {
+		if a.Revision != expectedRevision || a.State != "uncertain" || o.State != a.State || (o.Reason != "capture_invalid" && o.Reason != "capture_retention_failed") || o.Channel != "cli" || o.AttemptID != a.ID || a.Intent != "" || a.ExternalID != "" || a.Anchor == nil || *a.Anchor != input.ExpectedAnchor {
 			return conflict()
 		}
 		var configurationBody string
@@ -110,7 +110,7 @@ func (e *Engine) RecoverInvalidCLIProjection(ctx context.Context, project, attem
 		if err = tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, project).Scan(&repositoryID); err != nil {
 			return err
 		}
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=? AND provider=? AND account=? AND action_class='cli' AND repository_id=? AND pull_number=?)`, a.ID, a.Provider, a.Account, repositoryID, o.PullNumber).Scan(&reserved); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=? AND provider=? AND account=? AND action_class='cli' AND repository_id=? AND pull_number=? AND (?='capture_invalid' OR execution_ended_at=?))`, a.ID, a.Provider, a.Account, repositoryID, o.PullNumber, o.Reason, input.FinishedAt).Scan(&reserved); err != nil {
 			return err
 		}
 		if !reserved || repositoryID != a.Anchor.RepositoryID || o.HeadSHA != a.Anchor.CandidateSHA || o.PullNumber != a.Anchor.PullNumber {
