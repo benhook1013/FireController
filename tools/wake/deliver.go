@@ -193,6 +193,12 @@ func findClaudeSession(sessionID string) (claudeRegistration, string, error) {
 func deliverClaude(ctx context.Context, sessionID, text string) error {
 	session, key, err := findClaudeSession(sessionID)
 	if err != nil {
+		// A stopped background session (such as one fc-wake -launch started)
+		// is resumed under its own ID with the wake as its next message, as a
+		// closed Codex chat is reloaded. Other stopped sessions stay stopped.
+		if job, ok := findClaudeBackgroundJob(sessionID); ok {
+			return resumeClaudeBackground(ctx, job, text)
+		}
 		return err
 	}
 	// A busy session is woken anyway: Claude Code hands an incoming message to
@@ -303,4 +309,50 @@ func deliverRoutineRun(ctx context.Context, id string) error {
 	default:
 		return fmt.Errorf("routine run %d: %s", response.StatusCode, reply)
 	}
+}
+
+// claudeBackgroundJob is a background session's saved state
+// (~/.claude/jobs/<short id>/state.json).
+type claudeBackgroundJob struct {
+	ShortID   string `json:"-"`
+	SessionID string `json:"sessionId"`
+}
+
+func findClaudeBackgroundJob(sessionID string) (claudeBackgroundJob, bool) {
+	dir := filepath.Join(filepath.Dir(claudeSessionsDir()), "jobs")
+	files, _ := filepath.Glob(filepath.Join(dir, "*", "state.json"))
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		var job claudeBackgroundJob
+		if json.Unmarshal(data, &job) == nil && job.SessionID == sessionID {
+			job.ShortID = filepath.Base(filepath.Dir(file))
+			return job, true
+		}
+	}
+	return claudeBackgroundJob{}, false
+}
+
+// resumeClaudeBackground restarts the stopped session under its own ID with
+// its original flags (claude respawn), waits for it to register, then sends
+// the wake through its messaging socket like any running session.
+func resumeClaudeBackground(ctx context.Context, job claudeBackgroundJob, text string) error {
+	out, err := exec.CommandContext(ctx, claudeBinary(), "respawn", job.ShortID).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("respawn Claude session %s: %v: %s", job.ShortID, err, strings.TrimSpace(string(out)))
+	}
+	for range 30 {
+		if _, _, err := findClaudeSession(job.SessionID); err == nil {
+			log.Printf("claude: restarted stopped background session %s to run its wake", job.SessionID)
+			return deliverClaude(ctx, job.SessionID, text)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return fmt.Errorf("%w: restarted Claude session %s did not come back", errBusy, job.SessionID)
 }
