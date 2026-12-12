@@ -39,8 +39,8 @@ func (e *Engine) validateHostedContinuationWithCooldownRetention(ctx context.Con
 	if err = validateHostedContinuationObservations(ctx, tx, a, o); err != nil {
 		return err
 	}
-	var capture string
-	if err = tx.QueryRowContext(ctx, `SELECT capture_sha256 FROM review_hosted_observations WHERE attempt_id=? ORDER BY position DESC LIMIT 1`, a.ID).Scan(&capture); err != nil {
+	capture, err := latestHostedContinuationCapture(ctx, tx, a.ID)
+	if err != nil {
 		return err
 	}
 	if capture != c.Capture {
@@ -331,6 +331,18 @@ func validateHostedContinuationTrigger(ctx context.Context, tx *sql.Tx, a Attemp
 	}
 	return nil
 }
+
+// An allowance reply belongs to its separate query, not to the ordinary
+// review observation that qualified this continuation. Do not ignore malformed
+// rows here; the full observation validator still checks the retained journal.
+func latestHostedContinuationCapture(ctx context.Context, tx *sql.Tx, attempt string) (string, error) {
+	var capture string
+	err := tx.QueryRowContext(ctx, `SELECT capture_sha256 FROM review_hosted_observations
+ WHERE attempt_id=? AND CASE WHEN json_valid(body_json) THEN json_extract(body_json,'$.input.kind') IS NOT 'allowance_query' ELSE 1 END
+ ORDER BY position DESC LIMIT 1`, attempt).Scan(&capture)
+	return capture, err
+}
+
 func validateHostedContinuationObservations(ctx context.Context, tx *sql.Tx, a Attempt, o Operation) error {
 	rows, err := tx.QueryContext(ctx, `SELECT id,project_id,attempt_id,operation_id,position,capture_sha256,capture_bytes,body_json FROM review_hosted_observations WHERE attempt_id=? ORDER BY position LIMIT 201`, a.ID)
 	if err != nil {

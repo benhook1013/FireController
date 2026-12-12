@@ -82,18 +82,18 @@ func validatedSelectionDecision(phase, fingerprint, body, first, last string, co
 }
 
 func ValidateDecisionHistorySnapshot(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT phase,fingerprint,CASE WHEN length(CAST(body AS BLOB))<=65536 THEN body END,first_seen_at,last_seen_at,occurrences FROM review_selection_decision_history`)
+	rows, err := tx.QueryContext(ctx, `SELECT sequence,phase,fingerprint,CASE WHEN length(CAST(body AS BLOB))<=65536 THEN body END,first_seen_at,last_seen_at,occurrences FROM review_selection_decision_history`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var phase, fingerprint, body, first, last string
-		var count int64
-		if err = rows.Scan(&phase, &fingerprint, &body, &first, &last, &count); err != nil {
+		var sequence, count int64
+		if err = rows.Scan(&sequence, &phase, &fingerprint, &body, &first, &last, &count); err != nil {
 			return err
 		}
-		if _, ok := validatedSelectionDecision(phase, fingerprint, body, first, last, count); !ok {
+		if _, ok := validatedSelectionDecision(phase, fingerprint, body, first, last, count); !ok || sequence < 1 {
 			return invalid()
 		}
 	}
