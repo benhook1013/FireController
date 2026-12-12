@@ -513,6 +513,37 @@ func TestRetainCLIWithholdsCompletionWithoutExitProof(t *testing.T) {
 	}
 }
 
+func TestRetainCLIReplaysExistingLegacyV2Completion(t *testing.T) {
+	f := newCLIEvidenceFixture(t)
+	attempt, workspace := f.startAdmitted(t, 2)
+	capture := makeCompleteCLICapture(t, workspace, mustChangedFiles(t, f.manager, workspace))
+	capture.Exited = false
+	started, finished := time.Now().Add(-time.Second).UTC(), time.Now().UTC()
+	ref, err := f.captures.Save(t.Context(), attempt.ID, CaptureRecord{Capture: capture, StartedAt: started, FinishedAt: finished})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := reviewprovider.ParseCLIReview(capture.Stdout, capture.ExitCode, reviewprovider.CLIContext{BaseBranch: workspace.ComparisonRef, WorkingDirectory: workspace.Directory})
+	if err != nil || !parsed.Complete {
+		t.Fatal("fixture is not a completed predecessor projection", err)
+	}
+	old, err := f.engine.RecordReviewEvidence(t.Context(), attempt.ProjectID, attempt.ID, reviewexec.ReviewEvidenceInput{
+		CaptureID: ref.ID, CaptureSHA256: ref.SHA256, CaptureBytes: ref.Bytes,
+		StartedAt: started.Format(time.RFC3339Nano), FinishedAt: finished.Format(time.RFC3339Nano),
+		ExpectedAnchor: *attempt.Anchor, Review: parsed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := RetainCLI(t.Context(), f.captures, f.engine, f.manager, attempt, workspace, capture, started, finished)
+	if err != nil || got.Receipt != old || got.Outcome != "completed" || !got.Complete || got.Reason != "capture_retained" {
+		t.Fatalf("legacy receipt did not replay unchanged: %+v (%v)", got, err)
+	}
+	if count := cliCount(t, f.store, `SELECT count(*) FROM events WHERE event_type='review.captured'`); count != 1 {
+		t.Fatal("replay recorded another capture", count)
+	}
+}
+
 func TestRetainCLICallerAnchorMismatchRetainsArtifactButNotLedgerCredit(t *testing.T) {
 	f := newCLIEvidenceFixture(t)
 	attempt, workspace := f.startAdmitted(t, 2)
@@ -840,5 +871,26 @@ func TestRetainedCLICustodyRemedyAndNormalRecovery(t *testing.T) {
 	_, recoveredRef, err := f.captures.Read(ctx, attempt.ID)
 	if err != nil || recoveredRef != ref {
 		t.Fatal("normal recovery did not preserve the original capture", err)
+	}
+}
+
+func TestInterruptedCLIWithProvenExitStaysIncompleteOnReplay(t *testing.T) {
+	f := newCLIEvidenceFixture(t)
+	attempt, workspace := f.startAdmitted(t, 2)
+	capture := makeCompleteCLICapture(t, workspace, mustChangedFiles(t, f.manager, workspace))
+	capture.Exited = true
+	capture.Interrupted = true
+	started, finished := time.Now().Add(-time.Second).UTC(), time.Now().UTC()
+	first, err := RetainCLI(t.Context(), f.captures, f.engine, f.manager, attempt, workspace, capture, started, finished)
+	if err != nil || first.Outcome != "uncertain" || first.Complete || first.Reason != "execution_interrupted" {
+		t.Fatal("interrupted result earned completed coverage", first, err)
+	}
+	retained, _, err := f.captures.Read(t.Context(), attempt.ID)
+	if err != nil || !retained.Capture.Started || !retained.Capture.Exited || !retained.Capture.Interrupted || !bytes.Equal(retained.Capture.Stdout, capture.Stdout) {
+		t.Fatal("durable capture lost original output, process proof, or interruption", err)
+	}
+	replayed, err := RetainCLI(t.Context(), f.captures, f.engine, f.manager, attempt, workspace, retained.Capture, retained.StartedAt, retained.FinishedAt)
+	if err != nil || replayed != first {
+		t.Fatal("replay changed interrupted capture", replayed, err)
 	}
 }

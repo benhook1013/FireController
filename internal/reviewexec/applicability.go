@@ -57,7 +57,7 @@ func applicabilityID(p ReviewApplicability) string {
 // reads. These historical records do not gate current PR review progress.
 func ValidateReviewApplicability(ctx context.Context, q EvidenceQuery) error {
 	var malformed bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_applicability WHERE id IS NULL OR id='')`).Scan(&malformed); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_applicability WHERE id IS NULL OR id='' OR typeof(id)<>'text')`).Scan(&malformed); err != nil {
 		return err
 	}
 	if malformed {

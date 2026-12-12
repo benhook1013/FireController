@@ -826,6 +826,13 @@ func TestReviewSizeWitnessV15UpgradeSpansHistoryBatchesAndRollsBack(t *testing.T
 	if err := EnsureSchema(t.Context(), f.store); err != nil || historyMigrationDatabaseDigest(t, f) != beforeRestart {
 		t.Fatal("v16 restart changed derived or historical contents", err)
 	}
+	// v17 must still reject an in-range count that disagrees with retained runs.
+	historyPhysicalExec(t, f, `UPDATE review_size_completions SET completed_count=21 WHERE pull_number=1 AND start_revision=2`)
+	wrongCount := historyMigrationDatabaseDigest(t, f)
+	if err := EnsureSchema(t.Context(), f.store); err == nil || historyMigrationDatabaseDigest(t, f) != wrongCount {
+		t.Fatal("v17 startup accepted or rewrote a false retained size count", err)
+	}
+	historyPhysicalExec(t, f, `UPDATE review_size_completions SET completed_count=22 WHERE pull_number=1 AND start_revision=2`)
 	historyPhysicalExec(t, f, `CREATE TRIGGER unexpected_size_witness_program AFTER UPDATE ON review_size_completions BEGIN SELECT 1; END`)
 	damagedDDL := historyMigrationDatabaseDigest(t, f)
 	var wrongSchema *core.Error

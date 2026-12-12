@@ -56,7 +56,7 @@ func PruneActiveQueueProjectionBelowFloor(ctx context.Context, tx *sql.Tx, proje
 	if err != nil || !enabled {
 		return 0, err
 	}
-	if _, err := publishedReviewHistoryFloor(ctx, tx, project, floor); err != nil {
+	if _, err := anchoredReviewHistoryFloor(ctx, tx, project, floor); err != nil {
 		return 0, err
 	}
 	// Read one deterministic page before writing. Re-querying after each

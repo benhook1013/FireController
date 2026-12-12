@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -148,11 +149,14 @@ func restoreFixtureJobsVersion(ctx context.Context, store *core.Store, version i
 	})
 }
 
-func TestJobsInventoryV7ThroughV10CreateInspectInactiveRestore(t *testing.T) {
-	for _, version := range []int{7, 8, 9, 10} {
+func TestJobsInventoryV6ThroughV10CreateInspectInactiveRestore(t *testing.T) {
+	for _, version := range []int{6, 7, 8, 9, 10} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			f, _ := jobsInventoryFixture(t, version)
-			statements := []string{"SELECT * FROM job_summaries", "SELECT * FROM job_summary_history"}
+			statements := []string{"SELECT * FROM jobs", "SELECT * FROM job_history"}
+			if version >= 7 {
+				statements = append(statements, "SELECT * FROM job_summaries", "SELECT * FROM job_summary_history")
+			}
 			if version >= 8 {
 				statements = append(statements, "SELECT * FROM job_progress", "SELECT * FROM job_progress_history")
 			}
@@ -285,6 +289,26 @@ func TestJobsInventoryUTF16PreservesValidProgressAndSummary(t *testing.T) {
 			if current["progress"].(map[string]any)["summary"] != progress {
 				t.Fatal("current API did not return the exact summary")
 			}
+			for _, query := range []string{"?collection=jobs", "?collection=jobs&view=cards"} {
+				delivery := f.request(t, "GET", "/api/v1/projects/"+f.project+"/delivery"+query, nil)
+				var found bool
+				for _, raw := range delivery["jobs"].(map[string]any)["items"].([]any) {
+					item := raw.(map[string]any)
+					if item["id"] != job {
+						continue
+					}
+					found = true
+					projected := item["progress"].(map[string]any)
+					summary, ok := projected["summary"].(string)
+					// Both wire views project the same 240-byte ASCII preview.
+					if !ok || len(summary) != 240 || !strings.HasPrefix(progress, summary) || projected["summary_truncated"] != true {
+						t.Fatal("delivery did not return a bounded preview of the exact progress")
+					}
+				}
+				if !found {
+					t.Fatalf("delivery %s lost the job", query)
+				}
+			}
 			page := f.request(t, "GET", path+"/progress/history?limit=1", nil)
 			items := page["items"].([]any)
 			if len(items) != 1 || items[0].(map[string]any)["progress"].(map[string]any)["summary"] != progress {
@@ -314,5 +338,121 @@ func TestJobsInventoryUTF16PreservesValidProgressAndSummary(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestJobsInventoryUTF16PreservesWideProjectHistory(t *testing.T) {
+	for _, encoding := range []string{"UTF-16le", "UTF-16be"} {
+		t.Run(encoding, func(t *testing.T) {
+			f, _ := jobsInventoryFixtureWithEncoding(t, 10, encoding)
+			ctx := t.Context()
+			const name = "Wide Project History"
+			projectID := strings.Repeat("p", 530_000)
+			tx, err := f.store.DB().BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err := tx.ExecContext(ctx, "INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?)", projectID, name, 17770, "synthetic/wide-history"); err != nil {
+				t.Fatal(err)
+			}
+			handle, err := core.AssignProjectHandle(ctx, tx, projectID, name, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			// Use a scoped bearer and the resolved handle, as a normal caller does.
+			f.worker = ""
+			jobsPath := "/api/v1/projects/" + handle + "/jobs"
+			workersPath := "/api/v1/projects/" + handle + "/workers"
+			peer := f.request(t, "POST", workersPath, map[string]any{"name": "Retained owner"})["id"].(string)
+			f.request(t, "POST", workersPath, map[string]any{"name": "Next worker"})
+			f.request(t, "POST", jobsPath, map[string]any{"title": "Other open job"})
+			created := f.request(t, "POST", jobsPath, map[string]any{"title": "Wide history", "worker_id": peer})
+			delivery := "/api/v1/projects/" + handle + "/delivery"
+			for _, singular := range []string{"job", "worker"} {
+				collection := singular + "s"
+				firstPath := delivery + "?collection=" + collection + "&" + singular + "_limit=1"
+				first := f.request(t, "GET", firstPath, nil)[collection].(map[string]any)
+				token := first["cursor"].(string)
+				next := f.request(t, "GET", firstPath+"&"+singular+"_cursor="+url.QueryEscape(token), nil)[collection].(map[string]any)
+				if len(token) > 4096 || len(next["items"].([]any)) != 1 ||
+					first["items"].([]any)[0].(map[string]any)["id"] == next["items"].([]any)[0].(map[string]any)["id"] {
+					t.Fatal("delivery cursor did not bound and resume after the wide project")
+				}
+			}
+			jobID := created["id"].(string)
+			path := jobsPath + "/" + jobID
+			f.request(t, "PATCH", path, map[string]any{"expected_revision": 1, "progress": map[string]any{"summary": "Native progress"}})
+			var storedBytes int
+			if err := f.store.DB().QueryRowContext(ctx, "SELECT octet_length(state_json) FROM job_history WHERE project_id=? AND job_id=? AND revision=2", projectID, jobID).Scan(&storedBytes); err != nil || storedBytes <= 1<<20 || storedBytes/2 >= 1<<20 {
+				t.Fatalf("fixture did not cross only the encoded UTF-16 limit: %d, %v", storedBytes, err)
+			}
+			exact := f.request(t, "GET", path+"/history/2", nil)["state"].(map[string]any)
+			if exact["project_id"] != projectID || exact["progress"].(map[string]any)["summary"] != "Native progress" {
+				t.Fatal("exact read did not preserve the retained project ID and progress")
+			}
+			items := f.request(t, "GET", path+"/history", nil)["items"].([]any)
+			if len(items) != 2 || !reflect.DeepEqual(items[1].(map[string]any)["state"], exact) {
+				t.Fatal("paged history did not preserve both retained job states")
+			}
+			bundle := restoreBundle(t, f)
+			if _, err := Inspect(ctx, bundle.Path); err != nil {
+				t.Fatal(err)
+			}
+			dest := filepath.Join(t.TempDir(), "inactive")
+			if result, err := Restore(ctx, bundle.Path, dest); err != nil || result.State != "inactive" {
+				t.Fatal(result, err)
+			}
+			db, err := openSnapshot(ctx, filepath.Join(dest, "firecontroller.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			for _, table := range []string{"projects", "job_history"} {
+				q := "SELECT * FROM " + table + " ORDER BY rowid"
+				if want, got := restoreRows(t, f.store.DB(), q), restoreRows(t, db, q); !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s did not round trip exactly", table)
+				}
+			}
+		})
+	}
+}
+
+func TestJobsInventoryPreservesOpaqueSummaryWorker(t *testing.T) {
+	f, job := jobsInventoryFixture(t, 10)
+	const workerID = "legacy%dispatcher"
+	if _, err := f.store.DB().ExecContext(t.Context(), "INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", f.project, workerID, "Retained Dispatcher"); err != nil {
+		t.Fatal(err)
+	}
+	f.worker = workerID
+	path := "/api/v1/projects/" + f.project + "/jobs/" + job + "/summary"
+	f.request(t, "PUT", path, map[string]any{"expected_job_revision": 2, "expected_revision": 1, "title": "Opaque attribution", "body": "Keep the authenticated worker identity."})
+	if row := f.request(t, "GET", path+"/history/2", nil); row["worker_id"] != workerID {
+		t.Fatal("exact history discarded worker attribution", row)
+	}
+	page := f.request(t, "GET", path+"/history?limit=1", nil)
+	if row := page["items"].([]any)[0].(map[string]any); row["worker_id"] != workerID {
+		t.Fatal("paged history discarded worker attribution", row)
+	}
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "inactive")
+	if result, err := Restore(t.Context(), bundle.Path, dest); err != nil || result.State != "inactive" {
+		t.Fatal(result, err)
+	}
+	db, err := openSnapshot(t.Context(), filepath.Join(dest, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const query = "SELECT worker_id FROM job_summary_history WHERE job_id=? AND revision=2"
+	var got string
+	if err := db.QueryRowContext(t.Context(), query, job).Scan(&got); err != nil || got != workerID {
+		t.Fatal("restore changed worker attribution", got, err)
 	}
 }

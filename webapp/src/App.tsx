@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import type { FormEvent } from 'react';
 import { Link, NavLink, Route, Routes, matchPath, useBlocker, useLocation, useMatch, useNavigate, useParams, useSearchParams } from 'react-router';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { Api, ApiError, withBrowserCookieLock, type BrowserCookieLease } from './api';
 import { WorkspaceContext, useWorkspace, signalFor, usePaging, Pager, ReadState, errorText } from './workspace';
 import type { Session } from './workspace';
@@ -11,7 +11,7 @@ import { ProjectSettings } from './project-settings';
 import { ProjectMap, ProjectMapEntryView, ProjectMapRevisionView, JobWorkstreamPanel } from './project-map';
 import { WorkerCoordinationView, NotesView, NoteView, NoteRevisionView, notesPath } from './coordination';
 import { refreshEventQueries } from './queries';
-import { clearBrowserSession, loadBrowserSession, newSessionID, saveBrowserSession, terminalBrowserSession, type BrowserSessionBinding } from './browser-session';
+import { clearBrowserSession, loadBrowserSession, newSessionID, saveBrowserSession, terminalBrowserSession, workerIdentity, type BrowserSessionBinding } from './browser-session';
 import { applyPresentationRoot } from './presentation';
 import { PresentationContext, usePresentation, useProjectHeading } from './presentation-context';
 import { isCurrentProjectView, refreshMetadataView, verifiedWorkerFirstPage, workerOrderKey } from './project-metadata';
@@ -275,7 +275,7 @@ function PrivateApp() {
   const metadataAttempt = metadataRetry?.lifetime === projectLifetime ? metadataRetry?.attempt ?? 0 : 0;
   function reconnectProjectUpdates() {
     const live = current.current;
-    if (!live || metadataStatus !== 'closed' || !isCurrentProjectView(live.project.id, route.current.pathname, live.projectController, projectLifetime)) return;
+    if (!live || !canRecoverWorkerOrder(metadataStatus) || !isCurrentProjectView(live.project.id, route.current.pathname, live.projectController, projectLifetime)) return;
     setMetadataStatus('connecting');
     setMetadataRetry(previous => ({ lifetime: live.projectController, attempt: previous?.lifetime === live.projectController ? previous.attempt + 1 : 1 }));
   }
@@ -362,6 +362,41 @@ export function ProjectUpdateNotice({ status, reconnect }: { status: LiveStatus;
   return <p className="notice" role="status">Project updates {status === 'connecting' ? 'connecting' : 'disconnected'}. Displayed project data may be stale. {status === 'closed' && <button type="button" onClick={reconnect}>Reconnect project updates</button>}</p>;
 }
 
+export function canRecoverWorkerOrder(status: LiveStatus): boolean {
+  return status === 'closed' || status === 'reconnecting';
+}
+
+export async function refreshVisibleProjectData(client: QueryClient, key: QueryKey, orderKey: string, signal: AbortSignal, reconnect: () => void, readOrder?: (signal: AbortSignal) => Promise<string | undefined>): Promise<void> {
+  let orderConflict = false, possibleStaleContinuation = false;
+  try {
+    await refreshEventQueries(client, key, signal, false, failures => {
+      for (const { queryKey, error } of failures) {
+        if (queryKey.length !== key.length + 3 || queryKey[key.length] !== 'workers'
+          || queryKey[key.length + 1] !== orderKey || !(error instanceof ApiError)) continue;
+        const cursor = queryKey.at(-1);
+        if (cursor === '' && error.status === 409 && error.code === 'project_presentation_revision_conflict') orderConflict = true;
+        if (typeof cursor === 'string' && cursor !== '' && error.status === 400 && error.code === 'validation_failed') possibleStaleContinuation = true;
+      }
+    });
+  } catch (error) {
+    // The server uses the same 400 for other validation errors. Only a
+    // verified order change is grounds to replace the visible pager.
+    if (!orderConflict && possibleStaleContinuation && readOrder && !signal.aborted && !terminal(error)) {
+      try {
+        const currentOrder = await readOrder(signal);
+        orderConflict = currentOrder !== undefined && currentOrder !== orderKey;
+      } catch (orderError) {
+        if (!signal.aborted && terminal(orderError)) throw orderError;
+        // Preserve the original refresh error if the order cannot be verified.
+      }
+    }
+    // Keep successful independent refreshes. The project owner will take a
+    // fresh snapshot only if its stream is closed or reconnecting and its route is still current.
+    if (orderConflict && !signal.aborted && !terminal(error)) reconnect();
+    throw error;
+  }
+}
+
 function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWorker, disconnect, fail }: { session: Session; metadataStatus: LiveStatus; reconnectProjectUpdates(): void; selectWorker(worker: Worker): void; disconnect(): void; fail(error: unknown): void }) {
   const presentation = usePresentation();
   const jobsHeading = useProjectHeading('jobs'), workersHeading = useProjectHeading('workers'), inboxHeading = useProjectHeading('inbox'), reviewsHeading = useProjectHeading('reviews'), mapHeading = useProjectHeading('map');
@@ -378,7 +413,9 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
   const [unresolved, setUnresolved] = useState(session.actions.unresolved);
   useEffect(() => session.actions.subscribe(() => setUnresolved(session.actions.unresolved)), [session.actions]);
   const failRef = useRef(fail);
+  const metadataRef = useRef({ status: metadataStatus, reconnect: reconnectProjectUpdates });
   useEffect(() => { failRef.current = fail; }, [fail]);
+  useLayoutEffect(() => { metadataRef.current = { status: metadataStatus, reconnect: reconnectProjectUpdates }; }, [metadataStatus, reconnectProjectUpdates]);
   const onFailure = useCallback((error: unknown) => failRef.current(error), []);
   useEffect(() => {
     if (!session.worker) return;
@@ -411,7 +448,12 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
   }, [session, key, queryClient, onFailure, attempt]);
   async function refresh() {
     setRefreshing(true);
-    try { await refreshEventQueries(queryClient, key, session.controller.signal); }
+    try {
+      await refreshVisibleProjectData(queryClient, key, workerOrderKey(presentation), session.controller.signal, () => metadataRef.current.reconnect(),
+        async signal => canRecoverWorkerOrder(metadataRef.current.status)
+          ? workerOrderKey((await session.api.presentation(signal)).presentation)
+          : undefined);
+    }
     catch (error) { onFailure(error); }
     finally { if (!session.controller.signal.aborted) setRefreshing(false); }
   }
@@ -462,12 +504,18 @@ function JobList({ status, assigned }: { status: JobSummary['status'] | ''; assi
   const query = useQuery({ queryKey: [...key, 'jobs', status, assigned, paging.cursor], queryFn: ({ signal }) => session.api.jobs({ limit: pageSize, ...(paging.cursor ? { cursor: paging.cursor } : {}), ...(status ? { status } : {}), ...(assigned && session.worker ? { worker_id: session.worker.id } : {}) }, signalFor(session, signal)), staleTime: Infinity });
   return <section className="panel"><ReadState error={query.error} loading={query.isPending} empty={!query.data?.items.length}><ul className="job-list">{query.data?.items.map(job => <li key={job.id}><div><span className={`badge status-${job.status}`}>{job.status}</span><Link className="job-title" to={`${home}/jobs/${encodeURIComponent(job.id)}`}>{job.title}</Link><p className="item-meta">{job.worker_id || 'Unassigned'}<span>Revision {job.revision}</span></p></div><Link className="detail-link" aria-label={`Read job ${job.title}`} to={`${home}/jobs/${encodeURIComponent(job.id)}`}>Read job <span aria-hidden="true">→</span></Link></li>)}</ul></ReadState><Pager paging={paging} page={query.data} label="jobs" busy={query.isFetching} /></section>;
 }
+export function JobOwnerAttribution({ workerId, home }: { workerId: string; home: string }) {
+  if (workerId === '') return <>Unassigned</>;
+  if (!workerIdentity(workerId)) return <>{workerId}</>;
+  return <Link to={`${home}/workers/${encodeURIComponent(workerId)}`}>{workerId}</Link>;
+}
+
 function JobDetail() {
   const { jobId = '' } = useParams();
   const { session, key, home } = useWorkspace();
   const query = useQuery({ queryKey: [...key, 'job', jobId], queryFn: ({ signal }) => session.api.job(jobId, signalFor(session, signal)), staleTime: Infinity });
   const job = query.data;
-  return <><Link className="back-link" to={home}>← All jobs</Link><ReadState error={query.error} loading={query.isPending} empty={false}>{job && <><div className="page-heading"><span className={`badge status-${job.status}`}>{job.status}</span><h2>{job.title}</h2><p>{job.worker_id ? <Link to={`${home}/workers/${encodeURIComponent(job.worker_id)}`}>{job.worker_id}</Link> : 'Unassigned'} · Revision {job.revision}</p><Link to={notesPath(home, {job_id:job.id})}>Notes for this job</Link></div><section className="panel brief"><h3>Job brief</h3><p className="full-text">{job.brief || 'No brief supplied.'}</p><dl className="metadata"><div><dt>Job ID</dt><dd>{job.id}</dd></div><div><dt>Created</dt><dd>{time(job.created_at)}</dd></div><div><dt>Updated</dt><dd>{time(job.updated_at)}</dd></div></dl></section><JobWorkstreamPanel key={`workstream-${jobId}`} jobId={jobId} /><JobChecklistPanel key={`checklist-${jobId}`} jobId={jobId} jobRevision={job.revision} /><JobCheckpointPanel key={jobId} jobId={jobId} jobRevision={job.revision} /><JobUpdatesPanel key={`updates-${jobId}`} jobId={jobId} jobRevision={job.revision} /></>}</ReadState></>;
+  return <><Link className="back-link" to={home}>← All jobs</Link><ReadState error={query.error} loading={query.isPending} empty={false}>{job && <><div className="page-heading"><span className={`badge status-${job.status}`}>{job.status}</span><h2>{job.title}</h2><p><JobOwnerAttribution workerId={job.worker_id} home={home} /> · Revision {job.revision}</p><Link to={notesPath(home, {job_id:job.id})}>Notes for this job</Link></div><section className="panel brief"><h3>Job brief</h3><p className="full-text">{job.brief || 'No brief supplied.'}</p><dl className="metadata"><div><dt>Job ID</dt><dd>{job.id}</dd></div><div><dt>Created</dt><dd>{time(job.created_at)}</dd></div><div><dt>Updated</dt><dd>{time(job.updated_at)}</dd></div></dl></section><JobWorkstreamPanel key={`workstream-${jobId}`} jobId={jobId} /><JobChecklistPanel key={`checklist-${jobId}`} jobId={jobId} jobRevision={job.revision} /><JobCheckpointPanel key={jobId} jobId={jobId} jobRevision={job.revision} /><JobUpdatesPanel key={`updates-${jobId}`} jobId={jobId} jobRevision={job.revision} /></>}</ReadState></>;
 }
 function ChecklistItems({ items }: { items: ChecklistItem[] }) {
   return items.length ? <ol>{items.map(item => <li key={item.id}><span className="badge neutral">{item.done ? 'Completed' : 'To do'}</span><p className="full-text">{item.text}</p></li>)}</ol> : <p className="empty">No checklist items.</p>;

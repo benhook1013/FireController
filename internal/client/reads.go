@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"net/url"
 	"strconv"
 	"strings"
@@ -74,7 +75,11 @@ func (c *Client) WorkersWithRetired(ctx context.Context, options PageOptions, in
 }
 func (c *Client) Jobs(ctx context.Context, options PageOptions, filter JobFilter) (Page[JobSummary], error) {
 	q, err := pageQuery(options)
-	if err != nil || filter.WorkerID != "" && !validID(filter.WorkerID) || filter.Status != "" && filter.Status != "open" && !validStatus(filter.Status) {
+	validWorkerFilter := validID(filter.WorkerID)
+	if filter.Status == "open" {
+		validWorkerFilter = validJobOwner(filter.WorkerID)
+	}
+	if err != nil || filter.WorkerID != "" && !validWorkerFilter || filter.Status != "" && filter.Status != "open" && !validStatus(filter.Status) {
 		return Page[JobSummary]{}, validation()
 	}
 	if filter.WorkerID != "" {
@@ -91,7 +96,11 @@ func (c *Client) Jobs(ctx context.Context, options PageOptions, filter JobFilter
 		return Page[JobSummary]{}, invalidResponse()
 	}
 	for _, item := range value.Items {
-		if !validProgressPreview(item.ProgressSummary, item.ProgressTruncated) || !validProgressPreview(item.Blocker, item.BlockerTruncated) || !validID(item.ID) || !cleanText(item.Title, 240) || item.WorkerID != "" && !validID(item.WorkerID) || !validStatus(item.Status) || item.Revision < 1 || filter.WorkerID != "" && item.WorkerID != filter.WorkerID || filter.Status == "open" && item.Status == "completed" || filter.Status != "" && filter.Status != "open" && item.Status != filter.Status {
+		matchesStatus := filter.Status == "" || filter.Status == item.Status
+		if filter.Status == "open" {
+			matchesStatus = item.Status == "active" || item.Status == "blocked" || item.Status == "parked"
+		}
+		if !validProgressPreview(item.ProgressSummary, item.ProgressTruncated) || !validProgressPreview(item.Blocker, item.BlockerTruncated) || !validID(item.ID) || !cleanText(item.Title, 240) || !validJobOwner(item.WorkerID) || !validStatus(item.Status) || item.Revision < 1 || filter.WorkerID != "" && item.WorkerID != filter.WorkerID || !matchesStatus {
 			return Page[JobSummary]{}, invalidResponse()
 		}
 	}
@@ -112,7 +121,23 @@ func (c *Client) Job(ctx context.Context, id string) (Job, error) {
 	return value, nil
 }
 func (c *Client) validJob(value Job) bool {
-	return c.validJobCurrent(value) && validJobBlockers(value) && validID(value.ID) && value.ProjectID == c.identity.ProjectID && cleanText(value.Title, 240) && len(value.Brief) <= 32<<10 && (value.WorkerID == "" || validID(value.WorkerID)) && validStatus(value.Status) && value.Revision >= 1 && cleanText(value.CreatedAt, 64) && cleanText(value.UpdatedAt, 64)
+	return c.validJobCurrent(value) && validJobBlockers(value) && validID(value.ID) && value.ProjectID == c.identity.ProjectID && cleanText(value.Title, 240) && len(value.Brief) <= 32<<10 && validJobOwner(value.WorkerID) && validStatus(value.Status) && value.Revision >= 1 && cleanText(value.CreatedAt, 64) && cleanText(value.UpdatedAt, 64)
+}
+
+// An opaque owner is response data or an exact open-list filter, not a route ID. Match
+// the server's bound on the original assignment recipient envelope.
+func validJobOwner(value string) bool {
+	if value == "" || validID(value) {
+		return true
+	}
+	const maxAssignmentEventBytes = 4096
+	if len(value) > maxAssignmentEventBytes || !utf8.ValidString(value) {
+		return false
+	}
+	data, err := json.Marshal(struct {
+		RecipientWorkerID string `json:"recipient_worker_id"`
+	}{RecipientWorkerID: value})
+	return err == nil && len(data) <= maxAssignmentEventBytes
 }
 
 // Older servers may omit blocked_by, but any supplied dependencies must

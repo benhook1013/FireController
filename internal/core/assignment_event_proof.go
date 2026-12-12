@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/strictjson"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const assignmentEventKinds = "'job.assigned','job.unassigned'"
@@ -21,6 +23,29 @@ type assignmentEventProofReader interface {
 
 func isAssignmentEvent(kind string) bool {
 	return kind == "job.assigned" || kind == "job.unassigned"
+}
+
+// RetainedJobHistoryFixedBytes is the fixed part of the retained Jobs-state
+// envelope; the authoritative project ID contributes a separate JSON allowance.
+const RetainedJobHistoryFixedBytes = 1 << 20
+
+var retainedJobHistoryFixedSQL = strconv.Itoa(RetainedJobHistoryFixedBytes)
+
+func assignmentBoundaryReadError(err error, invalid error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) {
+		switch coded.Code() & 0xff {
+		case sqlite3.SQLITE_IOERR, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+			sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_NOMEM, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_FULL:
+			// An unfinished read is not proof of invalid data. Leave storage
+			// normalization to the runtime or backup inventory read owner.
+			return err
+		}
+	}
+	return invalid
 }
 
 func assignmentEventUnavailable() error {
@@ -48,7 +73,7 @@ func ReadAssignmentEventBoundary(ctx context.Context, q assignmentEventProofRead
  'job_assignment_cutover_update','job_assignment_cutover_delete',
  'job_assignment_provenance_update','job_assignment_provenance_event'))`).Scan(&stamp, &objects)
 	if err != nil {
-		return AssignmentEventBoundary{}, NormalizeStorageError(err)
+		return AssignmentEventBoundary{}, assignmentBoundaryReadError(err, NormalizeStorageError(err))
 	}
 	if !stamp.Valid && objects == 0 {
 		return AssignmentEventBoundary{}, nil
@@ -61,7 +86,7 @@ func ReadAssignmentEventBoundary(ctx context.Context, q assignmentEventProofRead
  WHERE singleton=1 AND typeof(legacy_through_sequence)='integer' AND legacy_through_sequence>=0
  AND legacy_through_sequence<=COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'
   AND typeof(seq)='integer' AND seq>=0),0)`).Scan(&out.LegacyThrough); err != nil {
-		return AssignmentEventBoundary{}, assignmentEventUnavailable()
+		return AssignmentEventBoundary{}, assignmentBoundaryReadError(err, assignmentEventUnavailable())
 	}
 	return out, nil
 }
@@ -71,7 +96,8 @@ func (b AssignmentEventBoundary) PostCutover(sequence int64) bool {
 	return b.Installed && sequence > b.LegacyThrough
 }
 
-const assignmentEventColumns = `e.sequence,e.project_id,e.event_type,e.resource_id,e.revision,e.actor_id,e.payload_json,e.created_at`
+const assignmentEventIdentityColumns = `e.sequence,e.project_id,e.event_type,e.resource_id,e.revision,e.actor_id,`
+const assignmentEventColumns = assignmentEventIdentityColumns + `e.payload_json,e.created_at`
 
 func (b AssignmentEventBoundary) proofJoin() string {
 	return ` LEFT JOIN job_assignment_provenance aw ON e.event_type IN (` + assignmentEventKinds + `)
@@ -81,30 +107,31 @@ func (b AssignmentEventBoundary) proofJoin() string {
  LEFT JOIN job_history ajp ON aw.project_id=ajp.project_id AND aw.job_id=ajp.job_id AND aw.revision-1=ajp.revision`
 }
 
-const assignmentProofColumns = `,aw.actor_principal_id,aw.actor_worker_id,aw.previous_worker_id,aw.next_worker_id,
+var assignmentProofColumns = `,aw.actor_principal_id,aw.actor_worker_id,aw.previous_worker_id,aw.next_worker_id,aw.sender_omitted,
  ajc.revision IS NOT NULL,ajc.actor_id,
- CASE WHEN typeof(ajc.state_json)='text' AND length(CAST(ajc.state_json AS BLOB))<=1048576 THEN ajc.state_json END,
+ CASE WHEN typeof(ajc.state_json)='text' AND octet_length(ajc.state_json)<=` + retainedJobHistoryFixedSQL + `*octet_length('a')+6*octet_length(ajc.project_id) THEN ajc.state_json END,
  ajp.revision IS NOT NULL,
- CASE WHEN typeof(ajp.state_json)='text' AND length(CAST(ajp.state_json AS BLOB))<=1048576 THEN ajp.state_json END`
+ CASE WHEN typeof(ajp.state_json)='text' AND octet_length(ajp.state_json)<=` + retainedJobHistoryFixedSQL + `*octet_length('a')+6*octet_length(ajp.project_id) THEN ajp.state_json END`
 
 const assignmentProofRecipient = `CASE e.event_type WHEN 'job.assigned' THEN aw.next_worker_id
  WHEN 'job.unassigned' THEN aw.previous_worker_id END`
 
 type assignmentProof struct {
 	principal, worker, previous, next         sql.NullString
+	senderOmitted                             sql.NullBool
 	currentPresent, previousPresent           bool
 	currentActor, currentState, previousState sql.NullString
 }
 
 func (p *assignmentProof) targets() []any {
-	return []any{&p.principal, &p.worker, &p.previous, &p.next, &p.currentPresent, &p.currentActor, &p.currentState, &p.previousPresent, &p.previousState}
+	return []any{&p.principal, &p.worker, &p.previous, &p.next, &p.senderOmitted, &p.currentPresent, &p.currentActor, &p.currentState, &p.previousPresent, &p.previousState}
 }
 
 // ValidateAssignmentWorkerAttribution applies the retained local worker ID
 // contract. Membership and attribution still require the admitted scope and
 // its exact project-scoped witness. This is not a public locator grammar.
 func ValidateAssignmentWorkerAttribution(id string) error {
-	return ValidateWorkerPresenceIDs([]string{id})
+	return validateWorkerPresenceIDs([]string{id}, 128, true)
 }
 
 func validAssignmentIdentity(s string) bool {
@@ -123,20 +150,49 @@ func validAssignmentIdentity(s string) bool {
 // adjacent rows cannot supply evidence, and are not used as a substitute for
 // a missing witness. The validator for legacy snapshots still requires them.
 func matchesAssignmentHistory(state sql.NullString, e Event, revision int64, owner string) bool {
-	var old struct {
-		Project  string  `json:"project_id"`
-		Job      string  `json:"id"`
-		Revision int64   `json:"revision"`
-		Worker   *string `json:"worker_id"`
+	extra := len(state.String) - RetainedJobHistoryFixedBytes
+	fits := extra <= 0 || (extra-1)/6 < len(e.ProjectID)
+	if !state.Valid || !fits {
+		return false
 	}
-	return state.Valid && strictjson.Validate([]byte(state.String)) == nil &&
-		json.Unmarshal([]byte(state.String), &old) == nil && old.Worker != nil &&
-		old.Project == e.ProjectID && old.Job == e.ResourceID && old.Revision == revision && *old.Worker == owner
+	data := []byte(state.String)
+	var fields map[string]json.RawMessage
+	if strictjson.Validate(data) != nil || json.Unmarshal(data, &fields) != nil {
+		return false
+	}
+	// History carries other job fields, but only these exact, canonical keys
+	// form evidence. Struct field matching would fold key case.
+	var project, job string
+	var storedRevision int64
+	var worker *string
+	return json.Unmarshal(fields["project_id"], &project) == nil &&
+		json.Unmarshal(fields["id"], &job) == nil &&
+		json.Unmarshal(fields["revision"], &storedRevision) == nil &&
+		json.Unmarshal(fields["worker_id"], &worker) == nil && worker != nil &&
+		project == e.ProjectID && job == e.ResourceID && storedRevision == revision && *worker == owner
 }
 
 type assignmentDelivery struct {
 	Recipient string `json:"recipient_worker_id"`
 	Sender    string `json:"sender_worker_id,omitempty"`
+}
+
+// AssignmentNoticeSender returns the optional raw sender for the whole
+// transition. A handoff never has one notice with a sender and one without.
+func AssignmentNoticeSender(actor string, recipients ...string) string {
+	if actor == "" {
+		return ""
+	}
+	for _, recipient := range recipients {
+		if recipient == "" || recipient == actor {
+			continue
+		}
+		body, err := json.Marshal(assignmentDelivery{Recipient: recipient, Sender: actor})
+		if err != nil || len(body) > MaxEventPayloadBytes {
+			return ""
+		}
+	}
+	return actor
 }
 
 func (p assignmentProof) project(e Event, raw string) (json.RawMessage, error) {
@@ -148,11 +204,16 @@ func (p assignmentProof) project(e Event, raw string) (json.RawMessage, error) {
 		return nil, assignmentEventUnavailable()
 	}
 	for _, subject := range []sql.NullString{p.previous, p.next} {
-		// Opaque retained ownership shares the event writer envelope;
-		// it is not a sender identity or browser locator.
-		if subject.Valid && (subject.String == "" || len(subject.String) > MaxEventPayloadBytes ||
-			!utf8.ValidString(subject.String) || subject.String != strings.TrimSpace(subject.String)) {
-			return nil, assignmentEventUnavailable()
+		// A retained owner is opaque, but its exact JSON still needs to fit
+		// the assignment notice envelope without an optional sender.
+		if subject.Valid {
+			if subject.String == "" || len(subject.String) > MaxEventPayloadBytes || !utf8.ValidString(subject.String) {
+				return nil, assignmentEventUnavailable()
+			}
+			payload, err := json.Marshal(assignmentDelivery{Recipient: subject.String})
+			if err != nil || len(payload) > MaxEventPayloadBytes {
+				return nil, assignmentEventUnavailable()
+			}
 		}
 	}
 	recipient := p.next
@@ -164,25 +225,29 @@ func (p assignmentProof) project(e Event, raw string) (json.RawMessage, error) {
 		p.previousPresent && !matchesAssignmentHistory(p.previousState, e, e.Revision-1, p.previous.String) {
 		return nil, assignmentEventUnavailable()
 	}
+	sender := AssignmentNoticeSender(p.worker.String, p.previous.String, p.next.String)
+	if !p.senderOmitted.Valid || p.senderOmitted.Bool != (p.worker.Valid && sender == "") {
+		return nil, assignmentEventUnavailable()
+	}
 	var retained struct {
 		Recipient string          `json:"recipient_worker_id"`
 		Sender    json.RawMessage `json:"sender_worker_id"`
 	}
 	if len(raw) > MaxEventPayloadBytes || strictjson.Decode([]byte(raw), &retained) != nil ||
-		retained.Recipient != recipient.String || (retained.Sender != nil) != p.worker.Valid {
+		retained.Recipient != recipient.String || (retained.Sender != nil) != (sender != "") {
 		return nil, assignmentEventUnavailable()
 	}
-	if p.worker.Valid {
-		var sender string
-		if json.Unmarshal(retained.Sender, &sender) != nil || sender != p.worker.String {
+	if sender != "" {
+		var storedSender string
+		if json.Unmarshal(retained.Sender, &storedSender) != nil || storedSender != sender {
 			return nil, assignmentEventUnavailable()
 		}
 	}
 	// A retained opaque identity remains authoritative in the witness and
 	// raw audit event, but need not be a safe public sender locator.
 	delivery := assignmentDelivery{Recipient: recipient.String}
-	if p.worker.Valid && validAssignmentIdentity(p.worker.String) {
-		delivery.Sender = p.worker.String
+	if validAssignmentIdentity(sender) {
+		delivery.Sender = sender
 	}
 	return json.Marshal(delivery)
 }
@@ -217,26 +282,33 @@ func (b AssignmentEventBoundary) ValidatePostCutoverAssignmentEvents(ctx context
 		return assignmentEventUnavailable()
 	}
 
-	rows, err := q.QueryContext(ctx, `SELECT `+assignmentEventColumns+assignmentProofColumns+
-		` FROM events e`+b.proofJoin()+` WHERE e.sequence>? AND e.event_type IN (`+assignmentEventKinds+`)`, b.LegacyThrough)
+	// SQLite reports bytes in the database encoding. Allow two bytes per
+	// ASCII character in UTF-16, then enforce the exact UTF-8 limit in project.
+	rows, err := q.QueryContext(ctx, `SELECT `+assignmentEventIdentityColumns+
+		`CASE WHEN typeof(e.payload_json)='text' AND octet_length(e.payload_json)<=?*octet_length('a') THEN e.payload_json END,e.created_at`+
+		assignmentProofColumns+` FROM events e`+b.proofJoin()+
+		` WHERE e.sequence>? AND e.event_type IN (`+assignmentEventKinds+`)`, MaxEventPayloadBytes, b.LegacyThrough)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var event Event
-		var raw string
+		var raw sql.NullString
 		var proof assignmentProof
 		if err := rows.Scan(append(assignmentEventTargets(&event, &raw), proof.targets()...)...); err != nil {
 			return err
 		}
-		if _, err := proof.project(event, raw); err != nil {
+		if !raw.Valid {
+			return assignmentEventUnavailable()
+		}
+		if _, err := proof.project(event, raw.String); err != nil {
 			return err
 		}
 	}
 	return rows.Err()
 }
 
-func assignmentEventTargets(event *Event, payload *string) []any {
+func assignmentEventTargets(event *Event, payload any) []any {
 	return []any{&event.Sequence, &event.ProjectID, &event.Type, &event.ResourceID, &event.Revision, &event.ActorID, payload, &event.CreatedAt}
 }

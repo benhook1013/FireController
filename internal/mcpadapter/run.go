@@ -100,7 +100,10 @@ func Run(ctx context.Context, args []string, env map[string]string, stdin io.Rea
 	if !ok {
 		reader = io.NopCloser(stdin)
 	}
-	if err = server.Run(ctx, &mcp.IOTransport{Reader: reader, Writer: writerCloser{stdout}, MaxLineLength: 256 << 10}); err != nil {
+	// Leave room for a job edit and its JSON-RPC envelope. Each tool still
+	// enforces its own independent argument and decoded-field limits.
+	const maxRequestLine = maxJobEditArguments + (4 << 10)
+	if err = server.Run(ctx, &mcp.IOTransport{Reader: reader, Writer: writerCloser{stdout}, MaxLineLength: maxRequestLine}); err != nil {
 		if ctx.Err() != nil {
 			return 6
 		}

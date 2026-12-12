@@ -31,6 +31,16 @@ func (s *Store) ParseCursor(scope Scope, filter, cursor string) (string, error) 
 	return after, err
 }
 
+// ParseDeliveryWorkerCursor leaves room for a bounded opaque retained worker
+// ID in the position. Other cursor families keep their original wire limit.
+func (s *Store) ParseDeliveryWorkerCursor(scope Scope, filter, cursor string) (string, error) {
+	limit := maxCursorBytes + (MaxEventPayloadBytes*4+2)/3
+	_, after, err := s.parseCursorMatching(scope, cursor, limit, func(candidate string) bool {
+		return candidate == filter
+	})
+	return after, err
+}
+
 // ParseCursorMatching verifies the signature and scope before calling matches.
 // It lets endpoints reject malformed cursors before reading filter-dependent state.
 // An endpoint with state-dependent filtering must also match that exact filter.

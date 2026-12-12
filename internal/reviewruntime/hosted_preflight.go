@@ -168,7 +168,7 @@ func (d *HostedDriver) RecoverPreparation(ctx context.Context, operation reviewe
 		}
 		return nil
 	}
-	files, err := d.manager.ChangedFiles(ctx, workspace)
+	fileCount, err := d.manager.ReviewFileCount(ctx, workspace)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -178,7 +178,7 @@ func (d *HostedDriver) RecoverPreparation(ctx context.Context, operation reviewe
 		}
 		return nil
 	}
-	err = RetainHostedCooldown(ctx, d.captures, d.engine, attempt, anchor, int64(len(files)), reference)
+	err = RetainHostedCooldown(ctx, d.captures, d.engine, attempt, anchor, fileCount, reference)
 	if retryableHostedRetention(err) || ctx.Err() != nil {
 		return err
 	}

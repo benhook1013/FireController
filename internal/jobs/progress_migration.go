@@ -12,6 +12,11 @@ import (
 	"time"
 )
 
+// Legacy source keys and times have independent decoded limits. Apply
+// encoding-aware SQL projections before staging each page or reading a body.
+const legacyProgressID = `CASE WHEN typeof(id)='text' AND octet_length(id)<=128*octet_length('a') THEN id END`
+const legacyProgressTime = `CASE WHEN typeof(created_at)='text' AND octet_length(created_at)<=64*octet_length('a') THEN created_at END`
+
 type legacyProgressKey struct {
 	seconds int64
 	nanos   int
@@ -29,12 +34,13 @@ func conversionID(project, job string, kind int, id string) string {
 func migrateProgress(ctx context.Context, conn *sql.Conn) error {
 	// The first job seek starts strictly after ("",""). Refuse malformed
 	// storage classes or empty identities before a row can fall outside the
-	// traversal. Bound key text before it crosses into Go; the paged reader
-	// below applies the complete primary-ID grammar, including UTF-8 byte limits.
+	// traversal. Project IDs are opaque retained identities, not route
+	// selectors. For job IDs, bound encoded storage before they cross into Go;
+	// the paged reader still applies the decoded UTF-8 primary-ID grammar.
 	var invalidJob bool
 	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs
-  WHERE typeof(project_id)!='text' OR length(CAST(project_id AS BLOB)) NOT BETWEEN 1 AND 128 OR instr(project_id,char(0))!=0
-     OR typeof(id)!='text' OR length(CAST(id AS BLOB)) NOT BETWEEN 1 AND 128 OR instr(id,char(0))!=0
+  WHERE typeof(project_id)!='text' OR project_id=''
+     OR typeof(id)!='text' OR octet_length(id) NOT BETWEEN 1 AND 128*octet_length('a') OR instr(id,char(0))!=0
      OR typeof(revision)!='integer' OR revision<1)`).Scan(&invalidJob); err != nil {
 		return err
 	}
@@ -77,7 +83,7 @@ func migrateProgress(ctx context.Context, conn *sql.Conn) error {
 			return err
 		}
 		for _, j := range batch {
-			if !validPrimaryID(j.ProjectID) || !validPrimaryID(j.ID) || j.Revision < 1 {
+			if !validStoredJobProjectID(j.ProjectID) || !validPrimaryID(j.ID) || j.Revision < 1 {
 				return progressUnavailable()
 			}
 			if err := seedEmptyProgress(ctx, conn, j); err != nil {
@@ -89,13 +95,13 @@ func migrateProgress(ctx context.Context, conn *sql.Conn) error {
 			for kind, table := range []string{"job_checkpoints", "job_updates"} {
 				var after int64
 				for {
-					rows, err := conn.QueryContext(ctx, `SELECT sequence,id,created_at FROM `+table+` WHERE project_id=? AND job_id=? AND sequence>? ORDER BY sequence LIMIT 64`, j.ProjectID, j.ID, after)
+					rows, err := conn.QueryContext(ctx, `SELECT sequence,`+legacyProgressID+`,`+legacyProgressTime+` FROM `+table+` WHERE project_id=? AND job_id=? AND sequence>? ORDER BY sequence LIMIT 64`, j.ProjectID, j.ID, after)
 					if err != nil {
 						return err
 					}
 					type key struct {
 						sequence int64
-						id, at   string
+						id, at   sql.NullString
 					}
 					var keys []key
 					for rows.Next() {
@@ -113,11 +119,11 @@ func migrateProgress(ctx context.Context, conn *sql.Conn) error {
 						return err
 					}
 					for _, k := range keys {
-						at, err := time.Parse(time.RFC3339Nano, k.at)
-						if err != nil || !contextTime(k.at) || !validPrimaryID(k.id) || k.sequence <= after {
+						at, err := time.Parse(time.RFC3339Nano, k.at.String)
+						if !k.at.Valid || !k.id.Valid || err != nil || !contextTime(k.at.String) || !validPrimaryID(k.id.String) || k.sequence <= after {
 							return progressUnavailable()
 						}
-						if _, err := conn.ExecContext(ctx, `INSERT INTO job_progress_conversion VALUES(?,?,?,?)`, at.Unix(), at.Nanosecond(), kind, k.id); err != nil {
+						if _, err := conn.ExecContext(ctx, `INSERT INTO job_progress_conversion VALUES(?,?,?,?)`, at.Unix(), at.Nanosecond(), kind, k.id.String); err != nil {
 							return err
 						}
 						after = k.sequence
@@ -173,10 +179,12 @@ func migrateProgress(ctx context.Context, conn *sql.Conn) error {
 }
 
 func convertLegacyProgress(ctx context.Context, q progressWriter, j job, current progress, kind int, id string) (progress, error) {
+	// Pre-scan bounds apply to SQLite storage bytes, which can be twice
+	// the decoded UTF-8 size. Keep the exact decoded limits below.
 	var actor, worker, at string
 	var revision int64
 	if kind == 0 {
-		row := q.QueryRowContext(ctx, `SELECT sequence,id,project_id,job_id,job_revision,actor_id,worker_id,CASE WHEN length(CAST(done AS BLOB))<=8192 THEN done END,CASE WHEN length(CAST(next AS BLOB))<=8192 THEN next END,CASE WHEN length(CAST(blocker AS BLOB))<=4096 THEN blocker END,CASE WHEN length(CAST(evidence_json AS BLOB))<=65536 THEN evidence_json END,created_at FROM job_checkpoints WHERE project_id=? AND job_id=? AND id=?`, j.ProjectID, j.ID, id)
+		row := q.QueryRowContext(ctx, `SELECT sequence,id,project_id,job_id,job_revision,actor_id,worker_id,CASE WHEN typeof(done)='text' AND octet_length(done)<=8192*octet_length('a') THEN done END,CASE WHEN typeof(next)='text' AND octet_length(next)<=8192*octet_length('a') THEN next END,CASE WHEN typeof(blocker)='text' AND octet_length(blocker)<=4096*octet_length('a') THEN blocker END,CASE WHEN typeof(evidence_json)='text' AND octet_length(evidence_json)<=65536*octet_length('a') THEN evidence_json END,`+legacyProgressTime+` FROM job_checkpoints WHERE project_id=? AND job_id=? AND id=?`, j.ProjectID, j.ID, id)
 		cp, err := scanCheckpoint(row)
 		if err != nil {
 			return current, err
@@ -188,7 +196,7 @@ func convertLegacyProgress(ctx context.Context, q progressWriter, j job, current
 		revision, actor, worker, at = cp.JobRevision, cp.ActorID, cp.WorkerID, cp.CreatedAt
 	} else {
 		var body, refs string
-		err := q.QueryRowContext(ctx, `SELECT job_revision,actor_id,worker_id,CASE WHEN length(CAST(body AS BLOB))<=8192 THEN body END,CASE WHEN length(CAST(evidence_json AS BLOB))<=65536 THEN evidence_json END,created_at FROM job_updates WHERE project_id=? AND job_id=? AND id=?`, j.ProjectID, j.ID, id).Scan(&revision, &actor, &worker, &body, &refs, &at)
+		err := q.QueryRowContext(ctx, `SELECT job_revision,actor_id,worker_id,CASE WHEN typeof(body)='text' AND octet_length(body)<=8192*octet_length('a') THEN body END,CASE WHEN typeof(evidence_json)='text' AND octet_length(evidence_json)<=65536*octet_length('a') THEN evidence_json END,`+legacyProgressTime+` FROM job_updates WHERE project_id=? AND job_id=? AND id=?`, j.ProjectID, j.ID, id).Scan(&revision, &actor, &worker, &body, &refs, &at)
 		if err != nil {
 			return current, err
 		}
@@ -203,7 +211,7 @@ func convertLegacyProgress(ctx context.Context, q progressWriter, j job, current
 			current = progress{Summary: body, Evidence: evidence}
 		}
 	}
-	if !validPrimaryID(actor) || worker != "" && !validPrimaryID(worker) || !contextTime(at) || revision < 1 || revision > j.Revision || !validProgress(current) {
+	if !validPrimaryID(actor) || !ValidSummaryWorkerID(worker) || !contextTime(at) || revision < 1 || revision > j.Revision || !validProgress(current) {
 		return current, progressUnavailable()
 	}
 	recorded := j

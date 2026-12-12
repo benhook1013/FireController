@@ -166,14 +166,16 @@ func serveTimelineRuns(w http.ResponseWriter, r *http.Request, store *core.Store
 			b, _ := json.Marshal(last)
 			response.Cursor = store.Cursor(scope, filter, string(b))
 		}
-		if displayTiming(r) {
-			if err := attachRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Items); err != nil {
-				return err
-			}
-		} else if err := attachCurrentFindings(ctx, tx, scope.ProjectID, meta.SnapshotID, true, response.Items); err != nil {
+		if err := attachCurrentFindings(ctx, tx, scope.ProjectID, meta.SnapshotID, true, response.Items); err != nil {
 			return err
 		}
-		return enrichTimelineSeverity(ctx, tx, scope.ProjectID, meta.SnapshotID, number, response.Items)
+		if err := enrichTimelineSeverity(ctx, tx, scope.ProjectID, meta.SnapshotID, number, response.Items); err != nil {
+			return err
+		}
+		if displayTiming(r) {
+			return attachOptionalRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Items)
+		}
+		return nil
 	})
 	if err != nil {
 		core.WriteError(w, err)
@@ -405,5 +407,5 @@ func attachQueueDisplayStarts(ctx context.Context, tx *sql.Tx, project, snapshot
 	for _, pull := range pulls {
 		groups = append(groups, pull.RecentRuns)
 	}
-	return attachRunDisplay(ctx, tx, project, snapshot, groups...)
+	return attachOptionalRunDisplay(ctx, tx, project, snapshot, groups...)
 }

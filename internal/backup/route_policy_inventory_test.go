@@ -209,7 +209,7 @@ func TestRoutePolicyInventoryCanonicalSchemaAndTriggersRequired(t *testing.T) {
 		{"changed-trigger", `DROP TRIGGER review_route_policy_dirty_review_finding_routes_update; CREATE TRIGGER review_route_policy_dirty_review_finding_routes_update AFTER UPDATE ON review_finding_routes BEGIN SELECT 1; END`},
 		{"extra-trigger", `CREATE TRIGGER unexpected_route_policy BEFORE INSERT ON review_route_policy_facts BEGIN SELECT 1; END`},
 		{"extra-column", `ALTER TABLE review_route_policy_facts ADD COLUMN invented_authority INTEGER`},
-		{"wrong-domain-version", `UPDATE metadata SET value='2' WHERE key='schema:review_route_policy'`},
+		{"wrong-domain-version", `UPDATE metadata SET value='3' WHERE key='schema:review_route_policy'`},
 	}
 	var table, retain, index string
 	for _, statement := range reviewexec.RoutePolicySchemaSQL() {

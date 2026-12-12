@@ -1086,6 +1086,7 @@ func TestSupervisorPreparationReasonsAreSafeAndInspectable(t *testing.T) {
 		{"covered", &core.Error{Code: "review_held", Details: map[string]string{"reason": "target_already_covered"}}, "target_already_covered"},
 		{"unavailable", &core.Error{Code: "review_held", Details: map[string]string{"reason": "source_unavailable"}}, "source_unavailable"},
 		{"source rate limit", PreparationFailureAt("source_resolution", &reviewprovider.Error{Code: "provider_rate_limited", Status: 429}), "preparation_source_resolution_provider_rate_limited"},
+		{"retained cache limit", &core.Error{Code: "review_held", Message: "private cache path", Details: map[string]string{"reason": "source_cache_pack_limit"}}, "source_cache_pack_limit"},
 		{"standing baseline", &core.Error{Code: "review_held", Details: map[string]string{"reason": "standing_baseline_unproven"}}, "standing_baseline_unproven"},
 		{"unsafe details", &core.Error{Code: "review_held", Details: map[string]string{"reason": "private_path_or_token"}}, "preparation_failed"},
 		{"unrelated code", &core.Error{Code: "other", Details: map[string]string{"reason": "target_already_covered"}}, "preparation_failed"},

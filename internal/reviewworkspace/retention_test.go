@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -225,6 +226,20 @@ func TestPruningWorkerIsSingleOwnedAndStopsOnCancellation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("maintenance did not stop")
 	}
+	restarted, stopRestart := context.WithCancel(t.Context())
+	again, err := f.manager.StartPruning(restarted, eligible, nil)
+	stopRestart()
+	if err != nil {
+		t.Fatal("terminal result did not release worker exclusion", err)
+	}
+	select {
+	case err := <-again:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replacement worker did not stop")
+	}
 	if _, err = os.Stat(filepath.Join(f.root, "workspaces", id)); err != nil {
 		t.Fatal("protected attempt removed", err)
 	}
@@ -293,6 +308,10 @@ func TestPruningMaintenanceSharesDeadlineAfterPrune(t *testing.T) {
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
+	scratch := filepath.Join(f.root, "fetch-scratch", "fetch-disposed-v1-fixture")
+	if err := os.MkdirAll(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var original time.Time
@@ -333,6 +352,64 @@ func TestPruningMaintenanceSharesDeadlineAfterPrune(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("worker did not stop")
+	}
+	if _, err := os.Stat(scratch); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("maintenance callback failure prevented independent scratch cleanup", err)
+	}
+}
+
+func TestPruningMaintenanceContinuesAfterIndependentCheckoutFailure(t *testing.T) {
+	f := newFixture(t)
+	id := "review_attempt_" + strings.Repeat("e", 32)
+	path := filepath.Join(f.root, "workspaces", id)
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "workspaces", ".retired-"+id), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	scratch := filepath.Join(f.root, "fetch-scratch", "fetch-disposed-v1-fixture")
+	if err := os.MkdirAll(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reported := make(chan error, 1)
+	var calls atomic.Int64
+	done, err := f.manager.StartPruningWithMaintenance(ctx, func(context.Context, string) (bool, error) {
+		return true, nil
+	}, func(err error) {
+		reported <- err
+		cancel()
+	}, func(context.Context) error {
+		calls.Add(1)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-reported:
+		if err.Error() != "review workspace already exists" {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("checkout failure was not reported")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not stop")
+	}
+	if calls.Load() != 1 {
+		t.Fatal("independent maintenance was not run")
+	}
+	if _, err := os.Stat(scratch); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("retained scratch was not pruned", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("conflicted checkout was modified", err)
 	}
 }
 
@@ -425,6 +502,18 @@ func TestPruneDeepTreeUnderSmallDescriptorLimit(t *testing.T) {
 	}
 	const child = "FIRECONTROLLER_PRUNE_SMALL_FD_CHILD"
 	if os.Getenv(child) == "1" {
+		// A shell started by this Go process inherits its post-startup limits.
+		output, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", "ulimit -Sn; ulimit -Hn").CombinedOutput()
+		limits := strings.Fields(string(output))
+		if err != nil || len(limits) != 2 {
+			t.Fatalf("reading the Go child's inherited limits: %q %v", output, err)
+		}
+		for _, limit := range limits {
+			n, err := strconv.Atoi(limit)
+			if err != nil || n < 1 || n > 64 {
+				t.Fatalf("Go child descriptor limit was not bounded: %v", limits)
+			}
+		}
 		testPruneDeepRetiredCheckout(t, false)
 		return
 	}
@@ -434,10 +523,11 @@ func TestPruneDeepTreeUnderSmallDescriptorLimit(t *testing.T) {
 	}
 	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", `limit=$(ulimit -Sn) || exit 125
 case "$limit" in
-    unlimited) ulimit -Sn 64 || exit 125 ;;
+    unlimited) limit=64 ;;
     *[!0-9]*|'') exit 125 ;;
-    *) if [ "$limit" -gt 64 ]; then ulimit -Sn 64 || exit 125; fi ;;
+    *) if [ "$limit" -gt 64 ]; then limit=64; fi ;;
 esac
+ulimit -Sn "$limit" && ulimit -Hn "$limit" || exit 125
 exec "$@"`,
 		"prune-small-fd", bin, "-test.run=^TestPruneDeepTreeUnderSmallDescriptorLimit$")
 	cmd.Env = append(os.Environ(), child+"=1")

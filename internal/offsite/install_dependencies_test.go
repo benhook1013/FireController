@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -38,9 +39,15 @@ func TestInspectBatchInstallationCredentialNotParsedOrExecuted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Malformed credential content must not be decoded; executable is inert and
-	// intentionally invalid. Presence cannot qualify either one's behavior.
-	for p, body := range map[string]string{c.RcloneBinary: "never execute this", c.RcloneConfig: "PRIVATE INVALID CREDENTIAL SENTINEL"} {
+	// The fixture already places the transport on a resolved temporary root.
+	// A real Unix executable leaves a private marker if inspection runs it.
+	// On Windows the fixture still proves malformed credentials are not parsed.
+	marker := filepath.Join(filepath.Dir(c.RcloneBinary), "inspection-executed-transport")
+	executable := "never execute this"
+	if runtime.GOOS != "windows" {
+		executable = "#!/bin/sh\n: > \"${0%/*}/inspection-executed-transport\"\n"
+	}
+	for p, body := range map[string]string{c.RcloneBinary: executable, c.RcloneConfig: "PRIVATE INVALID CREDENTIAL SENTINEL"} {
 		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -52,10 +59,20 @@ func TestInspectBatchInstallationCredentialNotParsedOrExecuted(t *testing.T) {
 	if err != nil || got.InstallationReady {
 		t.Fatal(got, err)
 	}
-	for _, d := range got.Dependencies {
-		if d.State != "present" {
-			t.Fatal(d)
-		}
+	want := []InstallationDependency{
+		{"batch_configuration", -1, path, "present"},
+		{"batch_state", -1, b.StateDir, "present"},
+		{"source", -1, c.SourceRoot, "present"},
+		{"provider_configuration", 0, b.Configs[0], "present"},
+		{"provider_state", 0, c.StateDir, "present"},
+		{"transport_executable", 0, c.RcloneBinary, "present"},
+		{"transport_configuration", 0, c.RcloneConfig, "present"},
+	}
+	if !slices.Equal(got.Dependencies, want) {
+		t.Fatalf("unexpected dependency inventory: %v", got.Dependencies)
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatal("inspection executed transport", err)
 	}
 	raw, err := os.ReadFile(c.RcloneConfig)
 	if err != nil || string(raw) != "PRIVATE INVALID CREDENTIAL SENTINEL" {

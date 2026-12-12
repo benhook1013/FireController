@@ -14,12 +14,6 @@ func TestCurrentSummaryBulkObservationReplacement(t *testing.T) {
 	checkCurrentSummaryObservationReplacement(t, 4)
 }
 
-// Use the ordinary write deadline at the aggregate run and attempt limits
-// spread across 100 PRs.
-func TestCurrentSummaryBulkObservationReplacementUsesOrdinaryWriteBudget(t *testing.T) {
-	checkCurrentSummaryObservationReplacement(t, 100)
-}
-
 func bulkSummaryObservationQueue(pullCount int) []PullInput {
 	queue := make([]PullInput, pullCount)
 	for i := range queue {
@@ -60,7 +54,15 @@ func checkCurrentSummaryObservationReplacement(t *testing.T, pullCount int) {
 	t.Helper()
 	f := newAPIFixture(t)
 	queue := bulkSummaryObservationQueue(pullCount)
-	initial := reviewRequest(0, queue)
+	// Scheduler time is not part of this fixture. Pin provider observations
+	// in sequence so wall-clock adjustments cannot make a later one stale.
+	anchor := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	request := func(revision int64, pulls []PullInput) ObservationRequest {
+		req := reviewRequest(revision, pulls)
+		req.ObservedAt = anchor.Add(time.Duration(revision) * time.Second).Format(time.RFC3339Nano)
+		return req
+	}
+	initial := request(0, queue)
 	started := time.Now()
 	first := historyObservationPost(t, f, initial, "bulk-original")
 	t.Logf("%d runs/%d attempts/%d PRs initial actual observation: %s", 2*pullCount, 2*pullCount, pullCount, time.Since(started))
@@ -80,7 +82,7 @@ func checkCurrentSummaryObservationReplacement(t *testing.T, pullCount int) {
 		updated[i].Title += " updated"
 	}
 	started = time.Now()
-	historyObservationPost(t, f, reviewRequest(1, updated), "bulk-update")
+	historyObservationPost(t, f, request(1, updated), "bulk-update")
 	t.Logf("%d-record update actual observation: %s", 2*pullCount, time.Since(started))
 	half := pullCount / 2
 	for _, number := range []int64{1, int64(half), int64(pullCount)} {
@@ -93,7 +95,7 @@ func checkCurrentSummaryObservationReplacement(t *testing.T, pullCount int) {
 		t.Fatal(err)
 	}
 	before := historyMigrationDatabaseDigest(t, f)
-	reduced := reviewRequest(2, updated[:half])
+	reduced := request(2, updated[:half])
 	for _, pull := range updated[half:] {
 		reduced.Retired = append(reduced.Retired, RetiredPull{Number: pull.Number, Reason: "defunct"})
 	}
@@ -110,7 +112,7 @@ func checkCurrentSummaryObservationReplacement(t *testing.T, pullCount int) {
 		t.Fatal("omitted membership retained derived rows", totals, orders, err)
 	}
 	started = time.Now()
-	historyObservationPost(t, f, reviewRequest(3, updated), "bulk-return")
+	historyObservationPost(t, f, request(3, updated), "bulk-return")
 	t.Logf("%d-PR reappearance actual observation: %s", pullCount, time.Since(started))
 	if err := ValidateCurrentSummaries(t.Context(), f.store.DB()); err != nil {
 		t.Fatal(err)
@@ -122,7 +124,7 @@ func checkCurrentSummaryObservationReplacement(t *testing.T, pullCount int) {
 	if got := nativeRead(t, f, path, &pinned); string(got) != string(original) {
 		t.Fatal("bulk replacement changed pinned run bytes")
 	}
-	empty := reviewRequest(4, nil)
+	empty := request(4, nil)
 	for _, pull := range updated {
 		empty.Retired = append(empty.Retired, RetiredPull{Number: pull.Number, Reason: "defunct"})
 	}

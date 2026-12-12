@@ -480,6 +480,23 @@ func TestSubagentRecordDistinguishesLiveReportFromImportedHistory(t *testing.T) 
 	req.ExpectedRevision = &record.Revision
 	transfer, _, _ := transferApplyFor(t, f, req, "historical-report")
 	check(transfer.Revision, req.Publisher, true)
+
+	// An additive historical transfer to a report-only PR should not
+	// prevent later live reports from using the mixed ordering contract.
+	side := subagentInput()
+	side.PullNumber = 99
+	first := subagentRecord(t, f, token, base, "live-side-report", side)
+	newer := nativeRun("historical-side-CLI")
+	newer.FinishedAt = "2026-01-01T01:05:00Z"
+	const cliProducer = "imported-cli-history"
+	pull := PullInput{Number: 99, Title: "PR #99", State: "unknown", CIState: "unknown", Mergeability: "unknown", Runs: []RunInput{newer}}
+	transferApplyFor(t, f, transferRequest(first.Revision, TransferGroup{Source: cliProducer, Pulls: []PullInput{pull}}), "historical-side-report")
+	subagentRecord(t, f, token, base, "live-side-report-after-import", side)
+	var list RunsResponse
+	nativeRead(t, f, "/pulls/99/runs?limit=3", &list)
+	if len(list.Items) != 3 || list.Items[0].ID != runOpaqueID(f.project, cliProducer, newer.SourceRunID) {
+		t.Fatalf("report-only history did not preserve the newest run first: %+v", list.Items)
+	}
 }
 
 func TestSubagentRedundantFinalizePreservesReportRevision(t *testing.T) {

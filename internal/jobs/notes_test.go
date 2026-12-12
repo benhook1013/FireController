@@ -710,3 +710,133 @@ func TestNotesRealProducerMetadataEnvelope(t *testing.T) {
 		}
 	}
 }
+
+func TestNotesAndJobPreviewRetainOpaqueProjectIdentity(t *testing.T) {
+	for _, encoding := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(encoding, func(t *testing.T) {
+			checkOpaqueProjectNotePreview(t, encoding, strings.Repeat("q", 4096), 5)
+		})
+	}
+}
+
+func TestNotesAndJobPreviewRespectRetainedProjectResponseBudgets(t *testing.T) {
+	t.Run("notes continue by encoded bytes", func(t *testing.T) {
+		checkOpaqueProjectNotePreview(t, "UTF-8", strings.Repeat("<", 32<<10), 2)
+	})
+	t.Run("current job keeps the expanded top-level identity", func(t *testing.T) {
+		checkOpaqueProjectNotePreview(t, "UTF-8", strings.Repeat("<", 180000), 0)
+	})
+}
+
+func checkOpaqueProjectNotePreview(t *testing.T, encoding, retainedSuffix string, wantPreview int) {
+	t.Helper()
+	a := setupAPIWithEncoding(t, encoding)
+	project := "legacy:notes-" + retainedSuffix
+	ctx := t.Context()
+	tx, err := a.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	const name = "Retained note project"
+	if _, err := tx.ExecContext(ctx, "INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?, ?, 31, 'synthetic/retained-notes')", project, name); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := core.AssignProjectHandle(ctx, tx, project, name, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/projects/" + handle
+	jobResponse := a.call("POST", base+"/jobs", a.admin, "opaque-job", map[string]any{"title": "Retained project job", "brief": "Ordinary read"})
+	noteOK(t, jobResponse, 201)
+	var job jobValue
+	decodeResponse(t, jobResponse, &job)
+	path := base + "/jobs/" + job.ID
+	if current := readWorking(t, a, path, a.admin); current.ProjectID != project {
+		t.Fatal("job did not retain its identity")
+	}
+	if wantPreview == 0 {
+		return
+	}
+	if len(project) > 2048 && wantPreview == 5 {
+		for i, summary := range []string{"Progress one", "Progress two"} {
+			progressOK(t, a.call("PATCH", path, a.admin, fmt.Sprintf("opaque-progress-%d", i), map[string]any{
+				"expected_revision": i + 1, "progress": map[string]any{"summary": summary},
+			}), 200)
+		}
+		cursor := ""
+		for _, want := range []struct {
+			summary string
+			more    bool
+		}{{"Progress two", true}, {"Progress one", false}} {
+			r := a.call("GET", path+"/progress/history?limit=1&cursor="+url.QueryEscape(cursor), a.admin, "", nil)
+			progressOK(t, r, 200)
+			var page struct {
+				Items []struct {
+					ProjectID string          `json:"project_id"`
+					Progress  workingProgress `json:"progress"`
+				} `json:"items"`
+				Cursor  string `json:"cursor"`
+				HasMore bool   `json:"has_more"`
+			}
+			decodeResponse(t, r, &page)
+			if len(page.Items) != 1 || page.Items[0].ProjectID != project || page.Items[0].Progress.Summary != want.summary ||
+				page.HasMore != want.more || (page.Cursor != "") != want.more || len(page.Cursor) > 4096 {
+				t.Fatal("long-project progress history did not advance with a bounded cursor")
+			}
+			cursor = page.Cursor
+		}
+	}
+	body := strings.Repeat("n", 16<<10)
+	created := make(map[string]bool)
+	for i := range 6 {
+		response := a.call("POST", base+"/notes", a.admin, fmt.Sprintf("opaque-note-%d", i), map[string]any{"worker_id": "", "job_id": job.ID, "phase": "", "kind": "reminder", "body": body})
+		noteOK(t, response, 201)
+		var note noteValue
+		decodeResponse(t, response, &note)
+		created[note.ID] = true
+	}
+	current := readWorking(t, a, path, a.admin)
+	if current.ProjectID != project || len(current.Notes.Items) != wantPreview || !current.Notes.HasMore || current.Notes.Cursor == "" {
+		t.Fatal("job note preview lost identity or paging")
+	}
+	for _, n := range current.Notes.Items {
+		if !created[n.ID] || n.ProjectID != project || n.JobID != job.ID || !n.BodyTruncated || n.BodyPreview == "" || !strings.HasPrefix(body, n.BodyPreview) {
+			t.Fatal("job note preview lost exact project/job scope or text")
+		}
+		delete(created, n.ID)
+	}
+	cursor, lastID := current.Notes.Cursor, ""
+	for range 6 {
+		if cursor == "" {
+			break
+		}
+		r := a.call("GET", base+"/notes?job_id="+job.ID+"&cursor="+url.QueryEscape(cursor), a.admin, "", nil)
+		noteOK(t, r, 200)
+		var page notesPageValue
+		decodeResponse(t, r, &page)
+		if len(page.Items) == 0 || page.HasMore != (page.Cursor != "") || page.Cursor == cursor {
+			t.Fatal("note continuation did not advance")
+		}
+		for _, n := range page.Items {
+			if !created[n.ID] || n.ProjectID != project || n.JobID != job.ID {
+				t.Fatal("note continuation repeated or changed scope")
+			}
+			delete(created, n.ID)
+			lastID = n.ID
+		}
+		cursor = page.Cursor
+	}
+	if cursor != "" || len(created) != 0 || lastID == "" {
+		t.Fatal("note continuation did not return the remaining notes")
+	}
+	if wantPreview != 5 {
+		return // The large-identity case exercises list and preview budgets only.
+	}
+	notePath := base + "/notes/" + lastID
+	noteOK(t, a.call("PATCH", notePath, a.admin, "dismiss-opaque-note", map[string]any{"expected_revision": 1, "status": "dismissed", "status_reason": "Handled"}), 200)
+	noteOK(t, a.call("GET", notePath+"/history/2", a.admin, "", nil), 200)
+}

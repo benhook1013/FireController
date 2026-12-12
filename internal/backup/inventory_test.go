@@ -585,43 +585,45 @@ func installLegacyReviewInventorySchema(ctx context.Context, store *core.Store, 
 
 func rewindExecutionInventoryFixture(t *testing.T, store *core.Store, version int) []string {
 	t.Helper()
-	conn, err := store.DB().Conn(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy := []string{`PRAGMA foreign_keys=OFF`}
-	if version < 9 {
-		legacy = append(legacy,
-			`DROP TABLE review_operation_waits`,
-			`DROP INDEX review_operations_draft_probe`,
-			`DROP INDEX review_transitions_exhaustion_time`,
-			`DROP INDEX review_transitions_exhaustion_attempt`,
-			`UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'`,
-			`CREATE TABLE review_execution_attempts_next(id TEXT PRIMARY KEY,operation_id TEXT NOT NULL UNIQUE REFERENCES review_operations(id),project_id TEXT NOT NULL REFERENCES projects(id),provider TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL,revision INTEGER NOT NULL,anchor_json TEXT NOT NULL,intent TEXT NOT NULL,external_id TEXT NOT NULL)`,
-			`INSERT INTO review_execution_attempts_next SELECT id,operation_id,project_id,provider,account,state,revision,anchor_json,intent,external_id FROM review_execution_attempts`,
-			`DROP TABLE review_execution_attempts`,
-			`ALTER TABLE review_execution_attempts_next RENAME TO review_execution_attempts`,
-		)
-	}
-	legacy = append(legacy,
-		`CREATE TABLE review_execution_reservations_next(provider TEXT NOT NULL,repository_id INTEGER NOT NULL,pull_number INTEGER NOT NULL,action_class TEXT NOT NULL,account TEXT NOT NULL,attempt_id TEXT NOT NULL UNIQUE REFERENCES review_execution_attempts(id),PRIMARY KEY(provider,repository_id,pull_number,action_class),UNIQUE(provider,account,action_class))`,
-		`INSERT INTO review_execution_reservations_next SELECT provider,repository_id,pull_number,action_class,account,attempt_id FROM review_execution_reservations`,
-		`DROP TABLE review_execution_reservations`,
-		`ALTER TABLE review_execution_reservations_next RENAME TO review_execution_reservations`,
-	)
-	if version < 7 {
-		legacy = append(legacy, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
-	}
-	if version < 8 {
-		legacy = append(legacy, `ALTER TABLE review_operations DROP COLUMN override_file_limit`)
-	}
-	legacy = append(legacy, `PRAGMA foreign_keys=ON`)
-	for _, statement := range legacy {
-		if _, err := conn.ExecContext(t.Context(), statement); err != nil {
-			t.Fatal(statement, err)
+	func() {
+		conn, err := store.DB().Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	conn.Close()
+		defer conn.Close()
+		legacy := []string{`PRAGMA foreign_keys=OFF`}
+		if version < 9 {
+			legacy = append(legacy,
+				`DROP TABLE review_operation_waits`,
+				`DROP INDEX review_operations_draft_probe`,
+				`DROP INDEX review_transitions_exhaustion_time`,
+				`DROP INDEX review_transitions_exhaustion_attempt`,
+				`UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'`,
+				`CREATE TABLE review_execution_attempts_next(id TEXT PRIMARY KEY,operation_id TEXT NOT NULL UNIQUE REFERENCES review_operations(id),project_id TEXT NOT NULL REFERENCES projects(id),provider TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL,revision INTEGER NOT NULL,anchor_json TEXT NOT NULL,intent TEXT NOT NULL,external_id TEXT NOT NULL)`,
+				`INSERT INTO review_execution_attempts_next SELECT id,operation_id,project_id,provider,account,state,revision,anchor_json,intent,external_id FROM review_execution_attempts`,
+				`DROP TABLE review_execution_attempts`,
+				`ALTER TABLE review_execution_attempts_next RENAME TO review_execution_attempts`,
+			)
+		}
+		legacy = append(legacy,
+			`CREATE TABLE review_execution_reservations_next(provider TEXT NOT NULL,repository_id INTEGER NOT NULL,pull_number INTEGER NOT NULL,action_class TEXT NOT NULL,account TEXT NOT NULL,attempt_id TEXT NOT NULL UNIQUE REFERENCES review_execution_attempts(id),PRIMARY KEY(provider,repository_id,pull_number,action_class),UNIQUE(provider,account,action_class))`,
+			`INSERT INTO review_execution_reservations_next SELECT provider,repository_id,pull_number,action_class,account,attempt_id FROM review_execution_reservations`,
+			`DROP TABLE review_execution_reservations`,
+			`ALTER TABLE review_execution_reservations_next RENAME TO review_execution_reservations`,
+		)
+		if version < 7 {
+			legacy = append(legacy, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
+		}
+		if version < 8 {
+			legacy = append(legacy, `ALTER TABLE review_operations DROP COLUMN override_file_limit`)
+		}
+		legacy = append(legacy, `PRAGMA foreign_keys=ON`)
+		for _, statement := range legacy {
+			if _, err := conn.ExecContext(t.Context(), statement); err != nil {
+				t.Fatal(statement, err)
+			}
+		}
+	}()
 	// DROP TABLE removed its derived-proof triggers. Preserve the
 	// independently current comparison domain on this predecessor.
 	for _, statement := range reviewexec.ComparisonSchemaSQL() {

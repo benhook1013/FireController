@@ -2,7 +2,7 @@
 
 ## Current compatibility
 
-Use [current job progress](job-progress.md#current-compatibility) for updates and progress history. Current CLI and MCP clients do not expose the legacy checkpoint adapters. Scoped HTTP reads of the legacy checkpoint archive remain available for historical inspection. The legacy `POST /checkpoints` and `POST /updates` routes are available only to recover an original successful HTTP receipt with its same request body, key, and authorized project/worker binding. A matching receipt returns the original response; a valid request with no retained matching key returns `job_append_retired` (HTTP 410), without writing to an archive. Do not generate a new key to recover an uncertain append.
+Use [current job progress](job-progress.md#current-compatibility) for updates and progress history. Current CLI and MCP clients do not expose the legacy checkpoint adapters. Scoped HTTP reads of the legacy checkpoint archive remain available for historical inspection. The legacy `POST /checkpoints` and `POST /updates` routes are available only to recover an original successful HTTP receipt with its same request body, key, authorized project/worker binding and authenticated principal. Invalid payloads fail before lookup. For checkpoint replay, an omitted blocker and an empty blocker are equivalent. A matching receipt returns the original response; a valid request with no retained matching key returns `job_append_retired` (HTTP 410), without writing to an archive. Do not generate a new key to recover an uncertain append.
 
 The archive and proof below describe the original checkpoint format, not a current append feature.
 

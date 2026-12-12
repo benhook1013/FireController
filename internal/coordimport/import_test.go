@@ -752,3 +752,19 @@ func TestPreparedImportPhysicalSchemaRefusesGeneratedColumnsAndNonbinaryDefaults
 		})
 	}
 }
+
+func TestPreparedCoordinationImportRefusesDamagedRetainedOriginal(t *testing.T) {
+	f := newImportFixture(t)
+	batch := preparedBatch(f.worker, 0)
+	checked[coordimport.Receipt](t, f.apply(batch, f.preview(batch), "initial-import"), 200)
+	next := preparedBatch(f.worker, 1)
+	preview := f.preview(next)
+	if preview.Counts.UnchangedJobs != 1 {
+		t.Fatal("healthy original was not recognized")
+	}
+	if _, err := f.store.DB().Exec("UPDATE coordination_import_records SET item_json=? WHERE project_id=? AND source=? AND source_key=?", "{}", f.project, batch.Source, batch.Jobs[0].SourceKey); err != nil {
+		t.Fatal(err)
+	}
+	errorIs(t, f.call("POST", f.base()+"/preview", f.admin, f.worker, "", next), 409, "coordination_import_conflict")
+	errorIs(t, f.apply(next, preview, "new-import-key"), 409, "coordination_import_conflict")
+}

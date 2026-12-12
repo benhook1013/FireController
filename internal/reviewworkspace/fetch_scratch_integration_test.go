@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,7 +18,7 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 	if err != nil {
 		t.Skip("Git unavailable for local synthetic graph fixture")
 	}
-	for _, mode := range []string{"closed", "missing-reachable", "loose-only"} {
+	for _, mode := range []string{"closed", "missing-reachable", "missing-blob", "loose-only", "frozen-only"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
@@ -32,6 +33,8 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Keep every fixture Git subprocess offline, even if dispatch changes.
+			m.env = append(m.env, "GIT_ALLOW_PROTOCOL=file")
 			local := func(input string, args ...string) string {
 				t.Helper()
 				cmd := exec.CommandContext(ctx, executable, args...)
@@ -64,6 +67,9 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 			}
 			base := makeCommit("frozen base contents\n", "")
 			candidate := makeCommit("new candidate contents\n", base)
+			if mode == "frozen-only" {
+				candidate = base
+			}
 			frozenObjects := filepath.Join(stable, "objects")
 			stablePack := filepath.Join(frozenObjects, "pack")
 			oldDigest := local(base+"\n", "--git-dir="+source, "-c", "pack.writeReverseIndex=false", "pack-objects", "--revs", filepath.Join(stablePack, "pack"))
@@ -97,6 +103,11 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 				// A valid self-consistent pair holding just the commit;
 				// the tree/blob exist only in the mutable source's loose view.
 				local(candidate+"\n", "--git-dir="+source, "-c", "pack.writeReverseIndex=false", "pack-objects", filepath.Join(incoming, "pack"))
+			case "missing-blob":
+				// The tree is in the sealed pair, so only walking reachable
+				// blobs distinguishes this source from a complete pair.
+				tree := local("", "--git-dir="+source, "rev-parse", candidate+"^{tree}")
+				local(candidate+"\n"+tree+"\n", "--git-dir="+source, "-c", "pack.writeReverseIndex=false", "pack-objects", filepath.Join(incoming, "pack"))
 			}
 			copyFile := func(src, dst string) error {
 				b, err := os.ReadFile(src)
@@ -105,10 +116,34 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 				}
 				return os.WriteFile(dst, b, 0o600)
 			}
-			var attemptedSealed, sawStableCheck, updated bool
+			var enteredSealed, attemptedSealed, sawStableCheck, updated bool
+			stableCheckAttempts := 0
+			var writerPackDir string
 			run := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
-				if len(args) > 1 && args[1] == "fetch" {
+				command := args
+				for len(command) > 0 {
+					if strings.HasPrefix(command[0], "--git-dir=") {
+						command = command[1:]
+					} else if len(command) > 1 && (command[0] == "--git-dir" || command[0] == "-c") {
+						command = command[2:]
+					} else {
+						break
+					}
+				}
+				if len(command) == 0 {
+					t.Fatal("synthetic fixture received no Git subcommand")
+				}
+				switch command[0] {
+				case "fetch":
+					want := []string{"--", "https://github.com/synthetic/repository.git", candidate, base}
+					if len(command) <= len(want) || !slices.Equal(command[len(command)-len(want):], want) {
+						t.Fatal("synthetic fixture received unexpected fetch arguments")
+					}
+					if mode == "frozen-only" {
+						return "", scratchFetchCompleted, nil
+					}
 					if mode == "closed" {
+						writerPackDir = filepath.Join(directory, "objects", "pack")
 						// Exercise stock Git's entire packed local fetch, then its
 						// verified no-replacement publication on this filesystem.
 						localArgs := append([]string{"-c", "protocol.file.allow=always"}, args...)
@@ -129,40 +164,64 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 					if mode != "closed" {
 						// The initial scratch verification sees valid loose
 						// objects, but the independent sealed view must not.
-						glob, err := filepath.Glob(filepath.Join(source, "objects", "??", "*"))
+						sourceObjects := filepath.Join(source, "objects")
+						fanout, err := os.ReadDir(sourceObjects)
 						if err != nil {
 							return "", scratchFetchUnknown, err
 						}
-						for _, path := range glob {
-							dst := filepath.Join(directory, "objects", filepath.Base(filepath.Dir(path)), filepath.Base(path))
-							if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+						for _, dir := range fanout {
+							if !dir.IsDir() || len(dir.Name()) != 2 {
+								continue
+							}
+							files, err := os.ReadDir(filepath.Join(sourceObjects, dir.Name()))
+							if err != nil {
 								return "", scratchFetchUnknown, err
 							}
-							if err := copyFile(path, dst); err != nil {
-								return "", scratchFetchUnknown, err
+							for _, file := range files {
+								dst := filepath.Join(directory, "objects", dir.Name(), file.Name())
+								if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+									return "", scratchFetchUnknown, err
+								}
+								if err := copyFile(filepath.Join(sourceObjects, dir.Name(), file.Name()), dst); err != nil {
+									return "", scratchFetchUnknown, err
+								}
 							}
 						}
 					}
 					return "", scratchFetchCompleted, nil
+				case "init", "update-ref", "rev-parse", "rev-list", "index-pack":
+					// These commands only operate on the local fixture.
+				default:
+					t.Fatalf("synthetic fixture received unexpected Git subcommand %q", command[0])
 				}
 				if token != "" {
 					t.Fatal("local verification received a token")
 				}
 				if filepath.Base(directory) == "sealed.git" {
+					enteredSealed = true
 					if !reflect.DeepEqual(stableNames(), stableBefore) {
 						t.Fatal("stable objects changed before sealed preflight completed")
 					}
-					if args[1] == "rev-list" {
+					if command[0] == "rev-list" {
 						attemptedSealed = true
 					}
 				}
-				if directory == stable && args[1] == "rev-list" {
-					sawStableCheck = true
+				stableCheck := directory == stable && command[0] == "rev-list"
+				if stableCheck {
+					stableCheckAttempts++
 				}
-				return m.scratchFetchOutput(ctx, directory, "", args...)
+				out, completion, err := m.scratchFetchOutput(ctx, directory, "", args...)
+				if stableCheck {
+					want := []string{"--git-dir=" + stable, "rev-list", "--objects", "--missing=error", "--quiet", candidate, base}
+					if !reflect.DeepEqual(args, want) {
+						t.Fatalf("stable verification did not check the exact comparison: %q", args)
+					}
+					sawStableCheck = err == nil && completion == scratchFetchCompleted
+				}
+				return out, completion, err
 			}
 			pins := func(_ context.Context, head, parent string) error {
-				if head != candidate || parent != base || !attemptedSealed || !sawStableCheck {
+				if head != candidate || parent != base || !attemptedSealed || !sawStableCheck || stableCheckAttempts != 1 {
 					t.Fatal("stable pins lacked both preflight and stable exact closure")
 				}
 				updated = true
@@ -175,11 +234,29 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 				if err != nil || !updated || len(stableNames()) != 4 {
 					t.Fatalf("verified pair was not promoted: updated=%t stable=%v err=%v", updated, stableNames(), err)
 				}
+				// Compare file identity without modifying either fixture.
+				for _, name := range stableNames() {
+					if slices.Contains(stableBefore, name) {
+						continue
+					}
+					writerInfo := statOpenFetchTestFile(t, filepath.Join(writerPackDir, name))
+					publishedInfo := statOpenFetchTestFile(t, filepath.Join(stablePack, name))
+					if os.SameFile(writerInfo, publishedInfo) {
+						t.Fatal("published pack pair reused a mutable writer file")
+					}
+				}
+			} else if mode == "frozen-only" {
+				if err != nil || !updated || !reflect.DeepEqual(stableNames(), stableBefore) {
+					t.Fatalf("verified frozen closure did not succeed unchanged: updated=%t stable=%v err=%v", updated, stableNames(), err)
+				}
 			} else {
-				if err == nil || updated || sawStableCheck || !reflect.DeepEqual(stableNames(), stableBefore) {
+				if err == nil || updated || stableCheckAttempts != 0 || !reflect.DeepEqual(stableNames(), stableBefore) {
 					t.Fatalf("incomplete sealed proof changed stable state: updated=%t stable=%v err=%v", updated, stableNames(), err)
 				}
-				if mode == "missing-reachable" && !attemptedSealed {
+				if mode == "loose-only" && !enteredSealed {
+					t.Fatal("missing pack never reached the independent sealed view")
+				}
+				if (mode == "missing-reachable" || mode == "missing-blob") && !attemptedSealed {
 					t.Fatal("incomplete pack never reached the sealed reachable-object proof")
 				}
 				if errors.Is(err, context.DeadlineExceeded) {
@@ -188,4 +265,17 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func statOpenFetchTestFile(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Stat()
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return info
 }

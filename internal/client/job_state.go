@@ -6,7 +6,6 @@ import (
 	"math"
 	"net/http"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/strictjson"
@@ -219,12 +218,8 @@ func (c *Client) validJobCurrent(v Job) bool {
 		if !c.validNoteSummary(*note) || note.JobID != v.ID || note.Status != "pending" || seen[note.ID] {
 			return false
 		}
-		if previous != nil {
-			a, _ := time.Parse(time.RFC3339Nano, previous.CreatedAt)
-			b, _ := time.Parse(time.RFC3339Nano, note.CreatedAt)
-			if b.After(a) || b.Equal(a) && note.ID >= previous.ID {
-				return false
-			}
+		if previous != nil && !notePrecedes(*previous, *note) {
+			return false
 		}
 		seen[note.ID] = true
 		previous = note
@@ -232,5 +227,5 @@ func (c *Client) validJobCurrent(v Job) bool {
 	return true
 }
 func (c *Client) validJobState(v JobState) bool {
-	return validID(v.ID) && v.ProjectID == c.identity.ProjectID && cleanText(v.Title, 240) && utf8.ValidString(v.Brief) && len(v.Brief) <= 32<<10 && (v.WorkerID == "" || validID(v.WorkerID)) && validStatus(v.Status) && v.Revision > 0 && validJobProgressTime(v.CreatedAt) && validJobProgressTime(v.UpdatedAt) && (v.Progress == nil || validProgress(*v.Progress))
+	return validID(v.ID) && v.ProjectID == c.identity.ProjectID && cleanText(v.Title, 240) && utf8.ValidString(v.Brief) && len(v.Brief) <= 32<<10 && validJobOwner(v.WorkerID) && validStatus(v.Status) && v.Revision > 0 && validJobProgressTime(v.CreatedAt) && validJobProgressTime(v.UpdatedAt) && (v.Progress == nil || validProgress(*v.Progress))
 }

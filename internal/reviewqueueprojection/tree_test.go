@@ -34,13 +34,13 @@ func TestTreeSharesPositionsAndPinsSparsePages(t *testing.T) {
 	for i := range pairs {
 		pairs[i] = Pair{Position: i * 2, Number: int64(i + 1)}
 	}
-	old, err := BuildTree(store, NodeID{}, pairs)
+	old, err := BuildTree(t.Context(), store, NodeID{}, pairs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	n, puts := len(store.nodes), store.puts
 	next := slices.Insert(slices.Clone(pairs), 5000, Pair{Position: 9999, Number: 10001})
-	current, err := BuildTree(store, old, next)
+	current, err := BuildTree(t.Context(), store, old, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestTreeSharesPositionsAndPinsSparsePages(t *testing.T) {
 			t.Fatalf("readTree=%v,%v; want %v", got, err, tc.want)
 		}
 	}
-	again, err := BuildTree(store, current, pairs)
+	again, err := BuildTree(t.Context(), store, current, pairs)
 	if err != nil || again != old {
 		t.Fatalf("reverted selection=%x,%v; want %x", again, err, old)
 	}
@@ -70,7 +70,7 @@ func TestTreeSharesPositionsAndPinsSparsePages(t *testing.T) {
 
 func TestTreeRejectsTamperedNode(t *testing.T) {
 	store := &countTree{nodes: map[NodeID]Node{}}
-	root, err := BuildTree(store, NodeID{}, []Pair{{Position: 4, Number: 1}})
+	root, err := BuildTree(t.Context(), store, NodeID{}, []Pair{{Position: 4, Number: 1}})
 	if err != nil {
 		t.Fatal(err)
 	}

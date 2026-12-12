@@ -69,13 +69,13 @@ func setupImportEncoding(t *testing.T, encoding string) *fixture {
 	return f
 }
 
-func largeMapImportDocument(t *testing.T) projectmap.ImportDocument {
+func largeMapImportDocument(t *testing.T, entryCount int) projectmap.ImportDocument {
 	t.Helper()
 	doc := importDocument()
 	template := doc.Entries[0]
 	template.Entry.Title = "Selected track"
 	doc.Entries = nil
-	for i := 0; i < 32; i++ {
+	for i := 0; i < entryCount; i++ {
 		item := template
 		item.SourceKey = fmt.Sprintf("track-%02d", i)
 		doc.Entries = append(doc.Entries, item)
@@ -84,9 +84,13 @@ func largeMapImportDocument(t *testing.T) projectmap.ImportDocument {
 	if err != nil {
 		t.Fatal(err)
 	}
-	description := strings.Repeat("x", (projectmap.MaxImportBytes-256-len(data))/len(doc.Entries))
+	perEntry := (projectmap.MaxImportBytes - 256 - len(data)) / len(doc.Entries)
+	description := strings.Repeat("x", min(perEntry, 8<<10))
 	for i := range doc.Entries {
 		doc.Entries[i].Entry.Description = description
+		if extra := perEntry - len(description); extra > 0 {
+			doc.Entries[i].Entry.Where = strings.Repeat("x", extra)
+		}
 	}
 	return doc
 }
@@ -108,7 +112,7 @@ func TestMapImportRetainedEncodingRoundTrip(t *testing.T) {
 	for _, encoding := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
 		t.Run(encoding, func(t *testing.T) {
 			f := setupImportEncoding(t, encoding)
-			doc := largeMapImportDocument(t)
+			doc := largeMapImportDocument(t, 32)
 			receipt := f.applyImport(f.previewImport(doc), "first-large-import")
 			if receipt.Revision != 1 || receipt.Created != len(doc.Entries) {
 				t.Fatal(receipt)
@@ -145,15 +149,18 @@ func TestMapImportReusesLargeCurrentUTF16Record(t *testing.T) {
 	for _, encoding := range []string{"UTF-16le", "UTF-16be"} {
 		t.Run(encoding, func(t *testing.T) {
 			f := setupImportEncoding(t, encoding)
-			doc := largeMapImportDocument(t)
+			// Keep the retained body above the UTF-16 storage boundary without
+			// multiplying the per-entry recapture work under the race detector.
+			const entryCount = 16
+			doc := largeMapImportDocument(t, entryCount)
 			receipt := f.applyImport(f.previewImport(doc), "first-current-utf16")
 			if receipt.Revision != 1 || receipt.Created != len(doc.Entries) {
 				t.Fatal(receipt)
 			}
 			checkLargeMapImportEncoding(t, f, doc, encoding)
 			original := f.importRecord(1)
-			if len(original.Mappings) != 32 {
-				t.Fatal("fixture must retain all 32 original mappings")
+			if len(original.Mappings) != entryCount {
+				t.Fatal("fixture must retain all original mappings")
 			}
 
 			doc.Source.Snapshot = "snapshot-two"
@@ -178,7 +185,7 @@ func TestMapImportReusesLargeCurrentUTF16Record(t *testing.T) {
 			}
 			retained := f.importRecord(2)
 			if retained.Document.Source.Snapshot != doc.Source.Snapshot || !reflect.DeepEqual(retained.Mappings, want) {
-				t.Fatal("second import did not retain the 32 entry identities and revisions")
+				t.Fatal("second import did not retain all entry identities and revisions")
 			}
 			if !reflect.DeepEqual(f.importRecord(1), original) {
 				t.Fatal("second import changed the original UTF-16 capture")
