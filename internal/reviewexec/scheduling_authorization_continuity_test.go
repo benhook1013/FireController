@@ -3,8 +3,6 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -46,38 +44,10 @@ func continuityGuard(t *testing.T, f *attemptFixture, r Run) error {
 func selectedContinuityCopies(t *testing.T, channel string) func(*testing.T) (*attemptFixture, Run) {
 	t.Helper()
 	seed, run := continuityFixture(t, channel, true)
-	// Snapshot the complete committed synthetic fixture before any fault is
-	// applied. Every case opens its own store and writer from that snapshot.
-	staging := filepath.Join(t.TempDir(), "private")
-	if err := os.Mkdir(staging, 0700); err != nil {
-		t.Fatal(err)
-	}
-	snapshot := filepath.Join(staging, "continuity.sqlite")
-	if err := seed.store.Snapshot(t.Context(), snapshot); err != nil {
-		t.Fatal(err)
-	}
-	database, err := os.ReadFile(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
+	copyFixture := attemptFixtureCopies(t, seed)
 	return func(t *testing.T) (*attemptFixture, Run) {
 		t.Helper()
-		dir := filepath.Join(t.TempDir(), "private")
-		if err := os.Mkdir(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "firecontroller.sqlite"), database, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "bootstrap-admin.token"), []byte(seed.admin+"\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		store, err := core.Open(t.Context(), dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = store.Close() })
-		f := attemptFixtureFromHTTP(t, &httpFixture{store: store, admin: seed.admin, writer: seed.writer})
+		f := copyFixture(t)
 		if got := schedulingLatest(t, f); got != run {
 			t.Fatal("copied fixture changed the selected run", got, run)
 		}

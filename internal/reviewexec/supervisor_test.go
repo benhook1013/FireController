@@ -405,12 +405,16 @@ func configureSupervisorFixture(t *testing.T, f *attemptFixture) *attemptFixture
 		t.Fatalf("fixture reviews schema after %s: %v", time.Since(phaseStarted), err)
 	}
 	t.Logf("fixture reviews schema completed in %s", time.Since(phaseStarted))
+	registerSupervisorHTTP(f)
+	f.configure(t, attemptProject, "test-capability", 0, false)
+	return f
+}
+
+func registerSupervisorHTTP(f *attemptFixture) {
 	mux := http.NewServeMux()
 	f.e.Register(mux)
 	jobs.Register(mux, f.store)
 	f.handler = mux
-	f.configure(t, attemptProject, "test-capability", 0, false)
-	return f
 }
 
 func waitSupervisor(t *testing.T, message string, ready func() bool) {
@@ -1170,6 +1174,7 @@ func TestSupervisorBackgroundWriteCancelsRealSQLiteAndRollsBackJournal(t *testin
 }
 
 func TestSupervisorPreparationReasonsAreSafeAndInspectable(t *testing.T) {
+	copyFixture := attemptFixtureCopies(t, supervisorFixture(t))
 	for _, tc := range []struct {
 		name    string
 		failure error
@@ -1198,7 +1203,8 @@ func TestSupervisorPreparationReasonsAreSafeAndInspectable(t *testing.T) {
 		{"raw error", errors.New("private provider diagnostic"), "preparation_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := supervisorFixture(t)
+			f := copyFixture(t)
+			registerSupervisorHTTP(f)
 			driver := &controlledDriver{prepare: func(context.Context, Operation, Configuration, Attempt) (Preparation, error) {
 				return Preparation{}, tc.failure
 			}}

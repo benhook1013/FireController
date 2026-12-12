@@ -269,16 +269,18 @@ func TestExplicitOrderFinalGuardRetainsTargetGuardsBothChannels(t *testing.T) {
 }
 
 func TestExplicitOrderIncomingRoutesGuardEveryDirectBoundary(t *testing.T) {
+	hostedAdmissionNoHTTP(t)
+	seed, source, id := routeFixture(t, 1)
+	copyFixture := attemptFixtureCopies(t, seed)
 	for _, channel := range []string{"cli", "hosted"} {
 		for _, allow := range []bool{false, true} {
 			for _, blockIncoming := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/override=%t/block=%t", channel, allow, blockIncoming), func(t *testing.T) {
-					hostedAdmissionNoHTTP(t)
 					// Each group creates its route at a different point in the
 					// target's lifecycle. Preparation and dispatch checks are read-only,
 					// so admission and corruption can follow on their respective fixtures.
 					for _, phases := range [][]string{{"enqueue"}, {"prepare", "admit"}, {"dispatch", "dirty"}} {
-						f, source, id := routeFixture(t, 1)
+						f := copyFixture(t)
 						if blockIncoming {
 							setIncomingRouteReviewHold(t, f, true)
 						}

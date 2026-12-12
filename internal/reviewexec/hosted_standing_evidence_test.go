@@ -187,9 +187,11 @@ func TestHostedStandingEvidenceInvalidVariantsAreAtomic(t *testing.T) {
 		"scope_mismatch":  func(x *ReviewEvidenceInput) { x.Hosted.ObservedBaseSHA = strings.Repeat("f", 40) },
 		"missing_variant": func(x *ReviewEvidenceInput) { x.Hosted.StandingSummary = nil },
 	}
+	seed, a, input := standingEvidenceFixture(t)
+	copyFixture := attemptFixtureCopies(t, seed, WithNativeProjection())
 	for name, change := range cases {
 		t.Run(name, func(t *testing.T) {
-			f, a, in := standingEvidenceFixture(t)
+			f, in := copyFixture(t), evidenceClone(input)
 			change(&in)
 			before := adjudicationState(t, f, a)
 			_, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, a.ID, in)
@@ -200,7 +202,7 @@ func TestHostedStandingEvidenceInvalidVariantsAreAtomic(t *testing.T) {
 		})
 	}
 	t.Run("foreign_posted_trigger", func(t *testing.T) {
-		f, a, in := standingEvidenceFixture(t)
+		f, in := copyFixture(t), evidenceClone(input)
 		in.Hosted.TriggerCommentID++
 		before := adjudicationState(t, f, a)
 		_, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, a.ID, in)

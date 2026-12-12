@@ -40,12 +40,12 @@ func newAttemptFixtureWithPolicy(t *testing.T, configured bool) *attemptFixture 
 	return attemptFixtureFromHTTP(t, newHTTPFixtureWithPolicy(t, configured))
 }
 
-func attemptFixtureFromHTTP(t *testing.T, httpFixture *httpFixture) *attemptFixture {
+func attemptFixtureFromHTTP(t *testing.T, httpFixture *httpFixture, options ...EngineOption) *attemptFixture {
 	t.Helper()
 	f := &attemptFixture{httpFixture: httpFixture}
 	phaseStarted := time.Now()
 	var err error
-	f.e, err = New(f.store, attemptCapabilities)
+	f.e, err = New(f.store, attemptCapabilities, options...)
 	if err != nil {
 		t.Fatalf("fixture attempt engine construction after %s: %v", time.Since(phaseStarted), err)
 	}

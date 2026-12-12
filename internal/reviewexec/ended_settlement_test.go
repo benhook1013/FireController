@@ -53,15 +53,32 @@ func endedSettlementFixture(t *testing.T, channel string) (*attemptFixture, Atte
 	if err != nil {
 		t.Fatal(err)
 	}
+	registerEndedSettlementHTTP(f)
+	return f, a
+}
+
+func registerEndedSettlementHTTP(f *attemptFixture) {
 	mux := http.NewServeMux()
 	f.e.Register(mux)
 	reviews.Register(mux, f.store)
 	f.handler = mux
-	return f, a
 }
 
 func TestEndedSettlementRejectsMissingAndChangedOriginalAuthority(t *testing.T) {
+	copies := make(map[string]func(*testing.T) (*attemptFixture, Attempt), 3)
 	for _, channel := range []string{"hosted", "cli", "cli-interrupted"} {
+		seed, attempt := endedSettlementFixture(t, channel)
+		var options []EngineOption
+		if channel != "hosted" {
+			options = append(options, WithNativeProjection())
+		}
+		copyFixture := attemptFixtureCopies(t, seed, options...)
+		copies[channel] = func(t *testing.T) (*attemptFixture, Attempt) {
+			t.Helper()
+			f := copyFixture(t)
+			registerEndedSettlementHTTP(f)
+			return f, attempt
+		}
 		for _, mutation := range []struct{ name, sql string }{
 			{"different-reason", `UPDATE review_operations SET reason='different_uncertainty' WHERE id=?;`},
 			{"reservation-account", `UPDATE review_execution_reservations SET account='different_account' WHERE attempt_id=?`},
@@ -72,7 +89,7 @@ func TestEndedSettlementRejectsMissingAndChangedOriginalAuthority(t *testing.T) 
 			{"external-binding", `UPDATE review_execution_transitions SET external_id='different_external' WHERE attempt_id=? AND revision=3`},
 		} {
 			t.Run(channel+"/"+mutation.name, func(t *testing.T) {
-				f, a := endedSettlementFixture(t, channel)
+				f, a := copies[channel](t)
 				id := a.ID
 				if mutation.name == "different-reason" {
 					id = a.OperationID
@@ -104,7 +121,7 @@ func TestEndedSettlementRejectsMissingAndChangedOriginalAuthority(t *testing.T) 
 		}},
 	} {
 		t.Run("cli/"+change.name, func(t *testing.T) {
-			f, a := endedSettlementFixture(t, "cli")
+			f, a := copies["cli"](t)
 			var body string
 			if err := f.store.DB().QueryRow(`SELECT body_json FROM review_execution_evidence WHERE attempt_id=?`, a.ID).Scan(&body); err != nil {
 				t.Fatal(err)
@@ -148,7 +165,7 @@ func TestEndedSettlementRejectsMissingAndChangedOriginalAuthority(t *testing.T) 
 				f.e.Register(mux)
 				f.handler = mux
 			} else {
-				f, a = endedSettlementFixture(t, tc.channel)
+				f, a = copies[tc.channel](t)
 			}
 			admissionSQL(t, f, tc.sql, a.ID)
 			before := transferAuthorityRows(t, f, true)
@@ -160,7 +177,7 @@ func TestEndedSettlementRejectsMissingAndChangedOriginalAuthority(t *testing.T) 
 	}
 	for _, channel := range []string{"hosted", "cli", "cli-interrupted"} {
 		t.Run(channel+"/active-is-not-ended", func(t *testing.T) {
-			f, a := endedSettlementFixture(t, channel)
+			f, a := copies[channel](t)
 			var err error
 			a, err = f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "active", "retained_action_active", "")
 			if err != nil {

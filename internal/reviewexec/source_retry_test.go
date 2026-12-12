@@ -23,11 +23,15 @@ func sourceFailure(at time.Time) error {
 func sourceFixture(t *testing.T) (*attemptFixture, Receipt, *time.Time) {
 	t.Helper()
 	f, r := stoppedQueuedFixture(t, "cli")
+	return f, r, configureSourceRetryFixture(f)
+}
+
+func configureSourceRetryFixture(f *attemptFixture) *time.Time {
 	now := time.Now().UTC().Add(time.Second)
 	f.e.schedulingNow = func() time.Time { return now }
 	f.e.attemptNow = func() time.Time { return now }
 	f.e.sourceReadGroups = map[string]string{"test-capability": strings.Repeat("a", 64)}
-	return f, r, &now
+	return &now
 }
 
 func scheduleSourceFixture(t *testing.T, f *attemptFixture, r Receipt, now time.Time) Attempt {
@@ -249,9 +253,12 @@ func reviewHoldForSourceTest() error {
 }
 
 func TestSourceRetryRefusesUnprovenAndSideEffectFailures(t *testing.T) {
+	seed, r := stoppedQueuedFixture(t, "cli")
+	copyFixture := attemptFixtureCopies(t, seed, WithNativeProjection())
 	for _, name := range []string{"unknown", "unsupported", "expired", "future observation", "old observation", "too long", "authorization", "forbidden", "uncertain", "wrong stage", "missing group", "preflight"} {
 		t.Run(name, func(t *testing.T) {
-			f, r, now := sourceFixture(t)
+			f := copyFixture(t)
+			now := configureSourceRetryFixture(f)
 			a := f.start(t, attemptProject, r)
 			p := &reviewprovider.Error{Code: "provider_rate_limited", Status: 429, RetryTiming: reviewprovider.RetryTimingEvidence{State: "proven", ObservedAt: *now, NotBefore: now.Add(time.Minute)}}
 			stage := "source_resolution"
