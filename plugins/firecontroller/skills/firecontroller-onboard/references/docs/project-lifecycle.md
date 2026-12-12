@@ -11,6 +11,7 @@ A manager is a credential with a `manage` grant on a project. The instance admin
 | Register a project | A personal credential (not a connector or browser session) that manages at least one active project | `projects create` | `project_create` |
 | List projects | Any bearer credential; it sees the projects it holds a grant in, the administrator sees all | `projects list [--archived]` | `project_list` |
 | Archive, restore | Manager of that project | `projects archive`, `projects restore` | `project_archive`, `project_restore` |
+| Follow a repository transfer or rename | Manager of that project | `projects repository-set --repository OWNER/REPO` | none |
 | Delete | Manager of that project, confirming its handle | `projects delete --confirm HANDLE` | `project_delete` |
 | List a project's credentials | Manager | `credentials list` | `project_credentials_list` |
 | Label a credential | Manager, for a credential with access to that project | `credentials label` | `project_credential_label` |
@@ -37,6 +38,10 @@ A browser sign-in fixes its project list when it signs in, so it sees a newly ad
 ## Labels
 
 `PUT /api/v1/projects/{project_id}/credentials/{credential_id}/label` with `{label}` names a login or connector that has access to the project (1-80 characters; an empty label clears it). The label is stored per credential in `credential_labels`, so every project's credential list and Access panel shows the same name. It is display text only and grants nothing.
+
+## Repository transfer or rename
+
+GitHub keeps a repository's ID across a transfer to another owner or a rename, and redirects the old name, but the controller compares full names on every provider read and fails closed while the stored name is stale. After moving the repository, the project's manager runs `projects repository-set --repository NEW_OWNER/NAME` (`POST /api/v1/projects/{project_id}/repository` with `{"repository":"NEW_OWNER/NAME"}`). The server resolves the new name on GitHub and records it only when it is the same repository ID as the project's; a different repository is refused with `409 repository_identity_mismatch`. The receipt names the new and previous repository, and a repeat with the name already recorded is `unchanged`. Review operations that were in flight across the move may fail closed and need a fresh request, so move a repository while its review queue is idle.
 
 ## Archive and restore
 
