@@ -536,103 +536,32 @@ func pruneHistorySnapshots(ctx context.Context, p *pass, refs historyReferences,
 		}
 	}
 	where := "s.project_id=? AND " + snapshotDelete(refs, "s", fence, p.dryRun, projectionEnabled)
-	eventJoin := "e.project_id=s.project_id AND e.event_type='review.observed' AND e.resource_id=s.snapshot_id AND e.revision=s.revision"
+	// Snapshot history and the project event feed have different retention
+	// contracts. The event must survive even when its snapshot is no longer
+	// readable: replay uses it for delivery and for detecting expired cursors.
 	if p.dryRun {
-		for table, q := range map[string]string{
-			"review_snapshots": "SELECT count(*) FROM review_snapshots s WHERE " + where,
-			"events":           "SELECT count(*) FROM events e CROSS JOIN review_snapshots s ON " + eventJoin + " WHERE " + where,
-		} {
-			var n int64
-			if err := p.store.DB().QueryRowContext(ctx, q, project).Scan(&n); err != nil {
-				return err
-			}
-			p.deleted[table] += n
+		var n int64
+		if err := p.store.DB().QueryRowContext(ctx, "SELECT count(*) FROM review_snapshots s WHERE "+where, project).Scan(&n); err != nil {
+			return err
 		}
+		p.deleted["review_snapshots"] += n
 		return nil
 	}
-	// Older layouts retain their existing bounded-owner fallback. When the
-	// partial index exists, each owner can probe only its own matching events.
-	var eventOwnerIndexed bool
-	if err := p.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='review_observed_event_owner' AND tbl_name='events')`).Scan(&eventOwnerIndexed); err != nil {
-		return err
-	}
 	for {
-		var snapshots, events int64
+		var snapshots int64
 		err := p.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			// Materialize bounded owners. Older layouts scan the project's
-			// event range once rather than repeating it per snapshot.
-			q := "WITH batch AS MATERIALIZED (SELECT s.rowid AS row_id,s.project_id,s.snapshot_id,s.revision FROM review_snapshots s WHERE " + where + ` ORDER BY s.rowid LIMIT ?),`
-			args := []any{project, BatchRows}
-			if eventOwnerIndexed {
-				q += ` matching AS MATERIALIZED (
-					SELECT b.row_id,e.sequence FROM batch b CROSS JOIN events e INDEXED BY review_observed_event_owner
-					ON e.project_id=b.project_id AND e.resource_id=b.snapshot_id AND e.revision=b.revision
-					WHERE e.event_type='review.observed'
-				)`
-			} else {
-				q += ` matching AS MATERIALIZED (
-					SELECT b.row_id,e.sequence FROM events e CROSS JOIN batch b
-					ON e.resource_id=b.snapshot_id AND e.revision=b.revision
-					WHERE e.project_id=? AND e.event_type='review.observed'
-				)`
-				args = append(args, project)
-			}
-			q += ` SELECT b.row_id,e.sequence FROM batch b LEFT JOIN matching e ON e.row_id=b.row_id ORDER BY b.row_id,e.sequence`
-			rows, err := tx.QueryContext(ctx, q, args...)
+			q := "DELETE FROM review_snapshots WHERE rowid IN (SELECT s.rowid FROM review_snapshots s WHERE " + where + " ORDER BY s.rowid LIMIT ?)"
+			result, err := tx.ExecContext(ctx, q, project, BatchRows)
 			if err != nil {
 				return err
 			}
-			type owner struct {
-				rowid  int64
-				events []int64
-			}
-			var owners []owner
-			used := 0
-			for rows.Next() {
-				var id int64
-				var seq sql.NullInt64
-				if err = rows.Scan(&id, &seq); err != nil {
-					rows.Close()
-					return err
-				}
-				if len(owners) == 0 || owners[len(owners)-1].rowid != id {
-					owners = append(owners, owner{rowid: id})
-					used++
-				}
-				if seq.Valid {
-					owners[len(owners)-1].events = append(owners[len(owners)-1].events, seq.Int64)
-					used++
-				}
-				if used > BatchRows {
-					owners = owners[:len(owners)-1]
-					break
-				}
-			}
-			if err = errors.Join(rows.Err(), rows.Close()); err != nil {
-				return err
-			}
-			if used > BatchRows && len(owners) == 0 {
-				return errors.New("one history snapshot exceeds retention event batch limit")
-			}
-			for _, o := range owners {
-				for _, seq := range o.events {
-					if _, err = tx.ExecContext(ctx, "DELETE FROM events WHERE sequence=?", seq); err != nil {
-						return err
-					}
-					events++
-				}
-				if _, err = tx.ExecContext(ctx, "DELETE FROM review_snapshots WHERE rowid=?", o.rowid); err != nil {
-					return err
-				}
-				snapshots++
-			}
-			return nil
+			snapshots, err = result.RowsAffected()
+			return err
 		})
 		if err != nil {
 			return fmt.Errorf("history snapshot removal: %w", err)
 		}
 		p.deleted["review_snapshots"] += snapshots
-		p.deleted["events"] += events
 		if snapshots == 0 {
 			return nil
 		}

@@ -381,13 +381,17 @@ func TestRetentionPreservesLatestRetirementWithoutMembership(t *testing.T) {
 	cutoff := at.Add(-DefaultHistory)
 	dry := &pass{store: store, dryRun: true, deleted: map[string]int64{}}
 	if err := pruneReviewHistory(ctx, dry, cutoff); err != nil || dry.deleted["review_retired_versions"] != 1 ||
-		dry.deleted["review_snapshots"] != 1 || dry.deleted["events"] != 1 {
-		t.Fatalf("dry run did not identify obsolete retirement, snapshot and event: deleted=%v err=%v", dry.deleted, err)
+		dry.deleted["review_snapshots"] != 1 || dry.deleted["events"] != 0 {
+		t.Fatalf("dry run did not identify obsolete retirement and snapshot without deleting the project event: deleted=%v err=%v", dry.deleted, err)
 	}
 	p := &pass{store: store, deleted: map[string]int64{}}
 	if err := pruneReviewHistory(ctx, p, cutoff); err != nil || p.deleted["review_retired_versions"] != 1 ||
-		p.deleted["review_snapshots"] != 1 || p.deleted["events"] != 1 {
-		t.Fatalf("did not prune the obsolete retirement, snapshot and event: deleted=%v err=%v", p.deleted, err)
+		p.deleted["review_snapshots"] != 1 || p.deleted["events"] != 0 {
+		t.Fatalf("did not prune the obsolete retirement and snapshot without deleting the project event: deleted=%v err=%v", p.deleted, err)
+	}
+	var retainedEvents int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM events WHERE project_id='p-retire' AND event_type='review.observed' AND resource_id=? AND revision=1`, first).Scan(&retainedEvents); err != nil || retainedEvents != 1 {
+		t.Fatalf("project replay event was not retained: count=%d err=%v", retainedEvents, err)
 	}
 	for number, want := range map[int]string{7: "superseded", 8: "defunct"} {
 		var reason string
