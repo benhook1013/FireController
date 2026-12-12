@@ -92,6 +92,15 @@ func (e *Engine) DecideReviewFindings(ctx context.Context, scope core.Scope, key
 	if err == nil && queued {
 		e.wakeCheckpoints()
 	}
+	if err == nil {
+		replies := map[int64]string{}
+		for _, item := range request.Items {
+			if item.Disposition == "rejected" || item.Disposition == "deferred" {
+				replies[*item.Finding] = decidedThreadReply(item.Disposition, item.Reason)
+			}
+		}
+		go e.resolveFindingThreads(scope.ProjectID, id, replies)
+	}
 	return raw, err
 }
 
@@ -111,7 +120,7 @@ func (e *Engine) RecordFindingFixes(ctx context.Context, scope core.Scope, key, 
 		seen[finding] = true
 		request.Items[i].Finding, request.Items[i].ExpectedSHA = &finding, &prior
 	}
-	return e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.evidence.fix_batch", Target: id, Key: key, Request: request}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+	raw, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.evidence.fix_batch", Target: id, Key: key, Request: request}, func(ctx context.Context, tx *sql.Tx) (any, error) {
 		_, state, err := loadReviewAdjudication(ctx, tx, scope.ProjectID, id)
 		if err != nil {
 			return nil, err
@@ -128,6 +137,14 @@ func (e *Engine) RecordFindingFixes(ctx context.Context, scope core.Scope, key, 
 		}
 		return e.persistReviewAdjudication(ctx, tx, scope, state, "fixes_recorded_batch", -1, request, at)
 	})
+	if err == nil {
+		replies := map[int64]string{}
+		for _, item := range request.Items {
+			replies[*item.Finding] = fixedThreadReply(item.FixSHA, item.ProofNote)
+		}
+		go e.resolveFindingThreads(scope.ProjectID, id, replies)
+	}
+	return raw, err
 }
 
 func (e *Engine) decideEvidenceBatchHTTP(w http.ResponseWriter, r *http.Request) {

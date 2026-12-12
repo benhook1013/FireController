@@ -40,3 +40,41 @@ func TestRoutedThreadReplyNamesTarget(t *testing.T) {
 		t.Fatal(len(got))
 	}
 }
+
+// Fixed, rejected and deferred inline Hosted findings get their GitHub
+// conversation resolved like routed ones; only inline sources have one
+// (#168, 12 Dec 2026: conversation resolution blocked an armed merge).
+func TestFindingThreadsResolveOnlyInlineConversations(t *testing.T) {
+	h, _, _ := hostedEvidenceMetadataFixture()
+	got := inlineThreadComments(h, []int64{0, 1, 2, 7, -1})
+	if len(got) != 1 || got[0] != 301 {
+		t.Fatal(got)
+	}
+	if len(inlineThreadComments(nil, []int64{0})) != 0 {
+		t.Fatal("CLI evidence has no conversation")
+	}
+}
+
+func TestFindingThreadRepliesNameTheOutcome(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	if got := fixedThreadReply(sha, "Anchored the key check."); !strings.HasPrefix(got, "Fixed in "+sha) || !strings.HasSuffix(got, "Anchored the key check.") {
+		t.Fatal(got)
+	}
+	if got := decidedThreadReply("rejected", "Out of scope"); !strings.HasPrefix(got, "Rejected in FireController") || !strings.HasSuffix(got, "Reason: Out of scope") {
+		t.Fatal(got)
+	}
+	if got := decidedThreadReply("deferred", strings.Repeat("x", 1500)); !strings.HasPrefix(got, "Deferred in FireController") || len(got) > 1200 {
+		t.Fatal(len(got))
+	}
+}
+
+// A CLI finding's fix and rejection write nothing to GitHub.
+func TestFindingThreadsSkipCLIEvidence(t *testing.T) {
+	f, _, evidence := routeFixture(t, 2)
+	resolver := &countingThreadResolver{}
+	f.e.setRouteThreadReaders(map[string]TargetReader{"test-capability": resolver})
+	f.e.resolveFindingThreads(attemptProject, evidence, map[int64]string{0: fixedThreadReply(strings.Repeat("b", 40), "proof"), 1: decidedThreadReply("rejected", "no")})
+	if resolver.calls.Load() != 0 {
+		t.Fatal("a CLI finding has no GitHub conversation to resolve")
+	}
+}
