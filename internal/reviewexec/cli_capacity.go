@@ -124,8 +124,10 @@ func latestCLICapacityAllowance(ctx context.Context, q EvidenceQuery, provider, 
 		    AND NOT EXISTS(SELECT 1 FROM review_execution_reservations r WHERE r.attempt_id=a.id)
 		    AND NOT EXISTS(SELECT 1 FROM review_execution_evidence v WHERE v.attempt_id=a.id))
 	)
-	SELECT project_id,id FROM candidates WHERE typeof(observed)='text' AND julianday(observed) IS NOT NULL
-	ORDER BY julianday(observed) DESC, observed DESC, id LIMIT ?`, provider, account, cliCapacityObservationCandidates)
+	SELECT project_id,id FROM candidates WHERE typeof(observed)='text' AND julianday(observed) IS NOT NULL AND substr(observed,-1)='Z'
+	-- Dropping the canonical UTC suffix puts whole seconds before their
+	-- fractional forms, retaining all digits before applying the limit.
+	ORDER BY rtrim(observed,'Z') COLLATE BINARY DESC, id LIMIT ?`, provider, account, cliCapacityObservationCandidates)
 	if err != nil {
 		return 0, time.Time{}, err
 	}
