@@ -121,24 +121,49 @@ func TestDeferredMaintenanceCompletesBeforeNewSnapshot(t *testing.T) {
 	}
 }
 
-func TestDeferredMaintenanceTrueErrorBlocksNewGrowth(t *testing.T) {
-	f, m := deferredFixture(t)
-	bundles := retainedIntegrityBundles(t, m)
-	// The legacy copy still has the exact registered bytes. Its present
-	// restore semantics cannot be established, so growth remains held.
-	registerLegacyKeeperForRetention(t, m, bundles[0])
-	m.create = func(context.Context, *core.Store, string, string) (createdBundle, error) {
-		t.Fatal("created despite failed keeper proof")
-		return createdBundle{}, nil
-	}
-	for i := 0; i < 2; i++ {
-		if e := m.attempt(t.Context()); e == nil {
-			t.Fatal("true corruption masked")
-		}
-	}
-	status, e := ReadStatus(t.Context(), f.dir)
-	if e != nil || status.Retention.State != "failed" || status.Retention.Reason != "backup_retention_failed" {
-		t.Fatal(status, e)
+func TestInconclusiveKeeperGrowthRespectsRetainedBudget(t *testing.T) {
+	for _, atBudget := range []bool{false, true} {
+		t.Run(map[bool]string{false: "under budget", true: "at budget"}[atBudget], func(t *testing.T) {
+			f, m := deferredFixture(t)
+			bundles := retainedIntegrityBundles(t, m)
+			// The exact historical copy is registered, but this process
+			// cannot prove its restore semantics.
+			registerLegacyKeeperForRetention(t, m, bundles[0])
+			if atBudget {
+				var sum int64
+				for _, b := range bundles {
+					size, err := bundleDiskBytes(t.Context(), filepath.Join(b.destination, b.id))
+					if err != nil {
+						t.Fatal(err)
+					}
+					sum += size
+				}
+				m.config.MaxBytes = sum
+			}
+			creates := 0
+			m.create = func(context.Context, *core.Store, string, string) (createdBundle, error) {
+				creates++
+				return createdBundle{}, unavailable()
+			}
+			m.remove = func(context.Context, string, Manifest) error {
+				t.Fatal("inconclusive keeper check admitted a deletion")
+				return nil
+			}
+			if err := m.attempt(t.Context()); err == nil {
+				t.Fatal("failed attempt was masked")
+			}
+			want := 1
+			if atBudget {
+				want = 0
+			}
+			if creates != want {
+				t.Fatalf("creation attempts: got %d, want %d", creates, want)
+			}
+			status, err := ReadStatus(t.Context(), f.dir)
+			if err != nil || status.Retention == nil || status.Retention.State != "failed" || status.Retention.Reason != "backup_retention_failed" {
+				t.Fatal(status, err)
+			}
+		})
 	}
 }
 

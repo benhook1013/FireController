@@ -402,8 +402,11 @@ func (m *Manager) attempt(parent context.Context) error {
 		if prior == nil || prior.Status.LastAttempt == nil {
 			return core.Fail("backup_retention_failed", "Managed maintenance requires retained creation history; existing owned bundles are preserved.", 503)
 		}
-		if canGrow, err := m.maintain(parent, resumedRetentionBudget(m.config.Timeout), false); err != nil {
-			if !canGrow || parent.Err() != nil {
+		if keeperSetAside, err := m.maintain(parent, resumedRetentionBudget(m.config.Timeout), false); err != nil {
+			// A pass that cannot establish keeper validity cannot authorize
+			// deletion. A fresh snapshot can still be attempted if the
+			// retained bytes are measurable and remain below budget.
+			if parent.Err() != nil {
 				return err
 			}
 			check, done := context.WithTimeout(parent, m.config.Timeout)
@@ -412,7 +415,7 @@ func (m *Manager) attempt(parent context.Context) error {
 			if budgetErr != nil || exhausted {
 				return err
 			}
-			carryKeeperWarning = true
+			carryKeeperWarning = keeperSetAside
 		}
 	}
 
