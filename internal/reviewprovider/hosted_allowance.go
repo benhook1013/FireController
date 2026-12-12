@@ -171,13 +171,16 @@ var hostedAllowanceCommand = regexp.MustCompile(`(?i)@coderabbitai(?:[ \t]|$)`)
 const hostedAllowanceAvailable = "<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans#fair-usage-limits-policy) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now."
 const hostedAllowanceAvailableBasePlan = "<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now."
 
-// hostedAllowanceAvailableConsumption is the 12 Dec 2026 answer on an org
-// whose CodeRabbit plan bills per review (FireController #168 after the repo
-// moved to the FireController-FireDevOps org). Usage-based PR reviews have no
-// per-developer hourly quota, so the reply proves a review may start now. It
-// arrived with one trailing newline, tolerated for this sentence only; the
-// older sentences keep their exact no-suffix guard.
-const hostedAllowanceAvailableConsumption = "<!-- This is an auto-generated reply by CodeRabbit -->\nPR reviews on this consumption plan are exempt from the included-review rate limit."
+// hostedAllowanceExempt is the 12 Dec 2026 answer on an org whose CodeRabbit
+// plan bills per review (FireController #168 after the repo moved to the
+// FireController-FireDevOps org): "PR reviews on this consumption plan are
+// exempt from the included-review rate limit." Usage-based PR reviews have no
+// per-developer hourly quota, so the reply proves a review may start now. The
+// plan word varies with the plan (trial, usage-based, ...), so it is matched
+// as one or more words; the rest of the sentence is exact. It arrived with
+// one trailing newline, tolerated for this sentence only; the older sentences
+// keep their exact no-suffix guard.
+var hostedAllowanceExempt = regexp.MustCompile(`\A<!-- This is an auto-generated reply by CodeRabbit -->\nPR reviews on this [A-Za-z][A-Za-z-]*(?: [A-Za-z][A-Za-z-]*){0,2} plan are exempt from the included-review rate limit\.\n?\z`)
 
 const hostedAllowanceGeneratedEnvelope = "<!-- coderabbit-ai-generated:v1 -->\n\n"
 
@@ -294,7 +297,7 @@ func ResolveHostedAllowance(snapshot HostedAllowanceSnapshot, intent HostedTrigg
 			if wait == 0 {
 				delay = hostedChatLimitFallback
 			}
-		} else if reply != hostedAllowanceAvailable && reply != hostedAllowanceAvailableBasePlan && strings.TrimSuffix(reply, "\n") != hostedAllowanceAvailableConsumption {
+		} else if reply != hostedAllowanceAvailable && reply != hostedAllowanceAvailableBasePlan && !hostedAllowanceExempt.MatchString(reply) {
 			match := hostedAllowanceCooldown.FindStringSubmatch(reply)
 			if match == nil {
 				unsupported = true

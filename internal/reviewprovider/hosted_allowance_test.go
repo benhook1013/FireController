@@ -746,9 +746,12 @@ func TestHostedAllowancePrefacedReplyReadsFinalSentence(t *testing.T) {
 		preface + plan + "More reviews will be available in 12 minutes.":                                           "cooldown_observed",
 		preface + plan + "Something new.":                                                                          "unproven",
 		// 12 Dec 2026, FireController #168 on a per-review CodeRabbit plan.
-		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this consumption plan are exempt from the included-review rate limit.\n":   "available_observed",
-		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this consumption plan are exempt from the included-review rate limit.":     "available_observed",
-		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this consumption plan are exempt from the included-review rate limit.\n\n": "unproven",
+		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this consumption plan are exempt from the included-review rate limit.\n":        "available_observed",
+		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this consumption plan are exempt from the included-review rate limit.":          "available_observed",
+		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this consumption plan are exempt from the included-review rate limit.\n\n":      "unproven",
+		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this usage-based trial plan are exempt from the included-review rate limit.":    "available_observed",
+		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this plan are exempt from the included-review rate limit.":                      "unproven",
+		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this consumption plan are exempt from the included-review rate limit. Not now.": "unproven",
 	} {
 		s, i, p, b, e := allowanceFixture(t)
 		s.IssueComments[1].Body = hostedAllowanceGeneratedEnvelope + strings.ReplaceAll(name, "@poster", "@"+p.Login)
