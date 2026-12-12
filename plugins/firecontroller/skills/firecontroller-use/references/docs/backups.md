@@ -169,7 +169,7 @@ new pre-creation maintenance policy.
 
 ## Redundant operator copies
 
-Deployment archives and temporary rehearsal inputs are not managed backup bundles. The [opt-in artifact retention workflow](https://github.com/benhook1013/FireController/blob/f68ee2ec68109718687e51e02cf5fb3cf22ff42b/tools/deploy/artifact-retention.md) can qualify exact redundant local copies under a shared producer/consumer lease while preserving verified current and rollback releases. It does not collect canonical data, unique snapshots, captures, repositories, persistent service references or managed/offsite stores. Source availability does not enable cleanup: the installation owner must qualify actual enrollment, lease coverage and protected-release custody before enabling its separate timer. Keep that installation work distinct from backup performance or retention-policy changes.
+Deployment archives and temporary rehearsal inputs are not managed backup bundles. The [opt-in artifact retention workflow](https://github.com/benhook1013/FireController/blob/81b78a11a3fe42086ad1aa5bd4cce85624bf02fa/tools/deploy/artifact-retention.md) can qualify exact redundant local copies under a shared producer/consumer lease while preserving verified current and rollback releases. It does not collect canonical data, unique snapshots, captures, repositories, persistent service references or managed/offsite stores. Source availability does not enable cleanup: the installation owner must qualify actual enrollment, lease coverage and protected-release custody before enabling its separate timer. Keep that installation work distinct from backup performance or retention-policy changes.
 
 ## Coordinated storage phases
 
