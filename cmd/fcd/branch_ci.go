@@ -5,7 +5,12 @@ import (
 
 	"github.com/benhook1013/FireController/internal/instancehealth"
 	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
+
+// The GitHub reader must keep every BranchCIReader method: the assertion in
+// branchCIReaders would otherwise drop it silently and watch nothing.
+var _ instancehealth.BranchCIReader = (*reviewprovider.GitHub)(nil)
 
 // branchCIReaders gives the health monitor each project's GitHub reader: the
 // source reader of the review capability that project is configured with.

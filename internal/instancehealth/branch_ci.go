@@ -22,11 +22,37 @@ const branchCIKind = "branch_ci_failed"
 // stayed red this long, so a flaky check rerun green inside it stays quiet.
 const branchCIEscalate = time.Hour
 
-// BranchCIReader reads a branch head and that commit's CI. The GitHub source
-// reader of the project's review capability provides both.
+// BranchCIReader reads a branch head, that commit's CI and its Actions runs.
+// The GitHub source reader of the project's review capability provides all.
 type BranchCIReader interface {
 	BranchHead(ctx context.Context, repository, branch string) (string, error)
 	CIResults(ctx context.Context, repository, head string) (reviewprovider.CIResultInventory, error)
+	ActionsRunsForHead(ctx context.Context, repository string, repositoryID int64, head string) (reviewprovider.ActionsHeadInventory, error)
+}
+
+// withoutWorkflowRunSuites drops the check runs of workflow_run-triggered
+// Actions runs. GitHub files every workflow_run run under the default
+// branch head whatever triggered it, so a PR's publish callback failing
+// would otherwise read as that branch being red. Such a run breaks no PR
+// based on the branch.
+func withoutWorkflowRunSuites(inv reviewprovider.CIResultInventory, runs reviewprovider.ActionsHeadInventory) reviewprovider.CIResultInventory {
+	callback := map[int64]bool{}
+	for _, r := range runs.Runs {
+		if r.Event == "workflow_run" {
+			callback[r.CheckSuiteID] = true
+		}
+	}
+	if len(callback) == 0 {
+		return inv
+	}
+	checks := make([]reviewprovider.CICheckRun, 0, len(inv.Checks))
+	for _, c := range inv.Checks {
+		if !callback[c.SuiteID] {
+			checks = append(checks, c)
+		}
+	}
+	inv.Checks = checks
+	return inv
 }
 
 // branchVerdict is one head's CI: red names the failed checks; pending means
@@ -120,6 +146,15 @@ func (m *Monitor) branchCI(ctx context.Context, now time.Time) finding {
 				continue
 			}
 			v := verdictOf(inv)
+			if len(v.failed) > 0 || v.pending {
+				// Only an unfinished or red head pays for the Actions read.
+				runs, err := reader.ActionsRunsForHead(ctx, w.Repository, w.RepositoryID, head)
+				if err != nil {
+					f.keep[subject] = true
+					continue
+				}
+				v = verdictOf(withoutWorkflowRunSuites(inv, runs))
+			}
 			key := w.ProjectID + "\x00" + branch
 			switch {
 			case len(v.failed) > 0:

@@ -17,6 +17,11 @@ import (
 type fakeBranches struct {
 	heads   map[string]string
 	results map[string]reviewprovider.CIResultInventory
+	runs    map[string]reviewprovider.ActionsHeadInventory
+}
+
+func (f *fakeBranches) ActionsRunsForHead(_ context.Context, _ string, _ int64, head string) (reviewprovider.ActionsHeadInventory, error) {
+	return f.runs[head], nil
 }
 
 func (f *fakeBranches) BranchHead(_ context.Context, _, branch string) (string, error) {
@@ -111,6 +116,19 @@ func TestWatchedBranchCIAlertsOperators(t *testing.T) {
 	_ = m.Check(t.Context())
 	if got := branchIssues(); len(got) != 1 || got[subject+"/resolved"].State != "resolved" {
 		t.Fatal("green head left it open", got)
+	}
+	// A PR's workflow_run callback is filed under the default branch head;
+	// failed or still running, it leaves that head green.
+	callback := strings.Repeat("e", 40)
+	push, publish := checkRun(9, "Validation", "completed", "success", t0), checkRun(10, "Resolve Exact Runtime Publication Source", "completed", "failure", t0)
+	running := checkRun(11, "Build Runtime Images", "in_progress", "", t0)
+	push.SuiteID, publish.SuiteID, running.SuiteID = 20, 21, 22
+	reader.results[callback] = reviewprovider.CIResultInventory{Checks: []reviewprovider.CICheckRun{push, publish, running}}
+	reader.runs = map[string]reviewprovider.ActionsHeadInventory{callback: {Runs: []reviewprovider.ActionsHeadRun{{CheckSuiteID: 20, Event: "push"}, {CheckSuiteID: 21, Event: "workflow_run"}, {CheckSuiteID: 22, Event: "workflow_run"}}}}
+	reader.heads["develop"] = callback
+	_ = m.Check(t.Context())
+	if got := branchIssues(); len(got) != 1 || got[subject+"/resolved"].State != "resolved" {
+		t.Fatal("workflow_run callback reopened the issue", got)
 	}
 	// Unwatching a red branch clears its issue too.
 	reader.heads["main"] = red
