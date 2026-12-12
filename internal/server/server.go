@@ -99,6 +99,7 @@ func Register(mux apiroutes.Registrar, store *core.Store, options ...Option) {
 	apiroutes.Private(mux).HandleFunc("PUT /api/v1/projects/{project_id}/credentials/{credential_id}/label", a.labelCredential)
 	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/archive", a.archiveProject)
 	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/restore", a.restoreProject)
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/repository", a.followProjectRepository)
 	apiroutes.Private(mux).HandleFunc("DELETE /api/v1/projects/{project_id}", a.deleteProject)
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/workers/{worker_id}/restore", a.restoreWorker)
 	if a.browser != nil {

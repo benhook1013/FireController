@@ -51,6 +51,15 @@ type ProjectList struct {
 	HasMore bool             `json:"has_more"`
 }
 
+// ProjectRepositoryReceipt records a project following its repository's
+// transfer or rename on GitHub.
+type ProjectRepositoryReceipt struct {
+	ID                 string `json:"id"`
+	Outcome            string `json:"outcome"`
+	Repository         string `json:"repository"`
+	PreviousRepository string `json:"previous_repository"`
+}
+
 type ProjectArchiveReceipt struct {
 	ID         string `json:"id"`
 	Outcome    string `json:"outcome"`
@@ -168,6 +177,22 @@ func (c *Client) setArchived(ctx context.Context, key string, archive bool) (Pro
 	}
 	if v.ID != c.identity.ProjectID || v.Archived != archive {
 		return ProjectArchiveReceipt{}, unknownMutation("invalid_response", "The archive receipt was invalid; retain the key.", 200)
+	}
+	return v, nil
+}
+
+// FollowProjectRepository records the repository's new OWNER/NAME after a
+// GitHub transfer or rename; the server checks it is the same repository ID.
+func (c *Client) FollowProjectRepository(ctx context.Context, key, repository string) (ProjectRepositoryReceipt, error) {
+	var v ProjectRepositoryReceipt
+	if !validMutationKey(key) || !repositoryPattern.MatchString(repository) {
+		return v, mutationValidation()
+	}
+	if err := c.mutate(ctx, http.MethodPost, c.projectPath("repository"), key, map[string]string{"repository": repository}, http.StatusOK, &v); err != nil {
+		return v, err
+	}
+	if v.ID != c.identity.ProjectID || !repositoryPattern.MatchString(v.Repository) || v.Outcome != "updated" && v.Outcome != "unchanged" {
+		return ProjectRepositoryReceipt{}, unknownMutation("invalid_response", "The repository receipt was invalid; retain the key.", 200)
 	}
 	return v, nil
 }

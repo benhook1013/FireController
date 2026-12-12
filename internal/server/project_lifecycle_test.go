@@ -221,3 +221,33 @@ func TestBrowserManagerLifecycleRoutes(t *testing.T) {
 		t.Fatal("browser delete failed")
 	}
 }
+
+// After a GitHub transfer or rename the project follows the new full name of
+// the same repository ID; a different repository is refused and a writer
+// cannot change it.
+func TestProjectFollowsRepositoryTransfer(t *testing.T) {
+	f := setup(t)
+	project := f.project(t, "owner/one")
+	other := f.project(t, "owner/two")
+	path := "/api/v1/projects/" + project + "/repository"
+	writer := "writer-token-0123456789abcdef0123456789ab"
+	f.grant(t, project, writer, true)
+	require(t, request(f.handler, "POST", path, writer, "w1", "", `{"repository":"neworg/one"}`), 403)
+	require(t, request(f.handler, "POST", path, f.admin, "b1", "", `{"repository":"no-slash"}`), 400)
+	if code := errorCode(t, require(t, request(f.handler, "POST", path, f.admin, "m1", "", `{"repository":"owner/two"}`), 409)); code != "repository_identity_mismatch" {
+		t.Fatal("other repository accepted:", code)
+	}
+	moved := require(t, request(f.handler, "POST", path, f.admin, "m2", "", `{"repository":"neworg/one"}`), 200)
+	if moved["outcome"] != "updated" || moved["repository"] != "neworg/one" || moved["previous_repository"] != "owner/one" {
+		t.Fatal("follow:", moved)
+	}
+	if again := require(t, request(f.handler, "POST", path, f.admin, "m3", "", `{"repository":"neworg/one"}`), 200); again["outcome"] != "unchanged" {
+		t.Fatal("repeat:", again)
+	}
+	if got := require(t, request(f.handler, "GET", "/api/v1/projects/"+project, f.admin, "", "", ""), 200); got["repository"] != "neworg/one" {
+		t.Fatal("project still shows", got["repository"])
+	}
+	if got := require(t, request(f.handler, "GET", "/api/v1/projects/"+other, f.admin, "", "", ""), 200); got["repository"] != "owner/two" {
+		t.Fatal("other project changed", got["repository"])
+	}
+}

@@ -16,6 +16,7 @@ import (
 //	projects create --name TEXT --repository OWNER/REPO [--handle H] [--worker NAME] [--watch-branch B]... --key KEY
 //	projects watched-branches [--project ID]
 //	projects watched-branches-set --revision N [--branch B]... [--project ID] --key KEY
+//	projects repository-set --repository OWNER/REPO [--project ID] --key KEY
 //	projects archive|restore [--project ID] --key KEY
 //	projects delete --confirm HANDLE [--project ID] --key KEY
 //	credentials list [--project ID]
@@ -29,6 +30,7 @@ import (
 // one just created; it sends no acting worker there.
 type lifecycleInvocation struct {
 	operation, key, id, project, confirm string
+	repository                           string
 	label                                string
 	archived                             bool
 	create                               client.CreateProjectRequest
@@ -39,7 +41,7 @@ type lifecycleInvocation struct {
 
 func lifecycleOperation(operation string) bool {
 	switch operation {
-	case "projects list", "projects create", "projects watched-branches", "projects watched-branches-set", "projects archive", "projects restore", "projects delete", "credentials list", "credentials add", "credentials label", "workers restore", "workers wake-clear", "workers wake-claim":
+	case "projects list", "projects create", "projects watched-branches", "projects watched-branches-set", "projects repository-set", "projects archive", "projects restore", "projects delete", "credentials list", "credentials add", "credentials label", "workers restore", "workers wake-clear", "workers wake-claim":
 		return true
 	}
 	return false
@@ -61,6 +63,8 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 	case "projects watched-branches-set":
 		allowed["--revision"], allowed["--branch"] = true, true
 		repeat["--branch"] = true
+	case "projects repository-set":
+		allowed["--repository"] = true
 	case "projects archive", "projects restore":
 	case "projects delete":
 		allowed["--confirm"] = true
@@ -155,6 +159,11 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 		if in.watched.Branches == nil {
 			in.watched.Branches = []string{}
 		}
+	case "projects repository-set":
+		in.repository = first("--repository")
+		if in.repository == "" {
+			return nil, false
+		}
 	case "projects delete":
 		if in.confirm == "" {
 			return nil, false
@@ -202,6 +211,8 @@ func executeLifecycle(ctx, parent context.Context, c *client.Client, in *lifecyc
 		v, err = target.WatchedBranches(ctx)
 	case "projects watched-branches-set":
 		v, err = target.ReplaceWatchedBranches(ctx, in.key, in.watched)
+	case "projects repository-set":
+		v, err = target.FollowProjectRepository(ctx, in.key, in.repository)
 	case "projects archive":
 		v, err = target.ArchiveProject(ctx, in.key)
 	case "projects restore":
@@ -254,7 +265,7 @@ func lifecycleHelp(operation string) (operationHelpResponse, bool) {
 	switch operation {
 	case "projects help":
 		out.Usage = "<bound launcher> projects help"
-		out.Optional = []string{"projects list --help", "projects create --help", "projects watched-branches --help", "projects watched-branches-set --help", "projects archive --help", "projects restore --help", "projects delete --help"}
+		out.Optional = []string{"projects list --help", "projects create --help", "projects watched-branches --help", "projects watched-branches-set --help", "projects repository-set --help", "projects archive --help", "projects restore --help", "projects delete --help"}
 	case "projects list":
 		out.Usage += " [--archived]"
 		out.Optional = []string{"--archived (include archived projects)"}
@@ -274,6 +285,10 @@ func lifecycleHelp(operation string) (operationHelpResponse, bool) {
 		out.Required, out.Optional = []string{"--revision N (current revision; 0 if never set)", "--key KEY"}, []string{"--branch BRANCH (repeat, up to ten; none watches nothing)", project}
 		out.Semantics = append(out.Semantics, "Project writer: replace the watched branches. A watched branch whose head CI goes red opens a branch_ci_failed health issue for the operators; it clears when the head is green or the branch is unwatched.")
 		out.Documentation = "docs/instance-health.md"
+	case "projects repository-set":
+		out.Usage += " --repository OWNER/REPO [--project PROJECT_ID] --key KEY"
+		out.Required, out.Optional = []string{"--repository OWNER/REPO (the new GitHub name)", "--key KEY"}, []string{project}
+		out.Semantics = append(out.Semantics, "Project manager: after a GitHub transfer or rename, record the repository's new name. The server verifies it is the same repository ID; a different repository is refused.")
 	case "projects archive":
 		out.Usage += " [--project PROJECT_ID] --key KEY"
 		out.Required, out.Optional = []string{"--key KEY"}, []string{project}
