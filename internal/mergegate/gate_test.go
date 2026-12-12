@@ -202,6 +202,60 @@ func TestMergeGateHoldsFrontReviewThreadsAndUnqueued(t *testing.T) {
 	}
 }
 
+type recordingPublisher struct {
+	*gateFixture
+	published []Check
+}
+
+func (p *recordingPublisher) Publish(ctx context.Context, repo string, check Check) error {
+	p.published = append(p.published, check)
+	return p.gateFixture.Publish(ctx, repo, check)
+}
+
+// A restart keeps an approval whose basis is unchanged until the first full
+// pass, which re-proves it without a red blip, and still revokes it when it
+// can no longer be proven.
+func TestMergeGateRestartKeepsUnchangedApproval(t *testing.T) {
+	f := newGateFixture()
+	path := filepath.Join(t.TempDir(), "gate.json")
+	gate, err := NewReconciler(path, f.repo.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.reconcile(t, gate)
+	if f.statuses[gateSHA("d")].Conclusion != "success" {
+		t.Fatal("front was not approved")
+	}
+	config := Project{ID: "project_a", Repository: f.repo.FullName, RepositoryID: f.repo.ID, Branch: "main",
+		NativeChecks: []reviewprovider.RequiredCheck{{Context: "Test", AppID: 1}}}
+	restart := func() *recordingPublisher {
+		t.Helper()
+		gate, err = NewReconciler(path, f.repo.ID)
+		if err != nil || !gate.recovered {
+			t.Fatal("journal not recovered", err)
+		}
+		rec := &recordingPublisher{gateFixture: f}
+		if err := gate.Reconcile(t.Context(), f, func(string) Source { return f }, rec, config); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	rec := restart()
+	for _, check := range rec.published {
+		if check.SHA == gateSHA("d") && check.Conclusion != "success" {
+			t.Fatalf("restart blipped the unchanged approval: %+v", rec.published)
+		}
+	}
+	if f.statuses[gateSHA("d")].Conclusion != "success" || len(gate.ledger) != 1 {
+		t.Fatalf("restart lost the unchanged approval: %+v", f.statuses)
+	}
+	f.badCI = 1
+	restart()
+	if f.statuses[gateSHA("d")].Conclusion != "failure" || len(gate.ledger) != 0 {
+		t.Fatalf("restart kept an approval it could not prove again: %+v", f.statuses[gateSHA("d")])
+	}
+}
+
 // A red head left by the old head fallback is retired to pending once; heads
 // without a gate status stay without one.
 func TestMergeGateRetiresOldRedHeads(t *testing.T) {

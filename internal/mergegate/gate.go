@@ -381,11 +381,14 @@ func readInventory(ctx context.Context, store ReviewStore, sources func(string) 
 }
 
 // current marks journaled approvals whose exact basis is still present. A
-// comparison, required-check or policy change moves the basis.
+// comparison, required-check or policy change moves the basis. An approval
+// recovered from the journal after a restart is kept on the same terms: the
+// restart's first full pass runs at once and revokes whatever it cannot prove
+// again, so a deploy does not briefly turn every approval red (Ben, 12 Dec).
 func (r *Reconciler) current(inv inventory) map[string]bool {
 	keep := make(map[string]bool, len(r.ledger))
 	for sha := range r.ledger {
-		keep[sha] = !r.recovered && !inv.heads[sha] && inv.bases[r.bases[sha]]
+		keep[sha] = !inv.heads[sha] && inv.bases[r.bases[sha]]
 	}
 	return keep
 }
