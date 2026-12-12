@@ -92,6 +92,41 @@ func TestHostedReplyWaitRechecksWithoutRepostAndFilesOneReplacement(t *testing.T
 	}
 }
 
+// 12 Dec 2026 (#168): CodeRabbit answered in new wording. The hold must keep
+// re-reading the same query so a deployed grammar fix releases it unaided.
+func TestHostedReplyWaitResumesUnsupportedReplyAfterGrammarFix(t *testing.T) {
+	f := newHostedDriverFixture(t)
+	f.provider.delay = 0
+	f.provider.reply = "Status is not available."
+	op, a, c := f.startHosted(t)
+	_, err := f.hosted.Prepare(t.Context(), op, c, a)
+	var refusal *core.Error
+	if !errors.As(err, &refusal) || refusal.Details.(map[string]string)["reason"] != reviewexec.HostedReplyWaitReason {
+		t.Fatal("unsupported reply was not held as reply-pending", err)
+	}
+	if _, err := f.engine.Advance(t.Context(), f.project, a.ID, a.Revision, "held", reviewexec.HostedReplyWaitReason, ""); err != nil {
+		t.Fatal(err)
+	}
+	queries := f.provider.queries
+	f.hosted.checkReplyWaits(t.Context())
+	makeReplyCheckDue(t, f, op.ID)
+	f.hosted.checkReplyWaits(t.Context())
+	if state, checks, _, _ := replyWaitRow(t, f, op.ID); state != "waiting" || checks != 1 {
+		t.Fatal("unreadable reply ended the wait", state, checks)
+	}
+	// A grammar fix now reads the same reply, modelled as its stored bytes
+	// becoming the supported sentence (same ID and timestamps, not an edit).
+	if len(f.provider.comments) != 2 {
+		t.Fatal("unexpected reply fixture", len(f.provider.comments))
+	}
+	f.provider.comments[1].Body = runtimeAllowanceAvailable
+	makeReplyCheckDue(t, f, op.ID)
+	f.hosted.checkReplyWaits(t.Context())
+	if state, _, replacement, _ := replyWaitRow(t, f, op.ID); state != "replied" || replacement == "" || f.provider.queries != queries {
+		t.Fatal("readable reply did not file one replacement without reposting", state, replacement)
+	}
+}
+
 func TestHostedReplyWaitEndsOnHeadChangeDeadlineAndAbandon(t *testing.T) {
 	t.Run("head_changed", func(t *testing.T) {
 		f := newHostedDriverFixture(t)

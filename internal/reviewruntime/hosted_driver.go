@@ -347,18 +347,22 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 		if last && observed.Reason == "allowance_not_proven" && observed.Observation.QueryCommentID != 0 {
 			return preparation, reviewHold("hosted_allowance_reply_pending")
 		}
+		if observed.Reason == "allowance_reply_unsupported" && observed.Observation.QueryCommentID != 0 {
+			// CodeRabbit answered in wording FireController cannot read: tell
+			// operators now, and hold as reply-pending so the reply wait keeps
+			// re-reading this same query. Once a grammar fix is deployed the
+			// next recheck reads the answer and files the replacement itself;
+			// a terminal hold needed a manual request (#168, 12 Dec 2026).
+			if err := instancehealth.ObserveControllerFault(ctx, d.store, "hosted_allowance_reply_unsupported/"+operation.ProjectID, fmt.Sprintf("CodeRabbit allowance reply on PR #%d (operation %s) has wording FireController cannot read; the review waits on reply rechecks (hosted_allowance_reply_pending) and resumes by itself once a grammar fix is deployed. Update the allowance grammar.", operation.PullNumber, operation.ID)); err != nil {
+				slog.Warn("unsupported allowance reply alert not recorded", "operation", operation.ID, "error", err)
+			}
+			return preparation, reviewHold("hosted_allowance_reply_pending")
+		}
 		if last && postLost && observed.Reason == "allowance_not_proven" {
 			slog.Warn("hosted allowance query post unproven", "operation", operation.ID, "pull", operation.PullNumber, "passes", pass+1)
 			return preparation, reviewHold("hosted_allowance_query_post_unproven")
 		}
 		if observed.Reason != "allowance_not_proven" || last {
-			if observed.Reason == "allowance_reply_unsupported" {
-				// CodeRabbit answered in wording FireController cannot read:
-				// tell operators now rather than when a lane looks stuck.
-				if err := instancehealth.ObserveControllerFault(ctx, d.store, "hosted_allowance_reply_unsupported/"+operation.ProjectID, fmt.Sprintf("CodeRabbit allowance reply on PR #%d (operation %s) has wording FireController cannot read; the review is held hosted_allowance_unproven. Update the allowance grammar.", operation.PullNumber, operation.ID)); err != nil {
-					slog.Warn("unsupported allowance reply alert not recorded", "operation", operation.ID, "error", err)
-				}
-			}
 			return preparation, reviewHold("hosted_allowance_unproven")
 		}
 		if err := d.wait(ctx, delay); err != nil {

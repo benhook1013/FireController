@@ -417,7 +417,7 @@ func TestHostedDriverDelayedAndUnavailableAllowanceNeverRepostsQuery(t *testing.
 			if mode == "slow" && (f.provider.histories >= 16 || f.provider.histories < 8) {
 				t.Fatal("slow passes did not stop inside the elapsed observation budget", f.provider.histories)
 			}
-			if mode == "unknown" || mode == "slow" {
+			if mode == "unknown" || mode == "slow" || mode == "unsupported" {
 				var refusal *core.Error
 				if !errors.As(err, &refusal) || refusal.Details.(map[string]string)["reason"] != "hosted_allowance_reply_pending" {
 					t.Fatal("missing specific pending-reply diagnosis", err)
