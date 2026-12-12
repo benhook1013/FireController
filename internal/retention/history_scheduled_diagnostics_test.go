@@ -39,7 +39,7 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 		{"deadline", name + "()", "deadline_or_busy", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := retentionLeaseTestDir(t)
 			lease := filepath.Join(dir, "phase.lock")
 			if err := os.WriteFile(lease, nil, 0600); err != nil {
 				t.Fatal(err)
@@ -85,7 +85,7 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 			cfg := Config{Interval: 10 * time.Millisecond, ReviewHistory: DefaultHistory, JobHistory: DefaultHistory, Diagnostics: DefaultDiagnostics, PhaseLease: lease}
 			ctx, cancel := context.WithCancel(t.Context())
 			reports := make(chan Report, 1)
-			failures := make(chan error, 1)
+			var failures []string
 			done := Run(ctx, db, cfg, func(r Report) {
 				if !tc.failRecord {
 					cancel() // Do not allow another pass.
@@ -96,10 +96,7 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 				}
 			}, func(err error) {
 				cancel()
-				select {
-				case failures <- err:
-				default:
-				}
+				failures = append(failures, err.Error())
 			})
 			defer func() {
 				cancel()
@@ -123,21 +120,15 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 			if report.Error != "review_history_failed" || report.HistoryFailurePhase != "snapshot_batch" || report.HistoryFailureClass != tc.class {
 				t.Fatalf("unexpected report: %+v", report)
 			}
-			wantFailure := ""
-			if tc.failRecord {
-				wantFailure = "pass_record_failed"
-			} else if tc.failArchive {
-				wantFailure = "job_history_failed"
+			var wantFailures []string
+			if tc.failArchive {
+				wantFailures = append(wantFailures, "job_history_failed")
 			}
-			select {
-			case err := <-failures:
-				if err.Error() != wantFailure {
-					t.Fatalf("unexpected failure: %v, wanted %q", err, wantFailure)
-				}
-			default:
-				if wantFailure != "" {
-					t.Fatalf("secondary phase failure %q was not reported", wantFailure)
-				}
+			if tc.failRecord {
+				wantFailures = append(wantFailures, "pass_record_failed")
+			}
+			if !slices.Equal(failures, wantFailures) {
+				t.Fatalf("unexpected failures: %v, wanted %v", failures, wantFailures)
 			}
 			var count int
 			for _, check := range []struct{ query, value string }{

@@ -394,8 +394,23 @@ func pruneHistoryProject(ctx context.Context, p *pass, refs historyReferences, p
 
 func pruneReviewProjections(ctx context.Context, p *pass, project string, floor int64) error {
 	if p.dryRun {
-		// A planned (not committed) visibility-floor advance cannot
-		// authorize removing projection links or intervals.
+		// Estimate only closed intervals using the planned floor in one
+		// read snapshot. No floor publication or projection GC is authorized.
+		tx, err := p.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		size, topology, err := reviewqueueprojection.CountClosedReviewIntervals(ctx, tx, project, floor)
+		if err != nil {
+			return err
+		}
+		if size != 0 {
+			p.deleted["review_size_completions"] += size
+		}
+		if topology != 0 {
+			p.deleted["review_topology_claims"] += topology
+		}
 		return nil
 	}
 	steps := []struct {
@@ -460,7 +475,7 @@ func shiftHistoryMemberships(ctx context.Context, p *pass, k historyKind, projec
 				return err
 			}
 			keys := strings.Join(k.keys, ",")
-			rows, err := tx.QueryContext(ctx, "SELECT rowid,start_revision,"+keys+" FROM "+ident(k.members)+" WHERE project_id=? AND start_revision<? ORDER BY rowid LIMIT ?", project, floor, limit)
+			rows, err := tx.QueryContext(ctx, "SELECT rowid,start_revision,"+keys+" FROM "+ident(k.members)+" WHERE project_id=? AND start_revision<? ORDER BY start_revision,rowid LIMIT ?", project, floor, limit)
 			if err != nil {
 				return err
 			}

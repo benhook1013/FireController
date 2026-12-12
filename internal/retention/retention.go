@@ -256,7 +256,7 @@ func wait(ctx context.Context, d time.Duration) error {
 }
 
 func pruneDiagnostics(ctx context.Context, p *pass, cutoff time.Time) error {
-	return p.delete(ctx, "review_selection_decision_history", reviewexec.DecisionHistoryTimeKeySQL+"<(?,?)", cutoff.Unix(), cutoff.Nanosecond())
+	return pruneArchiveHistory(ctx, p, "review_selection_decision_history", reviewexec.DecisionHistoryTimeKeySQL+"<(?,?)", cutoff)
 }
 
 func reclaim(ctx context.Context, p *pass, batches int) error {

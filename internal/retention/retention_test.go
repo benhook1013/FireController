@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,6 +16,15 @@ import (
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/reviews"
 )
+
+func retentionLeaseTestDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
 
 func TestRetentionFirstAndRepeatCadence(t *testing.T) {
 	for _, tc := range []struct {
@@ -33,7 +43,7 @@ func TestRetentionFirstAndRepeatCadence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				dir := t.TempDir()
+				dir := retentionLeaseTestDir(t)
 				path := filepath.Join(dir, "phase.lock")
 				if err := os.WriteFile(path, nil, 0600); err != nil {
 					t.Fatal(err)
@@ -200,7 +210,7 @@ func TestRetentionDisabled(t *testing.T) {
 }
 
 func TestRetentionBusyLeaseDoesNotRecordOrTouchDB(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "phase.lock")
+	path := filepath.Join(retentionLeaseTestDir(t), "phase.lock")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -406,5 +416,107 @@ func TestRetentionPreservesLatestRetirementWithoutMembership(t *testing.T) {
 	}
 	if err := reviews.ValidateHistoryReferences(ctx, store.DB()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPositiveProjectionDryCountsAndIndexedMembershipPage(t *testing.T) {
+	ctx := t.Context()
+	store, err := core.Open(ctx, filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := reviews.EnsureSchema(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	put := func(q string, a ...any) {
+		t.Helper()
+		if _, err := store.DB().ExecContext(ctx, q, a...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("INSERT INTO projects(id,name,github_repository_id,repository) VALUES('p','Fixture',1,'test/retention')")
+	first, second, third := core.NewID("review_snapshot"), core.NewID("review_snapshot"), core.NewID("review_snapshot")
+	at := stamp(time.Now())
+	put(`INSERT INTO review_snapshots VALUES
+ ('p',?,1,1,'fixture',?,?,printf('%064d',1)),('p',?,2,1,'fixture',?,?,printf('%064d',2)),
+ ('p',?,3,1,'fixture',?,?,printf('%064d',3))`, first, at, at, second, at, at, third, at, at)
+	put("INSERT INTO review_workspace VALUES('p',3,?)", third)
+	put(`INSERT INTO review_size_completions VALUES('p',1,1,2,1),('p',1,2,NULL,0),
+    ('p',2,1,3,1),('p',2,3,NULL,0)`)
+	put(`INSERT INTO review_topology_claims VALUES('p','delivery',0,'old',1,2,1,0),('p','delivery',0,'crossing',1,3,1,0),
+    ('p','delivery',0,'current',1,NULL,1,0)`)
+	for _, k := range historyKinds {
+		query := "SELECT rowid,start_revision," + strings.Join(k.keys, ",") + " FROM " + ident(k.members) + " WHERE project_id=? AND start_revision<? ORDER BY start_revision,rowid LIMIT ?"
+		rows, err := store.DB().QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, "p", int64(2), BatchRows/3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		used := false
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(detail, "TEMP B-TREE") {
+				t.Fatalf("%s unexpectedly sorts: %s", k.members, detail)
+			}
+			used = used || strings.Contains(detail, k.members+"_snapshot_start") && strings.Contains(detail, "start_revision<?")
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil || !used {
+			t.Fatalf("%s did not seek by start: %v", k.members, err)
+		}
+	}
+	checkCounts := func(p *pass) {
+		t.Helper()
+		if err := pruneReviewProjections(ctx, p, "p", 2); err != nil || p.deleted["review_size_completions"] != 1 || p.deleted["review_topology_claims"] != 1 {
+			t.Fatalf("dry=%t counts=%v err=%v", p.dryRun, p.deleted, err)
+		}
+	}
+	checkCounts(&pass{store: store, dryRun: true, deleted: map[string]int64{}})
+	var count int
+	if err := store.DB().QueryRowContext(ctx, "SELECT count(*) FROM metadata WHERE key=?", core.ReviewHistoryFloorPrefix+"p").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("dry-run published the floor: %d %v", count, err)
+	}
+	put("INSERT INTO metadata VALUES(?,'2')", core.ReviewHistoryFloorPrefix+"p")
+	checkCounts(&pass{store: store, deleted: map[string]int64{}})
+	for table, want := range map[string]int{"review_size_completions": 3, "review_topology_claims": 2} {
+		if err := store.DB().QueryRowContext(ctx, "SELECT count(*) FROM "+ident(table)).Scan(&count); err != nil || count != want {
+			t.Fatalf("%s count=%d want=%d err=%v", table, count, want, err)
+		}
+	}
+}
+
+func TestPositiveDiagnosticRetentionPastProtectedPage(t *testing.T) {
+	ctx := t.Context()
+	store, err := core.Open(ctx, filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cutoff := time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)
+	cutoffLocal := time.FixedZone("behind", -2*60*60)
+	if _, err := store.DB().ExecContext(ctx, `CREATE TABLE review_selection_decision_history(sequence INTEGER PRIMARY KEY,last_seen_at TEXT NOT NULL);
+ WITH RECURSIVE recent(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM recent WHERE n<?)
+ INSERT INTO review_selection_decision_history(sequence,last_seen_at) SELECT n,? FROM recent`, BatchRows+1, cutoff.Add(time.Nanosecond).In(cutoffLocal).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, "INSERT INTO review_selection_decision_history VALUES(?,?)", BatchRows+2, cutoff.Add(-time.Nanosecond).In(cutoffLocal).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		dry       bool
+		removed   int64
+		remaining int
+	}{{true, 1, BatchRows + 2}, {false, 1, BatchRows + 1}, {false, 0, BatchRows + 1}} {
+		p := &pass{store: store, dryRun: tc.dry, deleted: map[string]int64{}, yield: time.Millisecond}
+		if err := pruneDiagnostics(ctx, p, cutoff); err != nil || p.deleted["review_selection_decision_history"] != tc.removed {
+			t.Fatalf("dry=%t counts=%v err=%v", tc.dry, p.deleted, err)
+		}
+		var count int
+		if err := store.DB().QueryRowContext(ctx, "SELECT count(*) FROM review_selection_decision_history").Scan(&count); err != nil || count != tc.remaining {
+			t.Fatalf("dry=%t remaining=%d want=%d err=%v", tc.dry, count, tc.remaining, err)
+		}
 	}
 }
