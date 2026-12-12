@@ -96,6 +96,12 @@ func TestUnifiedProgressPartialClearNoopReplayAndSingleJobRevision(t *testing.T)
 	}
 	progressOK(t, a.call("PATCH", base, token, "stale", map[string]any{"expected_revision": 2, "progress": map[string]any{"summary": "stale"}}), 409)
 	progressOK(t, a.call("PATCH", base, token, "metadata", map[string]any{"expected_revision": 3, "title": "New title"}), 200)
+	postEdit := contextState(t, a)
+	replayNoop := a.call("PATCH", base, token, "noop", map[string]any{"expected_revision": 3, "progress": map[string]any{"next": ""}})
+	progressOK(t, replayNoop, 200)
+	if replayNoop.Body.String() != noop.Body.String() || !reflect.DeepEqual(postEdit, contextState(t, a)) {
+		t.Fatal("original no-op receipt was not replayed after the job revision changed")
+	}
 	var count int
 	if err := a.store.DB().QueryRow(`SELECT count(*) FROM job_progress_history WHERE project_id=?`, p).Scan(&count); err != nil || count != 2 {
 		t.Fatal("metadata edit duplicated progress history", count, err)
@@ -523,5 +529,32 @@ func TestUnifiedProgressMaximumCombinedEscapedPatchAndEncodedLimit(t *testing.T)
 	progressOK(t, callAtSize(384<<10, "encoded-exact"), 200)
 	if got := readWorking(t, a, base, token); got.Revision != 3 || got.Status != "parked" {
 		t.Fatal("valid PATCH at the encoded limit did not apply")
+	}
+}
+
+func TestUnifiedProgressHistoryRetainsOpaqueWorkerAttribution(t *testing.T) {
+	a, project, token, _, base := progressFixture(t)
+	const retained = "legacy/worker"
+	if _, err := a.store.DB().ExecContext(t.Context(), `INSERT INTO workers(project_id,id,name) VALUES(?,?,?)`, project, retained, "Retained worker"); err != nil {
+		t.Fatal(err)
+	}
+	progressOK(t, a.callWorker("PATCH", base, token, retained, "retained-progress", map[string]any{
+		"expected_revision": 1,
+		"progress":          map[string]any{"summary": "Retained attribution"},
+	}), 200)
+	r := a.call("GET", base+"/progress/history", token, "", nil)
+	progressOK(t, r, 200)
+	var page struct {
+		Items []struct {
+			JobRevision int64  `json:"job_revision"`
+			WorkerID    string `json:"worker_id"`
+		} `json:"items"`
+	}
+	decodeResponse(t, r, &page)
+	if len(page.Items) != 1 || page.Items[0].JobRevision != 2 || page.Items[0].WorkerID != retained {
+		t.Fatalf("unexpected progress attribution: %+v", page.Items)
+	}
+	if err := progressSnapshot(t, a); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -1094,9 +1094,15 @@ func TestPreparedMessageOrdersFullOriginalTimestampPrecision(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			item := inbox.PreparedMessage{SourceKey: "ordinary-key", SenderWorkerID: "sender", RecipientWorkerID: "recipient", Body: "Original item", CreatedAt: exact, SeenAt: tc.seen, AcknowledgedAt: tc.ack}
-			got, err := inbox.NormalizePreparedMessage(item)
+			got, err := inbox.NormalizeNewPreparedMessage(item)
 			if (err == nil) != tc.valid || tc.valid && got != item {
-				t.Fatalf("precision/retention: got %+v, err %v, want valid=%t", got, err, tc.valid)
+				t.Fatalf("new timestamp precision: got %+v, err %v, want valid=%t", got, err, tc.valid)
+			}
+			// The predecessor truncated these values to nanoseconds for
+			// ordering. Restore or exact replay preserves their wire bytes.
+			retained, err := inbox.NormalizePreparedMessage(item)
+			if err != nil || retained != item {
+				t.Fatalf("retained timestamp changed: %+v, %v", retained, err)
 			}
 		})
 	}

@@ -119,7 +119,7 @@ func loadConfig(path string) (Config, error) {
 		return c, failure("offsite_configuration_invalid")
 	}
 	// Resolve existing parent aliases, including macOS's /var -> /private/var.
-	if pathsOverlap(c.SourceRoot, c.StateDir) {
+	if sourcePathOverlaps(c.SourceRoot, c.StateDir) {
 		return c, failure("offsite_configuration_invalid")
 	}
 	return c, nil
@@ -271,13 +271,14 @@ type Attempt struct {
 	Reason     string `json:"reason"`
 }
 type Status struct {
-	Version         int       `json:"version"`
-	Binding         string    `json:"binding"`
-	LastAttempt     *Attempt  `json:"last_attempt,omitempty"`
-	LastSuccess     *Receipt  `json:"last_success,omitempty"`
-	Pending         *Receipt  `json:"pending,omitempty"`
-	Owned           []Receipt `json:"owned"`
-	RetentionReason string    `json:"retention_reason"`
+	Version           int       `json:"version"`
+	Binding           string    `json:"binding"`
+	LastAttempt       *Attempt  `json:"last_attempt,omitempty"`
+	LastSuccess       *Receipt  `json:"last_success,omitempty"`
+	Pending           *Receipt  `json:"pending,omitempty"`
+	Owned             []Receipt `json:"owned"`
+	RetentionReason   string    `json:"retention_reason"`
+	ReceiptRetirement *Receipt  `json:"receipt_retirement,omitempty"`
 }
 
 func readState(c Config) (Status, error) {
@@ -312,6 +313,15 @@ func readState(c Config) (Status, error) {
 			found = found || r == *s.LastSuccess
 		}
 		if !found {
+			return s, failure("offsite_state_invalid")
+		}
+	}
+	if s.ReceiptRetirement != nil {
+		found := false
+		for _, r := range s.Owned {
+			found = found || r == *s.ReceiptRetirement
+		}
+		if !found || s.LastSuccess == nil || *s.LastSuccess == *s.ReceiptRetirement {
 			return s, failure("offsite_state_invalid")
 		}
 	}

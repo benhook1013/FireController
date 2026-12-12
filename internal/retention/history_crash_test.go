@@ -34,7 +34,9 @@ func TestRetentionKillInFlightBatchFencesHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer store.Close()
-		pruneReviewHistory(t.Context(), &pass{store: store, deleted: map[string]int64{}}, time.Now().Add(-config.ReviewHistory))
+		if err := pruneReviewHistory(t.Context(), &pass{store: store, deleted: map[string]int64{}}, time.Now().Add(-config.ReviewHistory)); err != nil {
+			t.Fatal(err)
+		}
 		t.Fatal("child did not stop inside the synthetic deletion transaction")
 	}
 	dir := filepath.Join(t.TempDir(), "private")
@@ -48,7 +50,8 @@ func TestRetentionKillInFlightBatchFencesHistory(t *testing.T) {
 	}
 	s1, s2, s3 := core.NewID("review_snapshot"), core.NewID("review_snapshot"), core.NewID("review_snapshot")
 	for _, q := range []string{
-		`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('p-ret','Fixture',1,'test/retention')`,
+		`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('p-ret','Fixture',1,'test/retention');
+INSERT INTO project_handles(project_id,handle) VALUES('p-ret','p-ret')`,
 		`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<600)
 INSERT INTO review_pull_versions(project_id,number,version_revision,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json)
 SELECT 'p-ret',x,1,'old','open',printf('%040d',1),'main',printf('%040d',2),'','',0,0,0,'[]','[]' FROM n`,
@@ -106,21 +109,27 @@ SELECT 'p-ret',x,1,2,1,x FROM n`,
 			_ = argv.Wait()
 		}
 	})
-	reached := make(chan bool, 1)
+	type crashResult struct {
+		entered bool
+		output  string
+	}
+	reached := make(chan crashResult, 1)
 	go func() {
+		var diagnostics strings.Builder
 		scan := bufio.NewScanner(output)
 		for scan.Scan() {
 			if scan.Text() == marker {
-				reached <- true
+				reached <- crashResult{entered: true}
 				return
 			}
+			fmt.Fprintln(&diagnostics, scan.Text())
 		}
-		reached <- false
+		reached <- crashResult{output: diagnostics.String()}
 	}()
 	select {
-	case yes := <-reached:
-		if !yes {
-			t.Fatal("child did not enter its second bounded transaction")
+	case result := <-reached:
+		if !result.entered {
+			t.Fatalf("child did not enter its second bounded transaction:\n%s", result.output)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("child did not reach the second transaction in time")

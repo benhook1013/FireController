@@ -40,16 +40,23 @@ func TestRetainedJobPreviewValidatesBeforeTruncating(t *testing.T) {
 func TestRetainedJobDeliveryEmptyCursorMatchesOmission(t *testing.T) {
 	a, project, token, _, _ := progressFixture(t)
 	base := "/api/v1/projects/" + project + "/delivery?collection="
-	for collection, other := range map[string]string{"jobs": "worker", "workers": "job"} {
-		omitted := a.call("GET", base+collection, token, "", nil)
-		empty := a.call("GET", base+collection+"&"+other+"_cursor=", token, "", nil)
+	for _, tc := range []struct{ collection, selected, other string }{
+		{"jobs", "job", "worker"},
+		{"workers", "worker", "job"},
+	} {
+		path := base + tc.collection
+		selected, other := tc.selected+"_cursor", tc.other+"_cursor"
+		omitted := a.call("GET", path, token, "", nil)
 		progressOK(t, omitted, 200)
-		progressOK(t, empty, 200)
-		if omitted.Body.String() != empty.Body.String() {
-			t.Fatalf("%s: empty cursor changed selected page", collection)
+		for _, extra := range []string{selected + "=", other + "=", selected + "=&" + other + "="} {
+			empty := a.call("GET", path+"&"+extra, token, "", nil)
+			progressOK(t, empty, 200)
+			if omitted.Body.String() != empty.Body.String() {
+				t.Fatalf("%s: %s changed selected page", tc.collection, extra)
+			}
 		}
-		for _, extra := range []string{"_cursor=not-empty", "_limit=1", "_cursor=&" + other + "_cursor="} {
-			progressOK(t, a.call("GET", base+collection+"&"+other+extra, token, "", nil), 400)
+		for _, extra := range []string{other + "=not-empty", tc.other + "_limit=1", selected + "=&" + other + "=not-empty"} {
+			progressOK(t, a.call("GET", path+"&"+extra, token, "", nil), 400)
 		}
 	}
 }
@@ -172,13 +179,28 @@ func TestRetainedPreparedJobHistoryRequiresOriginalNativeShape(t *testing.T) {
 	}
 }
 
+func retainedEditJobRow(t *testing.T, a *testAPI, project, path string) string {
+	t.Helper()
+	id := path[strings.LastIndexByte(path, '/')+1:]
+	var row string
+	if err := a.store.DB().QueryRow(`SELECT json_array(title,brief,worker_id,status,revision,created_at,updated_at)
+		FROM jobs WHERE project_id=? AND id=?`, project, id).Scan(&row); err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
 func TestMissingRetainedJobProgressRefusesEditWithoutNewHistory(t *testing.T) {
-	a, _, token, _, base := progressFixture(t)
+	a, project, token, _, base := progressFixture(t)
 	if _, err := a.store.DB().Exec(`DELETE FROM job_progress`); err != nil {
 		t.Fatal(err)
 	}
 	before := contextState(t, a)
-	progressOK(t, a.call("PATCH", base, token, "without-progress", map[string]any{"expected_revision": 1, "progress": map[string]any{"summary": "not committed"}}), 500)
+	jobBefore := retainedEditJobRow(t, a, project, base)
+	progressOK(t, a.call("PATCH", base, token, "without-progress", map[string]any{"expected_revision": 1, "title": "Not committed", "progress": map[string]any{"summary": "not committed"}}), 500)
+	if jobAfter := retainedEditJobRow(t, a, project, base); jobAfter != jobBefore {
+		t.Fatal("refused progress edit changed the job row")
+	}
 	after := contextState(t, a)
 	for field, count := range before {
 		if after[field] != count {
@@ -194,7 +216,7 @@ func TestRetainedBlockerValidationSeparatesMissingJobFromStorageFailure(t *testi
 	var blocker receipt
 	decodeResponse(t, create, &blocker)
 	attempt := func(key, id string) *testResponse {
-		r := a.call("PATCH", base, token, key, map[string]any{"expected_revision": 1, "blocked_by": []string{id}})
+		r := a.call("PATCH", base, token, key, map[string]any{"expected_revision": 1, "title": "Not committed", "blocked_by": []string{id}})
 		return &testResponse{r.Code, r.Body.String()}
 	}
 	if missing := attempt("blocked-by-missing", "missing-job"); missing.code != 400 || !strings.Contains(missing.body, "invalid_blocked_by") {
@@ -206,8 +228,12 @@ func TestRetainedBlockerValidationSeparatesMissingJobFromStorageFailure(t *testi
 		t.Fatal(err)
 	}
 	before := contextState(t, a)
+	jobBefore := retainedEditJobRow(t, a, project, base)
 	if invalid := attempt("blocked-by-damaged", blocker.ID); invalid.code != 500 || strings.Contains(invalid.body, "invalid_blocked_by") {
 		t.Fatalf("damaged blocker row did not report storage failure: %+v", invalid)
+	}
+	if jobAfter := retainedEditJobRow(t, a, project, base); jobAfter != jobBefore {
+		t.Fatal("refused blocker edit changed the job row")
 	}
 	after := contextState(t, a)
 	for field, count := range before {

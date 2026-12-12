@@ -121,7 +121,7 @@ func ValidatePhysicalSchema(ctx context.Context, db SnapshotReader) error {
 		return err
 	}
 	var hasMessages bool
-	if err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='coordination_import_messages' AND type='table')`).Scan(&hasMessages); err != nil {
+	if err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='coordination_import_messages' COLLATE NOCASE AND type='table')`).Scan(&hasMessages); err != nil {
 		return err
 	}
 	if hasMessages != (version == 2) {
@@ -209,7 +209,20 @@ func ValidatePhysicalSchema(ctx context.Context, db SnapshotReader) error {
 			keys = append(keys, []string{"project_id", "message_id"})
 		}
 		// More unique keys than the writer owns can reject otherwise valid
-		// imports. Ordinary lookup indexes do not restrict writes.
+		// imports. Allow ordinary lookup indexes, but not expressions or
+		// partial predicates that must evaluate on the import write path.
+		var unsupportedLookup bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM pragma_index_list(?) i WHERE i."unique"=0
+			AND (i.partial<>0 OR EXISTS(
+				SELECT 1 FROM pragma_index_xinfo(i.name) x WHERE x.key=1 AND x.cid<0
+			))
+		)`, table.name).Scan(&unsupportedLookup); err != nil {
+			return err
+		}
+		if unsupportedLookup {
+			return conflict()
+		}
 		var uniqueKeys int
 		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pragma_index_list(?) WHERE "unique"=1`, table.name).Scan(&uniqueKeys); err != nil {
 			return err

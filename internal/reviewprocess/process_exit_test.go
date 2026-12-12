@@ -20,6 +20,9 @@ func TestCaptureProvesExitDespiteInvalidOutputOrTimeout(t *testing.T) {
 	}{
 		{script: "echo invalid; exit 0", exitCode: 0},
 		{script: "exit 7", exitCode: 7},
+		// The leader-only case proves Capture.Exited independently of an
+		// adopted zombie. The owned-process-group timeout test separately
+		// records a real descendant and proves it stopped.
 		{script: "exec sleep 30", exitCode: -1, timeout: true},
 	} {
 		t.Run(tc.script, func(t *testing.T) {

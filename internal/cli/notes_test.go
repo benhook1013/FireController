@@ -91,6 +91,14 @@ func TestNotesCommandsDefaultsPartialStateAndExplicitArchives(t *testing.T) {
 		current.WorkerID != "" || current.JobID != job.ID || current.Phase != "Later" {
 		t.Fatal("explicit worker clear did not retain job scope and phase", current)
 	}
+	var jobOnlyReceipt client.NoteReceipt
+	if json.Unmarshal([]byte(invoke("notes", "add", "--clear-worker", "--job", job.ID, "--kind", "source", "--body", "Exact job", "--key", "exact-job-note")), &jobOnlyReceipt) != nil || jobOnlyReceipt.ID == "" {
+		t.Fatal("job-only creation did not return a note identity")
+	}
+	var jobOnly client.Note
+	if json.Unmarshal([]byte(invoke("notes", "read", jobOnlyReceipt.ID)), &jobOnly) != nil || jobOnly.WorkerID != "" || jobOnly.JobID != job.ID {
+		t.Fatal("job-only creation retained the profile worker or lost the explicit job", jobOnly)
+	}
 	if json.Unmarshal([]byte(invoke("notes", "list", "--all-workers", "--status", "all")), &page) != nil || len(page.Items) != 3 {
 		t.Fatal("project list", page)
 	}

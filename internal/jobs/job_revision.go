@@ -39,7 +39,7 @@ func getJobRevision(store *core.Store) http.HandlerFunc {
 				return err
 			}
 			var state sql.NullString
-			err := tx.QueryRowContext(ctx, `SELECT revision,actor_id,CASE WHEN typeof(state_json)='text' AND length(CAST(state_json AS BLOB))<=? THEN state_json END,created_at FROM job_history WHERE project_id=? AND job_id=? AND revision=?`, maxJobContext, scope.ProjectID, jobID, revision).Scan(&item.Revision, &item.ActorID, &state, &item.CreatedAt)
+			err := tx.QueryRowContext(ctx, `SELECT revision,actor_id,`+boundedHistoryReadState+`,created_at FROM job_history h WHERE project_id=? AND job_id=? AND revision=?`, maxProgressHistory, maxJobContext, scope.ProjectID, jobID, revision).Scan(&item.Revision, &item.ActorID, &state, &item.CreatedAt)
 			if errors.Is(err, sql.ErrNoRows) {
 				return core.Fail("not_found", "The requested retained job revision was not found.", http.StatusNotFound)
 			}

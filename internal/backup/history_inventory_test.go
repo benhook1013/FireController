@@ -1095,9 +1095,23 @@ func TestHistoryInventoryV6LiveCacheCorruptionRefusesCreateAndRetries(t *testing
 func TestHistoryInventoryBothV11LineagesRetainExactTablesOnRestore(t *testing.T) {
 	for _, selected := range []bool{false, true} {
 		t.Run(fmt.Sprintf("delivery=%t", selected), func(t *testing.T) {
-			store, dir := historyInventoryFixture(t)
-			historyInventorySeedPull(t, store)
+			// This fixture retains one completed CLI run and one unknown
+			// Hosted run. Only the integrated v11 counter includes the latter.
+			f := historyInventoryRunOrderFixture(t)
+			store, dir := f.store, f.dir
 			reconstructReviewV11LineageForFixture(t, store, selected)
+			wantHosted := 0
+			if selected {
+				wantHosted = 1
+			}
+			if _, err := store.DB().Exec(`UPDATE review_current_totals SET hosted_run_count=? WHERE project_id=? AND pull_number=7`, wantHosted, f.project); err != nil {
+				t.Fatal(err)
+			}
+			if selected {
+				if _, err := store.DB().Exec(`UPDATE review_pull_versions SET delivery_selected=0 WHERE number=7`); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if _, err := store.DB().Exec(`UPDATE metadata SET value='11' WHERE key='schema:reviews'`); err != nil {
 				t.Fatal(err)
 			}
@@ -1121,10 +1135,14 @@ func TestHistoryInventoryBothV11LineagesRetainExactTablesOnRestore(t *testing.T)
 			}
 			defer db.Close()
 			after := backupRows(t, db)
-			for _, table := range []string{"review_pull_versions", "review_pull_memberships", "review_hosted_discovery_state"} {
+			for _, table := range []string{"review_pull_versions", "review_pull_memberships", "review_hosted_discovery_state", "review_current_totals"} {
 				if after[table] != before[table] {
 					t.Fatal("restored lineage changed", table)
 				}
+			}
+			var hosted, cli int
+			if err := db.QueryRow(`SELECT hosted_run_count,cli_run_count FROM review_current_totals WHERE project_id=? AND pull_number=7`, f.project).Scan(&hosted, &cli); err != nil || hosted != wantHosted || cli != 1 {
+				t.Fatalf("restored lineage counters: Hosted=%d (want %d), CLI=%d (want 1): %v", hosted, wantHosted, cli, err)
 			}
 			var version, delivery int
 			err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version)
@@ -1134,6 +1152,12 @@ func TestHistoryInventoryBothV11LineagesRetainExactTablesOnRestore(t *testing.T)
 			err = db.QueryRow(`SELECT count(*) FROM pragma_table_info('review_pull_versions') WHERE name='delivery_selected'`).Scan(&delivery)
 			if err != nil || (delivery == 1) != selected {
 				t.Fatal("inactive restore changed selected lineage", delivery, err)
+			}
+			if selected {
+				var retained, unselected int
+				if err := db.QueryRow(`SELECT count(*), coalesce(sum(delivery_selected=0),0) FROM review_pull_versions WHERE number=7`).Scan(&retained, &unselected); err != nil || retained == 0 || unselected != retained {
+					t.Fatal("inactive restore changed retained Delivery selection", retained, unselected, err)
+				}
 			}
 			if !reflect.DeepEqual(before, backupRows(t, store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
 				t.Fatal("source or bundle was modified")

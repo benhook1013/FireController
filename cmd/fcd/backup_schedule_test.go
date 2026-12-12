@@ -22,6 +22,9 @@ func TestBackupScheduleRejectsInvalidConfigurationBeforeState(t *testing.T) {
 	for _, options := range [][]string{
 		{"--backup-destination", "DEST"}, {"--backup-interval", "1m"}, {"--backup-keep", "1"},
 		{"--backup-timeout", "1m"},
+		{"--backup-phase-lease", "relative"},
+		{"--backup-destination", "DEST", "--backup-interval", "1m", "--backup-keep", "1", "--backup-phase-lease", "relative"},
+		{"--backup-destination", "DEST", "--backup-interval", "1m", "--backup-keep", "1", "--backup-phase-lease", ""},
 		{"--backup-destination", "DEST", "--backup-interval", "1m"},
 		{"--backup-destination", "DEST", "--backup-interval", "59s", "--backup-keep", "1"},
 		{"--backup-destination", "DEST", "--backup-interval", "720h1ns", "--backup-keep", "1"},

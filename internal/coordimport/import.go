@@ -56,10 +56,15 @@ const importStorageTextScale = `(SELECT CASE encoding WHEN 'UTF-8' THEN 1 WHEN '
 
 func validHash(s string) bool { return len(s) == 64 && strings.Trim(s, "0123456789abcdef") == "" }
 
+func validSource(source string) bool {
+	return source != "" && len(source) <= 200 && utf8.ValidString(source) &&
+		strings.TrimSpace(source) == source && strings.IndexFunc(source, unicode.IsControl) < 0
+}
+
 // Normalize checks the eventual apply wrapper as well as individual records,
 // so a valid preview cannot produce an oversized follow-up request.
 func Normalize(batch Batch) (Batch, []byte, error) {
-	if batch.Version != 1 || batch.RepositoryID <= 0 || batch.ExpectedRevision == nil || *batch.ExpectedRevision < 0 || *batch.ExpectedRevision == int64(^uint64(0)>>1) || batch.Source == "" || strings.TrimSpace(batch.Source) != batch.Source || len(batch.Source) > 200 || !utf8.ValidString(batch.Source) || strings.IndexFunc(batch.Source, unicode.IsControl) >= 0 || !validHash(batch.SourceSHA256) || len(batch.Jobs)+len(batch.Messages) < 1 || len(batch.Jobs) > 25 || len(batch.Messages) > 100 {
+	if batch.Version != 1 || batch.RepositoryID <= 0 || batch.ExpectedRevision == nil || *batch.ExpectedRevision < 0 || *batch.ExpectedRevision == int64(^uint64(0)>>1) || !validSource(batch.Source) || !validHash(batch.SourceSHA256) || len(batch.Jobs)+len(batch.Messages) < 1 || len(batch.Jobs) > 25 || len(batch.Messages) > 100 {
 		return Batch{}, nil, invalid("Provide a version-one prepared batch, repository identity, expected revision, source and digest, and up to twenty-five jobs and one hundred selected messages.")
 	}
 	batch.Jobs = append([]jobs.PreparedJob{}, batch.Jobs...)
@@ -155,10 +160,18 @@ func admit(ctx context.Context, tx *sql.Tx, scope core.Scope, batch Batch) (Coun
 		counts.Checkpoints += len(item.Checkpoints)
 		body, _ := json.Marshal(item)
 		id := resourceID(scope.ProjectID, batch.Source, "job", "", item.SourceKey)
-		var oldID, oldHash string
-		err := tx.QueryRowContext(ctx, `SELECT job_id,CASE WHEN typeof(item_sha256)='text' AND length(CAST(item_sha256 AS BLOB))=64*`+importStorageTextScale+` THEN item_sha256 END FROM coordination_import_records WHERE project_id COLLATE BINARY=? AND source COLLATE BINARY=? AND source_key COLLATE BINARY=?`, scope.ProjectID, batch.Source, item.SourceKey).Scan(&oldID, &oldHash)
+		var oldID string
+		var oldHash, oldBody sql.NullString
+		var original bool
+		err := tx.QueryRowContext(ctx, `SELECT job_id,CASE WHEN typeof(item_sha256)='text' AND length(CAST(item_sha256 AS BLOB))=64*`+importStorageTextScale+` THEN item_sha256 END,
+CASE WHEN typeof(item_json)='text' AND length(CAST(item_json AS BLOB))<=262144*`+importStorageTextScale+` THEN item_json END,
+EXISTS(SELECT 1 FROM coordination_import_batches b
+ WHERE b.project_id COLLATE BINARY=r.project_id AND b.revision=r.import_revision
+ AND b.source COLLATE BINARY=r.source AND b.source_sha256 COLLATE BINARY=r.source_sha256
+ AND b.created_at COLLATE BINARY=r.created_at)
+FROM coordination_import_records r WHERE r.project_id COLLATE BINARY=? AND r.source COLLATE BINARY=? AND r.source_key COLLATE BINARY=?`, scope.ProjectID, batch.Source, item.SourceKey).Scan(&oldID, &oldHash, &oldBody, &original)
 		if err == nil {
-			if oldID != id || oldHash != digest(body) {
+			if !original || oldID != id || !oldHash.Valid || oldHash.String != digest(body) || !oldBody.Valid || oldBody.String != string(body) {
 				return Counts{}, nil, conflict()
 			}
 			counts.UnchangedJobs++
@@ -354,7 +367,7 @@ func apply(store *core.Store) http.HandlerFunc {
 				if counts.NewMessages > 0 {
 					eventCounts["messages"] = counts.NewMessages
 				}
-				if err := core.AppendEvent(ctx, tx, scope, "coordination.imported", scope.ProjectID, receipt.Revision, eventCounts); err != nil {
+				if err := core.AppendEvent(ctx, tx, scope, core.CoordinationImportedEvent, scope.ProjectID, receipt.Revision, eventCounts); err != nil {
 					return nil, err
 				}
 				// A pending item changes a recipient's snapshot, not their history

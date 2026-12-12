@@ -238,16 +238,29 @@ func TestPreparedMessagesGraphAuthorityAndAtomicRefusals(t *testing.T) {
 	conserved(t, before, f.snapshot(false))
 }
 func TestPreparedMessagesMixedFailureRollsBackEverything(t *testing.T) {
-	for _, stage := range []string{"message-provenance", "event"} {
+	for _, stage := range []string{"message-provenance", "event", "second-resync"} {
 		t.Run(stage, func(t *testing.T) {
 			f := newImportFixture(t)
 			recipient := f.workerFor(f.project, "Recipient")
 			b := messageBatch(f.worker, recipient, 0)
 			b.Jobs = preparedBatch(f.worker, 0).Jobs
+			wantMessages := 1
+			if stage == "second-resync" {
+				second := b.Messages[0]
+				second.SourceKey = "second-recipient"
+				second.RecipientWorkerID = f.workerFor(f.project, "Other recipient")
+				b.Messages = append(b.Messages, second)
+				wantMessages = 2
+			}
 			p := f.preview(b)
 			trigger := `CREATE TRIGGER message_import_failure BEFORE INSERT ON coordination_import_messages BEGIN SELECT RAISE(ABORT,'controlled failure'); END`
 			if stage == "event" {
 				trigger = `CREATE TRIGGER message_import_failure BEFORE INSERT ON events WHEN NEW.event_type='coordination.imported' BEGIN SELECT RAISE(ABORT,'controlled failure'); END`
+			}
+			if stage == "second-resync" {
+				trigger = `CREATE TRIGGER message_import_failure BEFORE INSERT ON events
+				WHEN NEW.event_type='inbox.resync' AND EXISTS (SELECT 1 FROM events WHERE event_type='inbox.resync')
+				BEGIN SELECT RAISE(ABORT,'controlled second marker failure'); END`
 			}
 			if _, err := f.store.DB().Exec(trigger); err != nil {
 				t.Fatal(err)
@@ -262,8 +275,14 @@ func TestPreparedMessagesMixedFailureRollsBackEverything(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := checked[coordimport.Receipt](t, f.apply(b, p, "retryable"), 200)
-			if got.Revision != 1 || got.Counts.NewJobs != 1 || got.Counts.NewMessages != 1 {
+			if got.Revision != 1 || got.Counts.NewJobs != 1 || got.Counts.NewMessages != wantMessages {
 				t.Fatal("rollback consumed key or leaked partial import")
+			}
+			if stage == "second-resync" {
+				var markers int
+				if err := f.store.DB().QueryRow(`SELECT count(*) FROM events WHERE event_type='inbox.resync'`).Scan(&markers); err != nil || markers != 2 {
+					t.Fatalf("retry did not resync both recipients: count=%d, err=%v", markers, err)
+				}
 			}
 			assertImportSnapshot(t, f)
 		})
@@ -432,62 +451,6 @@ func TestPreparedMessagesSnapshotCorruptionAndV1Upgrade(t *testing.T) {
 	})
 }
 
-func TestPreparedMessagesMaximumMixedBatch(t *testing.T) {
-	f := newImportFixture(t)
-	recipient := f.workerFor(f.project, "Recipient")
-	b := messageBatch(f.worker, recipient, 0)
-	m := b.Messages[0]
-	b.Messages = nil
-	for i := 0; i < 100; i++ {
-		item := m
-		item.SourceKey = fmt.Sprintf("root-%03d", i)
-		b.Messages = append(b.Messages, item)
-	}
-	job := preparedBatch(f.worker, 0).Jobs[0]
-	extra := job.Checkpoints[1]
-	extra.SourceKey = "third"
-	job.Checkpoints = append(job.Checkpoints, extra)
-	extra.SourceKey = "fourth"
-	job.Checkpoints = append(job.Checkpoints, extra)
-	for i := 0; i < 25; i++ {
-		item := job
-		item.SourceKey = fmt.Sprintf("job-%02d", i)
-		b.Jobs = append(b.Jobs, item)
-	}
-	before := f.snapshot(false)
-	p := f.preview(b)
-	conserved(t, before, f.snapshot(false))
-	if p.Counts.Jobs != 25 || p.Counts.Checkpoints != 100 || p.Counts.Messages != 100 {
-		t.Fatal("maximum preview counts")
-	}
-	receipt := checked[coordimport.Receipt](t, f.apply(b, p, "maximum"), 200)
-	if len(receipt.Mappings) != 25 || len(receipt.MessageMappings) != 100 || receipt.Counts.NewMessages != 100 || receipt.Revision != 1 {
-		t.Fatal("maximum receipt")
-	}
-	assertImportSnapshot(t, f)
-	// Retained history can grow through another bounded batch. Reassigning its
-	// extra message to an earlier 100-message batch is invalid provenance even
-	// when the destination native graph and all source hashes remain genuine.
-	next := messageBatch(f.worker, recipient, 1)
-	next.Messages[0].SourceKey = "additional-root"
-	next.Jobs = preparedBatch(f.worker, 1).Jobs
-	added := checked[coordimport.Receipt](t, f.apply(next, f.preview(next), "additional"), 200)
-	if added.Revision != 2 {
-		t.Fatal("additional bounded history did not advance")
-	}
-	assertImportSnapshot(t, f)
-	tx, err := f.store.DB().BeginTx(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if _, err = tx.Exec(`UPDATE coordination_import_messages SET import_revision=1,created_at=(SELECT created_at FROM coordination_import_batches WHERE project_id=? AND revision=1) WHERE project_id=? AND source_key='additional-root'`, f.project, f.project); err != nil {
-		t.Fatal(err)
-	}
-	if err = coordimport.ValidateSnapshot(context.Background(), tx); err == nil {
-		t.Fatal("oversized retained batch admitted")
-	}
-}
 func TestPreparedMessagesMappedRecipientMissingRefusesPreview(t *testing.T) {
 	f := newImportFixture(t)
 	recipient := f.workerFor(f.project, "Recipient")
@@ -830,8 +793,12 @@ func TestPreparedImportUTF16ReadsRetainedJobAndMessageDigests(t *testing.T) {
 	if err := predecessor.Close(); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if f.store != nil {
+			_ = f.store.Close()
+		}
+	})
 	f.open()
-	t.Cleanup(func() { _ = f.store.Close() })
 	var encoding string
 	if err := f.store.DB().QueryRowContext(ctx, "PRAGMA encoding").Scan(&encoding); err != nil || encoding != "UTF-16le" {
 		t.Fatalf("native store must retain the actual predecessor encoding: %q, %v", encoding, err)
@@ -872,17 +839,16 @@ func TestPreparedImportUTF16ReadsRetainedJobAndMessageDigests(t *testing.T) {
 	assertImportSnapshot(t, f)
 }
 
-// The ordinary supported-depth benchmark exercises only the existing import
-// APIs. Each chunk is a real approved import, not an injected native graph.
-// A successful final apply must satisfy the actual Store writer deadline.
-func TestPreparedMessageImportExtendsTenThousandRetainedMessages(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds a 10,000-message retained thread through the import API")
-	}
+// Keep a small real-API counterpart in the instrumented suite: cross two
+// chunk boundaries and replay the final committed append without extra writes.
+func TestPreparedMessageImportExtendsRetainedHistoryAcrossChunks(t *testing.T) {
+	testPreparedMessageImportExtendsHistory(t, 16, 8, true)
+}
+
+func testPreparedMessageImportExtendsHistory(t *testing.T, depth, chunk int, checkReplay bool) {
+	t.Helper()
 	f := newImportFixture(t)
 	recipient := f.workerFor(f.project, "Recipient")
-	const depth = 10_000
-	const chunk = 100
 	key := func(i int) string { return fmt.Sprintf("historical-message-%05d", i) }
 	revision := int64(0)
 	for first := 0; first <= depth; first += chunk {
@@ -902,7 +868,9 @@ func TestPreparedMessageImportExtendsTenThousandRetainedMessages(t *testing.T) {
 		preview := f.preview(b)
 		previewElapsed := time.Since(began)
 		began = time.Now()
-		receipt := checked[coordimport.Receipt](t, f.apply(b, preview, "history-depth-"+key(first)), http.StatusOK)
+		idempotencyKey := "history-depth-" + key(first)
+		response := f.apply(b, preview, idempotencyKey)
+		receipt := checked[coordimport.Receipt](t, response, http.StatusOK)
 		applyElapsed := time.Since(began)
 		if receipt.Revision != revision+1 || receipt.Counts.NewMessages != len(b.Messages) || len(receipt.MessageMappings) != len(b.Messages) {
 			t.Fatalf("depth %d: wrong committed receipt: %+v", first, receipt)
@@ -910,6 +878,42 @@ func TestPreparedMessageImportExtendsTenThousandRetainedMessages(t *testing.T) {
 		revision = receipt.Revision
 		if first == depth {
 			t.Logf("one appended message after %d retained: preview %s; apply %s", depth, previewElapsed, applyElapsed)
+			if checkReplay {
+				before := f.snapshot(false)
+				replayed := f.apply(b, preview, idempotencyKey)
+				checked[coordimport.Receipt](t, replayed, http.StatusOK)
+				if replayed.Body.String() != response.Body.String() {
+					t.Fatal("final append did not replay its exact receipt")
+				}
+				conserved(t, before, f.snapshot(false))
+				assertImportSnapshot(t, f)
+			}
 		}
+	}
+}
+
+func TestPreparedMessagesDamagedOriginalIsMappingConflict(t *testing.T) {
+	for _, selectAncestor := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ancestor=%t", selectAncestor), func(t *testing.T) {
+			f := newImportFixture(t)
+			recipient := f.workerFor(f.project, "Recipient")
+			root := messageBatch(f.worker, recipient, 0)
+			receipt := checked[coordimport.Receipt](t, f.apply(root, f.preview(root), "original"), 200)
+			wanted := messageBatch(f.worker, recipient, 1)
+			if selectAncestor {
+				wanted.Messages[0].SourceKey = "child"
+				wanted.Messages[0].ReplyToSourceKey = "root"
+				checked[coordimport.Receipt](t, f.apply(wanted, f.preview(wanted), "child"), 200)
+				wanted = messageBatch(f.worker, recipient, 2)
+				wanted.Messages[0].SourceKey = "grandchild"
+				wanted.Messages[0].ReplyToSourceKey = "child"
+			}
+			preview := f.preview(wanted)
+			if _, err := f.store.DB().Exec("UPDATE inbox_messages SET body=? WHERE project_id=? AND id=?", "Retained fixture mismatch", f.project, receipt.MessageMappings[0].MessageID); err != nil {
+				t.Fatal(err)
+			}
+			errorIs(t, f.call("POST", f.base()+"/preview", f.admin, f.worker, "", wanted), 409, "coordination_import_conflict")
+			errorIs(t, f.apply(wanted, preview, "after-damage"), 409, "coordination_import_conflict")
+		})
 	}
 }

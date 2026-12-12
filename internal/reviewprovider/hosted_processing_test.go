@@ -238,6 +238,7 @@ func TestHostedProcessingAcceptsPrePostBaselineWhenProviderClockTrails(t *testin
 	// timestamps the matching command in the preceding second.
 	b.ObservedAt = earliest.Add(250 * time.Millisecond)
 	localPosting := earliest.Add(500 * time.Millisecond)
+	b.IssueComments[0].UpdatedAt = earliest
 	s.IssueComments[0].CreatedAt = earliest.Add(-time.Second)
 	s.IssueComments[0].UpdatedAt = s.IssueComments[0].CreatedAt
 	got, err := ExtractHostedProcessing(s, b, intent, poster, bot, localPosting)

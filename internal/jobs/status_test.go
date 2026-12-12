@@ -147,19 +147,33 @@ func TestJobStatusRefusesCorruptCurrentProgress(t *testing.T) {
 }
 
 func TestJobStatusWorstEscapedEnvelope(t *testing.T) {
-	a, _, token, worker, base := progressFixture(t)
-	// Drive the real response serializer with maximal escaped title and
-	// previews. The legitimate identifiers do not need escaping.
+	a, project, token, _, base := progressFixture(t)
+	// Drive the real serializer with an existing opaque owner and maximal
+	// escaped title and previews. The assignment event still fits its bound.
+	worker := strings.Repeat("<", 660)
+	if _, err := a.store.DB().ExecContext(t.Context(), "INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", project, worker, "Retained owner"); err != nil {
+		t.Fatal(err)
+	}
+	// This is a retained predecessor assignment, not a new selector.
+	id := strings.TrimPrefix(base, "/api/v1/projects/"+project+"/jobs/")
+	for _, query := range []string{
+		`UPDATE jobs SET worker_id=? WHERE project_id=? AND id=?`,
+		`UPDATE job_history SET state_json=json_set(state_json,'$.worker_id',?) WHERE project_id=? AND job_id=? AND revision=1`,
+	} {
+		if _, err := a.store.DB().ExecContext(t.Context(), query, worker, project, id); err != nil {
+			t.Fatal(err)
+		}
+	}
 	progress := map[string]any{"summary": strings.Repeat("<", 1025), "next": strings.Repeat("<", 513), "blocker": strings.Repeat("<", 513)}
 	progressOK(t, a.call("PATCH", base, token, "max-escaped", map[string]any{"expected_revision": 1, "title": strings.Repeat("<", 240), "worker_id": worker, "status": "completed", "progress": progress}), 200)
 	response := a.call("GET", base+"/status", token, "", nil)
 	progressOK(t, response, 200)
 	var status client.JobStatus
 	decodeResponse(t, response, &status)
-	if status.Title != strings.Repeat("<", 240) || strings.Count(response.Body.String(), `\u003c`) != 240+1024+512+512 {
+	if status.WorkerID != worker || status.Title != strings.Repeat("<", 240) || strings.Count(response.Body.String(), `\u003c`) != len(worker)+240+1024+512+512 {
 		t.Fatal("fixture did not produce maximum escaped text fields")
 	}
-	if response.Body.Len() >= 16<<10 {
-		t.Fatal("maximum escaped server envelope exceeds budget", response.Body.Len())
+	if response.Body.Len() <= 16<<10 || response.Body.Len() >= 20<<10 {
+		t.Fatal("fixture did not exercise the bounded extension past 16 KiB", response.Body.Len())
 	}
 }

@@ -78,6 +78,8 @@ func validateMessageSnapshot(ctx context.Context, db SnapshotReader, state map[s
 				if err := inbox.ValidateWorkerCreationPredecessor(ctx, db); err != nil {
 					return err
 				}
+			} else if err := inbox.ValidateWorkerCreationBoundary(ctx, db, inboxVersion); err != nil {
+				return err
 			}
 		}
 		for _, r := range refs {
