@@ -633,6 +633,18 @@ func TestReviewIdleMonitorOwnsExistingScheduleAndClears(t *testing.T) {
 	if got := count(owner, "PR #7 at aaaaaaaaaaaa still needs attention"); got != 0 {
 		t.Fatalf("reminder before one hour: %d", got)
 	}
+	// While the base branch main is itself red, the PR's failing CI is held.
+	if _, err := f.store.DB().Exec(`INSERT INTO instance_health_issues(id,kind,subject,severity,state,first_seen_at,last_seen_at,occurrences,detail,resolved_at,resolution_note,notified_at,reminders,last_reminder_at,last_push_at,clear_pushed_at)
+VALUES('health_issue_base','branch_ci_failed',?,'warning','open','x','x',1,'base red','','','x',0,'','','')`, f.other+" main"); err != nil {
+		t.Fatal(err)
+	}
+	step(time.Hour + time.Minute)
+	if got := count(owner, "PR #7 at aaaaaaaaaaaa still needs attention"); got != 0 {
+		t.Fatalf("PR CI reminded while its base branch is red: %d", got)
+	}
+	if _, err := f.store.DB().Exec(`DELETE FROM instance_health_issues WHERE id='health_issue_base'`); err != nil {
+		t.Fatal(err)
+	}
 	step(time.Hour + time.Minute)
 	if count(owner, "PR #7 at aaaaaaaaaaaa still needs attention") != 1 || count(owner, "PR #8 at aaaaaaaaaaaa still needs attention") != 0 || count(f.operator, "PR #7 at aaaaaaaaaaaa still needs attention") != 0 {
 		t.Fatal("initial notice must reach only the owner and must skip draft CI")

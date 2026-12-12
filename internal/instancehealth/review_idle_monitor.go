@@ -165,6 +165,17 @@ func readReviewIdlePR(ctx context.Context, tx *sql.Tx, now time.Time, ref review
 	if !d.DraftKnown {
 		return nil, false, d.HeadSHA, "", false, nil
 	}
+	// While the PR's base branch is itself red (an open branch_ci_failed
+	// issue), the base is the cause: hold the PR's failing-CI reminders.
+	if !d.CIFailureSince.IsZero() && d.BaseRef != "" {
+		var baseRed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM instance_health_issues WHERE kind=? AND subject=? AND state='open')`, branchCIKind, branchSubject(ref.project, d.BaseRef)).Scan(&baseRed); err != nil {
+			return nil, false, "", "", false, err
+		}
+		if baseRed {
+			d.CIFailureSince = time.Time{}
+		}
+	}
 	var since time.Time
 	for _, at := range []time.Time{d.UndecidedSince, d.UnfixedSince, d.IncomingRouteSince, d.CIFailureSince} {
 		if !at.IsZero() && (since.IsZero() || at.Before(since)) {
