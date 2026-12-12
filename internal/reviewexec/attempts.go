@@ -628,6 +628,15 @@ func (e *Engine) endRestartedCLIExecutions(ctx context.Context, tx *sql.Tx, now 
 	if !e.restartEndsCLI {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE review_execution_reservations SET execution_ended_at=? WHERE action_class='cli' AND execution_ended_at='' AND attempt_id IN (SELECT a.id FROM review_execution_attempts a JOIN review_operations o ON o.attempt_id=a.id AND o.id=a.operation_id WHERE a.state='uncertain' AND o.channel='cli')`, now.UTC().Format(time.RFC3339Nano))
+	// A restart proves the prior process is gone, even if the local wall
+	// clock went backwards. The new proof cannot precede its admission.
+	// Preserve full RFC3339Nano ordering (including exact whole seconds).
+	_, err := tx.ExecContext(ctx, `UPDATE review_execution_reservations AS r
+ SET execution_ended_at=CASE WHEN rtrim(t.created_at,'Z')>rtrim(?1,'Z') THEN t.created_at ELSE ?1 END
+ FROM review_execution_attempts a
+ JOIN review_operations o ON o.attempt_id=a.id AND o.id=a.operation_id
+ JOIN review_execution_transitions t ON t.attempt_id=a.id AND t.revision=2 AND t.state='active' AND t.reason='admitted'
+ WHERE r.attempt_id=a.id AND r.action_class='cli' AND r.execution_ended_at=''
+ AND a.state='uncertain' AND o.channel='cli'`, now.UTC().Format(time.RFC3339Nano))
 	return err
 }

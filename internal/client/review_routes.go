@@ -187,7 +187,7 @@ func validCompactFindingRoute(r ReviewFindingRoute) bool {
 	if r.FixSHA == "" {
 		return r.ProofNote == "" && r.FixedAt == ""
 	}
-	return r.State == "active" && r.Disposition == "accepted" && controlHex(r.FixSHA, 40) && controlText(r.ProofNote, 2048, true) && controlTime(r.FixedAt)
+	return validPullNumber(r.TargetPullNumber) && r.State == "active" && r.Disposition == "accepted" && controlHex(r.FixSHA, 40) && controlText(r.ProofNote, 2048, true) && controlTime(r.FixedAt)
 }
 
 func (c *Client) ReviewFindingRoutes(ctx context.Context, number int64, options PageOptions) (ReviewRoutePage, error) {
