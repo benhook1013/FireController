@@ -827,7 +827,7 @@ describe('truthful stored review presentation', () => {
     ['blocked', 'github_behind', 'conflicting', 'Behind'],
     ['blocked', 'github_dirty', 'conflicting', 'Conflicts'],
     ['blocked', 'github_draft', 'conflicting', 'Draft'],
-    ['pending', 'github_unstable', 'pending', 'Checks failing'],
+    ['pending', 'github_unstable', 'pending', 'Optional checks'],
     ['pending', 'github_has_hooks', 'pending', 'Hooks'],
     ['unknown', 'merge_state_unknown', 'unknown', 'Unknown'],
   ] as const)('renders native merge state %s/%s separately from required CI', (state, reason, colour, label) => {
@@ -842,7 +842,7 @@ describe('truthful stored review presentation', () => {
       expect(html).toContain(`review-ci review-fact-${ci_state}`);
       expect(html).toContain(`review-mergeability review-fact-${colour}`);
       expect(html).toContain(`Merge: ${label}`);
-      if (reason === 'github_unstable') expect(html).toContain('Some may be optional.');
+      if (reason === 'github_unstable') expect(html).toContain('A check that isn’t required is pending or failing.');
       if (reason === 'github_has_hooks') expect(html).toContain('Waiting for GitHub’s merge hooks.');
     }
   });

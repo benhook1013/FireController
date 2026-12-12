@@ -610,7 +610,7 @@ export function ReviewMergeStatus({ pull }: { pull: ReviewPullSummary }) {
     github_dirty: 'Conflicts',
     github_draft: 'Draft',
     draft: 'Draft',
-    github_unstable: 'Checks failing',
+    github_unstable: 'Optional checks',
     github_has_hooks: 'Hooks',
   };
   const states = { ready: 'Ready', blocked: 'Blocked', pending: 'Waiting', unknown: 'Unknown' };
@@ -622,7 +622,7 @@ export function ReviewMergeStatus({ pull }: { pull: ReviewPullSummary }) {
   const reasons: Record<string, string> = {
     github_blocked: 'Open the PR on GitHub to see what’s blocking the merge.',
     github_behind: 'This PR needs changes from its base branch.',
-    github_unstable: 'GitHub reports failing checks. Some may be optional.',
+    github_unstable: 'GitHub allows the merge. A check that isn’t required is pending or failing.',
     github_has_hooks: 'Waiting for GitHub’s merge hooks.',
   };
   return (
