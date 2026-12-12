@@ -144,6 +144,7 @@ export function ReviewProgressView({
   fixesDue,
   adjudication,
   nextStatus,
+  nextAfter,
 }: {
   value?: ReviewRoundProgress;
   queued?: boolean;
@@ -153,6 +154,8 @@ export function ReviewProgressView({
   fixesDue?: number;
   adjudication?: string;
   nextStatus?: ReactNode;
+  /** The PR the next review waits for, folded onto the round summary line. */
+  nextAfter?: { text: string; detail: string };
 }) {
   const showingFixes = fixesDue !== undefined && fixesDue > 0;
   const currentStatus = adjudication ? (
@@ -167,11 +170,14 @@ export function ReviewProgressView({
   const summary = value?.configured ? laneSummary(value, queued, showingFixes, !!adjudication) : undefined;
   if (!summary && !currentStatus) return null;
   const channel = value?.channel ?? 'lane';
+  // The queue wait rides on the round summary line, after the allowance it
+  // spends (Ben, 12 Dec 2026: two lines, not three).
+  const after = nextAfter ? [nextAfter] : [];
   const line2 = summary
     ? currentStatus
-      ? [{ text: summary.lead, detail: summary.leadDetail }, ...summary.rest]
-      : summary.rest
-    : [];
+      ? [{ text: summary.lead, detail: summary.leadDetail }, ...after, ...summary.rest]
+      : [...after, ...summary.rest]
+    : after;
   // The old stop detail sits with line 1 when line 1 is the round summary.
   const details = [...line2.map((part) => part.detail), currentStatus ? history : undefined].filter(Boolean);
   const resolvedTone = tone ?? (summary?.stopped ? 'ok' : 'muted');

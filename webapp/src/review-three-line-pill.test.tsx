@@ -1014,15 +1014,17 @@ describe('queue position, provider retry, and current decisions are independent'
     const adjudicating = { ...progress, pending: 1, pending_adjudication: 1 };
     const position = { text: 'Dependency hold', waitingOn: 138 };
     const result = markup([run], [], adjudicating, position);
-    expect(result).toMatch(/26 findings to adjudicate[\s\S]*Next review waits for #138 CLI/u);
+    // Two lines: the wait folds onto the round summary (Ben, 12 Dec 2026).
+    expect(result).toMatch(/26 findings to adjudicate[\s\S]*further reviews · after #138 CLI/u);
+    expect(result).not.toContain('review-lane-next-status');
     expect(result).not.toContain('1 awaiting adjudication');
     const old = markup([{ ...run, head_sha: 'b'.repeat(40) }], [], adjudicating, position);
     expect(old).toContain('1 review to adjudicate');
     expect(old).not.toContain('26 findings to adjudicate');
-    expect(markup([run], [], { ...adjudicating, closed: true }, position)).not.toContain('Next review waits for');
+    expect(markup([run], [], { ...adjudicating, closed: true }, position)).not.toContain('after #138');
     // The pending review uses the last round: nothing comes next (#142 CLI, 12 Dec 2026).
     const last = markup([run], [], { ...adjudicating, used: adjudicating.maximum - 1 }, position);
     expect(last).toContain('No further reviews');
-    expect(last).not.toContain('Next review waits for');
+    expect(last).not.toContain('after #138');
   });
 });

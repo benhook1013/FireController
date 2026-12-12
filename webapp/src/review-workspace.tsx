@@ -2387,10 +2387,11 @@ function ReviewLane({
           : 'Needs adjudication'
       : undefined;
   const currentObligation = !!ownAdjudication || (fixesDue ?? 0) > 0;
-  const nextStatus =
+  const nextTarget = `#${blockedBy}${channelName && !waitingForParent && !stackWaitOn ? ` ${channelName}` : ''}`;
+  const nextAfter =
     // No "next review" when the pending ones already use the last rounds.
     blockedBy && ownAdjudication && roundProgressHasMore(progress)
-      ? `Next review waits for #${blockedBy}${channelName && !waitingForParent && !stackWaitOn ? ` ${channelName}` : ''}`
+      ? { text: `after ${nextTarget}`, detail: `The next review waits for ${nextTarget}.` }
       : undefined;
   const providerRetry =
     waitIsProviderRetry && waiting ? (
@@ -2481,19 +2482,14 @@ function ReviewLane({
         history={lastStopDetail}
         fixesDue={fixesDue}
         adjudication={ownAdjudication}
+        nextAfter={nextAfter}
         nextStatus={
-          nextStatus || providerRetry || (ownAdjudication && queued && !roundStop) ? (
+          providerRetry || (!nextAfter && ownAdjudication && queued && !roundStop) ? (
             <span className="review-lane-current-state">
-              {nextStatus ? (
-                <span>{nextStatus}</span>
-              ) : (
-                ownAdjudication &&
-                queued &&
-                !roundStop && (
-                  <span>
-                    <DetailParts text={queueLabel(progress?.queue)} />
-                  </span>
-                )
+              {!nextAfter && ownAdjudication && queued && !roundStop && (
+                <span>
+                  <DetailParts text={queueLabel(progress?.queue)} />
+                </span>
               )}
               {providerRetry}
             </span>

@@ -38,7 +38,7 @@
   heading: +01 | #6 Change 6
   strip: Review queue | Based on develop | Required CI: Success {ok} | Merge: Ready {ok}
   Hosted CodeRabbit [waiting]: 0 runs | Waiting for #1 Hosted | 2 to 4 more reviews · Clean streak 0/2
-  CLI CodeRabbit [waiting]: 0 runs | 1 review to adjudicate | Next review waits for #1 CLI | 1 to 3 further reviews · Clean streak 0/2
+  CLI CodeRabbit [waiting]: 0 runs | 1 review to adjudicate | 1 to 3 further reviews · after #1 CLI · Clean streak 0/2
 
 ## To adjudicate, last round pending
   heading: +01 | #7 Change 7
