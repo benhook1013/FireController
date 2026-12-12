@@ -624,7 +624,7 @@ describe('truthful stored review presentation', () => {
     expect(html).not.toContain('CI status is unknown.');
     expect(markup(<ReviewPullFacts pull={{ ...pull(2), ci_state: 'unknown' }} />)).toContain('>Checking CI</span>');
   });
-  it('identifies incomplete Hosted history without calling healthy PR checks a GitHub retry', () => {
+  it('hides incomplete Hosted history without calling healthy PR checks a GitHub retry', () => {
     const observation = {
       state: 'retrying' as const,
       checked_at: '2026-10-23T13:24:02Z',
@@ -633,14 +633,11 @@ describe('truthful stored review presentation', () => {
       hosted_error: 'external_hosted_identity_unproven',
     };
     const html = markup(<ReviewPullFacts pull={{ ...pull(2), observation }} />);
-    expect(html).toContain('Hosted history: Incomplete');
-    expect(html).toContain('See CodeRabbit on GitHub for the full review history.');
-    expect(html).toContain('Last successful PR check:');
+    expect(html).not.toContain('review-observation-badge');
     expect(html).not.toContain('GitHub: Retrying');
     for (const error of ['provider_unavailable', 'provider_rate_limited', 'ci_refresh_unavailable']) {
       const failed = markup(<ReviewPullFacts pull={{ ...pull(2), observation: { ...observation, error } }} />);
       expect(failed).toContain('GitHub: Retrying');
-      expect(failed).not.toContain('Hosted history: Incomplete');
       if (error === 'ci_refresh_unavailable') {
         expect(failed).toContain('Couldn’t refresh CI.');
       }
@@ -1840,7 +1837,7 @@ describe('retained CI explanation', () => {
     };
     for (const ci_state of ['success', 'pending', 'unknown'] as const) {
       const html = markup(<ReviewPullFacts pull={{ ...pull(7), ci_state, observation }} />);
-      expect(html).toContain('Hosted history: Incomplete');
+      expect(html).not.toContain('review-observation-badge');
       expect(html).not.toContain('CI unverified');
       expect(html).toContain(ci_state === 'success' ? '>Required CI: Success</span>' : '>Checking CI</span>');
     }

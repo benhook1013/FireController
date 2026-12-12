@@ -451,10 +451,14 @@ export function missingPullFacts(pull: ReviewPullSummary): string[] {
 }
 function ReviewObservationBadge({ value }: { value: ReviewPullSummary['observation'] }) {
   if (!value || ['current', 'not_enrolled', 'waiting'].includes(value.state)) return null;
-  const hostedOnly =
+  // Incomplete Hosted history alone is not shown: it blocks nothing, and as a
+  // strip item it broke the row's alignment.
+  if (
     value.state === 'retrying' &&
     value.error === 'external_hosted_identity_unproven' &&
-    value.hosted_error === value.error;
+    value.hosted_error === value.error
+  )
+    return null;
   const localChecks: Record<string, [string, string]> = {
     controller_timeout: ['Controller: Timed out', 'FireController reached its check deadline for this PR.'],
     controller_canceled: ['Controller: Check canceled', 'FireController canceled this PR’s check.'],
@@ -468,10 +472,8 @@ function ReviewObservationBadge({ value }: { value: ReviewPullSummary['observati
     provider_rate_limited: 'GitHub’s request limit was reached.',
     ci_refresh_unavailable: 'Couldn’t refresh CI.',
   };
-  const reason = hostedOnly
-    ? 'See CodeRabbit on GitHub for the full review history.'
-    : (local?.[1] ?? reasons[value.error ?? '']);
-  const text = hostedOnly ? 'Hosted history: Incomplete' : (local?.[0] ?? `GitHub: ${reviewLabel(value.state)}`);
+  const reason = local?.[1] ?? reasons[value.error ?? ''];
+  const text = local?.[0] ?? `GitHub: ${reviewLabel(value.state)}`;
   const title = [text, reason, checked].filter(Boolean).join(' ');
   return (
     <span className="badge neutral review-observation-badge" title={title}>
