@@ -12,7 +12,7 @@ func TestProjectManagerConfiguresPolicyAndExecutionWithReplayReauthorization(t *
 	}
 	scope := f.scope(t, attemptProject, f.writer, false)
 	revision := int64(0)
-	initial := Configuration{ExpectedRevision: &revision, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{2}, Channels: []string{"cli"}}
+	initial := Configuration{ExpectedRevision: &revision, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{2}, Channels: []string{"cli"}, QueueSortMode: "manual"}
 	_, err := f.e.Configure(t.Context(), scope, "manager-cannot-bind", initial)
 	attemptCode(t, err, "operator_capability_binding_required")
 	if _, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "operator-initial-binding", initial); err != nil {
@@ -26,6 +26,10 @@ func TestProjectManagerConfiguresPolicyAndExecutionWithReplayReauthorization(t *
 	attemptCode(t, err, "operator_capability_binding_required")
 	if _, err = f.e.Configure(t.Context(), scope, "owner-config", config); err != nil {
 		t.Fatal("manager execution config refused", err)
+	}
+	stored, err := f.e.ReadExecutionConfiguration(t.Context(), scope)
+	if err != nil || stored.QueueSortMode != "manual" {
+		t.Fatalf("manager update lost stored sort mode: %+v %v", stored, err)
 	}
 	policy := policyInput(0)
 	if _, err := f.e.ConfigurePolicy(t.Context(), scope, "owner-policy", policy); err != nil {

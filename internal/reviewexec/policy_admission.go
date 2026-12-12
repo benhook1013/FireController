@@ -49,10 +49,27 @@ func (e *Engine) currentExecutionContext(ctx context.Context, tx *sql.Tx, operat
 	return e.executionContext(ctx, tx, operation, false)
 }
 
+// A paused pull cannot start new work, but may still preserve verified negative
+// scheduling evidence. Only the typed pause is ignored; unreadable state is not.
+func requirePullSchedulingForAdmission(ctx context.Context, tx *sql.Tx, project string, pull int64, retainCooldown bool) error {
+	err := requirePullScheduling(ctx, tx, project, pull)
+	var paused *core.Error
+	if retainCooldown && errors.As(err, &paused) && paused.Code == "pull_scheduling_paused" {
+		return nil
+	}
+	return err
+}
+
 // A cooldown is retained negative evidence, not admission. Project pause may
 // delay its retry without discarding it; all other authority checks still apply.
 func (e *Engine) executionContext(ctx context.Context, tx *sql.Tx, operation Operation, retainCooldown bool) (ExecutionContext, error) {
 	result := ExecutionContext{Operation: operation}
+	if err := requirePullSchedulingForAdmission(ctx, tx, operation.ProjectID, operation.PullNumber, retainCooldown); err != nil {
+		return ExecutionContext{}, err
+	}
+	if err := e.requireAutomaticOperationWithCooldownRetention(ctx, tx, operation, retainCooldown); err != nil {
+		return ExecutionContext{}, err
+	}
 	if err := requireSourceObligationsClear(ctx, tx, operation.ProjectID, operation.PullNumber); err != nil {
 		return ExecutionContext{}, err
 	}

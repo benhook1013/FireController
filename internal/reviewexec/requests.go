@@ -16,6 +16,9 @@ func validateConfigurationShape(c Configuration) error {
 	if !identifier.MatchString(c.CapabilityID) || c.ExpectedRevision == nil || *c.ExpectedRevision < 0 || c.Mode != "independent" && c.Mode != "stacked" || len(c.Queue) == 0 || len(c.Queue) > 100 || len(c.Channels) == 0 || len(c.Channels) > 2 {
 		return invalid()
 	}
+	if c.QueueSortMode != "" && c.QueueSortMode != "manual" && c.QueueSortMode != "auto" {
+		return invalid()
+	}
 	numbers := map[int64]bool{}
 	for _, n := range c.Queue {
 		if n < 1 || n > 2147483647 || numbers[n] {
@@ -71,6 +74,10 @@ func (e *Engine) Configure(ctx context.Context, scope core.Scope, key string, c 
 			if err != nil {
 				return nil, err
 			}
+		}
+		// Unrelated configuration updates keep the current queue ordering mode.
+		if c.QueueSortMode == "" && revision > 0 {
+			c.QueueSortMode = previous.QueueSortMode
 		}
 		operator, err := core.IsInstanceAdministrator(ctx, tx, scope)
 		if err != nil {
@@ -145,7 +152,7 @@ func (e *Engine) Enqueue(ctx context.Context, scope core.Scope, key string, r Re
 		return nil, invalid()
 	}
 	result, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.request", Target: "requests", Key: key, Request: r}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		return e.enqueueRequestTx(ctx, tx, scope, r)
+		return e.enqueueRequestInLane(ctx, tx, scope, r, true)
 	})
 	if err == nil {
 		select {
@@ -162,7 +169,17 @@ const (
 )
 
 // enqueueRequestTx preserves ordinary admission inside a selection child transaction.
+func reviewRequestCapacityAvailable(ctx context.Context, tx *sql.Tx, project string) (bool, error) {
+	var local, total int
+	err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(CASE WHEN project_id=? THEN 1 ELSE 0 END),0) FROM review_operations WHERE state IN ('queued','preparing','posting','active','uncertain')`, project).Scan(&total, &local)
+	return err == nil && local < requestProjectCapacity && total < requestGlobalCapacity, err
+}
+
 func (e *Engine) enqueueRequestTx(ctx context.Context, tx *sql.Tx, scope core.Scope, r Request) (Receipt, error) {
+	return e.enqueueRequestInLane(ctx, tx, scope, r, false)
+}
+
+func (e *Engine) enqueueRequestInLane(ctx context.Context, tx *sql.Tx, scope core.Scope, r Request, direct bool) (Receipt, error) {
 	c, revision, err := readConfiguration(ctx, tx, scope.ProjectID)
 	if err != nil {
 		return Receipt{}, err
@@ -187,7 +204,27 @@ func (e *Engine) enqueueRequestTx(ctx context.Context, tx *sql.Tx, scope core.Sc
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Receipt{}, err
 	}
+	// An accepted automatic selection occupies the project’s Hosted lane
+	// until it settles. The selection’s own child must still be admitted.
+	if direct && r.Channel == "hosted" {
+		var automatic bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections s
+                JOIN review_automatic_selections a ON a.project_id=s.project_id AND a.selection_id=s.id
+                WHERE s.project_id=? AND s.channel='hosted' AND s.configuration_revision=? AND s.state IN ('queued','selecting'))`,
+			scope.ProjectID, r.ExpectedConfigurationRevision).Scan(&automatic); err != nil {
+			return Receipt{}, err
+		}
+		if automatic {
+			return Receipt{}, core.Fail("review_selection_inflight", "An automatic Hosted selection already holds this lane; wait for the accepted selection.", 409)
+		}
+	}
 	if err := requireSourceObligationsClear(ctx, tx, scope.ProjectID, r.PullNumber); err != nil {
+		return Receipt{}, err
+	}
+	if err := requirePullScheduling(ctx, tx, scope.ProjectID, r.PullNumber); err != nil {
+		return Receipt{}, err
+	}
+	if err := requireExternalHostedSettled(ctx, tx, scope.ProjectID, r.PullNumber, r.Channel); err != nil {
 		return Receipt{}, err
 	}
 	policy, err := readPolicy(ctx, tx, scope.ProjectID)
@@ -197,15 +234,15 @@ func (e *Engine) enqueueRequestTx(ctx context.Context, tx *sql.Tx, scope core.Sc
 	if slices.Contains(policy.Policy.PausedChannels, r.Channel) {
 		return Receipt{}, core.Fail("reviews_paused", "Review execution is paused for this channel.", 409)
 	}
-	var local, total int
-	if err = tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(CASE WHEN project_id=? THEN 1 ELSE 0 END),0) FROM review_operations WHERE state IN ('queued','preparing','posting','active','uncertain')`, scope.ProjectID).Scan(&total, &local); err != nil {
+	available, err := reviewRequestCapacityAvailable(ctx, tx, scope.ProjectID)
+	if err != nil {
 		return Receipt{}, err
 	}
-	if local >= requestProjectCapacity || total >= requestGlobalCapacity {
+	if !available {
 		return Receipt{}, core.Fail("overloaded", "Review request capacity is occupied; recover or finish existing operations.", 503)
 	}
 	id, at := core.NewID("review_operation"), stamp()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO review_operations(id,project_id,actor_id,worker_id,configuration_revision,policy_revision,capability_fingerprint,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,'queued',1,'','',?,?)`, id, scope.ProjectID, scope.PrincipalID, scope.WorkerID, revision, policy.Revision, e.capabilities[c.CapabilityID].Fingerprint, r.PullNumber, r.Channel, r.HeadSHA, at, at); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO review_operations(id,project_id,actor_id,worker_id,configuration_revision,policy_revision,capability_fingerprint,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,allow_out_of_order,override_file_limit) VALUES(?,?,?,?,?,?,?,?,?,?,'queued',1,'','',?,?,?,?)`, id, scope.ProjectID, scope.PrincipalID, scope.WorkerID, revision, policy.Revision, e.capabilities[c.CapabilityID].Fingerprint, r.PullNumber, r.Channel, r.HeadSHA, at, at, r.AllowOutOfOrder, r.OverrideFileLimit); err != nil {
 		return Receipt{}, err
 	}
 	if err = bindRoundControl(ctx, tx, Operation{ID: id, ProjectID: scope.ProjectID, PullNumber: r.PullNumber, Channel: r.Channel}); err != nil {
@@ -268,6 +305,21 @@ func isRetainedOperationDecodeError(err error) bool {
 }
 
 func readOperationBase(ctx context.Context, tx EvidenceQuery, project, id string) (Operation, error) {
+	o, err := readOperationWithWait(ctx, tx, project, id)
+	if err != nil {
+		return o, err
+	}
+	retry, err := readSourceRetry(ctx, tx, o)
+	if err == nil && retry != nil {
+		if o.Wait == nil {
+			o.Wait = &OperationWait{}
+		}
+		o.Wait.SourceRetry = retry
+	}
+	return o, err
+}
+
+func readOperationWithWait(ctx context.Context, tx EvidenceQuery, project, id string) (Operation, error) {
 	o, err := readOperationIdentity(ctx, tx, project, id)
 	if err == nil {
 		o.Wait, err = readOperationWait(ctx, tx, o)

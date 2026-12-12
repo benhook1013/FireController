@@ -212,7 +212,7 @@ func TestMixedPendingBatchUnconfirmedExitsKeepReplay(t *testing.T) {
 	e := &Engine{}
 	prefix := pendingScanPosition{"2020", "prefix"}
 	timedOut := pendingScanPosition{"2021", "slow"}
-	receipt := pendingExhaustion{prefix, timedOut}
+	receipt := pendingExhaustion{beforeTimedOut: prefix, timedOut: timedOut}
 	e.pendingScanCursor[0] = prefix
 	e.pendingScanTimeout[0] = timedOut
 	for _, x := range []struct{ examined, overloaded bool }{{false, false}, {true, true}, {false, true}} {
@@ -238,7 +238,7 @@ func TestMixedPendingWorkerKeepsReplayOnOverloadCancelAndEarlyClaim(t *testing.T
 	}
 	replay := pendingScanPosition{}
 	slow := pendingScanPosition{"2020", "slow"}
-	receipt := pendingExhaustion{replay, slow}
+	receipt := pendingExhaustion{beforeTimedOut: replay, timedOut: slow}
 	f.e.pendingScanTimeout[0] = slow
 	assertReplay := func() {
 		t.Helper()
@@ -279,4 +279,21 @@ func TestMixedPendingWorkerKeepsReplayOnOverloadCancelAndEarlyClaim(t *testing.T
 		t.Fatal("wrong early claim", chosen, err)
 	}
 	assertReplay()
+}
+
+func TestFullPendingWindowAdvancesAfterCompleteRefusal(t *testing.T) {
+	e := &Engine{}
+	before := pendingScanPosition{createdAt: "2026-01-01T00:00:00Z", id: "before"}
+	last := pendingScanPosition{createdAt: "2026-01-01T00:00:01Z", id: "last"}
+	e.pendingScanCursor[0] = before
+	receipt := pendingExhaustion{afterFullBatch: last}
+	e.finishPendingBatch(0, receipt, false, false)
+	e.finishPendingBatch(0, receipt, true, true)
+	if got := e.pendingScanCursor[0]; got != before {
+		t.Fatalf("incomplete examination advanced the cursor: %+v", got)
+	}
+	e.finishPendingBatch(0, receipt, true, false)
+	if got := e.pendingScanCursor[0]; got != last {
+		t.Fatalf("completed batch did not advance the cursor: %+v", got)
+	}
 }

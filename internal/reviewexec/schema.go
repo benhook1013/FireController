@@ -5,7 +5,11 @@ import (
 	"database/sql"
 	"github.com/benhook1013/FireController/internal/adoptionholds"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
+
+const ReviewObservedEventIndexDomain = "review_observed_event_index"
+const ReviewObservedEventIndexSQL = `CREATE INDEX review_observed_event_owner ON events(project_id,resource_id,revision) WHERE event_type='review.observed'`
 
 func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if _, err := retainedComparisonSchema(ctx, store.DB()); err != nil {
@@ -56,6 +60,10 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		`ALTER TABLE review_execution_reservations ADD COLUMN execution_ended_at TEXT NOT NULL DEFAULT ''`,
 		`DROP INDEX review_reservations_cli_account`,
 		`CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli' AND execution_ended_at=''`,
+	}, {
+		// Parallel CLI runs are bounded by admission accounting, not one slot.
+		`DROP INDEX review_reservations_cli_account`,
+		`CREATE INDEX review_reservations_cli_live ON review_execution_reservations(provider,account) WHERE action_class='cli' AND execution_ended_at=''`,
 	}}, backfillExecutionSchema); err != nil {
 		return err
 	}
@@ -69,6 +77,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		`CREATE INDEX review_transitions_exhaustion_time ON review_execution_transitions(rtrim(created_at,'Z') DESC,attempt_id,revision) WHERE state='held' AND reason='allowance_exhausted'`,
 		`CREATE INDEX review_transitions_exhaustion_attempt ON review_execution_transitions(attempt_id,rtrim(created_at,'Z')) WHERE state='held' AND reason='allowance_exhausted'`,
 	}, []string{`CREATE INDEX review_operations_draft_probe ON review_operations(id) WHERE state='queued' AND channel='cli' AND reason='cli_draft_wait'`}); err != nil {
+		return err
+	}
+	// Retention deletion probes each transaction's bounded owner set, not
+	// the project's full retained event stream.
+	if err := store.EnsureSchema(ctx, ReviewObservedEventIndexDomain, []string{ReviewObservedEventIndexSQL}); err != nil {
 		return err
 	}
 	if err := EnsureEvidenceSchema(ctx, store); err != nil {
@@ -101,7 +114,25 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if err := EnsureSelectionSchema(ctx, store); err != nil {
 		return err
 	}
-	return EnsureFrontSchema(ctx, store)
+	if err := EnsureFrontSchema(ctx, store); err != nil {
+		return err
+	}
+	if err := sourceRetrySchema(ctx, store); err != nil {
+		return err
+	}
+	if err := ensureIntentRebindingSchema(ctx, store); err != nil {
+		return err
+	}
+	if err := store.EnsureSchema(ctx, "review_queue_priority", []string{reviews.QueuePrioritySchema}); err != nil {
+		return err
+	}
+	if err := EnsureSchedulingSchema(ctx, store); err != nil {
+		return err
+	}
+	if err := ensureDecisionHistorySchema(ctx, store); err != nil {
+		return err
+	}
+	return hostedContinuationSchema(ctx, store)
 }
 
 // Execution migration nine rebuilds attempts independently of the comparison
@@ -116,11 +147,7 @@ func backfillExecutionSchema(ctx context.Context, conn *sql.Conn) error {
 		return err
 	}
 	if comparisonExists {
-		for _, statement := range comparisonAttemptTriggerRepairSQL() {
-			if _, err := conn.ExecContext(ctx, statement); err != nil {
-				return err
-			}
-		}
+		return ensureComparisonAttemptTriggersTx(ctx, conn)
 	}
 	return nil
 }

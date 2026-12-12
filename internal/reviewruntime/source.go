@@ -121,6 +121,42 @@ func (r *sourceReads) ParentPull(ctx context.Context, repository, branch string)
 	return value, err
 }
 
+// resolvePreparationSource can retain the same intent generation's identity
+// when a trusted provider observation establishes a new open comparison. It is
+// intentionally not used by dispatch, which never changes its prepared source.
+func resolvePreparationSource(ctx context.Context, engine *reviewexec.Engine, reads *sourceReads, repositoryID int64, configuration reviewexec.Configuration, operation reviewexec.Operation) (reviewexec.SourcePlan, []reviewexec.SourcePlan, error) {
+	plan, predecessors, err := resolveReviewSource(ctx, engine, reads, repositoryID, configuration, operation)
+	var refusal *core.Error
+	if !errors.As(err, &refusal) || refusal.Code != "review_held" {
+		return plan, predecessors, err
+	}
+	details, _ := refusal.Details.(map[string]string)
+	if details["reason"] != "target_changed" {
+		return plan, predecessors, err
+	}
+	repo := reads.repositories[repositoryID]
+	pull := reads.pulls[sourcePullKey{repo.FullName, operation.PullNumber}]
+	if pull.HeadSHA == "" || pull.HeadSHA == operation.HeadSHA {
+		return plan, predecessors, err
+	}
+	request := operationRequest(operation)
+	request.HeadSHA = pull.HeadSHA
+	verified, replacementErr := reviewexec.ResolveSource(ctx, reads, repositoryID, configuration, request)
+	if replacementErr != nil {
+		var provider *reviewprovider.Error
+		if errors.As(replacementErr, &provider) && ((provider.Code == "provider_rate_limited" && !provider.OutcomeUnknown) || (operation.Channel == "cli" && provider.RetryableSourceRead())) {
+			return plan, predecessors, replacementErr
+		}
+		return plan, predecessors, err
+	}
+	return plan, predecessors, &reviewexec.IntentSourceChanged{Source: reviewexec.SourceObservation{
+		RepositoryID: verified.Repository.ID, RepositoryName: verified.Repository.FullName,
+		PullNumber: verified.Pull.Number, HeadSHA: verified.Pull.HeadSHA, BaseSHA: verified.Pull.BaseSHA,
+		BaseRef: verified.Pull.BaseRef, ParentPullNumber: verified.ParentPullNumber,
+		ParentSHA: verified.ParentSHA, ObservedAt: verified.ObservedAt,
+	}}
+}
+
 func resolveReviewSource(ctx context.Context, engine *reviewexec.Engine, reads *sourceReads, repositoryID int64, configuration reviewexec.Configuration, operation reviewexec.Operation) (reviewexec.SourcePlan, []reviewexec.SourcePlan, error) {
 	plan, err := reviewexec.ResolveSource(ctx, reads, repositoryID, configuration, operationRequest(operation))
 	if err != nil {
@@ -254,12 +290,22 @@ func reviewPredecessorHold(number int64, cause string) error {
 	return &core.Error{Code: "review_held", Message: "An ancestor has not completed discovery in the selected channel.", Status: 409, Details: map[string]string{"reason": "predecessor_unfinished", "pull_number": strconv.FormatInt(number, 10), "cause": cause}}
 }
 
-// Only the existing, read-only source-resolution rate refusal can qualify for
-// a retry. Other errors retain their exact type and diagnostics.
+// Attribute a qualified read-only source rate refusal. Other errors retain
+// their exact type and diagnostics.
 func sourceResolutionError(err error) error {
 	var provider *reviewprovider.Error
 	if errors.As(err, &provider) && provider.Code == "provider_rate_limited" && !provider.OutcomeUnknown {
 		return reviewexec.PreparationFailureAt("source_resolution", err)
 	}
 	return err
+}
+
+// Automatic CLI preparation may reconsider a narrowly classified temporary
+// source read failure once. Hosted diagnostics and admission are unchanged.
+func cliSourceResolutionError(err error) error {
+	var provider *reviewprovider.Error
+	if errors.As(err, &provider) && provider.RetryableSourceRead() {
+		return reviewexec.PreparationFailureAt("source_resolution", err)
+	}
+	return sourceResolutionError(err)
 }

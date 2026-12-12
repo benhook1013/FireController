@@ -29,7 +29,7 @@ func TestCLIWaitEstimateProjectionPreservesBaselineAndVersionContract(t *testing
 		}
 	}
 	// Projection must not mutate shared provenance, comparison or retry time.
-	old := operationWaitForResponse(original.Wait, "cli", "2")
+	old := operationWaitForResponse(original.Wait, "cli", "2", false)
 	if old.CLIAllowance != nil || original.Wait.CLIAllowance == nil || old.RetryNotBefore != original.Wait.RetryNotBefore {
 		t.Fatal("version projection changed wait", old, original.Wait)
 	}
@@ -45,7 +45,7 @@ func TestCLIWaitEstimateProjectionPreservesBaselineAndVersionContract(t *testing
 	copy.FullCapacityInMS = &zero
 	wait := *original.Wait
 	wait.CLIAllowance = &copy
-	raw, err := json.Marshal(operationWaitForResponse(&wait, "cli", "3"))
+	raw, err := json.Marshal(operationWaitForResponse(&wait, "cli", "3", false))
 	if err != nil || !strings.Contains(string(raw), `"full_capacity_in_ms":0`) {
 		t.Fatal("lost zero estimate", string(raw), err)
 	}

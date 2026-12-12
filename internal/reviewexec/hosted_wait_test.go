@@ -1048,3 +1048,169 @@ func TestHostedCooldownOffsetDeadlineRejected(t *testing.T) {
 		t.Fatal("invalid offset altered retained state")
 	}
 }
+
+func TestHostedContinuationManualSelectionSupersessionScope(t *testing.T) {
+	for _, target := range []struct {
+		name     string
+		expected *int64
+	}{{"untargeted", nil}, {"explicit", new(int64)}} {
+		t.Run(target.name, func(t *testing.T) {
+			f := selectionFixture(t)
+			const front, other int64 = 2, 4
+			if target.expected != nil {
+				*target.expected = front
+			}
+			receipt, _ := selectionEnqueue(t, f, "later-manual-selection", "hosted", target.expected)
+			check := func(pull int64, want bool) {
+				t.Helper()
+				tx, err := f.store.DB().BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				c := &hostedContinuation{Project: attemptProject}
+				got, err := hostedContinuationSuperseded(t.Context(), tx, c, pull)
+				if err != nil || got != want {
+					t.Fatalf("pull %d: superseded=%t, want %t, err=%v", pull, got, want, err)
+				}
+			}
+			check(other, false)
+			check(front, target.expected != nil)
+
+			selectionNext(t, f, &refreshTestReader{})
+			run := selectionRead(t, f, receipt.ID)
+			if run.State != "selected" || run.OperationID == "" {
+				t.Fatal("expected a real selected Hosted operation", run)
+			}
+			timerControl(t, f, run.OperationID, "cancel", "cancel-selected")
+			// After cancellation, the same-pull request remains in the audit
+			// log; no queued operation is needed to prove supersession.
+			check(front, true)
+			check(other, false)
+		})
+	}
+}
+
+func TestRetainedHostedSelectionKeepsExternalSettlementWait(t *testing.T) {
+	run := Run{Channel: "hosted", State: "held", Reason: "external_hosted_pending"}
+	if !continuationSelectionWait(run) {
+		t.Fatal("a blocked external result must not strand the retained selection")
+	}
+	run.OperationID = "already-owned-native-operation"
+	if continuationSelectionWait(run) {
+		t.Fatal("an already-owned operation cannot be resumed as a read-only selection")
+	}
+}
+
+func TestHostedContinuationSupersessionUsesAcceptedEventFloor(t *testing.T) {
+	for _, kind := range []string{"native request", "explicit selection"} {
+		t.Run(kind, func(t *testing.T) {
+			f := selectionFixture(t)
+			const front int64 = 2
+			request := func(key string) string {
+				t.Helper()
+				if kind == "explicit selection" {
+					expected := front
+					receipt, _ := selectionEnqueue(t, f, key, "hosted", &expected)
+					return receipt.ID
+				}
+				receipt := f.enqueue(t, attemptProject, key, "hosted", front, 1)
+				timerControl(t, f, receipt.ID, "cancel", "cancel-"+key)
+				return receipt.ID
+			}
+			prior := request("same-target-before")
+			var accepted int64
+			if err := f.store.DB().QueryRow(`SELECT sequence FROM events WHERE project_id=? AND resource_id=?
+				AND event_type IN('review.requested','review.selection_requested')`, attemptProject, prior).Scan(&accepted); err != nil || accepted <= 0 {
+				t.Fatalf("fixture did not identify the accepted event: %d %v", accepted, err)
+			}
+			check := func(floor int64, want bool) {
+				t.Helper()
+				tx, err := f.store.DB().BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				got, err := hostedContinuationSuperseded(t.Context(), tx, &hostedContinuation{Project: attemptProject, Event: floor}, front)
+				if err != nil || got != want {
+					t.Fatalf("event floor %d: superseded=%t, want %t, err=%v", floor, got, want, err)
+				}
+			}
+			// At the exact acceptance boundary an explicit selection has
+			// not created a separate, legitimately newer child request.
+			check(accepted, false)
+			if kind == "explicit selection" {
+				selectionNext(t, f, &refreshTestReader{})
+				run := selectionRead(t, f, prior)
+				if run.State != "selected" || run.OperationID == "" {
+					t.Fatal("expected a selected same-target operation", run)
+				}
+				timerControl(t, f, run.OperationID, "cancel", "cancel-before-floor")
+			}
+			var floor int64
+			if err := f.store.DB().QueryRow("SELECT max(sequence) FROM events").Scan(&floor); err != nil || floor < accepted {
+				t.Fatalf("missing archived cutoff: %d %v", floor, err)
+			}
+			check(floor, false)
+			check(floor+1, false)
+			request("same-target-after")
+			check(floor, true)
+		})
+	}
+}
+
+func TestHostedCooldownCoexistsWithCurrentSourceRetry(t *testing.T) {
+	f, original, in, now := queuedCooldown(t)
+	*now = in.Observation.RetryNotBefore.Add(time.Second)
+	f.e.attemptNow = func() time.Time { return *now }
+	f.e.sourceReadGroups = map[string]string{"test-capability": strings.Repeat("a", 64)}
+	next := f.start(t, attemptProject, Receipt{ID: original.OperationID})
+	scheduled, err := f.e.ScheduleSourceRetry(t.Context(), attemptProject, next.ID, next.Revision, sourceFailure(*now))
+	if err != nil || !scheduled {
+		t.Fatal(scheduled, err)
+	}
+	o := bindingOperation(t, f, f.scope(t, attemptProject, f.writer, false), original.OperationID)
+	if o.Wait == nil || o.Wait.BaselineAttemptID != original.ID || o.Wait.SourceRetry == nil || o.Wait.SourceRetry.AttemptID != next.ID {
+		t.Fatal(o)
+	}
+}
+
+func TestHostedCooldownRetainsNegativeEvidenceDuringPullPause(t *testing.T) {
+	f, a, in := cooldownObservationFixture(t)
+	scope := f.scope(t, attemptProject, f.writer, false)
+	zero, paused := int64(0), true
+	if _, err := f.e.ConfigurePullScheduling(t.Context(), scope, "pause-for-negative-evidence", in.Anchor.PullNumber, PullSchedulingRequest{ExpectedRevision: &zero, Paused: &paused}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.RecordHostedCooldown(t.Context(), attemptProject, a.ID, a.Revision, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.ScheduleHostedCooldown(t.Context(), attemptProject, a.ID, a.Revision); err != nil {
+		t.Fatal(err)
+	}
+	o := bindingOperation(t, f, scope, a.OperationID)
+	if o.State != "queued" || o.Wait == nil || o.Wait.BaselineAttemptID != a.ID {
+		t.Fatal(o)
+	}
+	f.e.schedulingNow = func() time.Time { return in.Observation.RetryNotBefore.Add(time.Second) }
+	started, err := f.e.StartAttempt(t.Context(), attemptProject, a.OperationID)
+	if started.ID != "" {
+		t.Fatal(started, err)
+	}
+	attemptCode(t, err, "pull_scheduling_paused")
+}
+
+func TestHostedContinuationKeepsOrdinaryRoutedFindingWait(t *testing.T) {
+	run := Run{Channel: "hosted", State: "held", Reason: "routed_findings_pending"}
+	if !continuationSelectionWait(run) {
+		t.Fatal("a pending route stranded an operation-free continuation")
+	}
+	run.OperationID = "already-owned"
+	if continuationSelectionWait(run) {
+		t.Fatal("an owned operation is not a read-only selection")
+	}
+	run = Run{Channel: "hosted", State: "held", Reason: "predecessor_unfinished"}
+	if !continuationSelectionWait(run) {
+		t.Fatal("an unfinished predecessor stranded a read-only continuation")
+	}
+}

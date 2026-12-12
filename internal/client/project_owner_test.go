@@ -64,7 +64,7 @@ func TestProjectOwnerClientActualScopedManagement(t *testing.T) {
 	checkError(t, err, "review_conflict")
 	initial := client.ConfigureReviewExecutionRequest{CapabilityID: "owner-capability", Mode: "independent", Queue: []int64{2}, Channels: []string{"cli", "hosted"}}
 	f.call(t, "POST", "/api/v1/projects/"+f.project+"/reviews/execution/configuration", f.admin, f.sender, initial)
-	config := client.ConfigureReviewExecutionRequest{ExpectedRevision: 1, CapabilityID: "owner-capability", Mode: "independent", Queue: []int64{2}, Channels: []string{"cli", "hosted"}}
+	config := client.ConfigureReviewExecutionRequest{ExpectedRevision: 1, CapabilityID: "owner-capability", Mode: "independent", QueueSortMode: "manual", Queue: []int64{2}, Channels: []string{"cli", "hosted"}}
 	_, err = writer.ConfigureReviewExecution(t.Context(), "writer-execution", config)
 	checkError(t, err, "forbidden")
 	configured, err := owner.ConfigureReviewExecution(t.Context(), "owner-execution", config)
@@ -72,7 +72,7 @@ func TestProjectOwnerClientActualScopedManagement(t *testing.T) {
 		t.Fatalf("configuration: %+v error: %#v", configured, err)
 	}
 	current, err := reader.ReviewExecution(t.Context())
-	if err != nil || current.Queue == nil || len(current.Queue) != 1 {
+	if err != nil || current.Queue == nil || len(current.Queue) != 1 || current.QueueSortMode != "manual" {
 		t.Fatal(current, err)
 	}
 	worker, err := writer.CreateWorker(t.Context(), "create-inspector", client.CreateWorkerRequest{Name: "Inspector"})

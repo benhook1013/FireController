@@ -99,7 +99,7 @@ func TestCancelledUnqueriedRetryHistoryRequiresExactProof(t *testing.T) {
 			case "evidence":
 				admissionSQL(t, f, `INSERT INTO review_execution_evidence VALUES('bad-evidence',?,?,?,'{}','bad')`, attemptProject, retry.ID, o.ID)
 			case "reservation":
-				admissionSQL(t, f, `INSERT INTO review_execution_reservations VALUES(?,901,2,'hosted',?,?)`, retry.Provider, retry.Account, retry.ID)
+				admissionSQL(t, f, `INSERT INTO review_execution_reservations(provider,repository_id,pull_number,action_class,account,attempt_id) VALUES(?,901,2,'hosted',?,?)`, retry.Provider, retry.Account, retry.ID)
 			}
 			before := deadlineRuntimeState(t, f)
 			if wait, err := readOperationWait(t.Context(), f.store.DB(), o); wait != nil || err == nil {

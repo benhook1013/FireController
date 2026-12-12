@@ -495,3 +495,46 @@ func TestReviewOperationControlConflictRecoveryIsExplicit(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewOperationRetainsTypedCurrentSourceRetry(t *testing.T) {
+	for _, compact := range []bool{false, true} {
+		t.Run(boolName(compact), func(t *testing.T) {
+			op := sampleReviewOperation()
+			op.Channel, op.State, op.AttemptID, op.Reason = "hosted", "queued", "", ""
+			retry := client.ReviewSourceRetry{
+				AttemptID: "review_attempt_" + strings.Repeat("b", 32), ObservedAt: "2026-01-01T00:09:00Z",
+				RetryNotBefore: "2026-01-01T00:10:00Z", Sequence: 1,
+			}
+			op.Wait = &client.ReviewOperationWait{SourceRetry: &retry}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/instance" {
+					handshake(w)
+					return
+				}
+				if r.Header.Get("X-FC-Operation-Wait") != "3" {
+					t.Error("current wait extension not negotiated")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if compact {
+					_ = json.NewEncoder(w).Encode(client.ReviewOperationStatus{ID: op.ID, PullNumber: op.PullNumber, Channel: op.Channel, State: op.State, Revision: op.Revision, Stage: "queued", UpdatedAt: op.UpdatedAt, NextAction: "wait", Wait: op.Wait})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(op)
+			}))
+			defer server.Close()
+			c := newClient(t, server)
+			var got *client.ReviewOperationWait
+			var err error
+			if compact {
+				v, readErr := c.ReviewOperationStatus(t.Context(), op.ID)
+				got, err = v.Wait, readErr
+			} else {
+				v, readErr := c.ReviewOperation(t.Context(), op.ID)
+				got, err = v.Wait, readErr
+			}
+			if err != nil || got == nil || got.SourceRetry == nil || *got.SourceRetry != retry {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}

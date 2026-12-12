@@ -120,7 +120,7 @@ func readPolicy(ctx context.Context, tx *sql.Tx, project string) (PolicyRecord, 
 		return PolicyRecord{}, err
 	}
 	if len(body) > 1024 || strictjson.Decode([]byte(body), &record.Policy) != nil || !validPolicy(record.Policy) {
-		return PolicyRecord{}, core.Fail("storage_unavailable", "Stored project review policy is unavailable.", 500)
+		return PolicyRecord{}, automaticProjectStateFailure("storage_unavailable", "Stored project review policy is unavailable.", 500)
 	}
 	return record, nil
 }

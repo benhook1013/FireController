@@ -11,20 +11,14 @@ import (
 // without provider calls or current freshness checks. A wait row may remain as
 // immutable-history attribution after its current scheduling intent has ended.
 func ValidateOperationWaitsSnapshot(ctx context.Context, tx *sql.Tx) error {
-	// This slice cannot create or interpret the later source-retry domain.
-	// Refuse that schema before interpreting an ordinary predecessor wait.
-	if _, err := restoredDomain(ctx, tx, "review_source_retries", "review_source_retries"); err != nil {
-		return err
-	}
-
 	rows, err := tx.QueryContext(ctx, `SELECT coalesce(o.project_id,''),w.operation_id FROM review_operation_waits w LEFT JOIN review_operations o ON o.id=w.operation_id
-		UNION SELECT project_id,id FROM review_operations WHERE reason=?
-		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason=?
+		UNION SELECT project_id,id FROM review_operations WHERE reason IN (?,?,?)
+		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason IN (?,?,?,'intent_source_changed')
 		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a
 		LEFT JOIN review_operations o ON o.id=a.operation_id
 		JOIN review_execution_transitions t ON t.attempt_id=a.id
 		WHERE (o.id IS NULL OR o.attempt_id<>a.id) AND t.reason IN ('allowance_exhausted','hosted_allowance_cooldown')
-		ORDER BY 2`, cliDraftWait, cliDraftWait)
+		ORDER BY 2`, cliDraftWait, CLICapacityBusyReason, sourceGateReason, cliDraftWait, CLICapacityBusyReason, sourceGateReason)
 	if err != nil {
 		return err
 	}
@@ -48,11 +42,14 @@ func ValidateOperationWaitsSnapshot(ctx context.Context, tx *sql.Tx) error {
 }
 
 func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) error {
+	if o.Reason == sourceGateReason && (o.State != "queued" || o.AttemptID != "") {
+		return waitUnavailable()
+	}
 	hasBaseline := o.Wait != nil && o.Wait.BaselineAttemptID != ""
 	if hasBaseline && o.AttemptID == o.Wait.BaselineAttemptID {
 		return waitUnavailable()
 	}
-	if o.Reason == cliDraftWait && (o.Channel != "cli" || o.State != "queued" || o.AttemptID != "") {
+	if (o.Reason == cliDraftWait || o.Reason == CLICapacityBusyReason) && (o.Channel != "cli" || o.State != "queued" || o.AttemptID != "") {
 		return waitUnavailable()
 	}
 	if o.AttemptID == "" {
@@ -83,6 +80,9 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 	var firstDeadline, lastDeadline, baselineDeadline time.Time
 	foundCurrent := o.AttemptID == ""
 	foundDraft := false
+	foundBusy := false
+	foundSource := false
+	foundGate, foundUnused, foundReplacement := false, false, false
 	for _, id := range ids {
 		a, err := readAttempt(ctx, tx, o.ProjectID, id)
 		if err != nil {
@@ -95,10 +95,30 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			foundCurrent = true
 			continue
 		}
+		if replacement, err := historicalIntentReplacement(ctx, tx, o, a); err != nil {
+			return waitDependencyError(err)
+		} else if replacement {
+			foundReplacement = true
+			continue
+		}
 		if a.State == "cancelled" && hasBaseline {
 			if err := validateUnqueriedRetryHistory(ctx, tx, o, a.ID, o.Wait.BaselineAttemptID); err != nil {
 				return err
 			}
+			continue
+		}
+		busyOperation, busy, err := historicalCLICapacityBusyOperation(ctx, tx, o, a)
+		if err != nil {
+			return waitDependencyError(err)
+		}
+		if busy {
+			// The parallel limit can refuse before allowance is read. An
+			// existing record is history, not proof for another preparation.
+			_, err := readCLIAllowanceRecord(ctx, tx, busyOperation, a)
+			if err != nil && !errors.Is(err, errAllowanceObservationAbsent) {
+				return waitDependencyError(err)
+			}
+			foundBusy = true
 			continue
 		}
 		_, draft, err := historicalCLIDraftOperation(ctx, tx, o, a)
@@ -110,6 +130,19 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 		}
 		if draft {
 			foundDraft = true
+			continue
+		}
+		if _, source, err := historicalSourceRetryOperation(ctx, tx, o, a); err != nil {
+			return err
+		} else if source {
+			foundSource = true
+			continue
+		}
+		if original, unused, err := historicalUnusedPreparationOperation(ctx, tx, o, a); err != nil {
+			return err
+		} else if unused {
+			foundUnused = true
+			foundGate = foundGate || original.Reason == sourceGateReason
 			continue
 		}
 		if !hasBaseline {
@@ -179,7 +212,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			return waitUnavailable()
 		}
 	}
-	if !foundCurrent || o.Wait == nil && !foundDraft {
+	if !foundCurrent || o.Reason == sourceGateReason && !foundGate || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundDraft && !foundSource && !foundBusy && !foundUnused && !foundReplacement {
 		return waitUnavailable()
 	}
 	if hasBaseline {

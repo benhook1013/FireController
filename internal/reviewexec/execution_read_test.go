@@ -27,10 +27,10 @@ func TestExecutionConfigurationReadStoredFactsWithoutCapabilityOrMutation(t *tes
 	w := f.request("GET", "/api/v1/projects/"+attemptProject+"/reviews/execution/configuration", f.reader, "", "")
 	var result ExecutionConfiguration
 	var fields map[string]json.RawMessage
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || json.Unmarshal(w.Body.Bytes(), &fields) != nil || len(fields) != 7 {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || json.Unmarshal(w.Body.Bytes(), &fields) != nil || len(fields) != 8 {
 		t.Fatal("stored configuration wire shape", w.Code, w.Body.String())
 	}
-	if result.ProjectID != attemptProject || result.Revision != 2 || result.CapabilityID != "test-capability" || result.Mode != "independent" || !reflect.DeepEqual(result.Queue, []int64{2, 4}) || !reflect.DeepEqual(result.Channels, []string{"cli", "hosted"}) || !result.Paused {
+	if result.ProjectID != attemptProject || result.Revision != 2 || result.CapabilityID != "test-capability" || result.Mode != "independent" || result.QueueSortMode != "auto" || !reflect.DeepEqual(result.Queue, []int64{2, 4}) || !reflect.DeepEqual(result.Channels, []string{"cli", "hosted"}) || !result.Paused {
 		t.Fatal("stored facts were replaced by runnable/default claims", result)
 	}
 	for _, forbidden := range []string{"expected_revision", "account", "fingerprint", "executable", "credential", "path"} {
@@ -40,6 +40,22 @@ func TestExecutionConfigurationReadStoredFactsWithoutCapabilityOrMutation(t *tes
 	}
 	if policyState(t, f) != before || attemptCount(t, f.store, `SELECT count(*) FROM review_operations`) != 0 {
 		t.Fatal("configuration read mutated domain state")
+	}
+}
+
+func TestExecutionConfigurationReadExplicitManualQueueSort(t *testing.T) {
+	f := newAttemptFixture(t)
+	f.configure(t, attemptProject, "test-capability", 0, false)
+	revision := int64(1)
+	config := Configuration{ExpectedRevision: &revision, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{2, 4}, Channels: []string{"cli", "hosted"}, QueueSortMode: "manual"}
+	if _, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "explicit-manual-sort", config); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/projects/" + attemptProject + "/reviews/execution/configuration"
+	w := f.request("GET", path, f.reader, "", "")
+	var result ExecutionConfiguration
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Revision != 2 || result.QueueSortMode != "manual" {
+		t.Fatal("explicit queue sort mode did not round trip", w.Code, w.Body.String())
 	}
 }
 
