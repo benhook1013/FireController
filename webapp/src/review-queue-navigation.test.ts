@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  reviewQueueHeadCursor,
   reviewQueueHeadHash,
   reviewQueueHeadTarget,
   scrollToReviewQueueTarget,
@@ -111,6 +112,25 @@ describe('current queue head navigation', () => {
     ]) {
       expect(reviewQueueHeadTarget(value)).toBe('review-queue');
     }
+  });
+  it('pages forward when a busy repository fills the page with recent merges', () => {
+    const busy = { ...queue([pull(1, 'merged', 0), pull(2, 'merged', 1)], 2), has_more: true, cursor: 'next' };
+    expect(reviewQueueHeadCursor(busy)).toBe('next');
+    expect(reviewQueueHeadTarget(busy)).toBeUndefined();
+    const legacy = { ...queue([pull(1, 'merged')]), has_more: true, cursor: 'next' };
+    expect(reviewQueueHeadCursor(legacy)).toBe('next');
+    expect(reviewQueueHeadCursor({ ...busy, cursor: undefined })).toBeUndefined();
+    expect(reviewQueueHeadTarget({ ...busy, cursor: undefined })).toBe('review-queue');
+    expect(
+      reviewQueueHeadCursor({
+        ...queue([pull(1, 'merged', 0), pull(2, 'open', 1)], 1),
+        cursor: 'next',
+        has_more: true,
+      }),
+    ).toBeUndefined();
+    expect(
+      reviewQueueHeadCursor({ ...queue([pull(1, 'unknown'), pull(2)]), cursor: 'next', has_more: true }),
+    ).toBeUndefined();
   });
   it('waits for rows, ignores live head changes, and resolves a new navigation or reload again', () => {
     const f = fixture(false),

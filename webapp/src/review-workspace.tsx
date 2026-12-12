@@ -42,6 +42,7 @@ import { useRetainedRead } from './retained-read';
 import { RestoringReadingPosition } from './reading-position';
 import {
   reviewQueueHeadHash,
+  reviewQueueHeadCursor,
   reviewQueueHeadTarget,
   useReviewQueueJump,
   useReviewQueuePaginationScroll,
@@ -1112,6 +1113,24 @@ function ReviewQueueWindow({
     !query.isFetching &&
     Boolean(query.error || (!fronts.isFetching && fronts.error && page?.snapshot_id !== query.data?.snapshot_id));
   useReviewQueueJump(jumpPage, location.hash, location.key, restoringPosition, !history, jumpUnavailable);
+  // A head jump follows continuations until the page holding the head loads.
+  // Any manual page change ends the search, so Previous never bounces back.
+  const seekingHead = useRef(jumpToHead && !history);
+  const followedCursor = useRef('');
+  const headCursor =
+    seekingHead.current && !restoringPosition && jumpPage?.cursor !== followedCursor.current
+      ? reviewQueueHeadCursor(jumpPage)
+      : undefined;
+  useEffect(() => {
+    if (!jumpPage || restoringPosition || jumpPage.cursor === followedCursor.current) return;
+    if (!headCursor) {
+      seekingHead.current = false;
+      return;
+    }
+    followedCursor.current = headCursor;
+    paging.next(headCursor);
+    // paging.next is recreated each render; the cursor identifies the step.
+  }, [headCursor, jumpPage, restoringPosition]);
   useEffect(() => {
     if (
       paging.number > 1 &&
@@ -1133,10 +1152,12 @@ function ReviewQueueWindow({
     ...paging,
     reloadRetained: windowSaved && validQueueWindow(window),
     previous: () => {
+      seekingHead.current = false;
       requestPageScroll();
       paging.previous();
     },
     next: (cursor: string) => {
+      seekingHead.current = false;
       requestPageScroll();
       paging.next(cursor);
     },

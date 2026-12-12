@@ -143,6 +143,15 @@ func TestPackagedLargeQueueBrowserSmoke(t *testing.T) {
 
 func seedLargeBrowserQueue(t *testing.T, in browserSmokeInput, data, instance, project, worker, admin string) []int64 {
 	t.Helper()
+	return seedBrowserQueue(t, in, data, instance, project, worker, admin, largeQueueCount, largeQueueMerged, largeQueueRemoved, func(at time.Time, number int64) time.Time {
+		return at.Add(-10 * 24 * time.Hour).Add(time.Duration(number) * time.Minute)
+	})
+}
+
+// seedBrowserQueue stores count PRs: 1..merged merged at mergedAt, the rest
+// open; retained and the last PR carry one finished run.
+func seedBrowserQueue(t *testing.T, in browserSmokeInput, data, instance, project, worker, admin string, count, merged, retained int, mergedAt func(time.Time, int64) time.Time) []int64 {
+	t.Helper()
 	store, err := core.Open(in.ctx, data)
 	if err != nil {
 		t.Fatal("stopped queue fixture unavailable", err)
@@ -175,8 +184,8 @@ func seedLargeBrowserQueue(t *testing.T, in browserSmokeInput, data, instance, p
 	}
 	at := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
 	var zero int64
-	queue := make([]int64, largeQueueCount)
-	pulls := make([]reviews.PullInput, largeQueueCount)
+	queue := make([]int64, count)
+	pulls := make([]reviews.PullInput, count)
 	for i := range pulls {
 		number := int64(i + 1)
 		queue[i] = number
@@ -185,11 +194,11 @@ func seedLargeBrowserQueue(t *testing.T, in browserSmokeInput, data, instance, p
 			HeadSHA: fmt.Sprintf("%040x", number), BaseRef: "main", BaseSHA: strings.Repeat("b", 40),
 			CIState: "unknown", Mergeability: "unknown",
 		}
-		if number <= largeQueueMerged {
+		if number <= int64(merged) {
 			pull.State = "merged"
-			pull.MergedAt = at.Add(-10 * 24 * time.Hour).Add(time.Duration(number) * time.Minute).Format(time.RFC3339)
+			pull.MergedAt = mergedAt(at, number).Format(time.RFC3339)
 		}
-		if number == largeQueueRemoved || number == largeQueueCount {
+		if number == int64(retained) || number == int64(count) {
 			pull.Runs = []reviews.RunInput{{
 				SourceRunID: fmt.Sprintf("retained-run-%d", number), Channel: "cli", HeadSHA: pull.HeadSHA, Reviewer: "Synthetic reviewer",
 				Scope: "full", Outcome: "completed", Attributable: true, Complete: true, Finalized: true,

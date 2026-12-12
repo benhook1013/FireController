@@ -49,7 +49,17 @@ export function selectMergeHead(queue: ReviewQueue): MergeHead {
 export function reviewQueueHeadTarget(queue: ReviewQueue | undefined): string | undefined {
   if (!queue) return undefined;
   const head = selectMergeHead(queue);
-  return head.state === 'head' ? `review-pr-${head.pull.number}` : 'review-queue';
+  if (head.state === 'head') return `review-pr-${head.pull.number}`;
+  // A busy repository can fill whole pages with recent merges; the head jump
+  // pages forward (reviewQueueHeadCursor) instead of stopping at the list.
+  return reviewQueueHeadCursor(queue) ? undefined : 'review-queue';
+}
+
+// The continuation a head jump follows when the head lies on a later page.
+export function reviewQueueHeadCursor(queue: ReviewQueue | undefined): string | undefined {
+  if (!queue?.cursor || !queue.has_more) return undefined;
+  const head = selectMergeHead(queue);
+  return head.state === 'unknown' && head.reason === 'next-page' ? queue.cursor : undefined;
 }
 
 export function reviewQueueHashTarget(items: ReviewPullSummary[] | undefined, hash: string): string | undefined {
