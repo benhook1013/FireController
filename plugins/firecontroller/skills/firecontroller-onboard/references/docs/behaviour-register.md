@@ -108,3 +108,10 @@ Add an entry when Ben decides how something should behave. Keep it to: what the 
 - **Why:** paid and trial plans allow more than one review at a time; serial one-at-a-time reviews waste them, while a one-per-hour plan must not spam allowance queries.
 - **Origin:** Ben, 12 Dec 2026.
 - **Pinned by:** `internal/reviewexec/hosted_confirmed_running_test.go`: `TestHostedLaneStaysSerialUntilFrontRunIsConfirmed`, `TestHostedCooldownHoldsTheWholeLane`; `internal/reviewexec/reservation_scope_test.go`: `TestReservationScopeHostedConfirmedRunReleasesAccount`.
+
+### B15 One request provisions a worker and queues its chat
+
+- **Rule:** a manager can create a worker, set its role, assign a new or existing job and request a Codex or Claude Code chat with one idempotency key. The launch happens on an opted-in host.
+- **Why:** handing off work is routine, and a worker, job, role and chat request should not require separate setup calls.
+- **Origin:** Ben, 12 Dec 2026.
+- **Pinned by:** `internal/jobs/worker_spawn_test.go`: `TestWorkerSpawnProvisionClaimAndReplay`, `TestWorkerSpawnExistingJobGuardAndReassignmentBeforeLaunch`.
