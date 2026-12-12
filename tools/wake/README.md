@@ -47,7 +47,20 @@ A routine bound to a claude.ai project chat is not listed at claude.ai/code/rout
 
 ## Start a chat for a new worker
 
-`fc-wake -launch` starts a new chat for a worker, so the human makes no chat and pastes nothing. The first message runs at once; it is normally the worker's onboarding text: who it is, which tools to use, claim wakes with `worker_wake_location_claim`, then read and do its assigned job. See the onboarding skill's "Add a worker for a new chat".
+Enable the project on the machine that will run the chats. Merge `spawn_roots` and the existing manager login into the user service's wake configuration (default `~/.config/firecontroller/wake/config.json`), then restart `fc-wake`. Use the instance and project IDs from the manager's verified `doctor` result.
+
+```json
+{
+  "host_wake_profiles": ["project-manager"],
+  "spawn_roots": {
+    "instance_ID/project_ID": ["/work/checkouts/project"]
+  }
+}
+```
+
+Choose existing canonical directories controlled by the operator. Each root admits that directory and its descendants, including worktrees placed under it. The helper follows resolved paths so a symlink outside the roots cannot redirect a launch. Managers who can enqueue work can start the selected runtime under the local user's normal agent configuration. The host name is a destination selector and the configured profile authenticates the host helper to the project. See [worker spawn](../../docs/worker-wake.md#spawn-a-worker) for the one-call CLI/MCP recipe and launch states.
+
+For a manual start of an already provisioned worker, `fc-wake -launch` starts a new chat for a worker, so the human makes no chat and pastes nothing. The first message runs at once; it is normally the worker's onboarding text: who it is, which tools to use, claim wakes with `worker_wake_location_claim`, then read and do its assigned job. See the onboarding skill's "Add a worker for a new chat".
 
 ```sh
 # Codex: a chat on the shared app-server (codex app-server daemon), shown in the Codex app under its folder's project

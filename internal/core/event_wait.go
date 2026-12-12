@@ -162,3 +162,30 @@ func (s *Store) waitMessageEvents(ctx context.Context, scope Scope, after int64,
 		}
 	}
 }
+
+// WorkerLaunchQueuedEvent wakes the host work queue after the provisioning
+// commit. Pending rows remain authoritative across reconnects.
+const WorkerLaunchQueuedEvent = "worker.launch.queued"
+
+func (s *Store) WaitForWorkerLaunch(ctx context.Context, scope Scope, wait time.Duration, read func() (string, error)) (string, error) {
+	waiter, release, err := s.addEventWaiter(scope, messageTopic{project: scope.ProjectID, feed: WorkerLaunchQueuedEvent})
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		id, err := read()
+		if id != "" || err != nil {
+			return id, err
+		}
+		select {
+		case <-ctx.Done():
+			return "", storageError(ctx.Err())
+		case <-timer.C:
+			return read()
+		case <-waiter.ready:
+		}
+	}
+}

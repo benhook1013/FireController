@@ -218,6 +218,9 @@ func AppendEvent(ctx context.Context, tx *sql.Tx, scope Scope, eventType, resour
 		if projectEventType(eventType) {
 			changes.topics[messageTopic{project: scope.ProjectID, feed: projectFeed}] = struct{}{}
 		}
+		if eventType == WorkerLaunchQueuedEvent {
+			changes.topics[messageTopic{project: scope.ProjectID, feed: WorkerLaunchQueuedEvent}] = struct{}{}
+		}
 		if eventType == "message.sent" || eventType == "job.ready" {
 			changes.topics[messageTopic{project: scope.ProjectID, feed: hostWakeAttentionTopic}] = struct{}{}
 		}

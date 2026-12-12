@@ -17,6 +17,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/cli"
 	"github.com/benhook1013/FireController/internal/client"
+	"github.com/benhook1013/FireController/internal/workerspawn"
 )
 
 func TestProjectOwnerCLIExistingOperationsAndPrivateCredentialHash(t *testing.T) {
@@ -68,6 +69,17 @@ func TestProjectOwnerCLIExistingOperationsAndPrivateCredentialHash(t *testing.T)
 	if json.Unmarshal([]byte(invoke("workers", "create", "--name", "CLI Inspector", "--key", "create-worker")), &created) != nil || created.ID == "" {
 		t.Fatal(created)
 	}
+	spawnArgs := []string{"workers", "spawn", "--key", "spawn-cli-worker", "--name", "Launched worker",
+		"--role-brief", "Handle the assigned task.", "--title", "CLI launch", "--brief", "Implement the task.",
+		"--host", "fixture-host", "--kind", "claude", "--cwd", "/work/project", "--permission-mode", "acceptEdits"}
+	var spawned, replayed workerspawn.Receipt
+	if err := json.Unmarshal([]byte(invoke(spawnArgs...)), &spawned); err != nil || spawned.State != "pending" {
+		t.Fatalf("spawn: %+v, %v", spawned, err)
+	}
+	if err := json.Unmarshal([]byte(invoke(spawnArgs...)), &replayed); err != nil || spawned != replayed {
+		t.Fatalf("spawn replay: %+v, %v", replayed, err)
+	}
+
 	credentialFile := filepath.Join(t.TempDir(), "new.token")
 	if os.WriteFile(credentialFile, []byte(rawToken+"\n"), 0600) != nil {
 		t.Fatal("private token fixture")

@@ -72,7 +72,7 @@ func (c *Client) WakeLocation(ctx context.Context, selectedWorker ...string) (Wa
 	if err := c.requestBounded(ctx, http.MethodGet, c.wakeLocationPath(worker), nil, true, "", nil, http.StatusOK, false, &value, 4<<10, decodeResponse); err != nil {
 		return WakeLocation{}, err
 	}
-	if value.WorkerID != worker || value.Revision < 0 || value.Revision > 0 && ValidateWakeLocationClaim(WakeLocationClaim{Kind: value.Kind, Host: value.Host, Target: value.Target, HostWake: value.HostWake}) != nil {
+	if value.WorkerID != worker || value.Revision < 0 || value.HostWake && value.Kind == "routine" || value.Revision > 0 && ValidateWakeLocationClaim(WakeLocationClaim{Kind: value.Kind, Host: value.Host, Target: value.Target}) != nil {
 		return WakeLocation{}, invalidResponse()
 	}
 	return value, nil
@@ -101,7 +101,7 @@ func (c *Client) ClaimWakeLocation(ctx context.Context, key string, claim WakeLo
 	return value, nil
 }
 
-// HostWakeClaim is a body-free target explicitly enrolled for one host.
+// HostWakeClaim is a body-free chat target enrolled for one host.
 type HostWakeClaim struct {
 	WorkerID        string `json:"worker_id"`
 	Kind            string `json:"kind"`
@@ -173,5 +173,5 @@ func (c *Client) RevalidateHostWake(ctx context.Context, host, worker string, ge
 }
 
 func validHostWakeClaim(claim HostWakeClaim) bool {
-	return validID(claim.WorkerID) && claim.Kind == "codex" && wakeToken(claim.Target, 200) && claim.ClaimGeneration > 0
+	return validID(claim.WorkerID) && (claim.Kind == "codex" || claim.Kind == "claude") && wakeToken(claim.Target, 200) && claim.ClaimGeneration > 0
 }

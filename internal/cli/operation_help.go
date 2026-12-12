@@ -51,7 +51,7 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 	switch operation {
 	case "workers help":
 		out.Usage = "<bound launcher> workers help"
-		out.Optional = []string{"workers create --help", "workers retirement --help", "workers retire --help", "workers restore --help", "workers wake-claim --help", "workers wake-clear --help", "workers list --help", "workers pause-state --help", "workers pause --help", "workers resume --help", "workers pause-history --help", "workers role --help", "workers role-set --help"}
+		out.Optional = []string{"workers create --help", "workers spawn --help", "workers retirement --help", "workers retire --help", "workers restore --help", "workers wake-claim --help", "workers wake-clear --help", "workers list --help", "workers pause-state --help", "workers pause --help", "workers resume --help", "workers pause-history --help", "workers role --help", "workers role-set --help"}
 		out.Semantics = []string{"Worker discovery stays in the bound project. Pause reads and changes target the bound worker, independently of job status, primary focus and review execution.", "All help is local; no profile, credential or network reads."}
 		out.Example = "<bound launcher> workers list --help"
 		out.Documentation = "docs/worker-pause.md"

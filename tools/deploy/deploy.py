@@ -438,6 +438,7 @@ def _refresh_local_clients(source, clients, root, current, go):
         link.symlink_to(release.name)
         os.replace(link, current)
         print("local clients at", source, flush=True)
+        install_fctl(current, Path.home() / ".local/bin")
         repinned = repin_launchers(root, [Path(d).expanduser() for d in clients.get(
             "launcher_dirs", [str(Path.home() / ".local/bin"), str(Path.home() / ".config/firecontroller")])])
         if repinned:
@@ -458,6 +459,18 @@ def _refresh_local_clients(source, clients, root, current, go):
         print("pruned %d old client releases" % removed, flush=True)
     print("open chats keep their running fcmcp and loaded skills: restart the Codex app-server "
           "(codex app-server daemon restart) and start new Claude Code sessions to use", source[:8], flush=True)
+
+
+def install_fctl(current, bin_dir):
+    """Expose the installed CLI under a name that works in shells with an fc builtin."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    launcher = bin_dir / "fctl"
+    target = current.absolute() / "bin/fc"
+    try:
+        launcher.symlink_to(target)
+    except FileExistsError:
+        if not launcher.is_symlink() or launcher.readlink() != target:
+            print("fctl NOT installed: existing path belongs to another installation:", launcher, flush=True)
 
 
 def publish_plugin(source, settings=None):

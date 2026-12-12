@@ -46,7 +46,9 @@ type Config struct {
 	// HostWakeProfiles opts this helper into one existing project-manager
 	// profile per project. Host claims replace individual worker profiles.
 	HostWakeProfiles []string `json:"host_wake_profiles,omitempty"`
-	hostWakeSources  []profileRef
+	// SpawnRoots explicitly admits chat launches beneath canonical roots for one instance/project.
+	SpawnRoots      map[string][]string `json:"spawn_roots,omitempty"`
+	hostWakeSources []profileRef
 
 	Workers []*Worker `json:"-"`
 }
@@ -175,7 +177,7 @@ func (c *Config) validate() error {
 		}
 		c.Host = host
 	}
-	return nil
+	return c.validateSpawnRoots()
 }
 
 // discover finds every worker profile under the FireController config

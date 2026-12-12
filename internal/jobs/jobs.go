@@ -48,6 +48,7 @@ func Register(mux apiroutes.Registrar, store *core.Store, options ...Option) {
 	for _, option := range options {
 		option(&config)
 	}
+	registerWorkerSpawn(mux, store, config)
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/notes", createNote(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/notes", listNotes(store))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/notes/{note_id}", getNote(store))
@@ -198,33 +199,7 @@ func createJob(store *core.Store) http.HandlerFunc {
 					return nil, err
 				}
 			}
-			now := timestamp()
-			created := job{ID: core.NewID("job"), ProjectID: scope.ProjectID, Title: req.Title,
-				Brief: req.Brief, WorkerID: req.WorkerID, Status: req.Status, Revision: 1,
-				CreatedAt: now, UpdatedAt: now}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO jobs
-				(project_id,id,title,brief,worker_id,status,revision,created_at,updated_at)
-				VALUES(?,?,?,?,NULLIF(?,''),?,1,?,?)`, created.ProjectID, created.ID, created.Title,
-				created.Brief, created.WorkerID, created.Status, now, now); err != nil {
-				return nil, err
-			}
-			if err := seedEmptyProgress(ctx, tx, created); err != nil {
-				return nil, err
-			}
-			if err := appendHistory(ctx, tx, scope, created); err != nil {
-				return nil, err
-			}
-			if err := core.AppendEvent(ctx, tx, scope, "job.created", created.ID, 1,
-				map[string]string{"status": created.Status, "worker_id": created.WorkerID}); err != nil {
-				return nil, err
-			}
-			if err := appendAssignmentEvents(ctx, tx, scope, "", created); err != nil {
-				return nil, err
-			}
-			if err := appendReadyEvent(ctx, tx, scope, "", "", created); err != nil {
-				return nil, err
-			}
-			return receipt{ID: created.ID, Revision: 1, Outcome: "created"}, nil
+			return insertJob(ctx, tx, scope, req)
 		})
 		if err != nil {
 			core.WriteError(w, err)
@@ -232,6 +207,36 @@ func createJob(store *core.Store) http.HandlerFunc {
 		}
 		core.WriteJSON(w, http.StatusCreated, json.RawMessage(result))
 	}
+}
+
+func insertJob(ctx context.Context, tx *sql.Tx, scope core.Scope, req createRequest) (receipt, error) {
+	now := timestamp()
+	created := job{ID: core.NewID("job"), ProjectID: scope.ProjectID, Title: req.Title,
+		Brief: req.Brief, WorkerID: req.WorkerID, Status: req.Status, Revision: 1,
+		CreatedAt: now, UpdatedAt: now}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO jobs
+				(project_id,id,title,brief,worker_id,status,revision,created_at,updated_at)
+				VALUES(?,?,?,?,NULLIF(?,''),?,1,?,?)`, created.ProjectID, created.ID, created.Title,
+		created.Brief, created.WorkerID, created.Status, now, now); err != nil {
+		return receipt{}, err
+	}
+	if err := seedEmptyProgress(ctx, tx, created); err != nil {
+		return receipt{}, err
+	}
+	if err := appendHistory(ctx, tx, scope, created); err != nil {
+		return receipt{}, err
+	}
+	if err := core.AppendEvent(ctx, tx, scope, "job.created", created.ID, 1,
+		map[string]string{"status": created.Status, "worker_id": created.WorkerID}); err != nil {
+		return receipt{}, err
+	}
+	if err := appendAssignmentEvents(ctx, tx, scope, "", created); err != nil {
+		return receipt{}, err
+	}
+	if err := appendReadyEvent(ctx, tx, scope, "", "", created); err != nil {
+		return receipt{}, err
+	}
+	return receipt{ID: created.ID, Revision: 1, Outcome: "created"}, nil
 }
 
 func jobsListSource(workerID, status string) string {
@@ -432,131 +437,7 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 		result, err := store.Mutate(r.Context(), scope, core.Mutation{
 			Operation: "jobs.edit", Target: jobID, Key: key, Request: req,
 		}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-			// Existing receipts replay before this callback, including historical empty patches.
-			if p := req.Progress; p != nil && p.Summary == nil && p.Next == nil && p.Blocker == nil && p.Evidence == nil {
-				return nil, core.Fail("empty_edit", "progress must include at least one editable field", http.StatusBadRequest)
-			}
-			current, err := readJob(ctx, tx, scope.ProjectID, jobID)
-			if err != nil {
-				return nil, err
-			}
-			if current.Revision != req.ExpectedRevision {
-				return nil, revisionConflict(current.Revision)
-			}
-			previousProgress, _, err := readProgress(ctx, tx, scope.ProjectID, jobID, current.Revision)
-			if err != nil {
-				return nil, err
-			}
-			nextProgress := applyProgressPatch(previousProgress, req.Progress)
-			if !validProgress(nextProgress) {
-				return nil, core.Fail("validation_failed", "Progress exceeds its content limits.", 400)
-			}
-			next := current
-			if req.Title != nil {
-				next.Title = *req.Title
-			}
-			if req.Brief != nil {
-				next.Brief = *req.Brief
-			}
-			if req.WorkerID != nil {
-				next.WorkerID = *req.WorkerID
-			}
-			if req.Status != nil {
-				next.Status = *req.Status
-			}
-			blockersChanged := false
-			var blockers []string
-			if req.BlockedBy != nil {
-				if blockers, err = normalizeBlockers(ctx, tx, scope.ProjectID, jobID, *req.BlockedBy); err != nil {
-					return nil, err
-				}
-				existing, err := readBlockers(ctx, tx, scope.ProjectID, jobID)
-				if err != nil {
-					return nil, err
-				}
-				blockersChanged = !slices.Equal(existing, blockers)
-				if blockersChanged {
-					if err := replaceBlockers(ctx, tx, scope.ProjectID, jobID, blockers); err != nil {
-						return nil, err
-					}
-				}
-			}
-			// An active job with an open blocker is shown as blocked.
-			if next.Status == "active" {
-				open, err := openBlockers(ctx, tx, scope.ProjectID, jobID)
-				if err != nil {
-					return nil, err
-				}
-				if open > 0 {
-					next.Status = "blocked"
-				}
-			}
-			if next.WorkerID != "" {
-				checkWorker := core.CheckWorker
-				if next.WorkerID != current.WorkerID || next.Status != "completed" {
-					checkWorker = core.CheckActiveWorker
-				}
-				if err := checkWorker(ctx, tx, scope.ProjectID, next.WorkerID); err != nil {
-					return nil, err
-				}
-			}
-			if next == current && !blockersChanged && reflect.DeepEqual(previousProgress, nextProgress) {
-				return receipt{ID: current.ID, Revision: current.Revision, Outcome: "unchanged"}, nil
-			}
-			if current.Revision == math.MaxInt64 {
-				return nil, revisionConflict(current.Revision)
-			}
-			if err := clearReassignedPrimary(ctx, tx, scope, current, next); err != nil {
-				return nil, err
-			}
-			next.Revision++
-			next.UpdatedAt = timestamp()
-			res, err := tx.ExecContext(ctx, `UPDATE jobs SET title=?,brief=?,worker_id=NULLIF(?,''),status=?,revision=?,updated_at=?
-				WHERE project_id=? AND id=? AND revision=?`, next.Title, next.Brief, next.WorkerID, next.Status,
-				next.Revision, next.UpdatedAt, scope.ProjectID, jobID, current.Revision)
-			if err != nil {
-				return nil, err
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return nil, err
-			}
-			if n != 1 {
-				latest, err := readJob(ctx, tx, scope.ProjectID, jobID)
-				if err != nil {
-					return nil, err
-				}
-				return nil, revisionConflict(latest.Revision)
-			}
-			if !reflect.DeepEqual(previousProgress, nextProgress) {
-				if err := storeProgress(ctx, tx, next, nextProgress, core.NewID("job_progress"), scope.PrincipalID, scope.WorkerID, next.UpdatedAt); err != nil {
-					return nil, err
-				}
-			}
-			if err := appendHistory(ctx, tx, scope, next); err != nil {
-				return nil, err
-			}
-			if err := core.AppendEvent(ctx, tx, scope, "job.updated", next.ID, next.Revision,
-				map[string]string{"status": next.Status, "worker_id": next.WorkerID}); err != nil {
-				return nil, err
-			}
-			if err := appendAssignmentEvents(ctx, tx, scope, current.WorkerID, next); err != nil {
-				return nil, err
-			}
-			if err := appendReadyEvent(ctx, tx, scope, current.WorkerID, current.Status, next); err != nil {
-				return nil, err
-			}
-			if current.Status != "completed" && next.Status == "completed" {
-				if err := releaseDependents(ctx, tx, scope, next.ID, projection); err != nil {
-					return nil, err
-				}
-			}
-			if (current.WorkerID != next.WorkerID || current.Status != next.Status) && projection != nil {
-				if err := projection(ctx, tx, scope.ProjectID, jobID); err != nil {
-					return nil, err
-				}
-			}
-			return receipt{ID: next.ID, Revision: next.Revision, Outcome: "updated"}, nil
+			return applyJobEdit(ctx, tx, scope, jobID, req, projection)
 		})
 		if err != nil {
 			core.WriteError(w, err)
@@ -564,6 +445,134 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 		}
 		core.WriteJSON(w, http.StatusOK, json.RawMessage(result))
 	}
+}
+
+func applyJobEdit(ctx context.Context, tx *sql.Tx, scope core.Scope, jobID string, req editRequest, projection func(context.Context, *sql.Tx, string, string) error) (receipt, error) {
+	// Existing receipts replay before this callback, including historical empty patches.
+	if p := req.Progress; p != nil && p.Summary == nil && p.Next == nil && p.Blocker == nil && p.Evidence == nil {
+		return receipt{}, core.Fail("empty_edit", "progress must include at least one editable field", http.StatusBadRequest)
+	}
+	current, err := readJob(ctx, tx, scope.ProjectID, jobID)
+	if err != nil {
+		return receipt{}, err
+	}
+	if current.Revision != req.ExpectedRevision {
+		return receipt{}, revisionConflict(current.Revision)
+	}
+	previousProgress, _, err := readProgress(ctx, tx, scope.ProjectID, jobID, current.Revision)
+	if err != nil {
+		return receipt{}, err
+	}
+	nextProgress := applyProgressPatch(previousProgress, req.Progress)
+	if !validProgress(nextProgress) {
+		return receipt{}, core.Fail("validation_failed", "Progress exceeds its content limits.", 400)
+	}
+	next := current
+	if req.Title != nil {
+		next.Title = *req.Title
+	}
+	if req.Brief != nil {
+		next.Brief = *req.Brief
+	}
+	if req.WorkerID != nil {
+		next.WorkerID = *req.WorkerID
+	}
+	if req.Status != nil {
+		next.Status = *req.Status
+	}
+	blockersChanged := false
+	var blockers []string
+	if req.BlockedBy != nil {
+		if blockers, err = normalizeBlockers(ctx, tx, scope.ProjectID, jobID, *req.BlockedBy); err != nil {
+			return receipt{}, err
+		}
+		existing, err := readBlockers(ctx, tx, scope.ProjectID, jobID)
+		if err != nil {
+			return receipt{}, err
+		}
+		blockersChanged = !slices.Equal(existing, blockers)
+		if blockersChanged {
+			if err := replaceBlockers(ctx, tx, scope.ProjectID, jobID, blockers); err != nil {
+				return receipt{}, err
+			}
+		}
+	}
+	// An active job with an open blocker is shown as blocked.
+	if next.Status == "active" {
+		open, err := openBlockers(ctx, tx, scope.ProjectID, jobID)
+		if err != nil {
+			return receipt{}, err
+		}
+		if open > 0 {
+			next.Status = "blocked"
+		}
+	}
+	if next.WorkerID != "" {
+		checkWorker := core.CheckWorker
+		if next.WorkerID != current.WorkerID || next.Status != "completed" {
+			checkWorker = core.CheckActiveWorker
+		}
+		if err := checkWorker(ctx, tx, scope.ProjectID, next.WorkerID); err != nil {
+			return receipt{}, err
+		}
+	}
+	if next == current && !blockersChanged && reflect.DeepEqual(previousProgress, nextProgress) {
+		return receipt{ID: current.ID, Revision: current.Revision, Outcome: "unchanged"}, nil
+	}
+	if current.Revision == math.MaxInt64 {
+		return receipt{}, revisionConflict(current.Revision)
+	}
+	if err := clearReassignedPrimary(ctx, tx, scope, current, next); err != nil {
+		return receipt{}, err
+	}
+	next.Revision++
+	next.UpdatedAt = timestamp()
+	res, err := tx.ExecContext(ctx, `UPDATE jobs SET title=?,brief=?,worker_id=NULLIF(?,''),status=?,revision=?,updated_at=?
+				WHERE project_id=? AND id=? AND revision=?`, next.Title, next.Brief, next.WorkerID, next.Status,
+		next.Revision, next.UpdatedAt, scope.ProjectID, jobID, current.Revision)
+	if err != nil {
+		return receipt{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return receipt{}, err
+	}
+	if n != 1 {
+		latest, err := readJob(ctx, tx, scope.ProjectID, jobID)
+		if err != nil {
+			return receipt{}, err
+		}
+		return receipt{}, revisionConflict(latest.Revision)
+	}
+	if !reflect.DeepEqual(previousProgress, nextProgress) {
+		if err := storeProgress(ctx, tx, next, nextProgress, core.NewID("job_progress"), scope.PrincipalID, scope.WorkerID, next.UpdatedAt); err != nil {
+			return receipt{}, err
+		}
+	}
+	if err := appendHistory(ctx, tx, scope, next); err != nil {
+		return receipt{}, err
+	}
+	if err := core.AppendEvent(ctx, tx, scope, "job.updated", next.ID, next.Revision,
+		map[string]string{"status": next.Status, "worker_id": next.WorkerID}); err != nil {
+		return receipt{}, err
+	}
+	if err := appendAssignmentEvents(ctx, tx, scope, current.WorkerID, next); err != nil {
+		return receipt{}, err
+	}
+	if err := appendReadyEvent(ctx, tx, scope, current.WorkerID, current.Status, next); err != nil {
+		return receipt{}, err
+	}
+	if current.Status != "completed" && next.Status == "completed" {
+		if err := releaseDependents(ctx, tx, scope, next.ID, projection); err != nil {
+			return receipt{}, err
+		}
+	}
+	if (current.WorkerID != next.WorkerID || current.Status != next.Status) && projection != nil {
+		if err := projection(ctx, tx, scope.ProjectID, jobID); err != nil {
+			return receipt{}, err
+		}
+	}
+	return receipt{ID: next.ID, Revision: next.Revision, Outcome: "updated"}, nil
 }
 
 func jobHistory(store *core.Store) http.HandlerFunc {

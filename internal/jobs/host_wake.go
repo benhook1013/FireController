@@ -15,7 +15,7 @@ import (
 
 const hostWakeEligible = ` FROM worker_host_wake_claims h
  JOIN worker_wake_locations l ON l.project_id=h.project_id AND l.worker_id=h.worker_id
- WHERE h.project_id=? AND l.kind='codex' AND lower(l.host)=? AND l.actor_worker_id=h.worker_id
+ WHERE h.project_id=? AND l.kind IN ('codex','claude') AND lower(l.host)=? AND l.actor_worker_id=h.worker_id
  AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=h.project_id AND r.worker_id=h.worker_id)
  AND NOT EXISTS(SELECT 1 FROM worker_pause_state p WHERE p.project_id=h.project_id AND p.worker_id=h.worker_id AND p.paused<>0)`
 
@@ -118,7 +118,7 @@ func getHostWakeClaim(store *core.Store) http.HandlerFunc {
 // HostWakeFeed is the signed cursor namespace of one host's attention feed.
 func HostWakeFeed(host string) string { return "wake:codex-host:" + strings.ToLower(host) }
 
-// readHostWakeAttention reads enrolled Codex attention after a position. A
+// readHostWakeAttention reads enrolled chat attention after a position. A
 // new registration (resume false) starts at the current head with no items.
 func readHostWakeAttention(ctx context.Context, store *core.Store, scope core.Scope, host string, after int64, resume bool, limit int) (hostWakeAttentionPage, error) {
 	filter := HostWakeFeed(host)

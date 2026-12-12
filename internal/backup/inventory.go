@@ -245,7 +245,7 @@ var minimumDomainVersions = map[string]int{jobs.ProgressRetentionDomain: 1, revi
 // The validator can recognize these newer layouts without opening a Store.
 var supportedDomains = func() map[string]int {
 	versions := maps.Clone(minimumDomainVersions)
-	versions["jobs"] = 13
+	versions["jobs"] = 14
 	versions[instancehealth.Domain] = 5
 	versions["project_watched_branches"] = 1
 	return versions
@@ -287,6 +287,7 @@ var tables = map[string]tableVersion{
 	"job_progress":                      {"jobs", 8, "project_id job_id job_revision summary next blocker evidence_json"},
 	"worker_host_wake_claims":           {"jobs", 13, "project_id worker_id generation"},
 	"worker_wake_locations":             {"jobs", 11, "project_id worker_id revision kind host target actor_id actor_worker_id claimed_at"},
+	"worker_launches":                   {"jobs", 14, "project_id id instance_id worker_id job_id host kind state reason chat_id launch_json claim_key created_unix claimed_unix"},
 	"worker_role_briefs":                {"jobs", 12, "project_id worker_id revision body actor_id actor_worker_id updated_at"},
 	"job_progress_history":              {"jobs", 8, "sequence id project_id job_id job_revision actor_id worker_id summary next blocker evidence_json created_at"},
 	"project_handles":                   {"project_handles", 1, "project_id handle"},
@@ -971,6 +972,11 @@ func validateSchemaLayout(ctx context.Context, db sqlReader, allowInactive bool,
 			if contextErr := checkContext(ctx); contextErr != nil {
 				return nil, contextErr
 			}
+			return nil, err
+		}
+	}
+	if versions["jobs"] >= 14 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{jobs.WorkerLaunchSchemaSQL, jobs.WorkerLaunchQueueIndexSQL}, "worker_launches"); err != nil {
 			return nil, err
 		}
 	}
@@ -2440,6 +2446,7 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"connector_worker_grants":           {canonicalFK("grants", "credential_id,project_id", "credential_id,project_id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"job_blockers":                      {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("jobs", "project_id,blocker_job_id", "project_id,id", "CASCADE")},
 	"job_progress":                      {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+	"worker_launches":                   {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
 	"worker_role_briefs":                {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"worker_host_wake_claims":           {canonicalFK("worker_wake_locations", "project_id,worker_id", "project_id,worker_id", "CASCADE")},
 	"worker_wake_locations":             {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},

@@ -28,7 +28,7 @@ func TestBackupIntakeCurrentSchemaFloor(t *testing.T) {
 			t.Fatal(err)
 		}
 		versions, err := validateSchema(ctx, store.DB(), false)
-		if err != nil || versions["jobs"] != 13 || versions[instancehealth.Domain] != 5 || versions["reviews"] != 0 {
+		if err != nil || versions["jobs"] != 14 || versions[instancehealth.Domain] != 5 || versions["reviews"] != 0 {
 			t.Fatalf("expected current jobs and health and no reviews marker, got %v, %v", versions, err)
 		}
 		if err := ValidateSource(ctx, source); err != nil {
@@ -149,7 +149,7 @@ func proveBackupFloorPredecessor(t *testing.T) {
 	// without enrollment belongs to the published v12 layout.
 	fixture.request(t, "PUT", "/api/v1/projects/"+fixture.project+"/workers/"+fixture.worker+"/wake-location",
 		map[string]any{"kind": "codex", "host": "fixture-host", "target": "fixture-thread"})
-	if _, err := fixture.store.DB().ExecContext(ctx, `DROP TABLE worker_host_wake_claims; UPDATE metadata SET value='12' WHERE key='schema:jobs'`); err != nil {
+	if _, err := fixture.store.DB().ExecContext(ctx, `DROP TABLE worker_launches; DROP TABLE worker_host_wake_claims; UPDATE metadata SET value='12' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := fixture.store.EnsureSchema(ctx, instancehealth.Domain, instancehealth.SchemaSQL(3), nil, nil); err != nil {

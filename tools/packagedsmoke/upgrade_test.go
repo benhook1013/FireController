@@ -134,13 +134,13 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 	for i, r := range reads {
 		expected[i] = local("GET", r.path, r.actor, "", nil, 200)
 	}
-	// Reconstruct jobs12 by removing the empty table introduced in jobs13.
+	// Reconstruct jobs12 by removing later empty coordination tables.
 	// Compare all earlier tables and exact API responses after startup.
 	var claims int
 	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM worker_host_wake_claims`).Scan(&claims); err != nil || claims != 0 {
 		t.Fatal("jobs12 fixture reconstruction requires an empty host wake claim table")
 	}
-	if _, err = store.DB().ExecContext(ctx, `DROP TABLE worker_host_wake_claims; UPDATE metadata SET value='12' WHERE key='schema:jobs'`); err != nil {
+	if _, err = store.DB().ExecContext(ctx, `DROP TABLE worker_launches; DROP TABLE worker_host_wake_claims; UPDATE metadata SET value='12' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal("jobs12 fixture reconstruction failed")
 	}
 	if err = store.Close(); err != nil {
@@ -443,15 +443,20 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 func assertJobsTwelveUpgrade(t *testing.T, before, after upgradeState) {
 	t.Helper()
 	expected := maps.Clone(before.metadata)
-	expected["schema:jobs"] = "13"
+	expected["schema:jobs"] = "14"
 	if before.version != jobsFixtureBaseVersion || after.version != jobsFixtureBaseVersion || !reflect.DeepEqual(expected, after.metadata) {
 		t.Fatal("upgrade changed undeclared metadata/base")
 	}
-	const added = "worker_host_wake_claims"
-	_, hadClaims := before.tables[added]
-	_, hasClaims := after.tables[added]
-	if len(after.tables) != len(before.tables)+1 || hadClaims || !hasClaims || after.counts[added] != 0 {
-		t.Fatal("upgrade must add one empty host wake claim table")
+	added := []string{"worker_host_wake_claims", "worker_launches"}
+	if len(after.tables) != len(before.tables)+len(added) {
+		t.Fatal("upgrade changed the number of tables beyond its declared additions")
+	}
+	for _, name := range added {
+		_, hadTable := before.tables[name]
+		_, hasTable := after.tables[name]
+		if hadTable || !hasTable || after.counts[name] != 0 {
+			t.Fatalf("upgrade must add an empty %s table", name)
+		}
 	}
 	for name, hash := range before.tables {
 		if after.counts[name] != before.counts[name] || (name != "metadata" && after.tables[name] != hash) {

@@ -158,8 +158,19 @@ func superviseHostWake(ctx context.Context, config *Config, source profileRef) e
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer releaseHostWakeProject(held)
+				if roots := config.SpawnRoots[held]; len(roots) > 0 {
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						followWorkerLaunches(projectCtx, config.Host, roots, pc)
+					}()
+					defer func() {
+						stop()
+						<-done
+					}()
+				}
 				err := followHostWake(projectCtx, config, identity, pc)
-				releaseHostWakeProject(held)
 				ended <- hostWakeEnded{project: project.ID, err: err}
 			}()
 			if !refused[project.ID] {
@@ -331,7 +342,7 @@ func hostWakeLocation(ctx context.Context, service hostWakeService, host string,
 		return client.WakeLocation{}, err
 	}
 	if claim.WorkerID != item.WorkerID || claim.ClaimGeneration != item.ClaimGeneration ||
-		claim.Kind != "codex" || claim.Target != item.Target {
+		claim.Kind != item.Kind || claim.Target != item.Target {
 		return client.WakeLocation{}, errUnclaimed
 	}
 	return client.WakeLocation{Revision: item.ClaimGeneration, Kind: claim.Kind, Host: host, Target: claim.Target}, nil

@@ -258,5 +258,5 @@ func schemaMigrations() [][]string {
  FOREIGN KEY (project_id,blocker_job_id) REFERENCES jobs(project_id,id) ON DELETE CASCADE
 );`,
 			`CREATE INDEX job_blockers_project_blocker ON job_blockers(project_id,blocker_job_id);`,
-		}, {WorkerStatusIndexSQL}, {wakeLocationSchemaSQL}, {roleBriefSchemaSQL}, {HostWakeClaimSchemaSQL}}
+		}, {WorkerStatusIndexSQL}, {wakeLocationSchemaSQL}, {roleBriefSchemaSQL}, {HostWakeClaimSchemaSQL}, {WorkerLaunchSchemaSQL, WorkerLaunchQueueIndexSQL}}
 }

@@ -56,6 +56,13 @@ func ownerManagementHelp(operation string) (operationHelpResponse, bool) {
 			out.Semantics = append(out.Semantics, "Read-only preview reports total blocker counts and up to 20 IDs per category. It is not a reservation or a guarantee a later retirement will succeed.")
 		}
 		out.Documentation = "docs/worker-retirement.md"
+	case "workers spawn":
+		out.Usage += " --key KEY --name NAME --role-brief TEXT --host HOST --kind codex|claude --cwd DIR (--job JOB_ID --expect-revision N | --title TITLE --brief TEXT)"
+		out.Required = []string{"--key KEY", "--name NAME", "--role-brief TEXT or --role-brief-file PATH", "--host HOST", "--kind codex|claude", "--cwd DIR (absolute path on the host)", "--job JOB_ID and --expect-revision N, or --title TITLE and --brief TEXT (or --brief-file PATH)", "--permission-mode MODE (Claude Code only)"}
+		out.Optional = []string{"--model MODEL", "--effort EFFORT", "--extra-instructions TEXT or --extra-instructions-file PATH"}
+		out.Semantics = []string{"Project manager. Atomically provision the worker and job on this project and queue a chat on an opted-in host.", "Replay the original arguments and key to read the latest launch state and chat ID."}
+		out.Documentation = "docs/worker-wake.md#spawn-a-worker"
+
 	case "workers create":
 		out.Usage += " --name TEXT --key KEY"
 		out.Required = []string{"--name TEXT (1-200 UTF-8 bytes, no surrounding whitespace)", "--key KEY"}

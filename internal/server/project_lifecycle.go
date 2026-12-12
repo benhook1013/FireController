@@ -407,7 +407,7 @@ func (a *api) restoreWorker(w http.ResponseWriter, r *http.Request) {
 		if !retired {
 			return map[string]any{"id": id, "outcome": "unchanged"}, nil
 		}
-		if err := checkWorkerNameAvailable(ctx, tx, scope.ProjectID, name); err != nil {
+		if err := core.CheckWorkerNameAvailable(ctx, tx, scope.ProjectID, name); err != nil {
 			return nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM worker_retirements WHERE project_id=? AND worker_id=?`, scope.ProjectID, id); err != nil {

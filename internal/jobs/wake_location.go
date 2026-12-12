@@ -93,7 +93,7 @@ func readWakeLocation(ctx context.Context, tx *sql.Tx, project, worker string) (
 	if err != nil {
 		return wakeLocation{}, err
 	}
-	if result.Revision < 1 || !validWakeClaim(wakeLocationClaim{Kind: result.Kind, Host: result.Host, Target: result.Target, HostWake: result.HostWake}) {
+	if result.Revision < 1 || result.HostWake && result.Kind == "routine" || !validWakeClaim(wakeLocationClaim{Kind: result.Kind, Host: result.Host, Target: result.Target}) {
 		return wakeLocation{}, core.Fail("storage_unavailable", "Stored wake location is unavailable.", http.StatusInternalServerError)
 	}
 	return result, nil
@@ -166,13 +166,19 @@ func claimWakeLocation(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		// A worker's own Codex claim is enrolled for host wakes automatically.
-		// host_wake in the request is still accepted from older clients and
-		// changes nothing. A claim made for another worker is never enrolled.
-		enroll := req.Kind == "codex" && scope.WorkerID == worker
 		result, err := store.Mutate(r.Context(), scope, core.Mutation{Operation: "workers.wake_location", Target: worker, Key: key, Request: req}, func(ctx context.Context, tx *sql.Tx) (any, error) {
 			if err := activePrimaryWorker(ctx, tx, scope.ProjectID, worker); err != nil {
 				return nil, err
+			}
+			enroll := req.Kind == "codex" && scope.WorkerID == worker
+			// A manager-launched Claude Code chat can use its launch host
+			// for later wakes even without a per-worker local profile.
+			if req.Kind == "claude" && scope.WorkerID == worker {
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM worker_launches
+                    WHERE project_id=? AND worker_id=? AND instance_id=? AND host=? AND kind='claude'
+                    AND state IN ('claimed','started','unknown'))`, scope.ProjectID, worker, store.InstanceID(), strings.ToLower(req.Host)).Scan(&enroll); err != nil {
+					return nil, err
+				}
 			}
 			current, err := readWakeLocation(ctx, tx, scope.ProjectID, worker)
 			if err != nil {

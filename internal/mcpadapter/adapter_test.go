@@ -659,6 +659,7 @@ var managementDiscoveryContract = map[string]struct{ write, destructive, externa
 	"review_round_adoption_preview":     {false, false, false},
 	"review_transfer_apply":             {true, true, false},
 	"review_transfer_preview":           {false, false, false},
+	"worker_spawn":                      {true, true, true},
 	"worker_create":                     {true, false, false},
 	"project_list":                      {false, false, false},
 	"project_create":                    {true, false, false},

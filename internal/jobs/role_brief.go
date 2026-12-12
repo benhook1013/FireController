@@ -137,7 +137,7 @@ func replaceRoleBrief(store *core.Store) http.HandlerFunc {
 			}
 			value.Revision = current.Revision + 1
 			value.Outcome = "updated"
-			_, err = tx.ExecContext(ctx, `INSERT INTO worker_role_briefs(project_id,worker_id,revision,body,actor_id,actor_worker_id,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id,worker_id) DO UPDATE SET revision=excluded.revision,body=excluded.body,actor_id=excluded.actor_id,actor_worker_id=excluded.actor_worker_id,updated_at=excluded.updated_at`, scope.ProjectID, worker, value.Revision, req.Body, scope.PrincipalID, scope.WorkerID, timestamp())
+			err = storeRoleBrief(ctx, tx, scope, worker, value.Revision, req.Body)
 			return value, err
 		})
 		if err != nil {
@@ -146,4 +146,9 @@ func replaceRoleBrief(store *core.Store) http.HandlerFunc {
 		}
 		core.WriteJSON(w, 200, json.RawMessage(result))
 	}
+}
+
+func storeRoleBrief(ctx context.Context, tx *sql.Tx, scope core.Scope, worker string, revision int64, body string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO worker_role_briefs(project_id,worker_id,revision,body,actor_id,actor_worker_id,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id,worker_id) DO UPDATE SET revision=excluded.revision,body=excluded.body,actor_id=excluded.actor_id,actor_worker_id=excluded.actor_worker_id,updated_at=excluded.updated_at`, scope.ProjectID, worker, revision, body, scope.PrincipalID, scope.WorkerID, timestamp())
+	return err
 }

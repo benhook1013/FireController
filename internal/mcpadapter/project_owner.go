@@ -8,6 +8,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/benhook1013/FireController/internal/workerspawn"
 )
 
 type ownerManagementInvocation struct {
@@ -23,6 +24,7 @@ type ownerManagementInvocation struct {
 	recovery      client.RecoverHostedReviewRequest
 	unreadRelease client.ReleaseUnreadHostedRequest
 	worker        client.CreateWorkerRequest
+	spawn         workerspawn.Request
 	grant         client.GrantProjectCredentialRequest
 	update        client.UpdateProjectCredentialRequest
 	control       client.ReviewOperationControl
@@ -31,7 +33,7 @@ type ownerManagementInvocation struct {
 
 func ownerManagementTool(name string) bool {
 	switch name {
-	case "review_operation_control", "review_policy_read", "review_policy_configure", "review_execution_configure", "review_attempt_settle", "review_hosted_recover", "review_hosted_release", "worker_create", "worker_retirement_read", "worker_retire", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_list", "project_create", "project_archive", "project_restore", "project_delete", "project_credentials_list", "project_credential_add", "project_credential_label", "worker_restore", "worker_wake_location_clear", "project_watched_branches_read", "project_watched_branches_set":
+	case "review_operation_control", "review_policy_read", "review_policy_configure", "review_execution_configure", "review_attempt_settle", "review_hosted_recover", "review_hosted_release", "worker_create", "worker_spawn", "worker_retirement_read", "worker_retire", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_list", "project_create", "project_archive", "project_restore", "project_delete", "project_credentials_list", "project_credential_add", "project_credential_label", "worker_restore", "worker_wake_location_clear", "project_watched_branches_read", "project_watched_branches_set":
 		return true
 	}
 	return false
@@ -56,7 +58,7 @@ func ownerDecode(raw json.RawMessage, out any, required ...string) bool {
 	if len(raw) == 0 {
 		raw = []byte("{}")
 	}
-	if len(raw) > 32<<10 || strictjson.Decode(raw, out) != nil {
+	if strictjson.Decode(raw, out) != nil {
 		return false
 	}
 	var fields map[string]json.RawMessage
@@ -78,6 +80,13 @@ func ownerDecode(raw json.RawMessage, out any, required ...string) bool {
 func ownerManagementArguments(name string, raw json.RawMessage) (arguments, error) {
 	var args arguments
 	in := &ownerManagementInvocation{name: name}
+	maxBytes := 32 << 10
+	if name == "worker_spawn" {
+		maxBytes = workerspawn.MaxRequestBytes + 1024
+	}
+	if len(raw) > maxBytes {
+		return args, invalidArguments()
+	}
 	if name == "worker_retirement_read" {
 		var input struct {
 			Worker string `json:"worker_id"`
@@ -118,7 +127,7 @@ func ownerManagementArguments(name string, raw json.RawMessage) (arguments, erro
 		args.ownerManagement = in
 		return args, nil
 	}
-	if len(raw) > 32<<10 || strictjson.Validate(raw) != nil {
+	if strictjson.Validate(raw) != nil {
 		return args, invalidArguments()
 	}
 	var fields map[string]json.RawMessage
@@ -171,6 +180,8 @@ func ownerManagementArguments(name string, raw json.RawMessage) (arguments, erro
 		valid = ownerDecode(body, &in.recovery, "expected_revision", "operation_id", "capability_id", "repository_id", "head_sha", "external_id", "capture_sha256") && client.ValidateRecoverHostedReview(in.id, in.recovery) == nil
 	case "review_hosted_release":
 		valid = ownerDecode(body, &in.unreadRelease, "expected_revision", "operation_id", "reason") && client.ValidateReleaseUnreadHosted(in.id, in.unreadRelease) == nil
+	case "worker_spawn":
+		valid = ownerDecode(body, &in.spawn, "name", "role_brief", "host", "kind", "cwd") && in.spawn.Valid()
 	case "worker_create":
 		valid = ownerDecode(body, &in.worker, "name") && client.ValidateCreateWorker(in.worker) == nil
 	case "project_credential_grant":
@@ -263,6 +274,8 @@ func executeOwnerManagement(ctx context.Context, c *client.Client, in *ownerMana
 		return c.WorkerRetirement(ctx, in.id)
 	case "worker_retire":
 		return c.RetireWorker(ctx, in.key, in.id)
+	case "worker_spawn":
+		return c.SpawnWorker(ctx, in.key, in.spawn)
 	case "worker_create":
 		return c.CreateWorker(ctx, in.key, in.worker)
 	case "project_credential_grant":
@@ -310,6 +323,13 @@ func ownerManagementDefinitions() []definition {
 	add("review_hosted_release", "Project writer: release the Hosted lane hold of a finished Hosted review that could not be imported (failed / hosted_finished_incomplete) without recovering it. Prefer review_hosted_recover whenever review_operation_read shows a hosted_recovery_target that decodes. Use the operation's attempt_id and the attempt revision as expected_revision, with a reason that is kept. The findings stay unread; no provider work. Use the original key after an unknown outcome.", map[string]any{"idempotency_key": key, "attempt_id": text(128), "expected_revision": integer(3, math.MaxInt64-1), "operation_id": operationID, "reason": text(1024)}, "idempotency_key", "attempt_id", "expected_revision", "operation_id", "reason")
 	add("worker_retirement_read", "Read a worker retirement preview: unfinished assigned jobs, pending direct/assigned-job notes and unacknowledged messages, with total counts and up to 20 IDs each. Reassign/finish jobs, reassign/resolve notes and explicitly acknowledge messages first; no automatic changes. Preview is not a reservation.", map[string]any{"worker_id": text(128)}, "worker_id")
 	add("worker_retire", "Project writer: retire one worker after atomic unfinished-job, pending-note and unacknowledged-message checks. One-way, preserves historical references; never reassigns work, acknowledges messages, deletes credentials or changes acting identity. Use retirement preview first. Exact-key replay is retained; no automatic mutation retry.", map[string]any{"worker_id": text(128), "idempotency_key": key}, "worker_id", "idempotency_key")
+	add("worker_spawn", "Project manager: create a worker, set its role, assign an active job and queue its first Codex or Claude Code chat on an opted-in host. Supply job_id with expected_revision, or title with brief. Replay the exact request and key for the latest launch state and chat ID.", map[string]any{
+		"idempotency_key": key, "name": text(200), "role_brief": text(workerspawn.MaxRoleBrief),
+		"job_id": text(128), "expected_revision": integer(1, math.MaxInt64-1), "title": text(240), "brief": text(workerspawn.MaxJobBrief),
+		"host": text(253), "kind": strEnum("codex", "claude"), "cwd": text(4096), "model": text(128), "effort": text(32),
+		"permission_mode": strEnum("default", "acceptEdits", "plan", "dontAsk", "auto"), "extra_instructions": text(workerspawn.MaxExtraInstructions),
+	}, "idempotency_key", "name", "role_brief", "host", "kind", "cwd")
+
 	add("worker_create", "Project writer: create one named worker in this bound project. Returns its ID; does not switch the acting worker, create credentials or start an agent.", map[string]any{"idempotency_key": key, "name": text(200)}, "idempotency_key", "name")
 	add("project_credential_grant", "Project manager: grant this project to a distinct non-admin credential using only its lowercase SHA-256 digest. Raw tokens never enter tool arguments/output; generate/store credentials privately through onboarding. manage implies read/write. Select connector_worker_id to bind one active worker immutably. Explicit key; no other-project or instance authority.", map[string]any{"idempotency_key": key, "token_sha256": digest, "permissions": permissions, "connector_worker_id": text(128)}, "idempotency_key", "token_sha256", "permissions")
 	target := text(128)

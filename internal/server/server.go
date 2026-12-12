@@ -254,7 +254,7 @@ func (a *api) createProject(w http.ResponseWriter, r *http.Request) {
 			receipt["manager_credential_id"] = manager
 		}
 		if request.WorkerName != "" {
-			worker, err := insertWorker(ctx, tx, eventScope, request.WorkerName)
+			worker, err := core.InsertWorker(ctx, tx, eventScope, request.WorkerName)
 			if err != nil {
 				return nil, err
 			}
@@ -369,7 +369,7 @@ func (a *api) createWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := a.store.Mutate(r.Context(), scope, core.Mutation{Operation: "workers.create", Target: "workers", Key: k, Request: request}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		id, err := insertWorker(ctx, tx, scope, request.Name)
+		id, err := core.InsertWorker(ctx, tx, scope, request.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -379,21 +379,6 @@ func (a *api) createWorker(w http.ResponseWriter, r *http.Request) {
 }
 
 func validWorkerName(name string) bool { return boundedText(name, 200) }
-
-// insertWorker creates one active worker in scope.ProjectID.
-func insertWorker(ctx context.Context, tx *sql.Tx, scope core.Scope, name string) (string, error) {
-	if err := checkWorkerNameAvailable(ctx, tx, scope.ProjectID, name); err != nil {
-		return "", err
-	}
-	id := core.NewID("worker")
-	if _, err := tx.ExecContext(ctx, "INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", scope.ProjectID, id, name); err != nil {
-		return "", err
-	}
-	if err := core.AppendEvent(ctx, tx, scope, "workers.created", id, 1, map[string]string{"id": id}); err != nil {
-		return "", err
-	}
-	return id, nil
-}
 
 func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 	scope, err := a.store.Scope(r, "read")

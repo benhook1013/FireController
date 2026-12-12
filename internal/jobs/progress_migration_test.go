@@ -283,7 +283,7 @@ func TestJobsV8ToCurrentPreservesAuthoredProgressAndHistory(t *testing.T) {
 		validateProgressStore(t, s)
 	}
 	var version string
-	if err := s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil || version != "13" {
+	if err := s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil || version != "14" {
 		t.Fatal(version, err)
 	}
 	var blockers int
@@ -344,7 +344,7 @@ func TestJobsV9UpgradeAddsIndexesWithoutRewritingProgress(t *testing.T) {
 		}
 	}
 	var version, ddl string
-	if err := s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil || version != "13" {
+	if err := s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil || version != "14" {
 		t.Fatal(version, err)
 	}
 	if err := s.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name=?`, workerStatusIndexName).Scan(&ddl); err != nil || ddl != WorkerStatusIndexSQL {

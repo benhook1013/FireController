@@ -945,6 +945,26 @@ class LocalClientRefresh(unittest.TestCase):
         self.assertEqual(pinned.stat().st_mode & 0o777, 0o755)
         self.assertIn("b" * 40, other.read_text())
 
+    def test_fctl_follows_current_and_preserves_existing_command(self):
+        first = self.release("b" * 40, 0)
+        second = self.release("c" * 40, 0)
+        for release in (first, second):
+            (release / "bin/fc").touch()
+        current = self.root / "current"
+        current.symlink_to(first.name)
+        bin_dir = self.home / ".local/bin"
+        deploy.install_fctl(current, bin_dir)
+        launcher = bin_dir / "fctl"
+        self.assertEqual(launcher.resolve(), first / "bin/fc")
+        current.unlink()
+        current.symlink_to(second.name)
+        deploy.install_fctl(current, bin_dir)
+        self.assertEqual(launcher.resolve(), second / "bin/fc")
+        launcher.unlink()
+        launcher.write_text("user command")
+        deploy.install_fctl(current, bin_dir)
+        self.assertEqual(launcher.read_text(), "user command")
+
     def test_prune_keeps_current_newest_and_pinned(self):
         active = self.release("a" * 40, 1000)
         newest = self.release("c" * 40, 10)

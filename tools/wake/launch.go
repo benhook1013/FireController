@@ -122,15 +122,7 @@ func runLaunch(kind, permission, cwd, model, effort, name, messageFile string) i
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	req := launchRequest{Kind: kind, Permission: permission, Cwd: cwd, Model: model, Effort: effort, Name: name, Message: string(data)}
-	var id string
-	switch kind {
-	case "", "codex":
-		id, err = launchCodex(ctx, codexControlSocket(), req)
-	case "claude":
-		id, err = launchClaude(ctx, req)
-	default:
-		err = fmt.Errorf("unknown -kind %q (codex or claude)", kind)
-	}
+	id, err := startWorkerChat(ctx, req)
 	out, _ := json.Marshal(map[string]any{"kind": kind, "id": id, "name": name, "cwd": cwd, "model": model, "effort": effort, "started": err == nil})
 	fmt.Println(string(out))
 	if err != nil {
@@ -138,6 +130,17 @@ func runLaunch(kind, permission, cwd, model, effort, name, messageFile string) i
 		return 1
 	}
 	return 0
+}
+
+func startWorkerChat(ctx context.Context, req launchRequest) (string, error) {
+	switch req.Kind {
+	case "", "codex":
+		return launchCodex(ctx, codexControlSocket(), req)
+	case "claude":
+		return launchClaude(ctx, req)
+	default:
+		return "", fmt.Errorf("unknown -kind %q (codex or claude)", req.Kind)
+	}
 }
 
 // claudeBinary finds the claude CLI; the user service PATH may not include

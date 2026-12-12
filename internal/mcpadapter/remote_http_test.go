@@ -23,6 +23,7 @@ import (
 	"github.com/benhook1013/FireController/internal/mcpadapter"
 	"github.com/benhook1013/FireController/internal/profile"
 	"github.com/benhook1013/FireController/internal/server"
+	"github.com/benhook1013/FireController/internal/workerspawn"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -260,6 +261,21 @@ func TestRemoteConnectorSDKCatalogBindingAndNativeReplay(t *testing.T) {
 	read := map[string]any{"job_id": created.ID}
 	if !reflect.DeepEqual(call(t, remote, "job_read", read).StructuredContent, call(t, bound, "job_read", read).StructuredContent) {
 		t.Fatal("bound reads diverge")
+	}
+
+	spawn := map[string]any{
+		"name": "Spawned from SDK", "role_brief": "Work on the assigned job.", "title": "Synthetic spawn", "brief": "Check the new job.",
+		"host": "fixture-host", "kind": "codex", "cwd": "/trusted/repo", "idempotency_key": "spawn-through-connector", "as_worker": f.sender,
+	}
+	errorResult(t, call(t, remote, "worker_spawn", spawn), "forbidden", bearer)
+	manager := core.NewID("synthetic")
+	connectorGrant(t, f, manager, f.sender, "grant-spawn-manager", []string{"manage"}, 200)
+	managerSession := connectorSDK(t, service, manager, "2026-07-28")
+	var spawned, repeated workerspawn.Receipt
+	decodeResult(t, call(t, managerSession, "worker_spawn", spawn), &spawned)
+	decodeResult(t, call(t, managerSession, "worker_spawn", spawn), &repeated)
+	if spawned.State != "pending" || spawned.WorkerID == f.sender || spawned != repeated {
+		t.Fatalf("remote spawn or exact-key replay failed: %+v / %+v", spawned, repeated)
 	}
 
 	readOnly := core.NewID("synthetic")
