@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/adoptionholds"
+	"github.com/benhook1013/FireController/internal/coordimport"
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
@@ -28,6 +29,7 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 	"github.com/benhook1013/FireController/internal/strictjson"
 	"github.com/benhook1013/FireController/internal/tracking"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const maxCLIExhaustionArtifactBytes int64 = reviewruntime.MaxCLIExhaustionArtifactBytes
@@ -237,7 +239,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviews.ExternalHostedIdentityDomain: 1, opvars.Domain: 1, tracking.Domain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 10, jobs.ProgressRetentionDomain: 1, jobs.AssignmentProvenanceDomain: 1, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, managedRetentionDomain: 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviews.ExternalHostedIdentityDomain: 1, "coordination_import": 2, opvars.Domain: 1, tracking.Domain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 10, jobs.ProgressRetentionDomain: 1, jobs.AssignmentProvenanceDomain: 1, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, managedRetentionDomain: 1, managedUnusableDomain: 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_external_hosted_identities": {reviews.ExternalHostedIdentityDomain, 1, "project_id run_id origin_snapshot_id origin_revision origin_event_sequence repository_id pull_number source_run_id head_sha provider_attempt_id review_ids_json"},
 	"operator_variable_history":         {"operator_variables", 1, "project_id key revision value actor_id created_at"},
@@ -299,6 +301,7 @@ var tables = map[string]tableVersion{
 	"project_publications":                {"public_site", 1, "project_id revision slug enabled manifest_json round_salt generation public_revision public_updated_at refresh_error"},
 	"public_project_snapshots":            {"public_site", 1, "project_id generation revision content_json created_at"},
 	"managed_backup_retention_scopes":     {managedRetentionDomain, 1, "source_instance_id destination pending"},
+	"managed_backup_unusable":             {managedUnusableDomain, 1, "bundle_id destination source_instance_id manifest_sha256 reason recorded_at"},
 	"managed_backup_publication_holds":    {"managed_backup_publications", 1, "bundle_id destination source_instance_id manifest_sha256 summary_json"},
 	"project_presentations":               {"project_presentation", 1, "project_id revision state_json"},
 	"project_presentation_history":        {"project_presentation", 1, "project_id revision actor_id state_json created_at"},
@@ -333,8 +336,12 @@ var tables = map[string]tableVersion{
 	"restore_history":            {"recovery_history", 1, "instance_id body_json"},
 	"managed_backup_state":       {"managed_backups", 1, "singleton body_json"},
 	"managed_backup_bundles":     {"managed_backups", 1, "sequence id destination source_instance_id manifest_sha256 created_at state"},
-	"project_handles":            {"project_handles", 1, "project_id handle"},
-	"metadata":                   {"", 1, "key value"}, "projects": {"", 1, "id name github_repository_id repository"}, "workers": {"", 1, "project_id id name"}, "credentials": {"", 1, "id principal_id token_sha256 is_admin revoked"}, "grants": {"", 1, "credential_id project_id can_read can_write"}, "receipts": {"", 1, "principal_id project_id operation target key fingerprint response_json"}, "events": {"", 1, "sequence project_id event_type resource_id revision actor_id payload_json created_at"},
+
+	"coordination_import_messages": {"coordination_import", 2, "project_id source source_key message_id conversation_id reply_message_id import_revision item_sha256 source_sha256 item_json created_at"},
+	"coordination_import_state":    {"coordination_import", 1, "project_id revision"},
+	"coordination_import_records":  {"coordination_import", 1, "project_id source source_key job_id import_revision item_sha256 source_sha256 item_json created_at"},
+	"coordination_import_batches":  {"coordination_import", 1, "project_id revision source source_sha256 payload_sha256 actor_id worker_id created_at"}, "project_handles": {"project_handles", 1, "project_id handle"},
+	"metadata": {"", 1, "key value"}, "projects": {"", 1, "id name github_repository_id repository"}, "workers": {"", 1, "project_id id name"}, "credentials": {"", 1, "id principal_id token_sha256 is_admin revoked"}, "grants": {"", 1, "credential_id project_id can_read can_write"}, "receipts": {"", 1, "principal_id project_id operation target key fingerprint response_json"}, "events": {"", 1, "sequence project_id event_type resource_id revision actor_id payload_json created_at"},
 	"jobs": {"jobs", 1, "project_id id title brief worker_id status revision created_at updated_at"}, "job_history": {"jobs", 1, "project_id job_id revision actor_id state_json created_at"}, "job_checkpoints": {"jobs", 2, "sequence id project_id job_id job_revision actor_id worker_id done next blocker evidence_json created_at"},
 	"inbox_conversations": {"inbox", 1, "project_id id root_message_id"}, "inbox_messages": {"inbox", 1, "sequence project_id id conversation_id sender_worker_id recipient_worker_id reply_to_message_id body created_at"}, "inbox_recipient_state": {"inbox", 1, "project_id message_id worker_id seen acknowledged revision"},
 	"inbox_worker_creation": {"inbox", inbox.WorkerCreationSchemaVersion, "message_sequence sent_sequence"},
@@ -793,7 +800,8 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	// collision. Tables are inventoried above; indexes and views share the
 	// SQLite namespace but were not part of that inventory.
 	for name, spec := range tables {
-		if spec.domain != "project_map" || versions[spec.domain] >= spec.since {
+		if (spec.domain != "project_map" && spec.domain != "coordination_import") ||
+			versions[spec.domain] >= spec.since {
 			continue
 		}
 		var occupied bool
@@ -1039,6 +1047,11 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, err
 		}
 	}
+	if versions["coordination_import"] == 2 {
+		if err = validateCoordinationMessagesPhysicalSchema(ctx, db); err != nil {
+			return nil, err
+		}
+	}
 	if err = validateJobsOwnedSchema(ctx, db, versions); err != nil {
 		return nil, err
 	}
@@ -1216,6 +1229,15 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		return nil, err
 	}
 
+	hasManagedUnusable := versions[managedUnusableDomain] > 0
+	if hasManagedUnusable && versions["managed_backups"] == 0 {
+		return nil, invalid()
+	}
+	if err := validateDomainPhysicalSchemaMode(ctx, db, hasManagedUnusable,
+		[]string{managedUnusableSchemaSQL}, false, managedUnusableInventoryReadError, "managed_backup_unusable"); err != nil {
+		return nil, err
+	}
+
 	for _, domain := range []struct {
 		version     string
 		definitions []string
@@ -1348,7 +1370,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 		columnRows, e := db.QueryContext(ctx, `PRAGMA table_xinfo("`+name+`")`)
 		if e != nil {
-			return nil, invalid()
+			return nil, tableInventoryReadError(ctx, name, e)
 		}
 		present := map[string]bool{}
 		for columnRows.Next() {
@@ -1424,7 +1446,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		e = columnRows.Err()
 		columnRows.Close()
 		if e != nil {
-			return nil, invalid()
+			return nil, tableInventoryReadError(ctx, name, e)
 		}
 		required := strings.Fields(columns)
 		if len(present) != len(required) {
@@ -1635,6 +1657,11 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	}
 	if err := validateAdministrationContent(ctx, tx, versions); err != nil {
 		return err
+	}
+	if versions["coordination_import"] > 0 {
+		if err := coordimport.ValidateSnapshot(ctx, tx); err != nil {
+			return coordinationImportInventoryError(ctx, err)
+		}
 	}
 	var identity, key string
 	var sequence int64
@@ -2231,17 +2258,21 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"job_workstreams":        {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
 	"job_workstream_history": {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
 
-	"notes":                             {canonicalFK("projects", "project_id", "id", "CASCADE"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
-	"note_revisions":                    {canonicalFK("notes", "project_id,note_id", "project_id,id", "CASCADE"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
-	"worker_pause_state":                {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
-	"worker_pause_history":              {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
-	"worker_primary_jobs":               {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
-	"worker_primary_job_history":        {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
-	"job_updates":                       {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
-	"job_checklists":                    {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
-	"job_checklist_history":             {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
-	"restore_history":                   {},
-	"project_handles":                   {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+	"notes":                      {canonicalFK("projects", "project_id", "id", "CASCADE"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
+	"note_revisions":             {canonicalFK("notes", "project_id,note_id", "project_id,id", "CASCADE"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
+	"worker_pause_state":         {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
+	"worker_pause_history":       {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
+	"worker_primary_jobs":        {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
+	"worker_primary_job_history": {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
+	"job_updates":                {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+	"job_checklists":             {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+	"job_checklist_history":      {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+	"restore_history":            {},
+
+	"coordination_import_messages": {canonicalFK("inbox_messages", "project_id,message_id", "project_id,id", "NO ACTION"), canonicalFK("inbox_conversations", "project_id,conversation_id", "project_id,id", "NO ACTION"), canonicalFK("coordination_import_batches", "project_id,import_revision", "project_id,revision", "NO ACTION")},
+	"coordination_import_state":    {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+	"coordination_import_records":  {canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION"), canonicalFK("coordination_import_batches", "project_id,import_revision", "project_id,revision", "NO ACTION")},
+	"coordination_import_batches":  {canonicalFK("projects", "project_id", "id", "NO ACTION")}, "project_handles": {canonicalFK("projects", "project_id", "id", "NO ACTION")},
 	"workers":                           {canonicalFK("projects", "project_id", "id", "NO ACTION")},
 	"worker_retirements":                {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"grants":                            {canonicalFK("credentials", "credential_id", "id", "NO ACTION"), canonicalFK("projects", "project_id", "id", "NO ACTION")},
@@ -2295,10 +2326,19 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"review_route_policy_invalidations": {canonicalFK("projects", "project_id", "id", "NO ACTION")},
 }
 
+// A ledger catalog read shares its dedicated schema validation's operational
+// error mapping. Successfully read but mismatched shapes are still invalid.
+func tableInventoryReadError(ctx context.Context, table string, err error) error {
+	if table == "managed_backup_unusable" {
+		return managedUnusableInventoryReadError(ctx, err)
+	}
+	return invalid()
+}
+
 func validateForeignKeys(ctx context.Context, db sqlReader, table string) error {
 	rows, err := db.QueryContext(ctx, `PRAGMA foreign_key_list("`+table+`")`)
 	if err != nil {
-		return invalid()
+		return tableInventoryReadError(ctx, table, err)
 	}
 	defer rows.Close()
 	type component struct{ parent, from, to, update, delete, match string }
@@ -2328,8 +2368,8 @@ func validateForeignKeys(ctx context.Context, db sqlReader, table string) error 
 		}
 		groups[id][seq] = component{parent, from.String, to.String, update, onDelete, match}
 	}
-	if rows.Err() != nil {
-		return invalid()
+	if err := rows.Err(); err != nil {
+		return tableInventoryReadError(ctx, table, err)
 	}
 	expected := map[foreignKey]int{}
 	for _, key := range canonicalForeignKeys[table] {
@@ -2547,8 +2587,22 @@ func validatePhysicalSchemaObjects(ctx context.Context, db sqlReader, expected m
 }
 
 func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string, allowLookupIndexes bool, readFailure func(context.Context, error) error) error {
+	return validateNamedPhysicalSchemaObjectsWithLimit(ctx, db, expected, names, 16384, allowLookupIndexes, readFailure)
+}
+
+func validateNamedPhysicalSchemaObjectsWithLimit(ctx context.Context, db sqlReader, expected map[string]physicalSchemaObject, names []string, maxSQLBytes int, allowLookupIndexes bool, readFailure func(context.Context, error) error) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
 	if readFailure == nil {
 		readFailure = func(ctx context.Context, _ error) error { return schemaInventoryError(ctx) }
+	}
+	// Schema mismatch is authoritative only while the inventory read remains live.
+	mismatch := func() error {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		return invalid()
 	}
 	if len(expected) == 0 || len(names) == 0 {
 		return invalid()
@@ -2571,7 +2625,7 @@ func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expec
 		}
 		ownedObjects += ` AND name IN (` + strings.Join(known, ",") + `)`
 	}
-	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE `+ownedObjects+` LIMIT `+strconv.Itoa(len(expected)+1), args...)
+	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=`+strconv.Itoa(maxSQLBytes)+` THEN sql ELSE NULL END FROM sqlite_schema WHERE `+ownedObjects+` LIMIT `+strconv.Itoa(len(expected)+1), args...)
 	if err != nil {
 		return readFailure(ctx, err)
 	}
@@ -2584,11 +2638,11 @@ func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expec
 			return readFailure(ctx, err)
 		}
 		if !name.Valid || !definition.Valid || seen[name.String] {
-			return invalid()
+			return mismatch()
 		}
 		want, known := expected[name.String]
 		if !known || kind != want.kind || !physicalSchemaDefinitionMatches(name.String, definition.String, want.definition) {
-			return invalid()
+			return mismatch()
 		}
 		seen[name.String] = true
 	}
@@ -2599,7 +2653,7 @@ func validateNamedPhysicalSchemaObjects(ctx context.Context, db sqlReader, expec
 		return readFailure(ctx, err)
 	}
 	if len(seen) != len(expected) {
-		return invalid()
+		return mismatch()
 	}
 	return nil
 }
@@ -2662,6 +2716,8 @@ func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, install
 		kind, name := "table", fields[2]
 		switch fields[1] {
 		case "TABLE":
+			// The develop declaration writes the opening parenthesis next to the name.
+			name, _, _ = strings.Cut(name, "(")
 			if !tables[name] || seenTables[name] {
 				return invalid()
 			}
@@ -2773,7 +2829,57 @@ func validateAdministrationContent(ctx context.Context, db sqlReader, versions m
 		}
 	}
 
+	if versions[managedUnusableDomain] > 0 {
+		return validateManagedUnusableInventory(ctx, db)
+	}
+
 	return nil
+}
+
+// A failed read is not evidence that a protected keeper is corrupt.
+func managedUnusableInventoryReadError(ctx context.Context, _ error) error {
+	if stop := checkContext(ctx); stop != nil {
+		return stop
+	}
+	return unavailable()
+}
+
+func validateManagedUnusableInventory(ctx context.Context, db sqlReader) error {
+	// An exclusion is authorized by the exact immutable ledger identity, not
+	// by a matching bundle ID alone. Treat unbound marks as invalid inventory.
+	rows, err := db.QueryContext(ctx, `SELECT
+ CASE WHEN typeof(u.bundle_id)='text' AND octet_length(u.bundle_id)<=128 THEN u.bundle_id END,
+ CASE WHEN typeof(u.source_instance_id)='text' AND octet_length(u.source_instance_id)<=128 THEN u.source_instance_id END,
+ CASE WHEN typeof(u.manifest_sha256)='text' AND octet_length(u.manifest_sha256)=64 THEN u.manifest_sha256 END,
+ CASE WHEN typeof(u.recorded_at)='text' AND octet_length(u.recorded_at)<=64 THEN u.recorded_at END,
+ typeof(u.destination)='text' AND octet_length(u.destination) BETWEEN 1 AND 4096 AND length(u.destination)<=2048,
+ typeof(u.reason)='text' AND u.reason COLLATE BINARY IN ('missing','corrupt'),
+ EXISTS(SELECT 1 FROM managed_backup_bundles b
+  WHERE b.id COLLATE BINARY=u.bundle_id AND b.destination COLLATE BINARY=u.destination
+    AND b.source_instance_id COLLATE BINARY=u.source_instance_id
+    AND b.manifest_sha256 COLLATE BINARY=u.manifest_sha256 AND b.state COLLATE BINARY='retained')
+ FROM managed_backup_unusable u`)
+	if err != nil {
+		return managedUnusableInventoryReadError(ctx, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, source, hash, stamp sql.NullString
+		var destinationValid, reasonValid, bound bool
+		if err := rows.Scan(&id, &source, &hash, &stamp, &destinationValid, &reasonValid, &bound); err != nil {
+			return managedUnusableInventoryReadError(ctx, err)
+		}
+		at, err := time.Parse(time.RFC3339Nano, stamp.String)
+		if !id.Valid || !backupID.MatchString(id.String) || !source.Valid || !instanceID.MatchString(source.String) ||
+			!hash.Valid || !digest.MatchString(hash.String) || !stamp.Valid || err != nil || at.IsZero() ||
+			stamp.String != managedStamp(at) || !destinationValid || !reasonValid || !bound {
+			return schemaInventoryError(ctx)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return managedUnusableInventoryReadError(ctx, err)
+	}
+	return checkContext(ctx)
 }
 
 // Validate the exact copied private bytes, without opening a mutable runtime
@@ -2951,6 +3057,18 @@ func validateHostedRequestTimes(ctx context.Context, db sqlReader, checkRun bool
 		return unavailable()
 	}
 	return nil
+}
+
+// A failed physical read does not establish that the snapshot is invalid.
+func coordinationImportInventoryError(ctx context.Context, err error) error {
+	if stop := checkContext(ctx); stop != nil {
+		return stop
+	}
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) && coded.Code()&255 == sqlite3.SQLITE_IOERR {
+		return unavailable()
+	}
+	return invalid()
 }
 
 func schemaInventoryError(ctx context.Context) error {

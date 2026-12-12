@@ -467,6 +467,8 @@ type createdBundle struct {
 	owned    os.FileInfo
 }
 
+type managedDestinationWitnessKey struct{}
+
 func createManaged(ctx context.Context, store *core.Store, dataDir, destinationRoot string) (createdBundle, error) {
 	if checkContext(ctx) != nil || store == nil {
 		return createdBundle{}, unavailable()
@@ -522,7 +524,8 @@ func createBundleWithClock(ctx context.Context, sourceDB *sql.DB, identity, data
 	if err = validateBundleDestination(destination); err != nil {
 		return out, err
 	}
-	if err = privateDirectory(destination, true); err != nil {
+	witness, _ := ctx.Value(managedDestinationWitnessKey{}).(os.FileInfo)
+	if err = privateDirectory(destination, witness == nil); err != nil {
 		return out, err
 	}
 	var livePath string
@@ -567,7 +570,36 @@ func createBundleWithClock(ctx context.Context, sourceDB *sql.DB, identity, data
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return out, unavailable()
 	}
-	if err = os.Mkdir(stage, 0700); errors.Is(err, os.ErrExist) {
+	mkdirStage := func() error { return os.Mkdir(stage, 0700) }
+	if witness != nil {
+		// Bind staging to the directory verified by managed admission, not
+		// merely to its path. Recheck the named stage before using path-based
+		// snapshot operations; a replaced mount is unavailable, not empty.
+		root, rootErr := os.OpenRoot(destination)
+		if rootErr != nil {
+			return out, unavailable()
+		}
+		defer root.Close()
+		rootInfo, rootErr := root.Stat(".")
+		named, namedErr := os.Lstat(destination)
+		if rootErr != nil || namedErr != nil || !os.SameFile(witness, rootInfo) || !os.SameFile(witness, named) {
+			return out, unavailable()
+		}
+		mkdirStage = func() error {
+			child := filepath.Base(stage)
+			if err := root.Mkdir(child, 0700); err != nil {
+				return err
+			}
+			anchored, anchorErr := root.Lstat(child)
+			current, currentErr := os.Lstat(stage)
+			if anchorErr != nil || currentErr != nil || !os.SameFile(anchored, current) {
+				_ = root.Remove(child) // The new staging directory is still empty.
+				return unavailable()
+			}
+			return nil
+		}
+	}
+	if err = mkdirStage(); errors.Is(err, os.ErrExist) {
 		return out, exists()
 	} else if err != nil {
 		return out, unavailable()

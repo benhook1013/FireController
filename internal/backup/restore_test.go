@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/fixturestore"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/reviewexec"
@@ -38,19 +39,14 @@ type restoreFixture struct {
 }
 
 func newRestoreFixture(t *testing.T) *restoreFixture {
+	return newRestoreFixtureWithObservedAttempts(t, nil)
+}
+
+func newRestoreFixtureWithObservedAttempts(t *testing.T, attempts []reviews.Attempt) *restoreFixture {
 	t.Helper()
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "source")
-	s, err := core.Open(ctx, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	for _, init := range []func(context.Context, *core.Store) error{jobs.EnsureSchema, inbox.EnsureSchema, reviews.EnsureSchema, reviewexec.EnsureSchema} {
-		if err = init(ctx, s); err != nil {
-			t.Fatal(err)
-		}
-	}
+	s := fixturestore.Open(t, dir, "backup-restore", jobs.EnsureSchema, inbox.EnsureSchema, reviews.EnsureSchema, reviewexec.EnsureSchema)
 	f := &restoreFixture{dir: dir, store: s}
 	b, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))
 	if err != nil {
@@ -93,7 +89,7 @@ func newRestoreFixture(t *testing.T) *restoreFixture {
 	}
 	zero := int64(0)
 	importedRun := reviews.RunInput{SourceRunID: "retained-import-run", Channel: "manual", Scope: "focused", Outcome: "completed", Complete: true, Finalized: true, Found: 1, Accepted: 1, StartedAt: "2026-01-01T00:00:00Z", FinishedAt: "2026-01-01T00:01:00Z", Findings: []reviews.Finding{{SourceFindingID: "retained-import-finding", Title: "Original imported finding", Detail: "Original retained detail", Severity: "low", Disposition: "accepted", FixSHA: strings.Repeat("d", 40), ProofNote: "Retained fix proof"}}}
-	imported := reviews.ObservationRequest{ExpectedRevision: &zero, RepositoryID: 991, Source: "synthetic-import", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: []reviews.PullInput{{Number: 1, Title: "Retained merged history", State: "merged", BaseRef: "main", CIState: "success", Mergeability: "mergeable", Complete: true, Runs: []reviews.RunInput{importedRun}}, {Number: 2, Title: "Current source", State: "open", HeadSHA: strings.Repeat("a", 40), BaseRef: "main", BaseSHA: strings.Repeat("b", 40), CIState: "pending", Mergeability: "unknown", Complete: true}}}
+	imported := reviews.ObservationRequest{ExpectedRevision: &zero, RepositoryID: 991, Source: "synthetic-import", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: []reviews.PullInput{{Number: 1, Title: "Retained merged history", State: "merged", BaseRef: "main", CIState: "success", Mergeability: "mergeable", Complete: true, Runs: []reviews.RunInput{importedRun}}, {Number: 2, Title: "Current source", State: "open", HeadSHA: strings.Repeat("a", 40), BaseRef: "main", BaseSHA: strings.Repeat("b", 40), CIState: "pending", Mergeability: "unknown", Complete: true, Attempts: attempts}}}
 	f.request(t, "POST", "/api/v1/projects/"+f.project+"/reviews/observations", imported)
 	nextRevision := int64(1)
 	imported.ExpectedRevision = &nextRevision

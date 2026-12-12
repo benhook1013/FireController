@@ -14,6 +14,11 @@ import (
 const messageFeed = "events:incoming-messages:"
 const inboxResyncEvent = "inbox.resync"
 
+// CoordinationImportedEvent belongs to the project feed, not inbox replay.
+const CoordinationImportedEvent = "coordination.imported"
+
+const inboxImportExpiryFilter = " AND event_type<>'" + CoordinationImportedEvent + "' AND (event_type<>? OR json_extract(payload_json,'$.recipient_worker_id')=?)"
+
 func messageReplayCutoff() string {
 	return time.Now().UTC().Add(-7 * 24 * time.Hour).Format(time.RFC3339Nano)
 }
@@ -294,7 +299,7 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 			// The covered inbox gap and unseen project suffix have separate
 			// expiry predicates and reusable proofs. Witness-backed delivery
 			// selection below is independent of this age check.
-			expired, err = s.readSplitInboxSuffixExpiry(ctx, tx, scope.ProjectID, position.inbox, head, cutoff)
+			expired, err = s.readSplitInboxSuffixExpiry(ctx, tx, scope, position.inbox, head, cutoff)
 			if err != nil {
 				return err
 			}
@@ -315,7 +320,9 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 				// A controller-only message cannot consume legacy replay lifetime.
 				expiryQuery += " AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR json_extract(payload_json,'$.origin_kind') IS NULL)"
 			}
-			if err := tx.QueryRowContext(ctx, expiryQuery+")", scope.ProjectID, position.assignment, cutoff).Scan(&expired); err != nil {
+			// Import barriers belong only to their addressed inbox.
+			expiryQuery += inboxImportExpiryFilter
+			if err := tx.QueryRowContext(ctx, expiryQuery+")", scope.ProjectID, position.assignment, cutoff, inboxResyncEvent, scope.WorkerID).Scan(&expired); err != nil {
 				return err
 			}
 		}

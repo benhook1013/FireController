@@ -20,10 +20,14 @@ func TestChannelRunCountsCanonicalSchema(t *testing.T) {
 			t.Fatalf("totals DDL mismatch\nactual %s\nexpected %s", actual, s)
 		}
 	}
-	if err := validateHistoryPhysicalSchema(t.Context(), store.DB(), 15, true); err != nil {
+	var version int
+	if err := store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != reviews.ReviewTopologySchemaVersion {
+		t.Fatal("current reviews schema", version, err)
+	}
+	if err := validateHistoryPhysicalSchema(t.Context(), store.DB(), version, true, true); err != nil {
 		t.Fatal("physical", err)
 	}
-	if err := validateHistoryViews(t.Context(), store.DB(), 15); err != nil {
+	if err := validateHistoryViews(t.Context(), store.DB(), version); err != nil {
 		t.Fatal("views", err)
 	}
 	if _, err := validateSchema(t.Context(), store.DB(), false); err != nil {
@@ -126,5 +130,39 @@ func testAuthenticChannelCountSchemaBackup(t *testing.T, version int) {
 	}
 	if !reflect.DeepEqual(before, backupRows(t, store.DB())) {
 		t.Fatal("old backup rewrote source")
+	}
+}
+
+// Tests that reconstruct genuine pre-nine bundles must remove the future
+// derived columns too, not merely lower their version metadata.
+func removeChannelRunCountsForLegacyFixture(t *testing.T, store *core.Store) {
+	t.Helper()
+	removeOperationalProofForLegacyFixture(t, store)
+	var selected int
+	if err := store.DB().QueryRow(`SELECT count(*) FROM pragma_table_info('review_pull_versions') WHERE name='delivery_selected'`).Scan(&selected); err != nil {
+		t.Fatal(err)
+	}
+	if selected != 0 {
+		for _, statement := range []string{`DROP VIEW review_pulls`, `ALTER TABLE review_pull_versions DROP COLUMN delivery_selected`, reviews.HistoryReadViewSQLV10()["review_pulls"]} {
+			if _, err := store.DB().Exec(statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	if _, err := store.DB().Exec(`DROP INDEX IF EXISTS review_run_versions_external_source; DROP TABLE IF EXISTS review_hosted_discovery_state`); err != nil {
+		t.Fatal(err)
+	}
+	var columns int
+	if err := store.DB().QueryRow(`SELECT count(*) FROM pragma_table_info('review_current_totals') WHERE name='hosted_run_count'`).Scan(&columns); err != nil {
+		t.Fatal(err)
+	}
+	if columns == 0 {
+		return
+	}
+	for _, name := range []string{"hosted_run_count", "cli_run_count", "subagent_run_count", "manual_run_count"} {
+		if _, err := store.DB().Exec(`ALTER TABLE review_current_totals DROP COLUMN ` + name); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
