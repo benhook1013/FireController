@@ -129,11 +129,6 @@
 .review-pull-priority .action-success {
   margin: 0;
 }
-.review-pull-facts .review-priority-badge {
-  color: var(--fc-link, #9c2028);
-  border: 1px solid currentColor;
-  font-weight: 700;
-}
 .review-row-footer-controls .review-priority-toggle,
 .review-pull-scheduling .review-scheduling-menu > summary {
   display: inline-block;

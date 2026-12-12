@@ -16,6 +16,7 @@ export function ReviewRowDisplay({
   facts,
   children,
   footer,
+  priority = false,
 }: {
   id?: string;
   lifecycle: 'unknown' | 'open' | 'closed' | 'merged';
@@ -29,6 +30,8 @@ export function ReviewRowDisplay({
   facts?: ReactNode;
   children: ReactNode;
   footer?: ReactNode;
+  /** A direct queue-priority flag: a tab pinned to the card's top-right corner, outside the status strip. */
+  priority?: boolean;
 }) {
   return (
     <ReviewRowFrame
@@ -37,7 +40,7 @@ export function ReviewRowDisplay({
       position={position}
       positionLabel={positionLabel}
       rail={rail}
-      className={className}
+      className={priority ? `review-row-priority ${className}` : className}
       facts={facts}
       footer={footer}
       heading={
@@ -53,6 +56,11 @@ export function ReviewRowDisplay({
               </>
             )}
           </h3>
+          {priority && (
+            <span className="review-priority-tab" title="This PR is directly marked as queue priority.">
+              Priority
+            </span>
+          )}
         </div>
       }
     >

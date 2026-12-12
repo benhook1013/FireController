@@ -624,3 +624,30 @@
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+
+/* Direct queue priority: a tab joined to the card's top-right corner, so the
+   status strip keeps the same cells on every row. Only the title's first line
+   makes room for it; later lines run full width underneath. */
+.review-queue > li.review-row-priority {
+  position: relative;
+}
+.review-row-priority .review-pull-heading h3::before {
+  content: "";
+  float: right;
+  width: 6.4em;
+  height: 1em;
+}
+.review-priority-tab {
+  position: absolute;
+  top: 0;
+  right: 0;
+  padding: 6px 16px;
+  border-radius: 0 0 0 12px;
+  background: var(--fc-hero_background, #a11c26);
+  color: var(--fc-hero_text, #fff);
+  font-size: 0.8rem;
+  font-weight: 750;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}

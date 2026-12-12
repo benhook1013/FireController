@@ -332,7 +332,6 @@
   border-radius: 6px;
 }
 .review-pull-facts > .review-merged-age,
-.review-pull-facts > .review-priority-badge,
 .review-pull-facts > .review-observation-badge {
   background: var(--fc-surface_background, #f7f6f3);
 }
@@ -434,7 +433,6 @@
   .review-pull-facts > .review-mergeability {
     flex: 1 1 18%;
   }
-  .review-pull-facts > .review-priority-badge,
   .review-pull-facts > .review-observation-badge {
     flex: 0 1 auto;
   }

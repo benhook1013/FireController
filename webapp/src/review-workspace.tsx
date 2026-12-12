@@ -727,11 +727,6 @@ export function ReviewPullFacts({ pull, status }: { pull: ReviewPullSummary; sta
           {status.text}
         </span>
       ) : null}
-      {pull.priority === true && (
-        <span className="badge review-priority-badge" title="This PR is directly marked as queue priority.">
-          Priority
-        </span>
-      )}
     </>
   );
   return (
@@ -965,6 +960,7 @@ export function ReviewQueueRow({
         title={pull.title}
         url={external}
         className={`${pull.state === 'open' && pull.is_draft ? 'review-row-draft ' : ''}${front ? 'review-row-front ' : ''}${badge ? `review-status-${badge.kind} ` : ''}${highlight}`}
+        priority={pull.priority === true}
         facts={<ReviewPullFacts pull={pull} status={badge} />}
         footer={
           <div className="review-row-footer-controls">

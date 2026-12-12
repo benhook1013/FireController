@@ -7,6 +7,7 @@ import { BrowserActionMemory } from './browser-actions';
 import { WorkspaceContext, type Session } from './workspace';
 import { ReviewPullPriorityControl, refreshReviewQueuePriority, reviewQueuePriorityKey } from './review-scheduling';
 import { ReviewPullFacts } from './review-workspace';
+import { ReviewRowDisplay } from './review-display';
 import type { ReviewPullSummary } from './types';
 
 const project = { id: 'project_one', name: 'Project', github_repository_id: 1, repository: 'example/project' };
@@ -199,7 +200,7 @@ describe('compact priority presentation', () => {
     }
   });
 
-  it('shows the metadata badge only for a direct row flag, never for front order', () => {
+  it('shows the corner tab only for a direct row flag, never for front order, and keeps it out of the strip', () => {
     const f = fixture();
     const pull: ReviewPullSummary = {
       number: 7,
@@ -219,8 +220,16 @@ describe('compact priority presentation', () => {
       queue_position: 0,
     };
     try {
-      expect(f.render(<ReviewPullFacts pull={pull} />)).not.toContain('review-priority-badge');
-      expect(f.render(<ReviewPullFacts pull={{ ...pull, priority: true }} />)).toContain('review-priority-badge');
+      const row = (priority: boolean) =>
+        f.render(
+          <ReviewRowDisplay lifecycle="open" number={7} title="Change" priority={priority}>
+            {null}
+          </ReviewRowDisplay>,
+        );
+      expect(row(false)).not.toContain('review-priority-tab');
+      expect(row(true)).toContain('review-priority-tab');
+      expect(row(true)).toContain('review-row-priority');
+      expect(f.render(<ReviewPullFacts pull={{ ...pull, priority: true }} />)).not.toContain('Priority');
     } finally {
       f.client.clear();
     }
