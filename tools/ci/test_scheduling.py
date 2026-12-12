@@ -36,7 +36,13 @@ def inventory(text):
     result = []
     for job, block in jobs.items():
         assert f'    name: {expected_names[job]}\n' in block
-        assert 'continue-on-error:' not in block
+        mandatory = block.split('      - name: Collate race timings\n', 1)[0] if job == 'linux' else block
+        assert 'continue-on-error:' not in mandatory
+        if job == 'linux':
+            timing = block.removeprefix(mandatory)
+            assert re.findall(r'^      - name: (.+)$', timing, re.M) == ['Collate race timings', 'Upload race timings']
+            assert timing.count('continue-on-error: true') == 2
+            assert timing.count('if: ${{ success() }}') == 2
         assert not re.search(r'^\s+ref:', block, re.M), 'Checkout must retain the event revision'
         assert not re.search(r'^\s+max-parallel:', block, re.M)
         slot = re.search(
@@ -64,33 +70,20 @@ def inventory(text):
         else:
             assert slot[1].isdigit()
             result.append((expected_names[job], int(slot[1]), job))
-    assert len(result) == 34
-    assert len({name for name, _, _ in result}) == 34
-    assert {lane for _, lane, _ in result} == set(range(20))
-    assert all(0 <= lane < 20 for _, lane, _ in result)
+    assert len(result) == 18
+    assert len({name for name, _, _ in result}) == 18
+    assert {lane for _, lane, _ in result} == set(range(20)) - {7, 8}
     assert Counter(family for _, _, family in result) == {
-        'linux': 28, 'native-smoke': 2, 'static': 1, 'qualification': 1, 'validate': 1, 'changes': 1,
+        'linux': 12, 'native-smoke': 2, 'static': 1, 'qualification': 1, 'validate': 1, 'changes': 1,
     }
     expected_lanes = {
         'Source and browser checks': 2, 'Packaged qualification': 3,
         'Native smoke (windows-latest)': 4, 'Native smoke (macos-latest)': 5,
-        'validate': 19, 'Select checks': 19,
+        'validate': 19, 'Select checks': 6,
     }
-    race_order = [
-        'backup-0', 'reviewexec-0', 'reviews-0', 'reviewruntime-0', 'rest-0',
-        'backup-1', 'reviewexec-1', 'reviews-1', 'reviewruntime-1', 'rest-1',
-        'backup-2', 'reviewexec-2', 'reviews-2', 'backup-3', 'reviewexec-3',
-        'reviews-3', 'backup-4', 'reviewexec-4', 'backup-5', 'reviewexec-5',
-        'backup-6', 'backup-7',
-    ]
-    expected_lanes.update({f'Go race ({name})': index % 20
-                           for index, name in enumerate(race_order)})
-    expected_lanes['Go race (reviewexec-5)'] = 4
-    expected_lanes['Go race (rest-0)'] = 12
-    expected_lanes.update({f'Go race (reviewexec-{index})': lane
-                           for index, lane in [(6, 1), (8, 11), (9, 14), (10, 17), (11, 4)]})
-    expected_lanes['Go race (reviewexec-1b)'] = 15
-    assert {family for _, lane, family in result if lane == 19} == {'validate', 'changes'}
+    expected_lanes.update({f'Go race ({name})': lane
+                           for name, lane in enumerate([0, 1, *range(9, 19)])})
+    assert {family for _, lane, family in result if lane == 19} == {'validate'}
     assert {name: lane for name, lane, _ in result} == expected_lanes, 'documented slot affinity changed'
     return result
 
@@ -149,8 +142,8 @@ class Scheduler:
 class LegacyRun:
     """Pre-lane admission: 16 Linux shards plus independent non-matrix jobs.
 
-    The unchanged job inventory comes from the current workflow. The historical
-    linux max-parallel is 16; validate needs every other family to finish. Jobs
+    The historical matrix contains 28 race shards with max-parallel 16.
+    Validation needs every other family to finish. Jobs
     consume runners directly, never a shared lane, with immediate availability.
     """
     def __init__(self, jobs, run, duration=lambda name: 1):
@@ -159,6 +152,8 @@ class LegacyRun:
         self.pending_linux = deque()
         self.intervals = []
         self.snapshots = []
+        jobs = [entry for entry in jobs if entry[2] != 'linux']
+        jobs += [(f'Legacy race {shard}', -1, 'linux') for shard in range(28)]
         self.families = {name: family for name, _, family in jobs}
         self.completed = set()
         self.required = {name for name, _, family in jobs if family != 'validate'}
@@ -211,8 +206,8 @@ class SchedulingTests(unittest.TestCase):
     def setUp(self):
         self.text = WORKFLOW.read_text()
         self.all_jobs = inventory(self.text)
-        # The selector finishes in seconds on the gate lane before any check
-        # starts; the lane model covers the checks and the gate.
+        # The run model starts once the selector has finished. A separate
+        # case below exercises the selector during other comparisons' work.
         self.jobs = [job for job in self.all_jobs if job[2] != 'changes']
 
     def offer_run(self, scheduler, run, duration=lambda name: 1):
@@ -227,10 +222,10 @@ class SchedulingTests(unittest.TestCase):
             for job in scheduler.step():
                 if job.name != 'validate':
                     completed[job.run] += 1
-                    if completed[job.run] == 32:
+                    if completed[job.run] == 16:
                         scheduler.offer(Job(job.run, 'validate', gate_lane))
-        self.assertEqual(completed, {run: 32 for run in runs})
-        self.assertEqual(len(scheduler.intervals), 33 * len(runs))
+        self.assertEqual(completed, {run: 16 for run in runs})
+        self.assertEqual(len(scheduler.intervals), 17 * len(runs))
         self.assertFalse(scheduler.rejected)
         self.assertLessEqual(max(map(len, scheduler.snapshots)), 20)
         for run in runs:
@@ -240,9 +235,9 @@ class SchedulingTests(unittest.TestCase):
                                 if j.run == run and j.name != 'validate'))
 
     def test_real_inventory_includes_every_required_context(self):
-        self.assertEqual(len(self.all_jobs), 34)
-        self.assertIn(('Select checks', 19, 'changes'), self.all_jobs)
-        self.assertEqual(len(self.jobs), 33)
+        self.assertEqual(len(self.all_jobs), 18)
+        self.assertIn(('Select checks', 6, 'changes'), self.all_jobs)
+        self.assertEqual(len(self.jobs), 17)
 
     def test_guards_refuse_missing_lane_extra_jobs_and_revision_changes(self):
         mutations = [
@@ -250,12 +245,10 @@ class SchedulingTests(unittest.TestCase):
             self.text.replace(WORKFLOW_SUPERSESSION, WORKFLOW_SUPERSESSION.replace('github.ref', 'github.run_id'), 1),
             self.text.replace(WORKFLOW_SUPERSESSION, WORKFLOW_SUPERSESSION.replace('github.event_name', 'github.run_id'), 1),
             self.text.replace(WORKFLOW_SUPERSESSION, WORKFLOW_SUPERSESSION.replace('  cancel-in-progress: true', '  queue: max\n  cancel-in-progress: false'), 1),
-            self.text.replace('shard: reviewexec-5\n            slot: 4',
-                              'shard: reviewexec-5\n            slot: 19', 1),
-            self.text.replace('shard: reviewexec-11\n            slot: 4',
-                              'shard: reviewexec-11\n            slot: 19', 1),
-            self.text.replace('shard: rest-0\n            slot: 12',
-                              'shard: rest-0\n            slot: 4', 1),
+            self.text.replace('shard: 4\n            slot: 11', 'shard: 4\n            slot: 19', 1),
+            self.text.replace('group: firecontroller-ci-slot-6', 'group: firecontroller-ci-slot-19', 1),
+            self.text.replace('      - name: Run fresh race tests\n',
+                              '      - name: Run fresh race tests\n        continue-on-error: true\n', 1),
             self.text.replace('group: firecontroller-ci-slot-2', 'group: firecontroller-ci-slot-9', 1),
             self.text.replace('      queue: max', '      queue: single', 1),
             self.text.replace('      cancel-in-progress: false', '      cancel-in-progress: true', 1),
@@ -271,16 +264,16 @@ class SchedulingTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     inventory(changed)
 
-    def test_single_run_can_use_all_nineteen_non_gate_lanes(self):
+    def test_single_run_admits_all_sixteen_required_workers(self):
         s = Scheduler()
         self.offer_run(s, 'PR-A')
-        self.assertEqual(len(s.active), 19)
+        self.assertEqual(len(s.active), 16)
         self.finish_runs(s, ['PR-A'])
 
     def test_interleaving_independent_pr_and_develop_runs_overlap_including_gate(self):
         s = Scheduler()
         runs = ['PR-A', 'PR-B', 'develop']
-        slow = 'Go race (reviewexec-5)'
+        slow = 'Go race (1)'
         self.assertIn(slow, [name for name, _, _ in self.jobs])
         for run in runs:
             self.offer_run(s, run, lambda name, run=run: 50 if run == 'PR-B' and name == slow else 3)
@@ -296,7 +289,7 @@ class SchedulingTests(unittest.TestCase):
 
     def test_interleaving_slow_tail_preserves_other_non_gate_lanes(self):
         s = Scheduler()
-        slow = 'Go race (backup-0)'
+        slow = 'Go race (0)'
         slow_lanes = [lane for name, lane, _ in self.jobs if name == slow]
         self.assertEqual(len(slow_lanes), 1, f'{slow} missing from workflow inventory')
         slow_lane = slow_lanes[0]
@@ -313,35 +306,25 @@ class SchedulingTests(unittest.TestCase):
         for index, run in enumerate(runs):
             self.offer_run(s, run, lambda name: 1 + (sum(map(ord, name)) + index) % 17)
         self.finish_runs(s, runs)
-        self.assertEqual(max(map(len, s.snapshots)), 20)
+        self.assertEqual(max(map(len, s.snapshots)), 17)
 
-    def test_reviewexec_tail_preserves_separate_lane_and_context(self):
-        slots = {name: lane for name, lane, _ in self.jobs}
-        self.assertEqual(slots['Go race (reviewexec-1)'], 6)
-        self.assertEqual(slots['Go race (reviewexec-1b)'], slots['Go race (reviews-3)'])
-        self.assertNotIn('Go race (reviewexec-7)', slots)
-        s = Scheduler()
-        s.offer(Job('earlier', 'Go race (reviewexec-1)', slots['Go race (reviewexec-1)'], 50))
-        s.offer(Job('later', 'Go race (reviewexec-1b)', slots['Go race (reviewexec-1b)']))
-        self.assertEqual({job.name for job, _ in s.active.values()},
-                         {'Go race (reviewexec-1)', 'Go race (reviewexec-1b)'})
-
-    def test_rest_zero_can_run_while_slot_four_is_occupied(self):
-        slots = {name: lane for name, lane, _ in self.jobs}
-        self.assertEqual(slots['Go race (rest-0)'], slots['Go race (reviews-2)'])
-        self.assertEqual(slots['Go race (reviewexec-5)'], slots['Go race (reviewexec-11)'])
-        s = Scheduler()
-        s.offer(Job('earlier', 'Go race (reviewexec-5)', slots['Go race (reviewexec-5)'], 50))
-        s.offer(Job('later', 'Go race (rest-0)', slots['Go race (rest-0)']))
-        self.assertEqual({job.name for job, _ in s.active.values()},
-                         {'Go race (reviewexec-5)', 'Go race (rest-0)'})
-        self.assertEqual(s.step()[0].name, 'Go race (rest-0)')
-        self.assertIn(slots['Go race (reviewexec-11)'], s.active)
+    def test_selector_and_ready_gate_progress_independently(self):
+        slots = {name: lane for name, lane, _ in self.all_jobs}
+        scheduler = Scheduler()
+        for name, lane, family in self.all_jobs:
+            if family not in {'changes', 'validate'}:
+                scheduler.offer(Job('earlier', name, lane, 50))
+        selector = Job('later', 'Select checks', slots['Select checks'])
+        gate = Job('earliest', 'validate', slots['validate'])
+        scheduler.offer(selector)
+        scheduler.offer(gate)
+        self.assertEqual(len(scheduler.active), 18)
+        self.assertEqual(scheduler.step(), [selector, gate])
 
     def test_overlap_refuses_missing_slow_job(self):
-        self.jobs = [(name.replace('reviewexec-5', 'reviewexec-renamed'), lane, family)
+        self.jobs = [(name.replace('Go race (1)', 'Go race (renamed)'), lane, family)
                      for name, lane, family in self.jobs]
-        with self.assertRaisesRegex(AssertionError, 'reviewexec-5'):
+        with self.assertRaisesRegex(AssertionError, 'Go race'):
             self.test_interleaving_independent_pr_and_develop_runs_overlap_including_gate()
 
     def test_slow_tail_follows_reassigned_inventory_lanes(self):
@@ -438,18 +421,18 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(families, {'linux': 16, 'static': 1, 'qualification': 1, 'native-smoke': 2})
         self.assertEqual(len(legacy.pending_linux), 12)
         self.assertNotIn('validate', legacy.active)
-        self.assertEqual(len(s.active), 19)
+        self.assertEqual(len(s.active), 16)
         # Both admitted runs start at model time zero. Legacy jobs occupy real
         # modeled runner intervals but bypass the new run's shared lane budget.
         self.assertGreater(len(s.active) + len(legacy.active), 20)
         self.finish_runs(s, ['new'])
         while legacy.active:
             legacy.step()
-        self.assertEqual(legacy.completed, {name for name, _, _ in self.jobs})
+        self.assertEqual(legacy.completed, set(legacy.families))
         intervals = s.intervals + legacy.intervals
         times = {start for start, _, _ in intervals}
         peak = max(sum(start <= now < end for start, end, _ in intervals) for now in times)
-        self.assertEqual(peak, 39)
+        self.assertEqual(peak, 36)
 
     def test_legacy_matrix_refills_and_validation_waits_for_every_family(self):
         # Long non-matrix work must not consume Linux matrix permits or let the
@@ -462,8 +445,8 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(set(legacy.active), {'Packaged qualification'})
         while legacy.active:
             legacy.step()
-        self.assertEqual(len(legacy.intervals), len(self.jobs))
-        self.assertEqual(legacy.completed, {name for name, _, _ in self.jobs})
+        self.assertEqual(len(legacy.intervals), len(legacy.families))
+        self.assertEqual(legacy.completed, set(legacy.families))
         self.assertEqual(max(map(len, legacy.snapshots)), 20)
         self.assertLessEqual(max(sum(legacy.families[j.name] == 'linux' for j in snapshot)
                                  for snapshot in legacy.snapshots), 16)

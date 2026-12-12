@@ -71,7 +71,7 @@ func RetainCLI(ctx context.Context, captures *CaptureStore, engine *reviewexec.E
 			review.Outcome, review.Complete, reason = "uncertain", false, "coverage_incomplete"
 		}
 	}
-	input := reviewexec.ReviewEvidenceInput{CaptureID: reference.ID, CaptureSHA256: reference.SHA256, CaptureBytes: reference.Bytes, StartedAt: retained.StartedAt.Format(time.RFC3339Nano), FinishedAt: retained.FinishedAt.Format(time.RFC3339Nano), ExpectedAnchor: anchor, Review: review}
+	input := reviewexec.ReviewEvidenceInput{CaptureID: reference.ID, CaptureSHA256: reference.SHA256, CaptureBytes: reference.Bytes, StartedAt: retained.StartedAt.Format(time.RFC3339Nano), FinishedAt: retained.FinishedAt.Format(time.RFC3339Nano), ExpectedAnchor: anchor, Review: review, CLISourceUnavailable: reason == "source_unavailable"}
 	if exitUnproven && reason == "capture_retained" {
 		if review.Complete {
 			// Only the exact old projection may retrieve an already-retained
@@ -99,6 +99,7 @@ func RetainCLI(ctx context.Context, captures *CaptureStore, engine *reviewexec.E
 		// local recording step, retaining the original capture, anchor and times.
 		review = reviewprovider.ParsedReview{Outcome: "uncertain", Findings: []reviewprovider.ParsedFinding{}, ReviewedFiles: []string{}}
 		input.Review = review
+		input.CLISourceUnavailable = false
 		reason = "capture_invalid"
 		receipt, err = engine.RecordReviewEvidence(ctx, attempt.ProjectID, attempt.ID, input)
 	}

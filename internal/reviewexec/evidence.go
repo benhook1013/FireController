@@ -24,14 +24,15 @@ const MaxEvidenceInputBytes = evidenceInputLimit
 
 // ReviewEvidenceInput is trusted parsed capture metadata, never a raw upload.
 type ReviewEvidenceInput struct {
-	CaptureID      string                      `json:"capture_id"`
-	CaptureSHA256  string                      `json:"capture_sha256"`
-	CaptureBytes   int64                       `json:"capture_bytes"`
-	StartedAt      string                      `json:"started_at"`
-	FinishedAt     string                      `json:"finished_at"`
-	Review         reviewprovider.ParsedReview `json:"review"`
-	ExpectedAnchor Anchor                      `json:"expected_anchor"`
-	Hosted         *HostedEvidenceMetadata     `json:"hosted,omitempty"`
+	CaptureID            string                      `json:"capture_id"`
+	CaptureSHA256        string                      `json:"capture_sha256"`
+	CaptureBytes         int64                       `json:"capture_bytes"`
+	StartedAt            string                      `json:"started_at"`
+	FinishedAt           string                      `json:"finished_at"`
+	Review               reviewprovider.ParsedReview `json:"review"`
+	ExpectedAnchor       Anchor                      `json:"expected_anchor"`
+	Hosted               *HostedEvidenceMetadata     `json:"hosted,omitempty"`
+	CLISourceUnavailable bool                        `json:"cli_source_unavailable,omitempty"`
 }
 
 type EvidenceRecovery struct {
@@ -109,6 +110,9 @@ func validateReviewEvidence(in ReviewEvidenceInput) error {
 		}
 	}
 	r := in.Review
+	if in.CLISourceUnavailable && (in.Hosted != nil || r.Outcome != "uncertain" || r.Complete) {
+		return invalid()
+	}
 	switch r.Outcome {
 	case "completed", "failed", "cancelled", "rate_limited", "uncertain":
 	default:

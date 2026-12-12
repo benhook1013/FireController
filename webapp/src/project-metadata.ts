@@ -100,6 +100,7 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
   };
   if (all) {
     for (const domain of ['map', 'map-entry', 'map-history', 'job-workstream', 'job-workstream-history', 'jobs', 'job', 'workers', 'worker', 'worker-pause', 'worker-pause-history', 'worker-primary', 'worker-primary-history', 'notes', 'note', 'note-history', 'checklist-current', 'checklist-history', 'checkpoint-latest', 'checkpoints', 'job-updates']) add(domain);
+    add('thread');
     add('reviews', 'current'); add('reviews', 'policy-assessment');
   }
   for (const { event_type: type, resource_id: id } of items) {
@@ -114,7 +115,8 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
       // Assigned-job note lists depend on the job's current worker.
       add('notes');
     } else if (type === 'coordination.imported') {
-      add('jobs');
+      // Acknowledged imports do not emit recipient inbox resync events.
+      add('jobs'); add('thread');
     } else if (type === 'job.workstream_changed') {
       add('job-workstream', id); add('job-workstream-history', id);
     } else if (type === 'job.checkpointed') {

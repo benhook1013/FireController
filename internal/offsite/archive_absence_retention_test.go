@@ -179,7 +179,8 @@ func TestOffsitePruneHeadroomAllowsOnlyExactArchiveAbsence(t *testing.T) {
 					t.Fatal("fixture did not complete remote receipt removal")
 				}
 				s.close()
-				retry, err := openSession(f.c, tr)
+				proof := &completeRetirementProbe{retentionAbsenceFixture: tr, receiptMissing: true}
+				retry, err := openSession(f.c, proof)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -190,8 +191,8 @@ func TestOffsitePruneHeadroomAllowsOnlyExactArchiveAbsence(t *testing.T) {
 				}
 				got := state(t, f.c)
 				if len(got.Owned) != 1 || got.ReceiptRetirement != nil || !slices.Equal(tr.probes, []string{archive, archive}) ||
-					!slices.Equal(tr.removes, []string{receipt}) || !slices.Equal(tr.gets, []string{keeperArchive, keeperArchive}) {
-					t.Fatal("restart did not settle only the proven receipt", got, tr.probes, tr.removes, tr.gets)
+					!slices.Equal(proof.receipts, []string{receipt}) || !slices.Equal(tr.removes, []string{receipt}) || !slices.Equal(tr.gets, []string{keeperArchive, keeperArchive}) {
+					t.Fatal("restart did not settle only the proven receipt", got, tr.probes, proof.receipts, tr.removes, tr.gets)
 				}
 			}
 		})
@@ -294,7 +295,8 @@ func TestOrdinaryOffsiteReceiptRetirementRestartsAfterSettlementFailure(t *testi
 	tr.onRemove = nil
 	tr.absent = true
 	tr.probes = nil
-	retry, err := openSession(f.c, tr)
+	proof := &completeRetirementProbe{retentionAbsenceFixture: tr, receiptMissing: true}
+	retry, err := openSession(f.c, proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,8 +306,8 @@ func TestOrdinaryOffsiteReceiptRetirementRestartsAfterSettlementFailure(t *testi
 	if err := retry.prune(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
-	if saved := state(t, f.c); saved.ReceiptRetirement != nil || len(saved.Owned) != 1 || !slices.Equal(tr.probes, []string{archive}) || !slices.Equal(tr.removes, []string{archive, receipt}) {
-		t.Fatal("restart did not settle the exact absent copy", saved, tr.probes, tr.removes)
+	if saved := state(t, f.c); saved.ReceiptRetirement != nil || len(saved.Owned) != 1 || !slices.Equal(tr.probes, []string{archive}) || !slices.Equal(proof.receipts, []string{receipt}) || !slices.Equal(tr.removes, []string{archive, receipt}) {
+		t.Fatal("restart did not settle the exact absent copy", saved, tr.probes, proof.receipts, tr.removes)
 	}
 }
 
