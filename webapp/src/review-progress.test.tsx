@@ -210,6 +210,16 @@ describe('current round progress', () => {
     const unreachable = renderToStaticMarkup(<ReviewProgressView value={{ ...current, taper: 4 }} />);
     expect(unreachable).toContain('2 more reviews');
     expect(unreachable).not.toMatch(/to 2 more/);
+    // 3 rounds left (1 pending) cannot reach a 4-review clean streak.
+    expect(unreachable).not.toContain('Clean streak');
+    const lastPending = renderToStaticMarkup(
+      <ReviewProgressView value={{ ...current, used: 4, pending: 1, dry: 0, taper: 2 }} />,
+    );
+    expect(lastPending).toContain('No more reviews');
+    expect(lastPending).not.toContain('Clean streak');
+    expect(
+      renderToStaticMarkup(<ReviewProgressView value={{ ...current, used: 4, pending: 1, dry: 1, taper: 2 }} />),
+    ).toContain('Clean streak 1/2');
     expect(renderToStaticMarkup(<ReviewProgressView value={{ ...current, minimum: 3, taper: 2 }} />)).toContain(
       '1 to 2 more reviews',
     );
@@ -351,7 +361,7 @@ describe('current round progress', () => {
       maximum: 1002,
       used: 1001,
       dry: 0,
-      taper: 3,
+      taper: 1,
       tapered: false,
       pending: 0,
     };
@@ -359,8 +369,10 @@ describe('current round progress', () => {
     expect(roundProgressState(value)).toBe('More rounds allowed');
     const html = renderToStaticMarkup(<ReviewProgressView value={value} />);
     expect(html).toContain('1 more review');
-    expect(html).toContain('Clean streak 0/3');
+    expect(html).toContain('Clean streak 0/1');
     expect(html).not.toMatch(/Clean streak met|Clean streak target met|No reviews remaining/u);
+    // One round left cannot reach a 3-review streak, so the streak is hidden.
+    expect(renderToStaticMarkup(<ReviewProgressView value={{ ...value, taper: 3 }} />)).not.toContain('Clean streak');
   });
 
   it('derives the lane label and summary from one state so a stopped lane never offers more reviews', () => {

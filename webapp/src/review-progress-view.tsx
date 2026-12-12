@@ -107,7 +107,11 @@ function laneSummary(value: ReviewRoundProgress, queued: boolean, showingFixes: 
       ? `${value.used} rounds used${held}; no maximum is set.${beyond}`
       : `${value.used} of ${value.maximum} rounds used${held}${value.minimum ? `, at least ${value.minimum} required` : ''}.${beyond}`;
   const rest: { text: string; detail?: string }[] = [];
-  if (!stopReason)
+  // Like the allowance, the streak shows only when it can still end reviews:
+  // the rounds left, pending ones included, cover the clean results it needs.
+  const streakReachable =
+    value.maximum_unbounded || value.dry >= value.taper || value.maximum - value.used >= value.taper - value.dry;
+  if (!stopReason && streakReachable)
     rest.push({
       text: value.dry >= value.taper ? 'Clean streak target met' : `Clean streak ${value.dry}/${value.taper}`,
       detail: `${value.dry} reviews in a row with no accepted findings. This can end reviews once the minimum is met.`,

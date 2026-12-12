@@ -276,7 +276,8 @@ describe("lane header for the current round's fixes", () => {
     const pending = markup([run], [], available, position);
     expect(pending).toContain('>2 fixes due</span>');
     expect(pending.match(/>1 more run/gu)).toHaveLength(1);
-    expect(pending).toContain('Clean streak 0/2');
+    // One run left cannot reach the 2-review clean streak, so it stays hidden.
+    expect(pending).not.toContain('Clean streak');
     expect(pending.split('aria-label="CLI CodeRabbit"')[1]).not.toContain('#3434');
     const settled = markup([{ ...run, current_pending_fixes: 0 }], [], available, position);
     expect(settled.split('aria-label="CLI CodeRabbit"')[1]).toContain('#3434');
