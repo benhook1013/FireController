@@ -106,12 +106,14 @@ func Run(ctx context.Context, store *core.Store, cfg Config, report func(Report)
 				for _, phase := range r.additionalFailures {
 					failed(errors.New(phase))
 				}
-				if errors.Is(err, errPassRecord) {
+				recordFailed := errors.Is(err, errPassRecord)
+				if report == nil && r.Error != "" && r.Error != errPassRecord.Error() {
+					failed(errors.New(r.Error))
+				}
+				if recordFailed {
 					failed(errPassRecord)
 				} else if r.Error == "" {
 					failed(err)
-				} else if report == nil {
-					failed(errors.New(r.Error))
 				}
 			}
 		}
