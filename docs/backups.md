@@ -134,11 +134,15 @@ stay in place; it cannot count as a keeper or become an automatic deletion
 candidate. Its remaining measured bytes still count toward the retention
 budget. Unreadable or ambiguous data, an unknown restore-validation result,
 cancellation, and unsettled deletion custody do not prove a bad copy.
-A completed pass that sets a copy aside reports a retention warning. If
-the retained byte inventory remains verifiable and below budget, normal
-growth can replace the copy without releasing any deletion hold. This is a
-pre-creation threshold, not a filesystem quota. Leave set-aside material
-intact for operator inspection and preserve the custody ledger.
+A completed pass that sets a copy aside reports a retention warning. A
+keeper check that times out or returns an inconclusive error does not
+authorize deletion or establish that a copy is bad. Scheduled creation can
+continue if the retained byte inventory remains verifiable and below budget.
+At the budget, or if the inventory cannot be verified, creation stays on
+hold. This is a pre-creation threshold, not a filesystem quota. Parent
+cancellation and existing deletion custody holds still take precedence.
+Leave set-aside material intact for operator inspection and preserve the
+custody ledger.
 
 ## Public website recovery
 
