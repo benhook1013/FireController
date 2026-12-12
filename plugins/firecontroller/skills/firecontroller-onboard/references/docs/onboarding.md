@@ -23,7 +23,7 @@ Onboarding should use a few meaningful questions, not a long setup checklist or 
 These steps are optional and separate from registration. Each owner document has the exact commands.
 
 - **Installed clients and skills.** Download a client bundle from a green CI run and install its agent skills with the [client bundle tool](releases.md#install-local-skills). Point launchers at a stable path, such as the managed `current` link described in [hosting](hosting.md), so updates keep working.
-- **Wake-ups.** On Linux or WSL, run the [wake helper](https://github.com/benhook1013/FireController/blob/3c17a80b63d2fe4f164de04e2218ef58a572fd58/tools/wake/README.md) (`tools/wake/install.sh`) where agent chats live, so a new message or a ready job wakes the agent's chat; follow its README for profile placement and per-host settings. [Worker wake-ups](worker-wake.md) owns the rules.
+- **Wake-ups.** On Linux or WSL, run the [wake helper](https://github.com/benhook1013/FireController/blob/d33efc88eda34bc615aa5b5e4c836ca797c66151/tools/wake/README.md) (`tools/wake/install.sh`) where agent chats live, so a new message or a ready job wakes the agent's chat; follow its README for profile placement and per-host settings. [Worker wake-ups](worker-wake.md) owns the rules.
 - **Hosted agents.** Agents in claude.ai or another hosted client connect through [remote MCP](remote-mcp.md) with OAuth sign-in instead of a local profile.
 - **Health notifications.** An operator can have instance problems pushed to a phone; see [instance health](instance-health.md).
 
