@@ -915,7 +915,14 @@ func (e *Engine) acceptAutomaticProjectWithEnqueue(ctx context.Context, project,
 			if current.operationRetry.ID != candidate.operationRetry.ID || current.operationRetry.Revision != candidate.operationRetry.Revision {
 				return nil
 			}
+			available, err := reviewRequestCapacityAvailable(ctx, tx, project)
+			if err != nil || !available {
+				return err
+			}
 			err = e.requeueUnusedPreparation(ctx, tx, *current.operationRetry)
+			if err != nil {
+				return err
+			}
 			requeued = current.operationRetry.ID
 		} else if current.retry != nil {
 			if current.retry.ID != candidate.retry.ID || current.retry.Revision != candidate.retry.Revision {

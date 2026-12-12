@@ -255,41 +255,49 @@ func (e *Engine) rebindQueuedIntentTx(ctx context.Context, tx *sql.Tx, expected 
 
 		// A queued projection is not sufficient proof that prior external work is absent.
 		var unsafe bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_attempts a LEFT JOIN review_execution_transitions t ON t.attempt_id=a.id AND t.revision=a.revision WHERE a.operation_id=? AND (a.state<>'held' OR a.anchor_json<>'null' OR a.intent<>'' OR a.external_id<>'' OR t.state IS NULL OR t.state<>'held' OR t.reason NOT IN ('allowance_exhausted','hosted_allowance_cooldown','source_rate_limit_wait','source_retained_gate','intent_source_changed')))
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_attempts a LEFT JOIN review_execution_transitions t ON t.attempt_id=a.id AND t.revision=a.revision WHERE a.operation_id=? AND (a.state<>'held' OR a.anchor_json<>'null' OR a.intent<>'' OR a.external_id<>'' OR t.state IS NULL OR t.state<>'held' OR t.reason NOT IN ('allowance_exhausted','hosted_allowance_cooldown','source_rate_limit_wait','source_retained_gate','intent_source_changed',?)))
  OR EXISTS(SELECT 1 FROM review_execution_reservations r JOIN review_execution_attempts a ON a.id=r.attempt_id WHERE a.operation_id=?)
- OR EXISTS(SELECT 1 FROM review_execution_evidence WHERE operation_id=?)`, o.ID, o.ID, o.ID).Scan(&unsafe)
+ OR EXISTS(SELECT 1 FROM review_execution_evidence WHERE operation_id=?)`, o.ID, CLICapacityBusyReason, o.ID, o.ID).Scan(&unsafe)
 		if err != nil {
 			return err
 		}
 		if unsafe {
 			return core.Fail("review_operation_started", "An operation with possible external work cannot be rebound.", 409)
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT a.id FROM review_execution_attempts a JOIN review_execution_transitions t ON a.id=t.attempt_id AND a.revision=t.revision WHERE a.operation_id=? AND t.reason=?`, o.ID, sourceGateReason)
+		rows, err := tx.QueryContext(ctx, `SELECT a.id,t.reason FROM review_execution_attempts a JOIN review_execution_transitions t ON a.id=t.attempt_id AND a.revision=t.revision WHERE a.operation_id=? AND t.reason IN (?,?)`, o.ID, sourceGateReason, CLICapacityBusyReason)
 		if err != nil {
 			return err
 		}
-		var gated []string
+		type heldAttempt struct{ id, reason string }
+		var held []heldAttempt
 		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
+			var a heldAttempt
+			if err := rows.Scan(&a.id, &a.reason); err != nil {
 				rows.Close()
 				return err
 			}
-			gated = append(gated, id)
+			held = append(held, a)
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
 			return err
 		}
-		for _, id := range gated {
-			a, err := readAttempt(ctx, tx, o.ProjectID, id)
+		for _, h := range held {
+			a, err := readAttempt(ctx, tx, o.ProjectID, h.id)
 			if err != nil {
 				return err
 			}
-			if _, unused, err := historicalUnusedPreparationOperation(ctx, tx, o, a); err != nil {
+			var unused bool
+			if h.reason == CLICapacityBusyReason {
+				_, unused, err = historicalCLICapacityBusyOperation(ctx, tx, o, a)
+			} else {
+				_, unused, err = historicalUnusedPreparationOperation(ctx, tx, o, a)
+			}
+			if err != nil {
 				return err
-			} else if !unused {
+			}
+			if !unused {
 				return waitUnavailable()
 			}
 		}

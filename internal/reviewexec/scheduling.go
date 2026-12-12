@@ -185,7 +185,7 @@ func schedulingBasisRevisions(ctx context.Context, tx *sql.Tx, s schedulingRecor
 		return 0, 0, err
 	}
 	if count != 1 {
-		return 0, 0, schedulingUnavailable()
+		return 0, 0, &automaticProjectStateError{schedulingUnavailable()}
 	}
 	return hosted, cli, nil
 }

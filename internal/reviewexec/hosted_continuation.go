@@ -211,7 +211,7 @@ func continuationSelectionWait(r Run) bool {
 		return false
 	}
 	switch r.Reason {
-	case "expected_pr_mismatch", "selection_changed", "source_prefix_incomplete", "source_obligations_pending", "routed_findings_pending", "external_hosted_pending", "pull_scheduling_paused", "review_inflight":
+	case "expected_pr_mismatch", "selection_changed", "source_prefix_incomplete", "source_obligations_pending", "routed_findings_pending", "review_evidence_pending", "external_hosted_pending", "pull_scheduling_paused", "review_inflight":
 		return true
 	}
 	return false

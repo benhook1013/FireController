@@ -191,6 +191,9 @@ func retryRunSelectionLocal(ctx context.Context, local func() error) error {
 			return err
 		}
 		err := local()
+		if automaticProjectRefused(err) {
+			return err
+		}
 		var failure *core.Error
 		if !errors.As(err, &failure) || failure.Code != "overloaded" {
 			return err

@@ -210,6 +210,10 @@ func TestSourceRetryTimingStaysOutOfOrdinaryOperationWait(t *testing.T) {
 			t.Fatalf("incorrect version %s projection: %+v", version, visible.SourceRetry)
 		}
 	}
+	internal.QueueAheadPullNumber = 12
+	if visible := operationWaitForResponse(internal, "hosted", "5", false); visible == nil || visible.QueueAheadPullNumber != 12 || visible.SourceRetry != nil {
+		t.Fatalf("version 5 lost the existing queue priority: %+v", visible)
+	}
 	if internal.SourceRetry.TimingState != "conservative" {
 		t.Fatal("public projection modified the retained fact")
 	}

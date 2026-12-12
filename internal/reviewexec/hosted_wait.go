@@ -35,7 +35,8 @@ func operationWaitForResponse(wait *OperationWait, channel, version string, sour
 	visible := *wait
 	if version == "1" || !sourceRetry {
 		visible.SourceRetry = nil
-		if wait.SourceRetry != nil && !visible.Paused && visible.BaselineAttemptID == "" && visible.RetryNotBefore == "" {
+		if wait.SourceRetry != nil && !visible.Paused && visible.BaselineAttemptID == "" && visible.RetryNotBefore == "" &&
+			(version != "5" || visible.QueueAheadPullNumber == 0) {
 			return nil
 		}
 	} else if wait.SourceRetry != nil {
