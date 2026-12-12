@@ -8,7 +8,7 @@
     {
       "name": "firecontroller",
       "description": "Skills for working with a FireController instance: jobs, messages, notes and PR reviews.",
-      "version": "0.1.4872",
+      "version": "0.1.4874",
       "source": "./plugins/firecontroller"
     }
   ]
