@@ -820,6 +820,10 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 				if replaceErr == nil {
 					return nil
 				}
+				var stopping *unusedSourceRetryShutdown
+				if errors.As(replaceErr, &stopping) {
+					return e.finishPreparation(a, "cancelled", "supervisor_stopping")
+				}
 				var refusal *core.Error
 				if errors.As(replaceErr, &refusal) && refusal.Status >= 400 && refusal.Status < 500 {
 					return e.finishPreparation(a, "held", preparationReason(replaceErr))

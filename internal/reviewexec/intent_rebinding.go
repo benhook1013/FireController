@@ -265,16 +265,18 @@ func (e *Engine) rebindQueuedIntentTx(ctx context.Context, tx *sql.Tx, expected 
 
 		// A queued projection is not sufficient proof that prior external work is absent.
 		var unsafe bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_attempts a LEFT JOIN review_execution_transitions t ON t.attempt_id=a.id AND t.revision=a.revision WHERE a.operation_id=? AND (a.state<>'held' OR a.anchor_json<>'null' OR a.intent<>'' OR a.external_id<>'' OR t.state IS NULL OR t.state<>'held' OR t.reason NOT IN ('allowance_exhausted','hosted_allowance_cooldown','source_rate_limit_wait','source_retained_gate','intent_source_changed',?)))
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_attempts a LEFT JOIN review_execution_transitions t ON t.attempt_id=a.id AND t.revision=a.revision WHERE a.operation_id=? AND (a.anchor_json<>'null' OR a.intent<>'' OR a.external_id<>'' OR NOT COALESCE(
+ ((a.state='held' AND t.state='held' AND t.reason IN ('allowance_exhausted','hosted_allowance_cooldown','source_rate_limit_wait','source_retained_gate','intent_source_changed',?,?,?,?,?))
+ OR (a.state='cancelled' AND t.state='cancelled' AND t.reason='supervisor_stopping')),0)))
  OR EXISTS(SELECT 1 FROM review_execution_reservations r JOIN review_execution_attempts a ON a.id=r.attempt_id WHERE a.operation_id=?)
- OR EXISTS(SELECT 1 FROM review_execution_evidence WHERE operation_id=?)`, o.ID, CLICapacityBusyReason, o.ID, o.ID).Scan(&unsafe)
+ OR EXISTS(SELECT 1 FROM review_execution_evidence WHERE operation_id=?)`, o.ID, CLICapacityBusyReason, transientCLISourceHold, legacyCLISourceHold, "pull_scheduling_paused", "automation_authorization_changed", o.ID, o.ID).Scan(&unsafe)
 		if err != nil {
 			return err
 		}
 		if unsafe {
 			return core.Fail("review_operation_started", "An operation with possible external work cannot be rebound.", 409)
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT a.id,t.reason FROM review_execution_attempts a JOIN review_execution_transitions t ON a.id=t.attempt_id AND a.revision=t.revision WHERE a.operation_id=? AND t.reason IN (?,?)`, o.ID, sourceGateReason, CLICapacityBusyReason)
+		rows, err := tx.QueryContext(ctx, `SELECT a.id,t.reason FROM review_execution_attempts a JOIN review_execution_transitions t ON a.id=t.attempt_id AND a.revision=t.revision WHERE a.operation_id=? AND t.reason IN (?,?,'supervisor_stopping',?,?,'pull_scheduling_paused','automation_authorization_changed')`, o.ID, sourceGateReason, CLICapacityBusyReason, transientCLISourceHold, legacyCLISourceHold)
 		if err != nil {
 			return err
 		}
@@ -564,7 +566,9 @@ func (e *Engine) replacePreparingIntent(ctx context.Context, operation Operation
 	local, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var result Operation
+	attempted := false
 	err := retryRunSelectionLocal(local, func() error {
+		attempted = true
 		safeRetry := false
 		next, err := e.replacePreparingIntentOnce(local, operation, attempt, source, &safeRetry)
 		if err == nil {
@@ -586,6 +590,9 @@ func (e *Engine) replacePreparingIntent(ctx context.Context, operation Operation
 		}
 		return err
 	})
+	if err != nil && !attempted && ctx.Err() != nil {
+		return Operation{}, &unusedSourceRetryShutdown{ctx.Err()}
+	}
 	return result, err
 }
 
