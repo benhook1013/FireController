@@ -30,15 +30,17 @@ type BranchCIReader interface {
 	ActionsRunsForHead(ctx context.Context, repository string, repositoryID int64, head string) (reviewprovider.ActionsHeadInventory, error)
 }
 
-// withoutWorkflowRunSuites drops the check runs of workflow_run-triggered
-// Actions runs. GitHub files every workflow_run run under the default
-// branch head whatever triggered it, so a PR's publish callback failing
-// would otherwise read as that branch being red. Such a run breaks no PR
-// based on the branch.
+// withoutWorkflowRunSuites drops the check runs of Actions runs that are not
+// the branch's own CI. GitHub files every workflow_run run under the default
+// branch head whatever triggered it, so a PR's publish callback failing would
+// otherwise read as that branch being red. GitHub-managed "dynamic" runs
+// (Automatic Dependency Submission) fail on registry rate limits such as Maven
+// Central's 429 (FireMUD develop, 12 Dec 2026). Neither kind breaks a PR based
+// on the branch.
 func withoutWorkflowRunSuites(inv reviewprovider.CIResultInventory, runs reviewprovider.ActionsHeadInventory) reviewprovider.CIResultInventory {
 	callback := map[int64]bool{}
 	for _, r := range runs.Runs {
-		if r.Event == "workflow_run" {
+		if r.Event == "workflow_run" || r.Event == "dynamic" {
 			callback[r.CheckSuiteID] = true
 		}
 	}

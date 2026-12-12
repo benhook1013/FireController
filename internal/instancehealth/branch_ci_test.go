@@ -122,9 +122,11 @@ func TestWatchedBranchCIAlertsOperators(t *testing.T) {
 	callback := strings.Repeat("e", 40)
 	push, publish := checkRun(9, "Validation", "completed", "success", t0), checkRun(10, "Resolve Exact Runtime Publication Source", "completed", "failure", t0)
 	running := checkRun(11, "Build Runtime Images", "in_progress", "", t0)
-	push.SuiteID, publish.SuiteID, running.SuiteID = 20, 21, 22
-	reader.results[callback] = reviewprovider.CIResultInventory{Checks: []reviewprovider.CICheckRun{push, publish, running}}
-	reader.runs = map[string]reviewprovider.ActionsHeadInventory{callback: {Runs: []reviewprovider.ActionsHeadRun{{CheckSuiteID: 20, Event: "push"}, {CheckSuiteID: 21, Event: "workflow_run"}, {CheckSuiteID: 22, Event: "workflow_run"}}}}
+	// GitHub's Automatic Dependency Submission hit Maven Central's 429.
+	submission := checkRun(12, "submit-gradle", "completed", "failure", t0)
+	push.SuiteID, publish.SuiteID, running.SuiteID, submission.SuiteID = 20, 21, 22, 23
+	reader.results[callback] = reviewprovider.CIResultInventory{Checks: []reviewprovider.CICheckRun{push, publish, running, submission}}
+	reader.runs = map[string]reviewprovider.ActionsHeadInventory{callback: {Runs: []reviewprovider.ActionsHeadRun{{CheckSuiteID: 20, Event: "push"}, {CheckSuiteID: 21, Event: "workflow_run"}, {CheckSuiteID: 22, Event: "workflow_run"}, {CheckSuiteID: 23, Event: "dynamic"}}}}
 	reader.heads["develop"] = callback
 	_ = m.Check(t.Context())
 	if got := branchIssues(); len(got) != 1 || got[subject+"/resolved"].State != "resolved" {
