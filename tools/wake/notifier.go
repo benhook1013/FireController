@@ -90,6 +90,13 @@ func (n *notifier) due() (wait time.Duration, ok bool) {
 	return max(at.Sub(now), 0), true
 }
 
+// outstanding reports a signal that has not yet been handed to a wake.
+func (n *notifier) outstanding() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.messages+n.jobs+n.backlog != 0
+}
+
 func (n *notifier) take() (messages, jobs int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

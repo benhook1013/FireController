@@ -76,3 +76,52 @@ func TestHostWakeCursorSeparatesProjectAndManager(t *testing.T) {
 		t.Fatal("unexpected cursor namespace")
 	}
 }
+
+type hostWakeScriptService struct {
+	hostWakeTestService
+	pages  []client.HostWakeAttentionPage
+	cursor []string
+	done   func()
+}
+
+func (s *hostWakeScriptService) HostWakeAttention(context.Context, string, string, int) (client.HostWakeAttentionPage, error) {
+	return client.HostWakeAttentionPage{NextCursor: "c1"}, nil
+}
+
+func (s *hostWakeScriptService) WaitForHostWake(ctx context.Context, _ string, cursor string, _ int, _ int) (client.HostWakeAttentionPage, error) {
+	s.cursor = append(s.cursor, cursor)
+	if len(s.pages) == 0 {
+		s.done()
+		return client.HostWakeAttentionPage{}, ctx.Err()
+	}
+	page := s.pages[0]
+	s.pages = s.pages[1:]
+	return page, nil
+}
+
+// A restart while a host wake is still settling must replay its event: the
+// saved cursor stays before it until the wake is handed off.
+func TestHostWakeCursorHeldWhileWakeSettles(t *testing.T) {
+	old := cursors
+	cursors = openCursorStore(t.TempDir() + "/cursors.json")
+	defer func() { cursors = old }()
+	ctx, cancel := context.WithCancel(t.Context())
+	service := &hostWakeScriptService{
+		pages: []client.HostWakeAttentionPage{
+			{Items: []client.HostWakeAttentionItem{{WorkerID: "scout", ClaimGeneration: 1, EventType: "message.sent"}}, NextCursor: "c2"},
+			{NextCursor: "c3"},
+		},
+		done: cancel,
+	}
+	config := &Config{Host: "host", SettleSeconds: 3600, MinIntervalSeconds: 120}
+	identity := profile.Context{InstanceID: "i", ProjectID: "p", WorkerID: "manager"}
+	if err := followHostWake(ctx, config, identity, service); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if got := cursors.get(hostWakeKey(identity, "host")); got != "c1" {
+		t.Fatalf("saved cursor = %q, want c1 (before the settling wake)", got)
+	}
+	if len(service.cursor) != 3 || service.cursor[1] != "c2" || service.cursor[2] != "c3" {
+		t.Fatalf("stream reads = %v", service.cursor)
+	}
+}

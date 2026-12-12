@@ -216,6 +216,13 @@ func followHostWake(ctx context.Context, config *Config, identity profile.Contex
 	// use (message-events/stream with host=), so hints arrive on commit and
 	// nothing polls. An empty cursor takes the current head first; a stale
 	// one never replays old inbox items.
+	//
+	// A host-woken worker has no start-up backlog scan (this login cannot read
+	// its inbox), so the saved cursor never passes an event whose wake is still
+	// settling: a restart then replays it instead of dropping the wake. The
+	// stream is re-read sooner while a wake is outstanding so the cursor moves
+	// on once it is delivered.
+	saved := cursor
 	retry := time.Second
 	for ctx.Err() == nil {
 		var page client.HostWakeAttentionPage
@@ -225,7 +232,11 @@ func followHostWake(ctx context.Context, config *Config, identity profile.Contex
 			page, err = service.HostWakeAttention(call, config.Host, "", 1)
 			cancel()
 		} else {
-			page, err = service.WaitForHostWake(ctx, config.Host, cursor, 50, client.MessageWaitMaxSeconds)
+			wait := client.MessageWaitMaxSeconds
+			if saved != cursor {
+				wait = hostWakeHeldWaitSeconds
+			}
+			page, err = service.WaitForHostWake(ctx, config.Host, cursor, 50, wait)
 		}
 		if err != nil {
 			var ce *client.Error
@@ -288,10 +299,26 @@ func followHostWake(ctx context.Context, config *Config, identity profile.Contex
 		}
 		if page.NextCursor != "" {
 			cursor = page.NextCursor
-			cursors.set(cursorKey, cursor)
+		}
+		if cursor != saved && (saved == "" || !anyHostWakeOutstanding(pending)) {
+			saved = cursor
+			cursors.set(cursorKey, saved)
 		}
 	}
 	return ctx.Err()
+}
+
+// hostWakeHeldWaitSeconds bounds a stream read while a settling wake holds the
+// saved cursor back, so delivery is noticed within a few minutes.
+const hostWakeHeldWaitSeconds = 60
+
+func anyHostWakeOutstanding(pending map[string]hostWakePending) bool {
+	for _, p := range pending {
+		if p.notifier.outstanding() {
+			return true
+		}
+	}
+	return false
 }
 
 func hostWakeLocation(ctx context.Context, service hostWakeService, host string, item client.HostWakeAttentionItem) (client.WakeLocation, error) {
