@@ -56,7 +56,7 @@ func (f *ciObservationFixture) run(id int64, head string) map[string]any {
 	return r
 }
 func (f *ciObservationFixture) checks(head string, call int) []map[string]any {
-	if head == candidateMerge && (f.mode == "fallback" || f.mode == "move_empty_merge") && !(f.mode == "move_empty_merge" && call > 1) {
+	if head == candidateMerge && (f.mode == "fallback" || f.mode == "gate_status_merge" || f.mode == "move_empty_merge") && !(f.mode == "move_empty_merge" && call > 1) {
 		return []map[string]any{}
 	}
 	check := ciCheckFixture(1070)
@@ -172,7 +172,7 @@ func (f *ciObservationFixture) serve(w http.ResponseWriter, r *http.Request) {
 			if f.mode == "workflow_capacity" {
 				n = 17
 			}
-			if head == candidateMerge && (f.mode == "fallback" || f.mode == "move_empty_merge") {
+			if head == candidateMerge && (f.mode == "fallback" || f.mode == "gate_status_merge" || f.mode == "move_empty_merge") {
 				n = 0
 				if f.mode == "move_empty_merge" && call > 2 {
 					n = 1
@@ -207,6 +207,12 @@ func (f *ciObservationFixture) serve(w http.ResponseWriter, r *http.Request) {
 				if call > 1 {
 					statuses[0], statuses[1] = statuses[1], statuses[0]
 				}
+			}
+			if f.mode == "gate_status_merge" && head == candidateMerge {
+				// Only the merge gate's own status: not CI, so the head is read.
+				gate := ciStatusFixture(95)
+				gate["context"], gate["state"] = MergeGateContext, "success"
+				statuses = append(statuses, gate)
 			}
 			body = statuses
 		default:
@@ -251,7 +257,7 @@ func (f *ciObservationFixture) serve(w http.ResponseWriter, r *http.Request) {
 			f.t.Error("fetched irrelevant/superseded workflow", r.URL.Path)
 		}
 		head := candidateMerge
-		if f.mode == "fallback" || f.mode == "move_empty_merge" || f.mode == "conflicting" {
+		if f.mode == "fallback" || f.mode == "gate_status_merge" || f.mode == "move_empty_merge" || f.mode == "conflicting" {
 			head = candidateHead
 		}
 		if len(parts) == 1 {
@@ -277,7 +283,7 @@ func (f *ciObservationFixture) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestObserveRequiredCISelectsMergeOrProvenEmptyHeadFallback(t *testing.T) {
-	for _, mode := range []string{"merge", "fallback", "conflicting"} {
+	for _, mode := range []string{"merge", "fallback", "gate_status_merge", "conflicting"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newCIObservationFixture(t, mode)
 			start := time.Now()

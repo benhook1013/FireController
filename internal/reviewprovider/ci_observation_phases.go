@@ -2,6 +2,8 @@ package reviewprovider
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 )
 
@@ -30,7 +32,9 @@ func (g *GitHub) collectCIBodyWithResults(ctx context.Context, candidate CICandi
 				return readErr
 			}
 			out.TestMergeResults = &merge
-			if len(merge.Checks) != 0 || len(merge.Statuses) != 0 {
+			// The merge gate posts its own status on the test merge; that is not
+			// CI, and alone it must not move the read off the head's results.
+			if len(merge.Checks) != 0 || slices.ContainsFunc(merge.Statuses, notMergeGateStatus) {
 				out.SelectedCommitSHA, out.Selection, out.Results = candidate.MergeSHA, "test_merge", &merge
 			}
 		}
@@ -205,4 +209,11 @@ func (g *GitHub) collectRelevantAttempts(ctx context.Context, repository, sha st
 		return nil, failure
 	}
 	return attempts, nil
+}
+
+// MergeGateContext is the status context the FireController merge gate posts.
+const MergeGateContext = "FireController review gate"
+
+func notMergeGateStatus(status CICommitStatus) bool {
+	return !strings.EqualFold(status.Context, MergeGateContext)
 }

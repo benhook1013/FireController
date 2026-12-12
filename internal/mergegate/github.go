@@ -20,10 +20,12 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
 // CheckName is the stable GitHub required status context.
-const CheckName = "FireController review gate"
+const CheckName = reviewprovider.MergeGateContext
 
 const (
 	githubOrigin         = "https://api.github.com"
