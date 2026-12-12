@@ -66,6 +66,8 @@ def inventory(text):
         'linux': 12, 'native-smoke': 2, 'static': 1, 'qualification': 1, 'validate': 1, 'changes': 1,
     }
     assert {name for name, family in result if family == 'linux'} == {f'Go race ({i})' for i in range(12)}
+    assert {name for name, family in result if family == 'native-smoke'} == {
+        'Native smoke (windows-latest)', 'Native smoke (macos-latest)'}
     return result
 
 
@@ -104,6 +106,7 @@ class SchedulingTests(unittest.TestCase):
             self.text.replace('    steps:\n', '    steps:\n      - with:\n          ref: main\n', 1),
             self.text.replace('    name: validate', '    name: renamed'),
             self.text.replace('      - develop\n', ''),
+            self.text.replace('os: [windows-latest, macos-latest]', 'os: [ubuntu-latest, macos-latest]'),
             self.text + '\n  uncounted:\n    runs-on: ubuntu-latest\n',
             self.text.replace('        shard:', '        other: [one, two]\n        shard:', 1),
         ]
