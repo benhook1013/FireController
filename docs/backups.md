@@ -127,9 +127,11 @@ Focused real-SQLite retention regressions first reproduced unnecessary keeper ve
 
 Clean runtime `2b00cebeed2f9e46782d94659359c8eeda050040` passed the seven existing actual packaged backup groups on their first run in 6.348 seconds. Three due daemon cycles pruned to the newest two owned bundles; damaged protected keepers preserved valid history, destination failure preserved readiness/success, and read-only status, inactive restore, disabled startup and path bounds passed. All 442 source/assets, 84 prior proof files and supplied binaries remained unchanged; cleanup left no owned processes, listeners or disposable state. Phase exhaustion is covered by the focused real-SQLite tests rather than this packaged run. These local checks do not establish large-bundle throughput, an installed schedule or cloud durability.
 
-A protected bundle whose root is confirmed missing, or whose manifest was
-successfully read and no longer matches its registered digest, is marked
-set aside in managed retention. Its original receipt and any remaining bytes
+A protected bundle whose root is confirmed missing beside an intact registered
+backup at the same destination, or whose manifest was successfully read and
+no longer matches its registered digest, is marked set aside in managed
+retention. A destination with missing copies and no intact registered copy
+is inconclusive; no new backup is written there until the inventory can be verified. Its original receipt and any remaining bytes
 stay in place; it cannot count as a keeper or become an automatic deletion
 candidate. Its remaining measured bytes still count toward the retention
 budget. Unreadable or ambiguous data, an unknown restore-validation result,
@@ -138,8 +140,10 @@ A completed pass that sets a copy aside reports a retention warning. A
 keeper check that times out or returns an inconclusive error does not
 authorize deletion or establish that a copy is bad. Scheduled creation can
 continue if the retained byte inventory remains verifiable and below budget.
-At the budget, or if the inventory cannot be verified, creation stays on
-hold. This is a pre-creation threshold, not a filesystem quota. Parent
+When resuming an inconclusive keeper check, or while set-aside copies remain,
+creation stays on hold at the budget or if the inventory cannot be verified.
+Ordinary retention can still replace a verified oversized safety copy when
+no set-aside copies remain. This is a pre-creation threshold, not a filesystem quota. Parent
 cancellation and existing deletion custody holds still take precedence.
 Leave set-aside material intact for operator inspection and preserve the
 custody ledger.
@@ -158,7 +162,7 @@ Focused regression checks cover real creation, inspection and inactive restore t
 
 The inventory classifies capture names before accessing entry metadata. Unrecognized temporary names, directories and symlinks are excluded while still counting toward the bounded directory scan. Recognized capture names retain strict regular-file, privacy, size and digest checks. A failing-before/passing-after regression exercises actual bundle creation, inspection and inactive restore with both capture stores, conserving source rows/files and refusing recognized symlink/directory entries; focused normal and race checks pass.
 
-Registering a new successful managed backup clears the previous pruning result in that same transaction. Until the new pruning phase settles, status therefore has no pruning result for that creation. Restart reports an interrupted phase even when the clock moved backwards between passes; a failed creation still preserves the prior pruning result. A regression using two real bundles fails before the fix and passes after it, preserving both bundle trees, the newest usable backup and the interrupted-deletion hold. Focused normal/race checks and vet pass.
+Registering a new successful managed backup clears the previous pruning result in that same transaction unless resumed maintenance set a keeper aside in the same attempt. That warning stays visible while the new pruning phase is pending. Restart reports an interrupted phase even when the clock moved backwards between passes; a failed creation still preserves the prior pruning result. A regression using two real bundles fails before the fix and passes after it, preserving both bundle trees, the newest usable backup and the interrupted-deletion hold. Focused normal/race checks and vet pass.
 
 ## Derived native review facts
 

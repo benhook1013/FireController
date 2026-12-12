@@ -138,6 +138,46 @@ func TestManagedMissingOlderCopyAllowsRepeatedSnapshotsWithoutPruning(t *testing
 	}
 }
 
+func TestManagedUnavailableDestinationDoesNotRecordMissingCopies(t *testing.T) {
+	f, m := newManagedFixture(t, 24)
+	if failures := runManaged(t, m, 2); len(failures) != 0 {
+		t.Fatal(failures)
+	}
+	root := m.config.Destination
+	saved := root + "-unavailable"
+	if err := os.Rename(root, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.retain(t.Context()); err == nil {
+		t.Fatal("unavailable destination was treated as a verified inventory")
+	}
+	create := m.create
+	m.create = func(context.Context, *core.Store, string, string) (createdBundle, error) {
+		t.Fatal("unavailable destination admitted backup creation")
+		return createdBundle{}, nil
+	}
+	if err := m.attempt(t.Context()); err == nil {
+		t.Fatal("unavailable destination did not fail the attempt")
+	}
+	var count int
+	if err := f.store.DB().QueryRow("SELECT count(*) FROM managed_backup_unusable").Scan(&count); err != nil || count != 0 {
+		t.Fatal("unavailable destination changed keeper custody", count, err)
+	}
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(saved, root); err != nil {
+		t.Fatal(err)
+	}
+	m.create = create
+	if err := m.attempt(t.Context()); err != nil {
+		t.Fatal("restored destination could not take a new backup", err)
+	}
+}
+
 func TestManagedByteBudgetDoesNotPruneWithDamagedNewestKeeper(t *testing.T) {
 	f, m := newManagedFixture(t, 24)
 	if reports := runManaged(t, m, 2); len(reports) != 0 {

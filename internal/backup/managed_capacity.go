@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"io/fs"
@@ -223,16 +224,26 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 	}
 	defer rows.Close()
 	remaining := m.retainedByteBudget()
+	var missingID string
+	var rootBefore os.FileInfo
 	for rows.Next() {
 		var id string
 		if rows.Scan(&id) != nil || !backupID.MatchString(id) {
 			return false, invalid()
+		}
+		if rootBefore == nil {
+			info, err := os.Lstat(m.config.Destination)
+			if err != nil || !info.IsDir() {
+				return false, unavailable()
+			}
+			rootBefore = info
 		}
 		path := filepath.Join(m.config.Destination, id)
 		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
 			if ctx.Err() != nil {
 				return false, unavailable()
 			}
+			missingID = id
 			continue
 		}
 		size, err := bundleDiskBytes(ctx, path)
@@ -246,6 +257,21 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 	}
 	if rows.Err() != nil {
 		return false, unavailable()
+	}
+	if err := rows.Close(); err != nil {
+		return false, unavailable()
+	}
+	if missingID != "" {
+		witness, err := m.managedDestinationWitness(ctx, missingID)
+		if err != nil || !os.SameFile(rootBefore, witness) {
+			return false, unavailable()
+		}
+	}
+	if rootBefore != nil {
+		after, err := os.Lstat(m.config.Destination)
+		if err != nil || !os.SameFile(rootBefore, after) {
+			return false, unavailable()
+		}
 	}
 	return false, nil
 }
@@ -274,6 +300,27 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 		return unavailable()
 	}
 	if !setAside {
+		// Normal retention still allows a new snapshot to replace an
+		// oversized keeper. Check destination presence without applying
+		// the special set-aside byte threshold to ordinary creation.
+		var newest string
+		err := m.store.DB().QueryRowContext(ctx, `SELECT id FROM managed_backup_bundles
+			WHERE destination=? AND source_instance_id=? AND state='retained'
+			ORDER BY sequence DESC LIMIT 1`, m.config.Destination, m.store.InstanceID()).Scan(&newest)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil || !backupID.MatchString(newest) {
+			return unavailable()
+		}
+		info, err := os.Lstat(filepath.Join(m.config.Destination, newest))
+		if errors.Is(err, os.ErrNotExist) {
+			_, err = m.managedDestinationWitness(ctx, newest)
+			return err
+		}
+		if err != nil || !info.IsDir() {
+			return unavailable()
+		}
 		return nil
 	}
 	reached, err := m.retainedByteBudgetReached(ctx)

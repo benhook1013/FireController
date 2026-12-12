@@ -402,11 +402,11 @@ func (m *Manager) attempt(parent context.Context) error {
 		if prior == nil || prior.Status.LastAttempt == nil {
 			return core.Fail("backup_retention_failed", "Managed maintenance requires retained creation history; existing owned bundles are preserved.", 503)
 		}
-		if keeperSetAside, err := m.maintain(parent, resumedRetentionBudget(m.config.Timeout), false); err != nil {
+		if outcome, err := m.maintain(parent, resumedRetentionBudget(m.config.Timeout), false); err != nil {
 			// A pass that cannot establish keeper validity cannot authorize
 			// deletion. A fresh snapshot can still be attempted if the
 			// retained bytes are measurable and remain below budget.
-			if parent.Err() != nil {
+			if parent.Err() != nil || !outcome.canConsiderGrowth {
 				return err
 			}
 			check, done := context.WithTimeout(parent, m.config.Timeout)
@@ -415,7 +415,7 @@ func (m *Manager) attempt(parent context.Context) error {
 			if budgetErr != nil || exhausted {
 				return err
 			}
-			carryKeeperWarning = keeperSetAside
+			carryKeeperWarning = outcome.keeperSetAside
 		}
 	}
 
@@ -492,7 +492,12 @@ func resumedRetentionBudget(normal time.Duration) time.Duration {
 	return min(2*normal, 24*time.Hour)
 }
 
-func (m *Manager) maintain(parent context.Context, budget time.Duration, carryKeeperWarning bool) (bool, error) {
+type maintenanceResult struct {
+	canConsiderGrowth bool
+	keeperSetAside    bool
+}
+
+func (m *Manager) maintain(parent context.Context, budget time.Duration, carryKeeperWarning bool) (maintenanceResult, error) {
 	// Persist activity before hashing; retain prior maintenance debt until a
 	// complete pass, including across cancellation, restart or a true error.
 	startCtx, startDone := context.WithTimeout(context.WithoutCancel(parent), managedSettlementTimeout)
@@ -502,7 +507,7 @@ func (m *Manager) maintain(parent context.Context, budget time.Duration, carryKe
 	})
 	startDone()
 	if startErr != nil {
-		return false, startErr
+		return maintenanceResult{}, startErr
 	}
 	// Retention has its own bounded phase budget, still owned by this worker's
 	// parent cancellation rather than detached from shutdown.
@@ -537,15 +542,19 @@ func (m *Manager) maintain(parent context.Context, budget time.Duration, carryKe
 		return m.storeRetentionScope(settle, tx, false)
 	})
 	if saveErr != nil {
-		return false, saveErr
+		return maintenanceResult{}, saveErr
 	}
 	if err != nil {
 		if errors.Is(err, errManagedRetentionKeeperSetAside) {
-			return true, core.Fail("backup_retention_failed", "A protected backup was set aside without deletion; fresh backups can replace it.", 503)
+			return maintenanceResult{canConsiderGrowth: true, keeperSetAside: true}, core.Fail("backup_retention_failed", "A protected backup was set aside without deletion; fresh backups can replace it.", 503)
 		}
-		return false, core.Fail("backup_retention_failed", "Managed retention failed; the newest verified backup remains retained.", 503)
+		settled := maintenanceResult{canConsiderGrowth: outcome.keeperCheckInconclusive && outcome.deleted == 0, keeperSetAside: outcome.setAside > 0}
+		if settled.keeperSetAside {
+			return settled, core.Fail("backup_retention_failed", "A protected backup was set aside without deletion; managed retention did not complete.", 503)
+		}
+		return settled, core.Fail("backup_retention_failed", "Managed retention failed; the newest verified backup remains retained.", 503)
 	}
-	return false, nil
+	return maintenanceResult{}, nil
 }
 
 // A returned transaction error does not prove rollback. Recover only an exact
