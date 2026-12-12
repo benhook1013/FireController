@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
+	"github.com/benhook1013/FireController/internal/projectmap"
 	"github.com/benhook1013/FireController/internal/publicsite"
 	"github.com/benhook1013/FireController/internal/publicsitemodel"
 )
@@ -54,6 +55,37 @@ func publicationClientCounts(t *testing.T, f *mutationFixture) []int64 {
 		}
 	}
 	return counts
+}
+
+func TestPublicationClientReadsRetainedSizingPreference(t *testing.T) {
+	in := publicationInput(t)
+	in.Manifest.Presentation.SuggestedMaxPRFiles = 25
+	retained, err := publicsitemodel.NormalizeRetainedManifest(in.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/instance" {
+			handshake(w)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(client.PublicationConfiguration{
+			Revision: 1,
+			Enabled:  true,
+			Manifest: &retained,
+		}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer srv.Close()
+	c := newClient(t, srv)
+	defer c.Close()
+	got, err := c.Publication(t.Context())
+	if err != nil || got.Revision != 1 || !got.Enabled || got.Manifest == nil ||
+		!reflect.DeepEqual(*got.Manifest, retained) {
+		t.Fatalf("retained publication config changed or failed: %#v, %v", got, err)
+	}
 }
 
 func TestPublicationClientActualPreviewReplayAndLostReceipt(t *testing.T) {
@@ -135,6 +167,59 @@ func TestPublicationClientActualPreviewReplayAndLostReceipt(t *testing.T) {
 	}
 	if f.providerCalls.Load() != providers {
 		t.Fatal("publication invoked provider work")
+	}
+}
+
+func TestPublicationClientActualLinkedPreviewAndApply(t *testing.T) {
+	f := publicationClientFixture(t)
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/", f.handler)
+	projectmap.Register(mux, f.store)
+	f.handler = mux
+
+	base := "/api/v1/projects/" + f.project
+	job := f.call(t, http.MethodPost, base+"/jobs", f.admin, f.sender, map[string]any{
+		"title": "Job title", "brief": "Job brief", "worker_id": f.sender,
+	})["id"].(string)
+	f.call(t, http.MethodPut, base+"/jobs/"+job+"/summary", f.admin, f.sender, map[string]any{
+		"expected_job_revision": 1, "expected_revision": 0, "title": "Public summary", "body": "Approved progress",
+	})
+	entry := f.call(t, http.MethodPost, base+"/map/entries", f.admin, f.sender, map[string]any{
+		"kind": "workstream", "title": "Current map title", "description": "Approved map description",
+	})["id"].(string)
+
+	in := publicationInput(t)
+	in.Manifest.Progress = []publicsitemodel.Card{{Key: "written_job", Title: "Editorial progress"}}
+	in.Manifest.ProjectMap = []publicsitemodel.Card{{Key: "written_map", Title: "Editorial map"}}
+	in.Manifest.WorkerLanes = []publicsitemodel.WorkerLane{{Key: "written_worker", Label: "Editorial lane"}}
+	in.Manifest.JobRefs = []publicsitemodel.JobRef{{Key: "selected_job", JobID: job, SummaryRevision: 1}}
+	in.Manifest.MapRefs = []publicsitemodel.MapRef{{Key: "selected_map", EntryID: entry, Revision: 1}}
+	in.Manifest.WorkerRefs = []publicsitemodel.WorkerRef{{Key: "selected_worker", WorkerID: f.sender, Label: "Public operator"}}
+
+	srv := httptest.NewServer(f.handler)
+	defer srv.Close()
+	c := f.newClient(t, f.admin, f.sender, srv.URL)
+	before := publicationClientCounts(t, f)
+	preview, err := c.PreviewPublication(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := preview.Content
+	if !reflect.DeepEqual(before, publicationClientCounts(t, f)) ||
+		len(out.Progress) != 2 || out.Progress[0].Title != "Editorial progress" ||
+		out.Progress[1].Key != "selected_job" || out.Progress[1].Title != "Public summary" ||
+		len(out.ProjectMap) != 2 || out.ProjectMap[0].Title != "Editorial map" ||
+		out.ProjectMap[1].Key != "selected_map" || out.ProjectMap[1].Title != "Current map title" ||
+		len(out.WorkerLanes) != 2 || out.WorkerLanes[0].Label != "Editorial lane" ||
+		out.WorkerLanes[1].Key != "selected_worker" || out.WorkerLanes[1].Label != "Public operator" ||
+		out.WorkerLanes[1].Headline != "Public summary" {
+		t.Fatalf("linked preview lost approved editorial or selected sources: %#v", out)
+	}
+	if receipt, err := c.ApplyPublication(t.Context(), "linked-approval", preview.SHA256, in); err != nil || receipt.Revision != 1 {
+		t.Fatalf("could not apply exact linked preview: %#v, %v", receipt, err)
 	}
 }
 

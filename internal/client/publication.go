@@ -110,13 +110,13 @@ func ValidatePublicationUnpublish(key string, revision int64) error {
 	return nil
 }
 
-func canonicalPublicationManifest(manifest PublicationManifest) bool {
-	normalized, err := publicsitemodel.NormalizeManifest(manifest)
+func canonicalRetainedPublicationManifest(manifest PublicationManifest) bool {
+	normalized, err := publicsitemodel.NormalizeRetainedManifest(manifest)
 	return err == nil && reflect.DeepEqual(normalized, manifest)
 }
 
-func decodeCanonicalPublicationManifest(raw []byte) (PublicationManifest, error) {
-	manifest, err := publicsitemodel.DecodeManifest(raw)
+func decodeCanonicalPublicationManifest(raw []byte, decode func([]byte) (PublicationManifest, error)) (PublicationManifest, error) {
+	manifest, err := decode(raw)
 	if err != nil {
 		return PublicationManifest{}, invalidResponse()
 	}
@@ -147,7 +147,7 @@ func (c *Client) Publication(ctx context.Context) (PublicationConfiguration, err
 		}
 		result = PublicationConfiguration{Revision: *wire.Revision, Enabled: *wire.Enabled, RefreshError: *wire.RefreshError}
 		if !bytes.Equal(bytes.TrimSpace(fields["manifest"]), []byte("null")) {
-			manifest, err := decodeCanonicalPublicationManifest(fields["manifest"])
+			manifest, err := decodeCanonicalPublicationManifest(fields["manifest"], publicsitemodel.DecodeRetainedManifest)
 			if err != nil {
 				return err
 			}
@@ -158,7 +158,7 @@ func (c *Client) Publication(ctx context.Context) (PublicationConfiguration, err
 	if err := c.requestBounded(ctx, http.MethodGet, c.projectPath("publication"), nil, true, "", nil, http.StatusOK, false, &result, MaxPublicationDocumentBytes+1024, decode); err != nil {
 		return PublicationConfiguration{}, err
 	}
-	if result.Revision < 0 || result.RefreshError != "" && result.RefreshError != "projection_unavailable" || result.Revision == 0 && (result.Enabled || result.Manifest != nil || result.RefreshError != "") || result.Revision > 0 && (result.Manifest == nil || !canonicalPublicationManifest(*result.Manifest)) {
+	if result.Revision < 0 || result.RefreshError != "" && result.RefreshError != "projection_unavailable" || result.Revision == 0 && (result.Enabled || result.Manifest != nil || result.RefreshError != "") || result.Revision > 0 && (result.Manifest == nil || !canonicalRetainedPublicationManifest(*result.Manifest)) {
 		return PublicationConfiguration{}, invalidResponse()
 	}
 	return result, nil
@@ -189,7 +189,7 @@ func (c *Client) PreviewPublication(ctx context.Context, input PublicationInput)
 		if json.Unmarshal(data, &fields) != nil || len(fields) != 5 {
 			return invalidResponse()
 		}
-		manifest, err := decodeCanonicalPublicationManifest(fields["manifest"])
+		manifest, err := decodeCanonicalPublicationManifest(fields["manifest"], publicsitemodel.DecodeManifest)
 		if err != nil {
 			return err
 		}
@@ -203,10 +203,46 @@ func (c *Client) PreviewPublication(ctx context.Context, input PublicationInput)
 	if err = c.requestBounded(ctx, http.MethodPost, c.projectPath("publication", "preview"), nil, true, "", body, http.StatusOK, false, &result, 2*MaxPublicationDocumentBytes+2048, decode); err != nil {
 		return PublicationPreview{}, err
 	}
-	if result.ExpectedRevision != input.ExpectedRevision || result.Enabled != input.Enabled || !reflect.DeepEqual(result.Manifest, input.Manifest) || !reflect.DeepEqual(publicsitemodel.EditorialManifest(result.Content), input.Manifest) || !controlHex(result.SHA256, 64) {
+	if result.ExpectedRevision != input.ExpectedRevision || result.Enabled != input.Enabled || !reflect.DeepEqual(result.Manifest, input.Manifest) || !matchesPublicationPreviewContent(result.Content, input.Manifest) || !controlHex(result.SHA256, 64) {
 		return PublicationPreview{}, invalidResponse()
 	}
 	return result, nil
+}
+
+// The server resolves approved source references into ordered public cards and
+// lanes after the static entries. Validate that projection shape separately;
+// all unchanged editorial values must still match the exact approved input.
+func matchesPublicationPreviewContent(content publicsitemodel.Content, approved PublicationManifest) bool {
+	editorial := publicsitemodel.EditorialManifest(content)
+	maps, progress, workers := len(approved.ProjectMap), len(approved.Progress), len(approved.WorkerLanes)
+	if len(editorial.ProjectMap) != maps+len(approved.MapRefs) ||
+		len(editorial.Progress) != progress+len(approved.JobRefs) ||
+		len(editorial.WorkerLanes) != workers+len(approved.WorkerRefs) {
+		return false
+	}
+	for i, ref := range approved.MapRefs {
+		card := editorial.ProjectMap[maps+i]
+		if card.Key != ref.Key || card.Phase != "" || len(card.Links) != 0 {
+			return false
+		}
+	}
+	for i, ref := range approved.JobRefs {
+		card := editorial.Progress[progress+i]
+		if card.Key != ref.Key || card.Phase != "" || len(card.Links) != 0 {
+			return false
+		}
+	}
+	for i, ref := range approved.WorkerRefs {
+		lane := editorial.WorkerLanes[workers+i]
+		if lane.Key != ref.Key || lane.Label != ref.Label {
+			return false
+		}
+	}
+	editorial.ProjectMap = editorial.ProjectMap[:maps]
+	editorial.Progress = editorial.Progress[:progress]
+	editorial.WorkerLanes = editorial.WorkerLanes[:workers]
+	approved.MapRefs, approved.JobRefs, approved.WorkerRefs = nil, nil, nil
+	return reflect.DeepEqual(editorial, approved)
 }
 
 func (c *Client) ApplyPublication(ctx context.Context, key, previewSHA string, input PublicationInput) (PublicationReceipt, error) {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/presentationmodel"
 	"github.com/benhook1013/FireController/internal/server"
 )
@@ -43,6 +44,9 @@ func newPublicationFixture(t *testing.T) *publicationFixture {
 	if err = EnsureSchema(t.Context(), store); err != nil {
 		t.Fatal(err)
 	}
+	if err = jobs.EnsureSchema(t.Context(), store); err != nil {
+		t.Fatal(err)
+	}
 	secret, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))
 	if err != nil {
 		t.Fatal(err)
@@ -65,6 +69,9 @@ func newPublicationFixture(t *testing.T) *publicationFixture {
 		return out, nil
 	})
 	f.service.Register(f.mux, t.Context())
+	jobs.Register(f.mux, store, jobs.WithPublicProjection(func(ctx context.Context, tx *sql.Tx, project string, changedJobs []string) error {
+		return RefreshForJobs(ctx, tx, project, changedJobs, f.service.reader)
+	}))
 	create := func(name string) string {
 		w := f.call(t, "POST", "/api/v1/projects", f.admin, "setup-"+name, map[string]any{"name": name, "repository": "synthetic/" + name})
 		var v struct {
@@ -154,6 +161,50 @@ func (f *publicationFixture) refresh(t *testing.T) {
 	t.Helper()
 	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error { return Refresh(ctx, tx, f.project, f.service.reader) }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPublicationProjectsDependentReleaseAsOneRevision(t *testing.T) {
+	f := newPublicationFixture(t)
+	path := f.base() + "/jobs"
+	create := func(title string) string {
+		t.Helper()
+		w := f.call(t, "POST", path, f.admin, "create-"+title, map[string]any{"title": title})
+		var job struct{ ID string }
+		if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &job) != nil || job.ID == "" {
+			t.Fatalf("create %s: %d %s", title, w.Code, w.Body)
+		}
+		return job.ID
+	}
+	prerequisite := create("prerequisite")
+	input := Approved{Enabled: true, Manifest: testPublicManifest()}
+	for _, label := range []string{"first", "second"} {
+		id := create(label)
+		w := f.call(t, "PATCH", path+"/"+id, f.admin, "block-"+label,
+			map[string]any{"expected_revision": 1, "blocked_by": []string{prerequisite}})
+		if w.Code != http.StatusOK {
+			t.Fatalf("block %s: %d %s", label, w.Code, w.Body)
+		}
+		w = f.call(t, "PUT", path+"/"+id+"/summary", f.admin, "summary-"+label,
+			map[string]any{"expected_job_revision": 2, "expected_revision": 0, "title": label, "body": "Approved summary"})
+		if w.Code != http.StatusOK {
+			t.Fatalf("summarize %s: %d %s", label, w.Code, w.Body)
+		}
+		input.Manifest.JobRefs = append(input.Manifest.JobRefs, JobRef{Key: label, JobID: id, SummaryRevision: 1})
+	}
+	if w := f.apply(t, input, "publish-dependents"); w.Code != http.StatusOK {
+		t.Fatalf("publish: %d %s", w.Code, w.Body)
+	}
+	before := f.public(t)
+	w := f.call(t, "PATCH", path+"/"+prerequisite, f.admin, "finish-prerequisite",
+		map[string]any{"expected_revision": 1, "status": "completed"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("finish prerequisite: %d %s", w.Code, w.Body)
+	}
+	after := f.public(t)
+	if after.Revision != before.Revision+1 || len(after.Content.Progress) != 2 ||
+		after.Content.Progress[0].Status != "active" || after.Content.Progress[1].Status != "active" {
+		t.Fatalf("dependent release did not publish exactly one final revision: %#v", after)
 	}
 }
 
