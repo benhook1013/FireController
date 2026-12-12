@@ -90,3 +90,21 @@ func TestCLIExitRequiresMatchingReservation(t *testing.T) {
 		t.Fatal("exit event without reservation proof")
 	}
 }
+
+func TestCLIExitExactRetryAfterClockRollback(t *testing.T) {
+	f, a, _ := cliPublicationFixture(t, 0, "completed")
+	ended := time.Now().UTC()
+	if err := f.e.RecordCLIProcessExit(t.Context(), a.ProjectID, a.ID, ended); err != nil {
+		t.Fatal(err)
+	}
+	f.e.schedulingNow = func() time.Time { return ended.Add(-time.Minute) }
+	if err := f.e.RecordCLIProcessExit(t.Context(), a.ProjectID, a.ID, ended); err != nil {
+		t.Fatal("exact persisted exit should survive clock rollback", err)
+	}
+	if err := f.e.RecordCLIProcessExit(t.Context(), a.ProjectID, a.ID, ended.Add(time.Second)); err == nil {
+		t.Fatal("a different future exit was accepted")
+	}
+	if attemptCount(t, f.store, `SELECT count(*) FROM events WHERE event_type='review.cli_process_exited'`) != 1 {
+		t.Fatal("replay wrote an extra exit event")
+	}
+}
