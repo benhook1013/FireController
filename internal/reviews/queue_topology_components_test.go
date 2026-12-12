@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -384,5 +385,29 @@ func TestTopologyUnknownCompetingClaimantKeepsChildUnresolved(t *testing.T) {
 	}
 	if parents := displayParents(nodes, 701); parents[2] != 0 {
 		t.Fatalf("display disagrees about ambiguous parent: %v", parents)
+	}
+}
+
+func TestRecentTopologyFinishedLimit(t *testing.T) {
+	now := time.Now().UTC()
+	nodes := []queueNode{}
+	for n := int64(1); n <= 30; n++ {
+		node := componentNode(n, "busy-"+strconv.FormatInt(n, 10), "develop")
+		node.state = "merged"
+		node.metadata.MergedAt = now.Add(-time.Duration(31-n) * time.Hour).Format(time.RFC3339Nano)
+		nodes = append(nodes, node)
+	}
+	nodes = append(nodes, componentNode(31, "head", "develop"))
+	got, _ := orderedRecentNodes(nodes, 701, now.Add(-48*time.Hour))
+	want := []int64{30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 31}
+	if !slices.Equal(componentNumbers(got), want) {
+		t.Fatalf("recent finished limit (topology): %v", componentNumbers(got))
+	}
+	// Old merges still keep the newest two visible.
+	for i := range nodes[:30] {
+		nodes[i].metadata.MergedAt = now.Add(-time.Duration(100-i) * time.Hour).Format(time.RFC3339Nano)
+	}
+	if got, _ := orderedRecentNodes(nodes, 701, now.Add(-48*time.Hour)); !slices.Equal(componentNumbers(got), []int64{30, 29, 31}) {
+		t.Fatalf("newest two lost: %v", componentNumbers(got))
 	}
 }

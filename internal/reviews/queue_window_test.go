@@ -465,3 +465,28 @@ func TestQueueWindowRetirementAndPinnedPlacement(t *testing.T) {
 		t.Fatal("display retirement removed retained detail", w.Code)
 	}
 }
+
+// A busy repository can finish more PRs inside the recent window than one page
+// holds; the recent queue shows at most recentFinishedLimit of them, newest
+// first, so the open head stays on the first page. History keeps them all.
+func TestQueueWindowRecentFinishedLimit(t *testing.T) {
+	f := newAPIFixture(t)
+	now := time.Now().UTC()
+	queue := []PullInput{}
+	for n := int64(1); n <= 30; n++ {
+		p := samplePull(n, "busy merge")
+		p.MergedAt = now.Add(-time.Duration(31-n) * time.Hour).Format(time.RFC3339Nano)
+		queue = append(queue, p)
+	}
+	queue = append(queue, samplePull(31, "head"), samplePull(32, "next"))
+	queue[30].State, queue[31].State = "open", "open"
+	f.observe(t, reviewRequest(0, queue), "busy-window")
+	page := windowRead(t, f, "?view=recent&limit=20")
+	want := []int64{21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
+	if got := windowNumbers(page); !reflect.DeepEqual(got, want) || page.HasMore || page.HeadPosition == nil || *page.HeadPosition != 30 {
+		t.Fatalf("recent finished limit (positional): got %v head %v more %v", got, page.HeadPosition, page.HasMore)
+	}
+	if history := windowRead(t, f, "?view=merged&limit=100"); len(history.Items) != 30 {
+		t.Fatalf("history lost capped rows: %d", len(history.Items))
+	}
+}

@@ -56,6 +56,12 @@ func compactQueueWindowSQL(relation string) string {
 	SELECT 1 FROM review_retired_pulls retired WHERE retired.project_id=p.project_id AND retired.snapshot_id=p.snapshot_id AND retired.number=p.number)`
 }
 
+// recentFinishedLimit caps the merged and closed rows the recent queue shows
+// above the open queue: the newest two always, then the rest of the recent
+// window up to this many. A busy repository keeps its head on the first page;
+// every finished PR stays in queue history.
+const recentFinishedLimit = 10
+
 type queueMergedTime struct {
 	position int
 	instant  time.Time
@@ -64,9 +70,13 @@ type queueMergedTime struct {
 // Only compact metadata from the selected snapshot is streamed, never run or
 // finding archives. Exact Go instants preserve offsets/nanoseconds and validate
 // even hidden metadata. The existing Store.Read deadline bounds this O(queue)
-// pass; newest retains only two candidates, not the lifetime queue.
-func inspectQueueWindow(ctx context.Context, tx *sql.Tx, project, snapshot string) ([2]queueMergedTime, *int, error) {
-	newest := [2]queueMergedTime{{position: -1}, {position: -1}}
+// pass; newest retains only recentFinishedLimit candidates, not the lifetime
+// queue.
+func inspectQueueWindow(ctx context.Context, tx *sql.Tx, project, snapshot string) ([recentFinishedLimit]queueMergedTime, *int, error) {
+	var newest [recentFinishedLimit]queueMergedTime
+	for index := range newest {
+		newest[index].position = -1
+	}
 	relation, err := QueuePullReadRelation(ctx, tx)
 	if err != nil {
 		return newest, nil, err
@@ -98,9 +108,7 @@ func inspectQueueWindow(ctx context.Context, tx *sql.Tx, project, snapshot strin
 		for index := range newest {
 			// Ascending configured order is the stable tie breaker.
 			if newest[index].position < 0 || instant.After(newest[index].instant) {
-				if index == 0 {
-					newest[1] = newest[0]
-				}
+				copy(newest[index+1:], newest[index:])
 				newest[index] = candidate
 				break
 			}
@@ -123,7 +131,7 @@ func scanQueueWindow(rows *sql.Rows) (int, string, PullDisplayMetadata, error) {
 	return position, state, metadata, err
 }
 
-func queueWindowPositions(ctx context.Context, tx *sql.Tx, project string, cursor queueWindowCursor, newest [2]queueMergedTime, limit int) ([]int, error) {
+func queueWindowPositions(ctx context.Context, tx *sql.Tx, project string, cursor queueWindowCursor, newest [recentFinishedLimit]queueMergedTime, limit int) ([]int, error) {
 	relation, err := QueuePullReadRelation(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -142,7 +150,8 @@ func queueWindowPositions(ctx context.Context, tx *sql.Tx, project string, curso
 		}
 		finished := metadata.FinishedAt()
 		instant, _ := time.Parse(time.RFC3339Nano, finished)
-		visible := state != "merged" && state != "closed" || finished == "" && state == "merged" || finished != "" && !instant.Before(cutoff) || position == newest[0].position || position == newest[1].position
+		rank := slices.IndexFunc(newest[:], func(value queueMergedTime) bool { return value.position == position })
+		visible := state != "merged" && state != "closed" || finished == "" && state == "merged" || rank >= 0 && (rank < 2 || !instant.Before(cutoff))
 		if visible {
 			positions = append(positions, position)
 			if len(positions) == limit+1 {

@@ -20,7 +20,8 @@ const (
 )
 
 // A busy repository merges more PRs inside the recent window than one queue
-// page holds. The head jump must still land on the first open PR.
+// page holds. The queue shows only the newest ten, so the head jump and the
+// overview head card both find the first open PR on the first page.
 func TestPackagedBusyMergedHeadBrowserSmoke(t *testing.T) {
 	in := packagedBrowserInput(t, "busy merged head", 45*time.Second)
 	deny := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }))
@@ -44,7 +45,7 @@ func TestPackagedBusyMergedHeadBrowserSmoke(t *testing.T) {
 	executable, env := playwrightEnvironment(t, env)
 	config := map[string]any{
 		"origin": "http://" + daemon.address, "project": project, "credential_file": credential,
-		"executable": executable, "proxy": deny.URL, "head": busyQueueMerged + 1,
+		"executable": executable, "proxy": deny.URL, "head": busyQueueMerged + 1, "shown": 10,
 	}
 	output, _ := in.runBrowserDriver(t, "busy_merged_head_browser.mjs", env, config)
 	lines := bytes.Split(bytes.TrimSpace(output.bytes()), []byte("\n"))
@@ -53,6 +54,6 @@ func TestPackagedBusyMergedHeadBrowserSmoke(t *testing.T) {
 	}
 	t.Logf("busy merged head driver: %s", output.bytes())
 	if len(lines) == 0 || json.Unmarshal(lines[len(lines)-1], &result) != nil || result.State != "PASS" {
-		t.Fatal("head jump did not reach the first open PR behind a page of merged PRs")
+		t.Fatal("busy repository hid the queue head behind recent merges")
 	}
 }

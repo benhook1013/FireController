@@ -361,6 +361,9 @@ func orderedRecentNodesWithTie(nodes []queueNode, repository int64, cutoff time.
 	merged := mergedQueueNodesMode(nodes, retainedOrder)
 	recent := merged[:0]
 	for i, n := range merged {
+		if len(recent) == recentFinishedLimit {
+			break
+		}
 		finished := n.metadata.FinishedAt()
 		// A PR closed before closed times were recorded has no time; it stays
 		// in history rather than pinning itself above the queue.

@@ -66,29 +66,25 @@ try {
       rows.find((row) => row.getBoundingClientRect().bottom > 120)?.id ?? null
     );
   });
-  report.pager = (
-    await page.locator(".pager > span").first().textContent()
-  )?.trim();
+  // Everything fits on one page, so no pager renders.
+  report.pager = await page.locator(".pager").count();
 
-  phase = "previous-page";
-  // Manual paging ends the head search: Previous stays on page 1.
-  await page
-    .getByRole("button", { name: "Previous review queue", exact: true })
-    .click();
-  await expect(page.locator(".pager > span").first()).toContainText("Page 1", {
+  phase = "overview-head";
+  // The overview reads the same first page, so its head card names the PR.
+  await page.goto(config.origin + `/projects/${config.project}`);
+  const hero = page.locator(".delivery-merge-head");
+  await expect(hero).toContainText("Synthetic queue PR " + config.head, {
     timeout,
   });
-  await page.waitForTimeout(1000);
-  report.after_previous = (
-    await page.locator(".pager > span").first().textContent()
-  )?.trim();
+  report.hero_undetermined =
+    (await hero.getByText("Queue head not determined").count()) > 0;
   await context.close();
   const pass =
-    report.first_page_merged === 20 &&
+    report.first_page_merged === config.shown &&
     report.head_rendered &&
     report.head_in_view &&
-    report.pager?.startsWith("Page 2") &&
-    report.after_previous?.startsWith("Page 1");
+    report.pager === 0 &&
+    !report.hero_undetermined;
   console.log(JSON.stringify({ ...report, state: pass ? "PASS" : "FAIL" }));
 } catch (error) {
   console.log(
