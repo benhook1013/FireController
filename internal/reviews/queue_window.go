@@ -229,6 +229,7 @@ func readQueueWindow(ctx context.Context, store *core.Store, scope core.Scope, v
 		var positions []int
 		var parents map[int64]int64
 		var movedBases map[int64]bool
+		var stackWaits map[int64][]PullStackWait
 		var displayPositions map[int]int
 		var nodes []queueNode
 		var repository int64
@@ -236,6 +237,11 @@ func readQueueWindow(ctx context.Context, store *core.Store, scope core.Scope, v
 			nodes, repository, err = readQueueNodes(ctx, tx, scope.ProjectID, meta.SnapshotID)
 			if err != nil {
 				return err
+			}
+			if mergeProjection {
+				if stackWaits, err = readStackWaits(ctx, tx, scope.ProjectID); err != nil {
+					return err
+				}
 			}
 			if mergeProjection && !topology && !history {
 				parents = displayParents(nodes, repository)
@@ -326,6 +332,9 @@ func readQueueWindow(ctx context.Context, store *core.Store, scope core.Scope, v
 			if movedBases[item.Number] {
 				item.ParentPullNumber = parents[item.Number]
 				item.ParentBaseMoved = true
+			}
+			if item.State == "open" {
+				item.StackWaits = stackWaitsFor(stackWaits, item.Number, item.HeadSHA)
 			}
 			item.QueuePosition, item.Complete = &position, complete != 0
 			if err := fillChannelRunCounts(ctx, tx, scope.ProjectID, meta, &item); err != nil {

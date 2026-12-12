@@ -122,6 +122,7 @@ var roots = []root{
 	{TS: "ReviewObserverHealth", Pkg: "internal/reviews", Go: "ObserverHealth", Fields: map[string]string{"state": "'running'|'unavailable'|'unconfigured'"}},
 	{TS: "ReviewAutoMerge", Pkg: "internal/reviews", Go: "PullAutoMerge", Fields: map[string]string{"method": "'merge'|'squash'|'rebase'"}},
 	{TS: "ReviewMergeStatus", Pkg: "internal/reviews", Go: "MergeStatus", Fields: map[string]string{"state": "'ready'|'blocked'|'pending'|'unknown'"}},
+	{TS: "ReviewPullStackWait", Pkg: "internal/reviews", Go: "PullStackWait", Fields: map[string]string{"channel": "ReviewChannel"}},
 	{TS: "ReviewPullSummary", Pkg: "internal/reviews", Go: "PullSummary", Fields: map[string]string{
 		"priority":          "?true",
 		"parent_base_moved": "?true",

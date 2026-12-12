@@ -1019,6 +1019,21 @@ describe('truthful stored review presentation', () => {
     expect(alignedRow).toContain('>Review queue</span>');
     expect(alignedRow).not.toContain('Parent changed');
   });
+  it('names the earlier PR a lane waits on when the scheduler holds it behind a stale ancestor', () => {
+    // #167 waited on #140 and #142 on #163 with only "2 more reviews" showing (12 Dec 2026).
+    const child = {
+      ...pull(3),
+      parent_pull_number: 2,
+      base_sha: pull(2).head_sha,
+      stack_waits: [{ channel: 'hosted' as const, pull_number: 1, reason: 'parent_moved' }],
+    };
+    const html = markup(<ReviewQueueView />, queue([child]), undefined, { fronts: stackedFronts() });
+    const row = html.match(/<li id="review-pr-3"[\s\S]*?<\/li>/u)![0];
+    expect(row).toMatch(/aria-label="hosted current review state">[\s\S]*?>Waiting · #1<\/span>/u);
+    expect(row).toContain('#1’s base changed. It needs a restack before this PR can be reviewed.');
+    expect(row).not.toMatch(/aria-label="cli current review state">[\s\S]*?>Waiting · #1<\/span>[\s\S]*?aria-label/u);
+    expect(row).not.toContain('Parent changed');
+  });
   it('keeps old CI and merge-ready facts from reading as current proof after the parent moves', () => {
     const observation = {
       state: 'current' as const,

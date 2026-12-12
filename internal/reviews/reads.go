@@ -107,6 +107,7 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 		response := QueueResponse{ProjectID: scope.ProjectID, Items: make([]PullSummary, 0, limit)}
 		var parents map[int64]int64
 		var movedBases map[int64]bool
+		var stackWaits map[int64][]PullStackWait
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 			meta, found, err := selectSnapshot(ctx, tx, scope.ProjectID, snapshotID)
 			if err != nil {
@@ -127,6 +128,9 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 				}
 				parents = displayParents(nodes, repository)
 				movedBases = parentBaseMovedFromParents(nodes, repository, parents)
+				if stackWaits, err = readStackWaits(ctx, tx, scope.ProjectID); err != nil {
+					return err
+				}
 			}
 			relation, err := QueuePullReadRelation(ctx, tx)
 			if err != nil {
@@ -162,6 +166,9 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 				if movedBases[item.Number] {
 					item.ParentPullNumber = parents[item.Number]
 					item.ParentBaseMoved = true
+				}
+				if item.State == "open" {
+					item.StackWaits = stackWaitsFor(stackWaits, item.Number, item.HeadSHA)
 				}
 				item.Complete = complete != 0
 				if err := fillChannelRunCounts(ctx, tx, scope.ProjectID, meta, &item); err != nil {
@@ -271,6 +278,13 @@ func pull(store *core.Store) http.HandlerFunc {
 			response.Pull.ParentPullNumber = parents[number]
 			if query.Get("include_merge_status") == "true" {
 				response.Pull.ParentBaseMoved = parentBaseMovedFromParents(nodes, repository, parents)[number]
+				if response.Pull.State == "open" {
+					waits, err := readStackWaits(ctx, tx, scope.ProjectID)
+					if err != nil {
+						return err
+					}
+					response.Pull.StackWaits = stackWaitsFor(waits, number, response.Pull.HeadSHA)
+				}
 			}
 			if err := fillChannelRunCounts(ctx, tx, scope.ProjectID, meta, &response.Pull); err != nil {
 				return err

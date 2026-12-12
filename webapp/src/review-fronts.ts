@@ -135,6 +135,19 @@ export function parentBaseMovedDescription(parentPullNumber?: number): string {
     : 'The parent changed; this child still targets its earlier base.';
 }
 
+// A lane the scheduler holds behind an earlier PR in its stack.
+export function stackWaitDescription(wait: { pull_number: number; reason: string }): string {
+  const cause: Record<string, string> = {
+    parent_moved: `#${wait.pull_number}’s base changed. It needs a restack before this PR can be reviewed.`,
+    parent_unavailable: `#${wait.pull_number}’s parent merged or closed. It needs a restack before this PR can be reviewed.`,
+    pull_draft: `#${wait.pull_number} is a draft. This PR can be reviewed once it is ready.`,
+  };
+  return (
+    cause[wait.reason] ??
+    `#${wait.pull_number} is not ready (${formatReviewReason(wait.reason)}). This PR can be reviewed once it is.`
+  );
+}
+
 // Queue position is useful even without a source frame, but is not admission.
 // Keep an established hold visible instead of suggesting another request.
 export function reviewChannelPosition(

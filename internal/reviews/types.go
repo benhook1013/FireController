@@ -182,9 +182,12 @@ type RunSummary struct {
 }
 
 type PullSummary struct {
-	Priority         bool                   `json:"priority,omitempty"`
-	ParentPullNumber int64                  `json:"parent_pull_number,omitempty"`
-	ParentBaseMoved  bool                   `json:"parent_base_moved,omitempty"`
+	Priority         bool  `json:"priority,omitempty"`
+	ParentPullNumber int64 `json:"parent_pull_number,omitempty"`
+	ParentBaseMoved  bool  `json:"parent_base_moved,omitempty"`
+	// StackWaits is opt-in with merge status: the lanes held behind an
+	// earlier PR in the stack, from the scheduler's latest walk.
+	StackWaits       []PullStackWait        `json:"stack_waits,omitempty"`
 	ReviewSize       *reviewsize.Assessment `json:"review_size,omitempty"`
 	mergeStateStatus string
 	autoMerge        *PullAutoMerge

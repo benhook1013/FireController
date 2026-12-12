@@ -69,6 +69,7 @@ import {
   currentReviewFronts,
   formatReviewReason,
   parentBaseMovedDescription,
+  stackWaitDescription,
   reviewQueueBadges,
   reviewChannelPosition,
   type ReviewChannelPosition,
@@ -86,6 +87,7 @@ import type {
   ReviewAttemptItem,
   ReviewFinding,
   ReviewPullSummary,
+  ReviewPullStackWait,
   ReviewAcceptedSeverity,
   ReviewRunSummary,
   ReviewSnapshot,
@@ -334,6 +336,7 @@ export function pullDisplayFingerprint(pull: ReviewPullSummary): string {
     pull.merge_status,
     ...(pull.priority ? ['priority'] : []),
     ...(pull.parent_base_moved ? ['parent_base_moved'] : []),
+    ...(pull.stack_waits?.length ? [pull.stack_waits.map((w) => [w.channel, w.pull_number, w.reason])] : []),
     pull.diff,
     pull.parent_pull_number,
     pull.is_draft,
@@ -982,6 +985,7 @@ export function ReviewQueueRow({
           head={pull.head_sha}
           parentBaseMoved={pull.parent_base_moved === true}
           parentPullNumber={pull.parent_pull_number}
+          stackWaits={pull.stack_waits}
           historical={pull.state === 'merged' || pull.state === 'closed'}
           pauseReason={pauseReason}
           attempts={pull.latest_attempts}
@@ -2059,6 +2063,7 @@ function ReviewLane({
   positionHint,
   parentBaseMoved,
   parentPullNumber,
+  stackWait,
   pauseReason,
   readingAnchor,
   updateFailed,
@@ -2094,6 +2099,8 @@ function ReviewLane({
   positionHint?: ReviewChannelPosition;
   parentBaseMoved?: boolean;
   parentPullNumber?: number;
+  /** This lane is held behind an earlier PR in the stack (scheduler fact). */
+  stackWait?: ReviewPullStackWait;
   hostedLaneHold?: HostedLaneHold;
   pauseReason?: string;
   readingAnchor?: string;
@@ -2205,8 +2212,8 @@ function ReviewLane({
     paused || historical || roundStop || (progress?.source_retry && !progress.wait?.paused)
       ? undefined
       : progress?.wait;
-  const waitingForParent =
-    parentBaseMoved &&
+  const laneIdle = (gate: boolean | undefined) =>
+    gate &&
     !historical &&
     !activeAttempt &&
     !waiting &&
@@ -2217,6 +2224,13 @@ function ReviewLane({
       ['Queued', 'Up next', 'Not scheduled', 'Ready to request', 'Queue position', 'Source unverified'].includes(
         candidateBadge.text,
       ));
+  // The scheduler holds this lane behind an earlier PR in the stack. Its own
+  // stale base wins (Parent changed); otherwise name the PR it waits on.
+  const stackBadge =
+    !parentBaseMoved && stackWait && laneIdle(true)
+      ? { text: 'Dependency hold', waitingOn: stackWait.pull_number, description: stackWaitDescription(stackWait) }
+      : undefined;
+  const waitingForParent = laneIdle(parentBaseMoved);
   const partials = channel === 'cli' ? recentRuns.filter(partialCLIResult).reverse() : [];
   const completed = runs.filter((run) => run.channel === channel && run.outcome === 'completed');
   const pills = [
@@ -2252,15 +2266,17 @@ function ReviewLane({
   const resultStatus = candidateBadge?.text === 'Needs adjudication' || candidateBadge?.text === 'Fixes pending';
   const badge = pauseOnly
     ? undefined
-    : waitingForParent
-      ? { text: 'Waiting for parent', description: parentBaseMovedDescription(parentPullNumber) }
-      : resultStatus
-        ? // Result statuses stay on their cards, but a lane still owing
-          // reviews behind a ready earlier PR names it.
-          historical || !positionHint?.waitingOn
-          ? undefined
-          : positionHint
-        : candidateBadge;
+    : stackBadge
+      ? stackBadge
+      : waitingForParent
+        ? { text: 'Waiting for parent', description: parentBaseMovedDescription(parentPullNumber) }
+        : resultStatus
+          ? // Result statuses stay on their cards, but a lane still owing
+            // reviews behind a ready earlier PR names it.
+            historical || !positionHint?.waitingOn
+            ? undefined
+            : positionHint
+          : candidateBadge;
   const waitingOnHosted =
     !paused &&
     hostedHold &&
@@ -2277,12 +2293,14 @@ function ReviewLane({
   const label = badge && laneAttemptLabels[badge.text];
   const notScheduled = badge?.text === 'Not scheduled' ? notScheduledReason(channel, attempt, runs, head) : undefined;
   const waitingOn = badge === candidateBadge || badge === positionHint ? badge?.waitingOn : undefined;
+  const stackWaitOn = stackBadge && badge === stackBadge ? stackBadge.waitingOn : undefined;
   const queueDetails = !historical && badge?.text === 'Queued' ? reviewQueueDescription(progress?.queue) : undefined;
   // "Waiting #N" is one state with one colour (parked amber, build spec
   // section 2), whichever path names the PR it waits on: a Hosted hold, a
   // queue position or a dependency hold.
   const waitingOnPull =
     !!waitingOnHosted ||
+    !!stackWaitOn ||
     (!!badge &&
       !notScheduled &&
       laneLabelText(badge.text, { waitingOn, parent: parentPullNumber }).startsWith('Waiting · #'));
@@ -2342,7 +2360,7 @@ function ReviewLane({
     ? hostedHold.pull_number
     : waitingForParent
       ? parentPullNumber
-      : (waiting?.queue_ahead_pull_number ?? waitingOn ?? positionHint?.waitingOn);
+      : (stackWaitOn ?? waiting?.queue_ahead_pull_number ?? waitingOn ?? positionHint?.waitingOn);
   const undecided =
     currentResult && reviewRunPillStatus(currentResult) === 'Needs adjudication'
       ? currentResult.retained_undecided
@@ -2364,7 +2382,7 @@ function ReviewLane({
   const currentObligation = !!ownAdjudication || (fixesDue ?? 0) > 0;
   const nextStatus =
     blockedBy && ownAdjudication && !roundStop
-      ? `Next review waits for #${blockedBy}${channelName && !waitingForParent ? ` ${channelName}` : ''}`
+      ? `Next review waits for #${blockedBy}${channelName && !waitingForParent && !stackWaitOn ? ` ${channelName}` : ''}`
       : undefined;
   const providerRetry =
     waitIsProviderRetry && waiting ? (
@@ -2404,17 +2422,19 @@ function ReviewLane({
                   ...notScheduled,
                   text:
                     notScheduled?.text ??
-                    (waitingOn
-                      ? waitingLabel(waitingOn)
-                      : queued && badge.text === 'Queued'
-                        ? queueLabel(progress?.queue)
-                        : laneLabelText(badge.text, {
-                            waitingOn,
-                            queue: progress?.queue,
-                            parent: parentPullNumber,
-                            githubRetryAt: progress?.source_retry?.retry_not_before,
-                            routed: incomingRoutes,
-                          })),
+                    (stackWaitOn
+                      ? laneLabelText(badge.text, { waitingOn: stackWaitOn })
+                      : waitingOn
+                        ? waitingLabel(waitingOn)
+                        : queued && badge.text === 'Queued'
+                          ? queueLabel(progress?.queue)
+                          : laneLabelText(badge.text, {
+                              waitingOn,
+                              queue: progress?.queue,
+                              parent: parentPullNumber,
+                              githubRetryAt: progress?.source_retry?.retry_not_before,
+                              routed: incomingRoutes,
+                            })),
                 }}
                 submittedAt={badge.text === 'Import incomplete' ? submittedAt : undefined}
               />
@@ -2645,6 +2665,7 @@ export function ReviewRunsView({
   head,
   parentBaseMoved,
   parentPullNumber,
+  stackWaits,
   attempts,
   recentRuns = [],
   detail = false,
@@ -2671,6 +2692,7 @@ export function ReviewRunsView({
   head: string;
   parentBaseMoved?: boolean;
   parentPullNumber?: number;
+  stackWaits?: ReviewPullStackWait[];
   attempts: ReviewAttemptSummary[];
   recentRuns?: ReviewRunSummary[];
   expected: number;
@@ -2699,6 +2721,7 @@ export function ReviewRunsView({
       pauseReason={pauseReason}
       parentBaseMoved={parentBaseMoved}
       parentPullNumber={parentPullNumber}
+      stackWait={stackWaits?.find((wait) => wait.channel === channel)}
       total={channelTotals[channel]}
       progress={progress?.channels.find((item) => item.channel === channel)}
       incomingRoutes={progress?.incoming_routes_pending}
