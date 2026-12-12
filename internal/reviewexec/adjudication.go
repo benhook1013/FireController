@@ -260,7 +260,7 @@ func (e *Engine) DecideReviewFinding(ctx context.Context, scope core.Scope, key,
 		e.wakeCheckpoints()
 	}
 	if err == nil && (request.Disposition == "rejected" || request.Disposition == "deferred") {
-		go e.resolveFindingThreads(scope.ProjectID, evidenceID, map[int64]string{request.Finding: decidedThreadReply(request.Disposition, request.Reason)})
+		go e.resolveFindingThreads(scope.ProjectID, evidenceID, map[int64]string{request.Finding: ""})
 	}
 	return raw, err
 }
@@ -443,7 +443,7 @@ func (e *Engine) RecordFindingFix(ctx context.Context, scope core.Scope, key, ev
 		return e.persistReviewAdjudication(ctx, tx, scope, state, "fix_recorded", request.Finding, request, at)
 	})
 	if err == nil {
-		go e.resolveFindingThreads(scope.ProjectID, evidenceID, map[int64]string{request.Finding: fixedThreadReply(request.FixSHA, request.ProofNote)})
+		go e.resolveFindingThreads(scope.ProjectID, evidenceID, map[int64]string{request.Finding: ""})
 	}
 	return raw, err
 }

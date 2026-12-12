@@ -15,13 +15,17 @@ func TestResolveCommentThreadRepliesAndResolvesOnlyItsOpenThread(t *testing.T) {
 	for name, c := range map[string]struct {
 		state, resolved string
 		comment         int64
+		reply           string
 		want            bool
 		writes          []string
 	}{
-		"open thread":    {"OPEN", "false", 77, true, []string{"reply", "resolve"}},
-		"already done":   {"OPEN", "true", 77, false, nil},
-		"no such thread": {"OPEN", "false", 78, false, nil},
-		"merged pull":    {"MERGED", "false", 77, false, nil},
+		"open thread": {"OPEN", "false", 77, "Routed by FireController to #9.", true, []string{"reply", "resolve"}},
+		// No reply text resolves without a comment: each CodeRabbit thread
+		// reply counts against the hourly CodeRabbit chat allowance.
+		"resolve only":   {"OPEN", "false", 77, "", true, []string{"resolve"}},
+		"already done":   {"OPEN", "true", 77, "x", false, nil},
+		"no such thread": {"OPEN", "false", 78, "x", false, nil},
+		"merged pull":    {"MERGED", "false", 77, "x", false, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var writes []string
@@ -50,11 +54,11 @@ func TestResolveCommentThreadRepliesAndResolvesOnlyItsOpenThread(t *testing.T) {
 				}
 			}))
 			defer s.Close()
-			got, err := testGitHub(s, "synthetic-secret").ResolveCommentThread(t.Context(), "owner/repo", 7, c.comment, "Routed by FireController to #9.")
+			got, err := testGitHub(s, "synthetic-secret").ResolveCommentThread(t.Context(), "owner/repo", 7, c.comment, c.reply)
 			if err != nil || got != c.want || strings.Join(writes, ",") != strings.Join(c.writes, ",") {
 				t.Fatal(got, err, writes)
 			}
-			if c.want && reply != "Routed by FireController to #9." {
+			if reply != c.reply && c.want {
 				t.Fatal(reply)
 			}
 		})

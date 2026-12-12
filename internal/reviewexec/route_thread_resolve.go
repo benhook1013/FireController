@@ -58,20 +58,6 @@ func clipThreadText(text string) string {
 	return text
 }
 
-// fixedThreadReply names the fix commit and its proof note.
-func fixedThreadReply(sha, proof string) string {
-	return fmt.Sprintf("Fixed in %s (recorded in FireController), so this conversation is resolved here.\n\n%s", sha, clipThreadText(proof))
-}
-
-// decidedThreadReply covers a finding that needs no fix on this PR.
-func decidedThreadReply(disposition, reason string) string {
-	what := "Rejected in FireController"
-	if disposition == "deferred" {
-		what = "Deferred in FireController (kept on its deferred list)"
-	}
-	return fmt.Sprintf("%s, so this conversation is resolved here.\n\nReason: %s", what, clipThreadText(reason))
-}
-
 // inlineThreadComments maps findings to the root comment of their GitHub
 // conversation. Only inline Hosted findings have one; CLI, summary and
 // outside-diff findings map to nothing.

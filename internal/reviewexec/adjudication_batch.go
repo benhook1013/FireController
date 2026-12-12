@@ -96,7 +96,7 @@ func (e *Engine) DecideReviewFindings(ctx context.Context, scope core.Scope, key
 		replies := map[int64]string{}
 		for _, item := range request.Items {
 			if item.Disposition == "rejected" || item.Disposition == "deferred" {
-				replies[*item.Finding] = decidedThreadReply(item.Disposition, item.Reason)
+				replies[*item.Finding] = ""
 			}
 		}
 		go e.resolveFindingThreads(scope.ProjectID, id, replies)
@@ -140,7 +140,7 @@ func (e *Engine) RecordFindingFixes(ctx context.Context, scope core.Scope, key, 
 	if err == nil {
 		replies := map[int64]string{}
 		for _, item := range request.Items {
-			replies[*item.Finding] = fixedThreadReply(item.FixSHA, item.ProofNote)
+			replies[*item.Finding] = ""
 		}
 		go e.resolveFindingThreads(scope.ProjectID, id, replies)
 	}
