@@ -81,8 +81,8 @@ func TestRestackOnlyAConflictBlocksTheOwner(t *testing.T) {
 	if got := blocked(); len(tried) != 2 || len(got) != 0 {
 		t.Fatal("a clean restack reached the owner", got)
 	}
-	// Only the PR next in line restacks: one further up the stack waits
-	// until it reaches the front.
+	// Every stale queued PR restacks, parents (earlier in the walk) first;
+	// the next-in-line rule (62bfccee) stranded stacks and was replaced.
 	other := strings.Repeat("d", 40)
 	walk := func(fingerprint string, pulls ...int64) {
 		t.Helper()
@@ -97,26 +97,13 @@ func TestRestackOnlyAConflictBlocksTheOwner(t *testing.T) {
 		body := `{"sequence":0,"phase":"selection","outcome":"held","reason":"parent_moved","candidates":[` + strings.Join(parts, ",") + `],"first_seen_at":"","last_seen_at":"","occurrences":0}`
 		admissionSQL(t, f, `INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,'hosted','selection',?,?,?,?,1)`, attemptProject, fingerprint, body, stamp(), stamp())
 	}
-	triedPull := func(pull int64) bool {
-		for _, target := range tried {
-			if target.PullNumber == pull {
-				return true
-			}
-		}
-		return false
-	}
 	clear(restacks.last)
 	walk("g", 2, 3)
 	f.e.restackPass(t.Context(), io.Discard)
-	if triedPull(3) {
-		t.Fatal("restacked a PR behind the front of the lane")
+	if len(tried) != 4 || tried[2].PullNumber != 2 || tried[3].PullNumber != 3 {
+		t.Fatal("every stale PR restacks, parents first", tried[2:])
 	}
-	clear(restacks.last)
-	walk("h", 3)
-	f.e.restackPass(t.Context(), io.Discard)
-	if !triedPull(3) {
-		t.Skip("fixture PR 3 owes no review; front rule unproven here")
-	}
+	tried = tried[:2]
 	walk("i", 2)
 	tried = tried[:2]
 	// A front waiting on a stale ancestor gets that ancestor restacked, even

@@ -61,14 +61,14 @@ func BlockedPulls(ctx context.Context, tx *sql.Tx, since time.Time) ([]BlockedPu
 }
 
 // blockedPullsFor is BlockedPulls for the given selection hold reasons. With
-// frontOnly, a restack hold counts only for the PR next in line on its lane:
-// the first PR in the lane's walk that still owes a review and is not the one
-// under review. PRs further up a stack wait, unrestacked and silent, until
-// they reach the front, so one parent fix does not rebase and re-run CI on
-// the whole stack. When the front itself waits on a stale ancestor
-// (predecessor_unfinished), that ancestor counts instead, even if it owes no
-// review of its own: otherwise nothing ever restacks it and the lane stalls.
-func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []string, frontOnly bool) ([]BlockedPull, error) {
+// withBlockers (auto-restack running), a PR held on a restack hold also counts,
+// whatever it owes itself, when a PR stacked on it still owes a review and is
+// held behind it (predecessor_unfinished): restacking it is the only way that
+// PR can move. Candidates come in walk (queue) order, so parents come first.
+// Every stale queued PR counts, not only the next in line: Ben replaced the
+// next-in-line rule (62bfccee, B10) on 12 Dec 2026 after it stranded #140,
+// #163 and #143.
+func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []string, withBlockers bool) ([]BlockedPull, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT h.project_id,p.name,p.github_repository_id,h.channel,h.body FROM review_selection_decision_history h JOIN projects p ON p.id=h.project_id
  WHERE h.sequence IN (SELECT max(sequence) FROM review_selection_decision_history WHERE phase='selection' GROUP BY project_id,channel)
  AND h.last_seen_at>=? ORDER BY h.project_id,h.channel LIMIT 200`, since.UTC().Format(time.RFC3339Nano))
@@ -79,17 +79,11 @@ func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []s
 		project, name, channel string
 		repository             int64
 		candidate              SelectionCandidateDecision
-		walk                   []SelectionCandidateDecision
-		// blocksFront marks a stale ancestor holding the lane's front.
-		blocksFront bool
+		// blocker is the PR, held on its stack, that a PR owing a review
+		// waits behind; it counts whatever it owes itself.
+		blocker bool
 	}
 	var found []held
-	type lane struct {
-		project, name, channel string
-		repository             int64
-		walk                   []SelectionCandidateDecision
-	}
-	var lanes []lane
 	for rows.Next() {
 		var project, name, channel, body string
 		var repository sql.NullInt64
@@ -101,51 +95,40 @@ func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []s
 		if json.Unmarshal([]byte(body), &decision) != nil || !repository.Valid {
 			continue
 		}
-		// The walk records the PR it selected as "ready"; mark it selected so
-		// the front skips the PR now under review.
-		for i := range decision.Candidates {
-			if decision.SelectedPullNumber > 0 && decision.Candidates[i].PullNumber == decision.SelectedPullNumber {
-				decision.Candidates[i].Outcome = "selected"
-			}
-		}
 		for _, c := range decision.Candidates {
 			if c.Outcome == "held" && slices.Contains(holds, c.Reason) && sha.MatchString(c.HeadSHA) {
-				found = append(found, held{project: project, name: name, channel: channel, repository: repository.Int64, candidate: c, walk: decision.Candidates})
+				found = append(found, held{project: project, name: name, channel: channel, repository: repository.Int64, candidate: c})
+			}
+			if withBlockers && c.Outcome == "held" && c.Reason == "predecessor_unfinished" && c.BlockingPullNumber > 0 {
+				j := slices.IndexFunc(decision.Candidates, func(b SelectionCandidateDecision) bool { return b.PullNumber == c.BlockingPullNumber })
+				if j < 0 || decision.Candidates[j].Outcome != "held" || !slices.Contains(holds, decision.Candidates[j].Reason) || !sha.MatchString(decision.Candidates[j].HeadSHA) {
+					continue
+				}
+				// Counts only while the waiting PR still owes this lane a review.
+				state, err := channelProgress(ctx, tx, project, repository.Int64, c.PullNumber, channel)
+				if err != nil {
+					if ctx.Err() != nil {
+						rows.Close()
+						return nil, ctx.Err()
+					}
+					continue
+				}
+				if state.RoundsConfigured && state.RoundsComplete || !state.RoundsConfigured && state.Covered {
+					continue
+				}
+				found = append(found, held{project: project, name: name, channel: channel, repository: repository.Int64, candidate: decision.Candidates[j], blocker: true})
 			}
 		}
-		lanes = append(lanes, lane{project, name, channel, repository.Int64, decision.Candidates})
 	}
 	if err = rows.Close(); err != nil {
 		return nil, err
 	}
-	fronts := map[string]int64{}
-	front := func(project string, repository int64, channel string, walk []SelectionCandidateDecision) (int64, error) {
-		key := project + "/" + channel
-		if number, ok := fronts[key]; ok {
-			return number, nil
-		}
-		number, err := laneFront(ctx, tx, project, repository, channel, walk)
-		fronts[key] = number
-		return number, err
-	}
-	if frontOnly {
-		for _, l := range lanes {
-			number, err := front(l.project, l.repository, l.channel, l.walk)
-			if err != nil {
-				return nil, err
-			}
-			if blocker, ok := staleAncestorOfFront(l.walk, number, holds); ok {
-				found = append(found, held{project: l.project, name: l.name, channel: l.channel, repository: l.repository, candidate: blocker, walk: l.walk, blocksFront: true})
-			}
-		}
-	}
 	var out []BlockedPull
 	for _, h := range found {
 		// No review owed on this lane: the merge gate still enforces the
-		// stack, so an idle PR's stale base troubles nobody yet. A stale
-		// ancestor holding the lane's front troubles that front, so it
-		// counts whatever it owes itself.
-		if !h.blocksFront {
+		// stack, so an idle PR's stale base troubles nobody yet, unless a PR
+		// owing a review waits behind it.
+		if !h.blocker {
 			state, err := channelProgress(ctx, tx, h.project, h.repository, h.candidate.PullNumber, h.channel)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -154,15 +137,6 @@ func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []s
 				continue // Unreadable progress proves nothing owed; next check retries.
 			}
 			if state.RoundsConfigured && state.RoundsComplete || !state.RoundsConfigured && state.Covered {
-				continue
-			}
-		}
-		if !h.blocksFront && frontOnly && slices.Contains(restackHolds, h.candidate.Reason) {
-			number, err := front(h.project, h.repository, h.channel, h.walk)
-			if err != nil {
-				return nil, err
-			}
-			if number != h.candidate.PullNumber {
 				continue
 			}
 		}
@@ -268,52 +242,4 @@ func staleExplicitRequests(ctx context.Context, tx *sql.Tx, since time.Time) ([]
 		out = append(out, b)
 	}
 	return out, rows.Err()
-}
-
-// laneFront is the PR next in line on a lane: the first in the selection
-// walk that still owes the lane a review and that the lane could review next
-// once its source is current: ready, or held only on its stack (its own stale
-// base, or a stale ancestor). The PR under review is skipped, and so is one
-// held on its own work (results to adjudicate, an already-selected state, a
-// draft or a pause): a stale PR behind those would otherwise wait unrestacked
-// while the lane idles (#143 behind #167/#163/#142 awaiting adjudication, and
-// #140 behind an already-selected #168, 12 Dec 2026). Zero when none, or when
-// progress cannot be read.
-func laneFront(ctx context.Context, tx *sql.Tx, project string, repository int64, channel string, walk []SelectionCandidateDecision) (int64, error) {
-	for _, c := range walk {
-		if c.PullNumber <= 0 || c.Outcome == "selected" || c.Outcome == "held" && !slices.Contains(restackHolds, c.Reason) && c.Reason != "predecessor_unfinished" {
-			continue
-		}
-		state, err := channelProgress(ctx, tx, project, repository, c.PullNumber, channel)
-		if err != nil {
-			if ctx.Err() != nil {
-				return 0, ctx.Err()
-			}
-			return 0, nil
-		}
-		if state.RoundsConfigured && state.RoundsComplete || !state.RoundsConfigured && state.Covered {
-			continue
-		}
-		return c.PullNumber, nil
-	}
-	return 0, nil
-}
-
-// staleAncestorOfFront returns the walk candidate a lane's front waits on when
-// the front is held predecessor_unfinished behind a PR that is itself held for
-// one of holds (its own base is stale). Restacking that ancestor is the only
-// way the front can move; nothing else in the stack is touched.
-func staleAncestorOfFront(walk []SelectionCandidateDecision, front int64, holds []string) (SelectionCandidateDecision, bool) {
-	if front == 0 {
-		return SelectionCandidateDecision{}, false
-	}
-	i := slices.IndexFunc(walk, func(c SelectionCandidateDecision) bool { return c.PullNumber == front })
-	if i < 0 || walk[i].Outcome != "held" || walk[i].Reason != "predecessor_unfinished" || walk[i].BlockingPullNumber <= 0 {
-		return SelectionCandidateDecision{}, false
-	}
-	j := slices.IndexFunc(walk, func(c SelectionCandidateDecision) bool { return c.PullNumber == walk[i].BlockingPullNumber })
-	if j < 0 || walk[j].Outcome != "held" || !slices.Contains(holds, walk[j].Reason) || !sha.MatchString(walk[j].HeadSHA) {
-		return SelectionCandidateDecision{}, false
-	}
-	return walk[j], true
 }
