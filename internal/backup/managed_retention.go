@@ -56,6 +56,8 @@ type managedRetentionOutcome struct {
 	elapsed                      time.Duration
 	keepers, candidates, deleted int
 	setAside                     int
+	safetyFloorOverBudget        bool
+	keeperCheckInconclusive      bool
 	result, contextErr           error
 }
 
@@ -63,7 +65,7 @@ func (o managedRetentionOutcome) log(ctx context.Context) {
 	if o.phase == "" {
 		return
 	}
-	slog.InfoContext(context.WithoutCancel(ctx), "Managed backup retention phase outcome", "phase", o.phase, "duration_ms", o.elapsed.Milliseconds(), "keepers_verified", o.keepers, "candidates_verified", o.candidates, "bundles_deleted", o.deleted, "keepers_set_aside", o.setAside, "failed", o.result != nil && !errors.Is(o.result, errManagedRetentionSafetyFloor), "safety_floor_over_budget", errors.Is(o.result, errManagedRetentionSafetyFloor), "deferred", errors.Is(o.result, errManagedRetentionDeferred), "deadline_exceeded", errors.Is(o.contextErr, context.DeadlineExceeded), "cancelled", errors.Is(o.contextErr, context.Canceled))
+	slog.InfoContext(context.WithoutCancel(ctx), "Managed backup retention phase outcome", "phase", o.phase, "duration_ms", o.elapsed.Milliseconds(), "keepers_verified", o.keepers, "candidates_verified", o.candidates, "bundles_deleted", o.deleted, "keepers_set_aside", o.setAside, "failed", o.result != nil && !errors.Is(o.result, errManagedRetentionSafetyFloor), "safety_floor_over_budget", o.safetyFloorOverBudget, "deferred", errors.Is(o.result, errManagedRetentionDeferred), "deadline_exceeded", errors.Is(o.contextErr, context.DeadlineExceeded), "cancelled", errors.Is(o.contextErr, context.Canceled))
 }
 
 func (m *Manager) retain(ctx context.Context) error {
@@ -83,7 +85,9 @@ func (m *Manager) retainObserved(ctx context.Context, outcome *managedRetentionO
 		return err
 	}
 	for range 8 {
+		outcome.keeperCheckInconclusive = false
 		err := m.retainPass(ctx, outcome)
+		outcome.safetyFloorOverBudget = errors.Is(err, errManagedRetentionSafetyFloor)
 		var unusable *unusableManagedKeeper
 		if !errors.As(err, &unusable) {
 			if outcome.setAside > 0 && (err == nil || errors.Is(err, errManagedRetentionSafetyFloor)) {
@@ -91,12 +95,56 @@ func (m *Manager) retainObserved(ctx context.Context, outcome *managedRetentionO
 			}
 			return err
 		}
+		outcome.keeperCheckInconclusive = false
 		if err := m.setAsideKeeper(ctx, unusable); err != nil {
 			return err
 		}
 		outcome.setAside++
 	}
 	return unavailable()
+}
+
+// A missing child is not proof of loss if the configured destination
+// is unavailable. Use an intact, independently registered sibling as a
+// bounded witness that the selected destination still holds owned backups.
+func (m *Manager) managedDestinationWitness(ctx context.Context, missingID string) (os.FileInfo, error) {
+	root := m.config.Destination
+	before, err := os.Lstat(root)
+	if err != nil || !before.IsDir() || privateDirectory(root, false) != nil {
+		return nil, unavailable()
+	}
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state
+		FROM managed_backup_bundles WHERE id<>? AND destination=? AND source_instance_id=? AND state='retained'`+eligibleManagedKeeperSQL+`
+		ORDER BY sequence DESC LIMIT 8`, missingID, root, m.store.InstanceID())
+	if err != nil {
+		return nil, unavailable()
+	}
+	defer rows.Close()
+	var candidates []ownedBundle
+	for rows.Next() {
+		var b ownedBundle
+		if err := rows.Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state); err != nil {
+			return nil, unavailable()
+		}
+		candidates = append(candidates, b)
+	}
+	if rows.Err() != nil || rows.Close() != nil {
+		return nil, unavailable()
+	}
+	for _, b := range candidates {
+		if ctx.Err() != nil {
+			return nil, unavailable()
+		}
+		if _, _, err := m.verifyOwnedBundle(ctx, b); err != nil {
+			continue
+		}
+		after, err := os.Lstat(root)
+		if err == nil && os.SameFile(before, after) && ctx.Err() == nil {
+			return before, nil
+		}
+		return nil, unavailable()
+	}
+	return nil, unavailable()
 }
 
 func (m *Manager) setAsideKeeper(ctx context.Context, bad *unusableManagedKeeper) error {
@@ -109,7 +157,22 @@ func (m *Manager) setAsideKeeper(ctx context.Context, bad *unusableManagedKeeper
 		(bad.reason != "missing" && bad.reason != "corrupt") {
 		return invalid()
 	}
+	var destination os.FileInfo
+	if bad.reason == "missing" {
+		var err error
+		destination, err = m.managedDestinationWitness(ctx, b.id)
+		if err != nil {
+			return err
+		}
+	}
 	return m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if destination != nil {
+			current, err := os.Lstat(b.destination)
+			_, childErr := os.Lstat(filepath.Join(b.destination, b.id))
+			if err != nil || !os.SameFile(destination, current) || !errors.Is(childErr, os.ErrNotExist) || ctx.Err() != nil {
+				return unavailable()
+			}
+		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO managed_backup_unusable
 		(bundle_id,destination,source_instance_id,manifest_sha256,reason,recorded_at)
 		SELECT id,destination,source_instance_id,manifest_sha256,?,? FROM managed_backup_bundles
@@ -169,6 +232,7 @@ func (m *Manager) retainPass(ctx context.Context, outcome *managedRetentionOutco
 	// older copy can be removed. Ledger ownership alone is not a usable backup.
 	phase = "keepers"
 	if err := m.verifyKeepersObserved(ctx, keep, func() { keepers++ }); err != nil {
+		outcome.keeperCheckInconclusive = true
 		if errors.Is(err, errManagedVerificationInterrupted) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return errManagedRetentionDeferred
 		}

@@ -138,7 +138,13 @@ func TestInconclusiveKeeperGrowthRespectsRetainedBudget(t *testing.T) {
 					}
 					sum += size
 				}
-				m.config.MaxBytes = sum
+				cfg := m.config
+				cfg.MaxBytes = sum
+				var err error
+				m, err = NewManager(f.store, f.dir, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			creates := 0
 			m.create = func(context.Context, *core.Store, string, string) (createdBundle, error) {
@@ -158,6 +164,10 @@ func TestInconclusiveKeeperGrowthRespectsRetainedBudget(t *testing.T) {
 			}
 			if creates != want {
 				t.Fatalf("creation attempts: got %d, want %d", creates, want)
+			}
+			var exclusions int
+			if err := f.store.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM managed_backup_unusable").Scan(&exclusions); err != nil || exclusions != 0 {
+				t.Fatalf("inconclusive verification recorded %d exclusions: %v", exclusions, err)
 			}
 			status, err := ReadStatus(t.Context(), f.dir)
 			if err != nil || status.Retention == nil || status.Retention.State != "failed" || status.Retention.Reason != "backup_retention_failed" {
