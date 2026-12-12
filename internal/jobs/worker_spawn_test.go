@@ -18,7 +18,7 @@ func TestWorkerSpawnProvisionClaimAndReplay(t *testing.T) {
 		Model: "sonnet[1m]", Effort: "high", PermissionMode: "acceptEdits", ExtraInstructions: "Use a worktree."}
 	spawn := func(key string, want int) workerspawn.Receipt {
 		t.Helper()
-		response := a.callWorker("POST", base+"/workers/spawn", a.admin, dispatcher, key, req)
+		response := a.callWorker("POST", base+"/workers/spawn", writer, dispatcher, key, req)
 		progressOK(t, response, want)
 		var result workerspawn.Receipt
 		if want == 200 {
@@ -29,7 +29,8 @@ func TestWorkerSpawnProvisionClaimAndReplay(t *testing.T) {
 		}
 		return result
 	}
-	progressOK(t, a.callWorker("POST", base+"/workers/spawn", writer, dispatcher, "no-permission", req), 403)
+	reader := a.grant(project, "spawn-reader", "read")
+	progressOK(t, a.callWorker("POST", base+"/workers/spawn", reader, dispatcher, "no-permission", req), 403)
 	before := spawn("spawn", 200)
 	if before.State != "pending" || before.Kind != "claude" || before.Host != "devhost" || before.JobID == "" || before.WorkerID == "" {
 		t.Fatal(before)

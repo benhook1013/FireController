@@ -58,7 +58,7 @@ Setup receipts are compact results, not complete resource documents. Read detail
 
 ## Add a worker for a new chat
 
-Call `worker_spawn` with a project manager's MCP connection or use `fctl workers spawn --help` from its bound CLI. One request creates the worker, sets its role brief, assigns an active job and queues the chat's first turn. Keep the task in the job brief and use the role brief for how the worker operates. Supply either the existing job ID and current revision or the title and complete brief for a new job. Include the host, an absolute checkout path on it, `codex` or `claude`, and a permission mode for Claude Code. Set model and effort when requested.
+Call `worker_spawn` with any project writer's MCP connection or use `fctl workers spawn --help` from its bound CLI. One request creates the worker, sets its role brief, assigns an active job and queues the chat's first turn. Keep the task in the job brief and use the role brief for how the worker operates. Supply either the existing job ID and current revision or the title and complete brief for a new job. Include the host, an absolute checkout path on it, `codex` or `claude`, and a permission mode for Claude Code. Set model and effort when requested.
 
 The [host launch configuration](https://github.com/FireController-FireDevOps/FireController/blob/main/tools/wake/README.md#start-a-chat-for-a-new-worker) must already allow that project and directory. Confirm the selected runtime's connector may act as new project workers (`credentials list` shows `worker_ids: ["*"]` for a wildcard grant). For a runtime that needs a dedicated binding, use the private-profile setup below and the helper's manual launch command.
 

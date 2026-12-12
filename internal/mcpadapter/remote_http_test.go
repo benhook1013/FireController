@@ -267,13 +267,10 @@ func TestRemoteConnectorSDKCatalogBindingAndNativeReplay(t *testing.T) {
 		"name": "Spawned from SDK", "role_brief": "Work on the assigned job.", "title": "Synthetic spawn", "brief": "Check the new job.",
 		"host": "fixture-host", "kind": "codex", "cwd": "/trusted/repo", "idempotency_key": "spawn-through-connector", "as_worker": f.sender,
 	}
-	errorResult(t, call(t, remote, "worker_spawn", spawn), "forbidden", bearer)
-	manager := core.NewID("synthetic")
-	connectorGrant(t, f, manager, f.sender, "grant-spawn-manager", []string{"manage"}, 200)
-	managerSession := connectorSDK(t, service, manager, "2026-07-28")
+	// A write connector spawns like it creates workers; hosts opt in separately.
 	var spawned, repeated workerspawn.Receipt
-	decodeResult(t, call(t, managerSession, "worker_spawn", spawn), &spawned)
-	decodeResult(t, call(t, managerSession, "worker_spawn", spawn), &repeated)
+	decodeResult(t, call(t, remote, "worker_spawn", spawn), &spawned)
+	decodeResult(t, call(t, remote, "worker_spawn", spawn), &repeated)
 	if spawned.State != "pending" || spawned.WorkerID == f.sender || spawned != repeated {
 		t.Fatalf("remote spawn or exact-key replay failed: %+v / %+v", spawned, repeated)
 	}
@@ -281,6 +278,7 @@ func TestRemoteConnectorSDKCatalogBindingAndNativeReplay(t *testing.T) {
 	readOnly := core.NewID("synthetic")
 	connectorGrant(t, f, readOnly, f.sender, "grant-read-only", []string{"read"}, 200)
 	errorResult(t, call(t, connectorSDK(t, service, readOnly, "2026-07-28"), "jobs_create", args), "forbidden", readOnly)
+	errorResult(t, call(t, connectorSDK(t, service, readOnly, "2026-07-28"), "worker_spawn", spawn), "forbidden", readOnly)
 
 	connectorNative(t, f, "DELETE", path+"/credentials/"+id, f.admin, "", "revoke-connector", map[string]any{}, 200)
 	connectorNative(t, f, "GET", path, bearer, f.sender, "", nil, 401)

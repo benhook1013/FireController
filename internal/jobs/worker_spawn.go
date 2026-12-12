@@ -53,7 +53,10 @@ func registerWorkerSpawn(mux apiroutes.Registrar, store *core.Store, config regi
 
 func spawnWorker(store *core.Store, config registration) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		scope, err := store.WakeManagerScope(r)
+		// Write, like worker creation and job assignment: a launch only runs
+		// on a host whose operator opted the project in with spawn_roots, and
+		// the host's own claim/finish routes stay manager-only.
+		scope, err := store.Scope(r, "write")
 		if err != nil {
 			core.WriteError(w, err)
 			return
