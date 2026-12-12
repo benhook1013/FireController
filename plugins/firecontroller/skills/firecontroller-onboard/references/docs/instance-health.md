@@ -33,6 +33,8 @@ A red shared branch breaks every PR based on it, and each PR's own red CI looks 
 
 Each health check reads every watched branch head and that commit's check runs and commit statuses through the GitHub reader of the project's review capability (a project with no review configuration is skipped). Cancelled, skipped and neutral results are not failures, and a failed check rerun green counts green. A red head opens `branch_ci_failed` for the operators, naming the failed checks and, when the controller saw the branch green earlier since its last start, the compare range that broke it. It stays one issue while the branch stays red, even across new red heads, and clears on the first fully green head.
 
+While a watched branch is red, PRs based on it do not get the owner-idle reminder for failing required CI (the base is the cause); their other review debt still reminds. Once the branch is green, a PR whose own CI is still red is reminded as usual.
+
 ## Owned conditions
 
 A row may name a `project_id` and `recipient` worker. That makes it an owned condition: agent work that the named worker is expected to do, not an instance fault. Today every owned condition is `review_blocked`. It is the one mechanism for "this is still blocking" reminders; a feature that needs one adds a detector finding with an owner rather than its own reminder store.
