@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 var errAutomaticParentCycle = errors.New("automatic scheduling retained parent cycle")
@@ -297,13 +298,9 @@ func automaticDependencies(ctx context.Context, tx *sql.Tx, project string, pull
 
 func automaticDependenciesChannel(ctx context.Context, tx *sql.Tx, project string, pull int64, channel string) ([]any, error) {
 	out := []any{}
-	frame, found, err := automaticDependencyFrame(ctx, tx, project, channel)
+	byNumber, found, err := automaticDependencyFrame(ctx, tx, project, channel)
 	if err != nil || !found {
 		return out, err
-	}
-	byNumber := make(map[int64]frontPull, len(frame.prefix))
-	for _, p := range frame.prefix {
-		byNumber[p.Number] = p
 	}
 	current, found := byNumber[pull]
 	if !found {
@@ -360,7 +357,7 @@ func automaticPlanningBasisChannel(ctx context.Context, tx *sql.Tx, project stri
 	// This context never escapes this plan or its transaction. Writer admission
 	// constructs and validates a new frame when it repeats the plan.
 	if readErr == nil {
-		ctx = context.WithValue(ctx, automaticFrameKey{}, automaticFrameSnapshot{project, channel, frame, found, nil})
+		ctx = context.WithValue(ctx, automaticFrameKey{}, automaticFrameSnapshot{project, channel, indexAutomaticDependencyFrame(frame), found, nil})
 	}
 	if readErr == nil && found {
 		for _, p := range frame.plans() {
@@ -503,15 +500,23 @@ func automaticSourceProjectionMatches(ctx context.Context, tx *sql.Tx, project s
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='review_current_pulls' AND type='table')`).Scan(&hasProjection); err != nil || !hasProjection {
 		return !hasProjection, err
 	}
-	var head, baseRef, base string
-	err := tx.QueryRowContext(ctx, `SELECT p.head_sha,p.base_ref,p.base_sha FROM review_current_pulls c
+	var head, baseRef, base, state, metadata string
+	err := tx.QueryRowContext(ctx, `SELECT p.head_sha,p.base_ref,p.base_sha,p.state,p.metadata_json FROM review_current_pulls c
  JOIN review_pull_memberships m ON (m.project_id,m.number,m.start_revision)=(c.project_id,c.number,c.start_revision)
  JOIN review_pull_versions p ON (p.project_id,p.number,p.version_revision)=(m.project_id,m.number,m.version_revision)
- WHERE c.project_id=? AND c.number=?`, project, plan.Pull.Number).Scan(&head, &baseRef, &base)
+ WHERE c.project_id=? AND c.number=?`, project, plan.Pull.Number).Scan(&head, &baseRef, &base, &state, &metadata)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
-	return head == plan.Pull.HeadSHA && baseRef == plan.Pull.BaseRef && base == plan.Pull.BaseSHA, err
+	if err != nil {
+		return false, err
+	}
+	display, err := reviews.ReadPullMetadata(metadata, state)
+	if err != nil {
+		return false, err
+	}
+	return head == plan.Pull.HeadSHA && baseRef == plan.Pull.BaseRef && base == plan.Pull.BaseSHA &&
+		(display.IsDraft == nil || !*display.IsDraft), nil
 }
 
 func (e *Engine) settleAutomaticBasis(ctx context.Context, tx *sql.Tx, r Run, pull int64, acceptedOnly bool) error {

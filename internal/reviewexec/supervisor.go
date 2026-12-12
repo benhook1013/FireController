@@ -579,7 +579,7 @@ func (e *Engine) scanPendingWithQuotaBudget(ctx context.Context, probeDrafts boo
 func preparationReason(err error) string {
 	var failure *core.Error
 	if errors.As(err, &failure) {
-		if failure.Code == "review_evidence_pending" || failure.Code == "review_capacity" || failure.Code == "pull_scheduling_paused" {
+		if failure.Code == "review_evidence_pending" || failure.Code == "review_capacity" || failure.Code == "pull_scheduling_paused" || failure.Code == "automation_authorization_changed" {
 			return failure.Code
 		}
 		if details, ok := failure.Details.(map[string]string); failure.Code == "review_held" && ok {
@@ -587,7 +587,7 @@ func preparationReason(err error) string {
 				return details["reason"]
 			}
 			switch reason := details["reason"]; reason {
-			case "pull_draft", "source_changed":
+			case "pull_draft", "source_changed", "target_changed":
 				return reason
 			case "source_obligations_pending", "repository_changed", "allowance_exhausted", "allowance_unavailable", "target_already_covered", "predecessor_identity_changed", "predecessor_unavailable", "predecessor_unfinished", "execution_binding_changed", "preparation_duplicate", "source_unavailable", "source_cache_pack_limit", "workspace_unavailable", "workspace_changed", "comparison_unavailable", "project_file_limit", "provider_activity_unproven", "provider_review_active", "provider_actor_unproven", "hosted_allowance_unproven", "hosted_allowance_cooldown", "standing_baseline_unproven":
 				return reason
@@ -802,9 +802,27 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 		if err != nil {
 			var sourceChanged *IntentSourceChanged
 			if ctx.Err() == nil && errors.As(err, &sourceChanged) {
+				// Only an automatic selection may authorize another comparison.
+				// Explicit requests and manually selected children stay pinned.
+				var automatic string
+				checkErr := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+					var err error
+					automatic, err = automaticOperationSelection(ctx, tx, o)
+					return err
+				})
+				if checkErr != nil {
+					return persistenceFailureAt("intent_rebind_origin", checkErr, o.ID, a.ID)
+				}
+				if automatic == "" {
+					return e.finishPreparation(a, "held", "target_changed")
+				}
 				_, replaceErr := e.replacePreparingIntent(ctx, o, a, sourceChanged.Source)
 				if replaceErr == nil {
 					return nil
+				}
+				var stopping *unusedSourceRetryShutdown
+				if errors.As(replaceErr, &stopping) {
+					return e.finishPreparation(a, "cancelled", "supervisor_stopping")
 				}
 				var refusal *core.Error
 				if errors.As(replaceErr, &refusal) && refusal.Status >= 400 && refusal.Status < 500 {

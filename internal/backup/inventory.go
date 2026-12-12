@@ -1185,6 +1185,15 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		if err := validateRetainedReviewLayout(ctx, db, definitions, "review_scheduling", "review_pull_scheduling", "review_automatic_selections"); err != nil {
 			return nil, err
 		}
+	} else {
+		// These names belong to the optional scheduling migration even
+		// before it runs. Restore must not accept a foreign occupant.
+		var occupied bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name) IN (
+			'review_scheduling','review_pull_scheduling','review_automatic_selections',
+			'review_automatic_selections_settled','review_automatic_selections_pull'))`).Scan(&occupied); err != nil || occupied {
+			return nil, schemaInventoryError(ctx)
+		}
 	}
 	for _, item := range []struct {
 		domain      string
@@ -1486,7 +1495,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 		columnRows, e := db.QueryContext(ctx, `PRAGMA table_xinfo("`+name+`")`)
 		if e != nil {
-			return nil, invalid()
+			return nil, tableInventoryReadError(ctx, name, e)
 		}
 		present := map[string]bool{}
 		for columnRows.Next() {
@@ -1562,7 +1571,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		e = columnRows.Err()
 		columnRows.Close()
 		if e != nil {
-			return nil, invalid()
+			return nil, tableInventoryReadError(ctx, name, e)
 		}
 		required := strings.Fields(columns)
 		if len(present) != len(required) {
@@ -2568,10 +2577,19 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"review_route_policy_invalidations": {canonicalFK("projects", "project_id", "id", "NO ACTION")},
 }
 
+// A ledger catalog read shares its dedicated schema validation's operational
+// error mapping. Successfully read but mismatched shapes are still invalid.
+func tableInventoryReadError(ctx context.Context, table string, err error) error {
+	if table == "managed_backup_unusable" {
+		return managedUnusableInventoryReadError(ctx, err)
+	}
+	return invalid()
+}
+
 func validateForeignKeys(ctx context.Context, db sqlReader, table string) error {
 	rows, err := db.QueryContext(ctx, `PRAGMA foreign_key_list("`+table+`")`)
 	if err != nil {
-		return invalid()
+		return tableInventoryReadError(ctx, table, err)
 	}
 	defer rows.Close()
 	type component struct{ parent, from, to, update, delete, match string }
@@ -2601,8 +2619,8 @@ func validateForeignKeys(ctx context.Context, db sqlReader, table string) error 
 		}
 		groups[id][seq] = component{parent, from.String, to.String, update, onDelete, match}
 	}
-	if rows.Err() != nil {
-		return invalid()
+	if err := rows.Err(); err != nil {
+		return tableInventoryReadError(ctx, table, err)
 	}
 	expected := map[foreignKey]int{}
 	if table == "review_operations" {

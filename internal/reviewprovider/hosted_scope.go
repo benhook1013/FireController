@@ -195,7 +195,15 @@ func (s *hostedComparisonScanner) body(body string) bool {
 			}
 		}
 		offset := 0
-		for _, span := range hostedComparisonTokens.FindAllStringIndex(line, -1) {
+		spans := hostedComparisonTokens.FindAllStringIndex(line, -1)
+		if s.visibilityOnly && !s.comment && !s.inPre() && !s.summary {
+			var ok bool
+			spans, ok = hostedVisiblePrefixTokens(line, spans, len(s.frames) != 0)
+			if !ok {
+				return false
+			}
+		}
+		for _, span := range spans {
 			if !s.text(line[offset:span[0]], line) || !s.token(line[span[0]:span[1]]) {
 				return false
 			}
@@ -209,6 +217,72 @@ func (s *hostedComparisonScanner) body(body string) bool {
 		}
 	}
 	return s.fence == 0 && !s.comment && !s.summary && len(s.frames) == 0
+}
+
+var hostedBacktickRun = regexp.MustCompile("`+")
+
+// hostedVisiblePrefixTokens requires unambiguous inline-code boundaries before
+// a progress block. Markdown code spans use equal-length backtick runs. Do not
+// let a literal closer discharge an open HTML scope. In an existing HTML
+// scope, a span with an opening tag can depend on Markdown block context;
+// refuse that ambiguity, rather than allowing it to hide an opening scope.
+func hostedVisiblePrefixTokens(line string, tags [][]int, insideHTML bool) ([][]int, bool) {
+	ticks := hostedBacktickRun.FindAllStringIndex(line, -1)
+	if len(ticks) == 0 {
+		return tags, true
+	}
+	next := make([]int, len(ticks))
+	lastByLength := make(map[int]int)
+	for i := len(ticks) - 1; i >= 0; i-- {
+		length := ticks[i][1] - ticks[i][0]
+		next[i] = lastByLength[length]
+		lastByLength[length] = i + 1
+	}
+	visible := tags[:0]
+	tagIndex := 0
+	for tickIndex := 0; tickIndex < len(ticks); tickIndex++ {
+		tick := ticks[tickIndex]
+		for tagIndex < len(tags) && tags[tagIndex][1] <= tick[0] {
+			token := line[tags[tagIndex][0]:tags[tagIndex][1]]
+			if token == "<!--" || hostedComparisonTag.MatchString(token) && !strings.HasPrefix(token, "</") {
+				insideHTML = true
+			}
+			visible = append(visible, tags[tagIndex])
+			tagIndex++
+		}
+		if tagIndex < len(tags) && tags[tagIndex][0] <= tick[0] {
+			// A run inside the HTML token is an attribute literal, not
+			// the beginning of a Markdown code span.
+			continue
+		}
+		backslashes := 0
+		for i := tick[0] - 1; i >= 0 && line[i] == '\\'; i-- {
+			backslashes++
+		}
+		if backslashes%2 != 0 {
+			if tick[1]-tick[0] != 1 {
+				return nil, false
+			}
+			continue
+		}
+		if next[tickIndex] == 0 {
+			// An unmatched run could open a multi-line span across the
+			// progress boundary. This prefix check does not infer it.
+			return nil, false
+		}
+		closeIndex := next[tickIndex] - 1
+		end := ticks[closeIndex][1]
+		for tagIndex < len(tags) && tags[tagIndex][0] < end {
+			tag := tags[tagIndex]
+			token := line[tag[0]:tag[1]]
+			if tag[1] > end || insideHTML && !strings.HasPrefix(token, "</") {
+				return nil, false
+			}
+			tagIndex++
+		}
+		tickIndex = closeIndex
+	}
+	return append(visible, tags[tagIndex:]...), true
 }
 
 // ResolveHostedComparison identifies only an explicit full-PR comparison in an

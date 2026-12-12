@@ -484,6 +484,9 @@ func (e *Engine) scheduleSourceRetryWithWrite(ctx context.Context, project, atte
 				// hold, without extending or rebinding the retained history.
 				return nil
 			}
+			if timing.ObservedAt.Before(mustWaitTime(previous.RetryNotBefore)) {
+				return nil
+			}
 			sequence = previous.Sequence + 1
 		}
 		lineage, err := readIntentLineage(ctx, tx, o.ProjectID, o.ID)
@@ -679,6 +682,13 @@ func ValidateSourceRetriesSnapshot(ctx context.Context, tx *sql.Tx) error {
 		}
 		r := projectedSourceRetry(o)
 		if r == nil {
+			return waitUnavailable()
+		}
+		lineage, err := readIntentLineage(ctx, tx, o.ProjectID, o.ID)
+		if err != nil {
+			return err
+		}
+		if lineage != nil && r.Sequence+lineage.SourceRetries > sourceRetryLimit {
 			return waitUnavailable()
 		}
 		if o.Reason == sourceRetryReason && (o.State != "queued" || o.AttemptID != "") {

@@ -108,10 +108,14 @@ func (d *HostedDriver) HostedObservationReader() reviewexec.ExternalHostedReader
 	return source
 }
 
-func (d *HostedDriver) checkIdle(ctx context.Context, plan reviewexec.SourcePlan) error {
+func (d *HostedDriver) checkIdle(ctx context.Context, plan reviewexec.SourcePlan, preparing bool) error {
 	settings := d.capability.Hosted
 	observation, err := d.provider.ObserveHostedActivity(ctx, plan.Repository.FullName, plan.Pull.HeadSHA, reviewprovider.HostedActivitySelector{Mode: settings.ProgressMode, ProviderActorID: settings.ProviderActorID, AppID: settings.ProgressAppID})
 	if err != nil {
+		var provider *reviewprovider.Error
+		if preparing && errors.As(err, &provider) && provider.Code == "provider_rate_limited" && !provider.OutcomeUnknown {
+			return sourceResolutionError(err)
+		}
 		return reviewHold("provider_activity_unproven")
 	}
 	if observation.State == "active" {
@@ -186,7 +190,7 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 		}
 		return preparation, sourceResolutionError(err)
 	}
-	if err := d.checkIdle(ctx, plan); err != nil {
+	if err := d.checkIdle(ctx, plan, true); err != nil {
 		return preparation, err
 	}
 	workspace, fileCount, err := prepareReviewWorkspace(ctx, d.fetch, d.verify, d.manager, d.capability.GitHubCredential(), current, plan, attempt.ID)
@@ -291,7 +295,7 @@ func (d *HostedDriver) Dispatch(ctx context.Context, operation reviewexec.Operat
 	if err != nil || actor.ID != prepared.postingActor.ID || actor.Kind != prepared.postingActor.Kind {
 		return failed("provider_actor_changed")
 	}
-	if err := d.checkIdle(ctx, currentSource); err != nil {
+	if err := d.checkIdle(ctx, currentSource, false); err != nil {
 		return failed("provider_activity_changed")
 	}
 	bound, err := d.engine.ReadHostedRecovery(ctx, operation.ProjectID, attempt.ID, d.capability.ID)

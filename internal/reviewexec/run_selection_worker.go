@@ -557,7 +557,11 @@ func (e *Engine) runNext(ctx context.Context, readers map[string]TargetReader) (
 	}
 	if readErr != nil {
 		if automaticProjectRefused(readErr) {
-			return true, e.holdRetainedFront(ctx, r)
+			changed, err := e.holdRetainedFront(ctx, r)
+			if err == nil && changed {
+				e.notifyOperation(r.ID)
+			}
+			return true, err
 		}
 		var failure *core.Error
 		if errors.As(readErr, &failure) && failure.Code == "local_read_unavailable" {
@@ -586,16 +590,23 @@ func (e *Engine) requeueClaimedRun(ctx context.Context, r Run) error {
 
 // Keep this malformed project held without stopping independent projects.
 // Ordinary query and transaction errors still propagate.
-func (e *Engine) holdRetainedFront(ctx context.Context, r Run) error {
-	return retryRunSelectionLocal(ctx, func() error {
+func (e *Engine) holdRetainedFront(ctx context.Context, r Run) (bool, error) {
+	changed := false
+	err := retryRunSelectionLocal(ctx, func() error {
+		changed = false
 		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			current, err := readRun(ctx, tx, r.ProjectID, r.ID)
 			if err != nil || current.State != r.State || current.Revision != r.Revision {
 				return err
 			}
-			return updateRun(ctx, tx, current, "held", "retained_front_unavailable", "")
+			if err := updateRun(ctx, tx, current, "held", "retained_front_unavailable", ""); err != nil {
+				return err
+			}
+			changed = true
+			return nil
 		})
 	})
+	return changed && err == nil, err
 }
 
 // finishRunChoice validates and records a source selection in one local write.
@@ -809,7 +820,11 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 	// before any child request is enqueued. The transaction has not
 	// committed. Do not reset a claim on write or commit ambiguity.
 	if automaticProjectRefused(err) {
-		err = e.holdRetainedFront(ctx, r)
+		changed, holdErr := e.holdRetainedFront(ctx, r)
+		if !changed {
+			return true, holdErr
+		}
+		err = holdErr
 	} else if err != nil && frontReadFailed && ctx.Err() == nil {
 		return false, e.requeueClaimedRun(ctx, r)
 	}

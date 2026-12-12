@@ -38,11 +38,12 @@ func (o *output) Write(data []byte) (int, error) {
 }
 func (o *output) String() string { o.Lock(); defer o.Unlock(); return o.data.String() }
 
-func awaitDaemonListening(t *testing.T, cancel context.CancelFunc, stdout, stderr *output, done <-chan int) map[string]string {
+func awaitDaemonListening(t *testing.T, cancel context.CancelFunc, stdout, stderr *output, done <-chan int, joined *bool) map[string]string {
 	t.Helper()
 	select {
 	case <-stdout.ready:
 	case code := <-done:
+		*joined = true
 		cancel()
 		t.Fatalf("startup stopped: code=%d diagnostics=%s", code, stderr.String())
 	case <-time.After(15 * time.Second):

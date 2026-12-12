@@ -399,21 +399,23 @@ func (m *Manager) firstMissingRetainedRoot(ctx context.Context, destinations str
 
 // Unresolved deletion custody belongs to the selected destination, not the
 // latest singleton maintenance status. Available bytes cannot release it.
-func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
+func (m *Manager) admitSnapshotGrowth(ctx context.Context, requireRetainedBudget bool) (witness os.FileInfo, result error) {
 	diagnostics := beginCreateDiagnostics(ctx, "growth_admission")
 	defer func() { diagnostics.finish(result) }()
 	held, err := m.compareDeletionCustody(ctx, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if held {
-		return core.Fail("backup_retention_failed", "Snapshot deferred: unresolved retention custody remains held; existing backups are preserved.", 503)
+		return nil, core.Fail("backup_retention_failed", "Snapshot deferred: unresolved retention custody remains held; existing backups are preserved.", 503)
 	}
 	// The reservation budget cannot be bypassed by a clean pass that
 	// follows an earlier exclusion; the excluded copies are still retained.
+	// An inconclusive resumed pass also needs a fresh check here, even
+	// if no keeper was set aside or a missing copy has since returned.
 	destinations, err := m.capacityDestinationKeys(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var setAside bool
 	err = m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1
@@ -422,26 +424,25 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 	 AND b.manifest_sha256=u.manifest_sha256 AND b.state='retained'
 	WHERE u.destination IN (SELECT value FROM json_each(?)) AND u.source_instance_id=?)`, destinations, m.store.InstanceID()).Scan(&setAside)
 	if err != nil {
-		return unavailable()
+		return nil, unavailable()
 	}
-	if !setAside {
+	if !setAside && !requireRetainedBudget {
 		// Check receipt paths, not the byte threshold: ordinary retention
 		// can still replace a verified oversized keeper.
 		missing, err := m.firstMissingRetainedRoot(ctx, destinations)
 		if err != nil || missing == "" {
-			return err
+			return nil, err
 		}
-		_, err = m.managedDestinationWitness(ctx, missing, destinations)
-		return err
+		return m.managedDestinationWitness(ctx, missing, destinations)
 	}
 	reached, err := m.retainedByteBudgetForDestinations(ctx, destinations)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if reached {
-		return core.Fail("backup_retention_failed", "Snapshot deferred: the retained backup byte budget is exhausted; set-aside copies remain preserved.", 503)
+		return nil, core.Fail("backup_retention_failed", "Snapshot deferred: the retained backup byte budget is exhausted; existing backups are preserved.", 503)
 	}
-	return nil
+	return nil, nil
 }
 
 // deletionCustodyHeld reports unsettled deletion custody for this destination,
