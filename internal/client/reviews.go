@@ -79,6 +79,7 @@ type ReviewRunDetail struct {
 	PullNumber int64            `json:"pull_number"`
 	Run        ReviewRunSummary `json:"run"`
 	Findings   []ReviewFinding  `json:"findings"`
+	Cursor     string           `json:"cursor,omitempty"`
 }
 
 type ReviewPullSummary struct {
@@ -270,40 +271,69 @@ func (c *Client) ReviewRuns(ctx context.Context, number int64, options ReviewRun
 	return value, nil
 }
 
-// ReviewRun returns one explicit full run detail, including its bounded findings.
+// ReviewRun assembles the pinned pages of one retained run, including every finding.
 func (c *Client) ReviewRun(ctx context.Context, id, snapshot string) (ReviewRunDetail, error) {
 	if !validReviewRunID(id) || snapshot != "" && !validReviewSnapshot(snapshot) {
 		return ReviewRunDetail{}, validation()
 	}
-	query := make(url.Values)
+	path := c.projectPath("reviews", "runs", id)
+	query := url.Values{"page": {"true"}}
 	if snapshot != "" {
 		query.Set("snapshot", snapshot)
 	}
-	var value ReviewRunDetail
-	if err := c.requestBounded(ctx, http.MethodGet, c.projectPath("reviews", "runs", id), query, true, "", nil, http.StatusOK, false, &value, maxReviewRunResponse, decodeReviewResponse); err != nil {
-		return ReviewRunDetail{}, err
-	}
-	if !c.validReviewMeta(value.ProjectID, value.Revision, value.SnapshotID, value.Source, value.ObservedAt, value.RecordedAt, true) || snapshot != "" && value.SnapshotID != snapshot || !validPullNumber(value.PullNumber) || !validReviewRunSummary(value.Run) || value.Run.PullNumber != value.PullNumber || value.Run.ID != id || value.Findings == nil || len(value.Findings) > maxReviewFindings || int64(len(value.Findings)) > value.Run.Found {
-		return ReviewRunDetail{}, invalidResponse()
-	}
-	seen := make(map[string]struct{}, len(value.Findings))
+	var result ReviewRunDetail
+	seen := make(map[string]struct{})
+	cursors := make(map[string]struct{})
 	fixed := int64(0)
-	for _, finding := range value.Findings {
-		if !validReviewFinding(finding) || value.Run.Source == "native-executor" && ((finding.Disposition == "routed") != (finding.Route != nil) || finding.Route != nil && (finding.Route.State != "active" || finding.Route.TargetPullNumber == value.PullNumber)) {
+	for {
+		var page ReviewRunDetail
+		if err := c.requestBounded(ctx, http.MethodGet, path, query, true, "", nil, http.StatusOK, false, &page, maxReviewRunResponse, decodeReviewResponse); err != nil {
+			return ReviewRunDetail{}, err
+		}
+		if !c.validReviewMeta(page.ProjectID, page.Revision, page.SnapshotID, page.Source, page.ObservedAt, page.RecordedAt, true) ||
+			snapshot != "" && page.SnapshotID != snapshot || !validPullNumber(page.PullNumber) ||
+			!validReviewRunSummary(page.Run) || page.Run.PullNumber != page.PullNumber || page.Run.ID != id || page.Findings == nil ||
+			len(seen)+len(page.Findings) > maxReviewFindings || int64(len(seen)+len(page.Findings)) > page.Run.Found {
 			return ReviewRunDetail{}, invalidResponse()
 		}
-		if _, exists := seen[finding.SourceFindingID]; exists {
+		if result.SnapshotID == "" {
+			result = page
+			result.Findings = []ReviewFinding{}
+			result.Cursor = ""
+		} else if page.Revision != result.Revision || page.Source != result.Source ||
+			page.ObservedAt != result.ObservedAt || page.RecordedAt != result.RecordedAt ||
+			!reflect.DeepEqual(page.Run, result.Run) || len(page.Findings) == 0 {
 			return ReviewRunDetail{}, invalidResponse()
 		}
-		seen[finding.SourceFindingID] = struct{}{}
-		if finding.FixSHA != "" || finding.OperationalProof != nil {
-			fixed++
+		for _, finding := range page.Findings {
+			if !validReviewFinding(finding) || page.Run.Source == "native-executor" && ((finding.Disposition == "routed") != (finding.Route != nil) || finding.Route != nil && (finding.Route.State != "active" || finding.Route.TargetPullNumber == page.PullNumber)) {
+				return ReviewRunDetail{}, invalidResponse()
+			}
+			if _, exists := seen[finding.SourceFindingID]; exists {
+				return ReviewRunDetail{}, invalidResponse()
+			}
+			seen[finding.SourceFindingID] = struct{}{}
+			if finding.FixSHA != "" || finding.OperationalProof != nil {
+				fixed++
+			}
 		}
+		result.Findings = append(result.Findings, page.Findings...)
+		if page.Cursor == "" {
+			break
+		}
+		if _, exists := cursors[page.Cursor]; exists || !validReviewCursor(page.Cursor) || len(page.Findings) == 0 ||
+			len(seen) == maxReviewFindings || int64(len(seen)) == page.Run.Found {
+			return ReviewRunDetail{}, invalidResponse()
+		}
+		cursors[page.Cursor] = struct{}{}
+		snapshot = result.SnapshotID
+		query.Set("snapshot", snapshot)
+		query.Set("cursor", page.Cursor)
 	}
-	if value.Run.Complete && int64(len(value.Findings)) != value.Run.Found || fixed != value.Run.Fixed {
+	if result.Run.Complete && int64(len(result.Findings)) != result.Run.Found || fixed != result.Run.Fixed {
 		return ReviewRunDetail{}, invalidResponse()
 	}
-	return value, nil
+	return result, nil
 }
 
 func (c *Client) validReviewMeta(project string, revision int64, snapshot, source, observed, recorded string, configured bool) bool {

@@ -6,10 +6,17 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/profile"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviews"
 )
@@ -170,6 +177,150 @@ func TestExternalHostedSettlementRequiresFixProofAndRollsBackWholeBatch(t *testi
 	current := roundRead(t, f, 2, "hosted")
 	if current.Used != 2 || current.Dry != 0 || current.Tapered {
 		t.Fatal("an accepted finding must reset taper even beside a clean result", current)
+	}
+}
+
+func TestExternalHostedSettlementKeepsNearCapEvidenceReadable(t *testing.T) {
+	f, schedule, clock := lifecycleFixture(t)
+	roundGrant(t, f, 2, "hosted", 0, 2, 3, "paged-results-grant")
+	head := strings.Repeat("a", 40)
+	lifecycleTick(t, f, schedule, externalReader(externalSnapshot(0, head)))
+	finished := clock.Now().Add(-time.Minute).Format(time.RFC3339Nano)
+	run := reviews.RunInput{
+		SourceRunID: "publication:aaaaaaaa-1111-1111-1111-111111111111",
+		HeadSHA:     head, Channel: "hosted", Scope: "external publication", Outcome: "completed",
+		Complete: true, Attributable: true, StartedAt: finished, FinishedAt: finished,
+		Found: 32, Findings: []reviews.Finding{},
+	}
+	scope := core.Scope{ProjectID: attemptProject, PrincipalID: "service-lifecycle-sync"}
+	publish := func(run reviews.RunInput) {
+		t.Helper()
+		err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			_, changed, err := reviews.PublishExternalHosted(ctx, tx, scope, 801, 2, []reviews.RunInput{run})
+			if err == nil && !changed {
+				t.Fatal("original Hosted capture was not retained")
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := reviews.ExternalHostedRunID(attemptProject, run.SourceRunID)
+	count := true
+	selected := ExternalHostedSelectedRun{RunID: id}
+	for i := range run.Found {
+		finding := reviews.Finding{
+			SourceFindingID: fmt.Sprintf("original-%d", i), Title: "Original finding",
+			Detail: strings.Repeat("<", 20<<10) + fmt.Sprint(i), Severity: "medium", Disposition: "unadjudicated",
+		}
+		run.Findings = append(run.Findings, finding)
+		selected.Findings = append(selected.Findings, ExternalHostedDecision{
+			FindingID: finding.SourceFindingID, Disposition: "accepted", Reason: strings.Repeat("<", 2048),
+			FixSHA: strings.Repeat("c", 40), ProofNote: strings.Repeat(">", 2048),
+		})
+	}
+	publish(run)
+	detailPath := "/runs/" + id
+	basePath := "/api/v1/projects/" + attemptProject + "/reviews"
+	var original reviews.RunDetailResponse
+	whole := projectionRead(t, f, detailPath, &original)
+	const maxBytes = 4 << 20
+	if len(whole) > maxBytes || len(whole) < maxBytes*9/10 {
+		t.Fatalf("source fixture must fit near the whole-response limit, got %d bytes", len(whole))
+	}
+	if paged := projectionRead(t, f, detailPath+"?page=true", &reviews.RunDetailResponse{}); !bytes.Equal(whole, paged) {
+		t.Fatal("single-page wire shape changed")
+	}
+
+	path := basePath + "/external-hosted/2/settlement"
+	request := encoded(ExternalHostedSettlement{CountRound: &count, Runs: []ExternalHostedSelectedRun{selected}})
+	receipt := f.request("POST", path, f.writer, "settle-paged", request)
+	if receipt.Code != http.StatusOK {
+		t.Fatalf("settlement failed with HTTP %d: %s", receipt.Code, receipt.Body)
+	}
+	wholeAfter := f.request("GET", basePath+detailPath, f.reader, "", "")
+	if wholeAfter.Code != http.StatusInternalServerError || !bytes.Contains(wholeAfter.Body.Bytes(), []byte("response_too_large")) || wholeAfter.Body.Len() > 1024 {
+		t.Fatalf("unpaged oversize was not refused compactly: %d, %d bytes", wholeAfter.Code, wholeAfter.Body.Len())
+	}
+
+	query := url.Values{"page": {"true"}, "view": {"display"}}
+	var first reviews.RunDetailResponse
+	body := projectionRead(t, f, detailPath+"?"+query.Encode(), &first)
+	if len(body) > maxBytes || first.Cursor == "" || len(first.Findings) == 0 ||
+		first.SnapshotID == original.SnapshotID || !first.Run.Finalized ||
+		first.Run.Fixed != run.Found || first.Run.Accepted != run.Found {
+		t.Fatal("first page lost settlement or exceeded its response limit")
+	}
+	next := run
+	next.SourceRunID = "publication:bbbbbbbb-1111-1111-1111-111111111111"
+	next.Found, next.Findings = 0, []reviews.Finding{}
+	publish(next)
+	var recent reviews.RunsResponse
+	projectionRead(t, f, "/pulls/2/runs", &recent)
+	if recent.SnapshotID == first.SnapshotID {
+		t.Fatal("fixture did not move the current snapshot")
+	}
+	query.Set("cursor", first.Cursor)
+	cursorRoute := detailPath + "?" + query.Encode()
+	for _, bad := range []string{
+		detailPath + "?cursor=" + url.QueryEscape(first.Cursor),
+		detailPath + "?page=true&cursor=" + url.QueryEscape(first.Cursor),
+		detailPath + "?page=true&view=display&cursor=" + url.QueryEscape(first.Cursor+"x"),
+		cursorRoute + "&snapshot=" + recent.SnapshotID,
+		"/runs/" + reviews.ExternalHostedRunID(attemptProject, next.SourceRunID) + "?" + query.Encode(),
+	} {
+		if got := f.request("GET", basePath+bad, f.reader, "", ""); got.Code != http.StatusBadRequest {
+			t.Errorf("mismatched cursor accepted with HTTP %d", got.Code)
+		}
+	}
+	if got := f.request("GET", basePath+cursorRoute, f.writer, "", ""); got.Code != http.StatusBadRequest {
+		t.Errorf("another principal's cursor accepted with HTTP %d", got.Code)
+	}
+	var last reviews.RunDetailResponse
+	body = projectionRead(t, f, cursorRoute, &last)
+	if len(body) > maxBytes || last.Cursor != "" || last.SnapshotID != first.SnapshotID || last.Revision != first.Revision ||
+		len(first.Findings)+len(last.Findings) != len(run.Findings) {
+		t.Fatal("continuation did not return the rest of the pinned result")
+	}
+	for i, finding := range append(first.Findings, last.Findings...) {
+		before, decision := run.Findings[i], selected.Findings[i]
+		if finding.SourceFindingID != before.SourceFindingID || finding.Title != before.Title ||
+			finding.Detail != before.Detail || finding.Severity != before.Severity ||
+			finding.Disposition != decision.Disposition || finding.DecisionReason != decision.Reason ||
+			finding.FixSHA != decision.FixSHA || finding.ProofNote != decision.ProofNote {
+			t.Fatalf("finding %d lost source or settlement evidence", i)
+		}
+	}
+	admissionSQL(t, f, `INSERT INTO workers(project_id,id,name) VALUES(?,'page-reader','Paged detail reader')`, attemptProject)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/instance" {
+			core.WriteJSON(w, http.StatusOK, map[string]string{"instance_id": f.store.InstanceID()})
+			return
+		}
+		f.handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	reader, err := client.NewConnector(t.Context(), profile.Context{
+		Profile: "paged-detail-test", ServerURL: server.URL, InstanceID: f.store.InstanceID(),
+		ProjectID: attemptProject, WorkerID: "page-reader",
+	}, server.URL, f.reader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	assembled, err := reader.ReviewRun(t.Context(), id, first.SnapshotID)
+	if err != nil || assembled.Cursor != "" || int64(len(assembled.Findings)) != run.Found ||
+		assembled.Findings[0].Detail != run.Findings[0].Detail ||
+		assembled.Findings[len(assembled.Findings)-1].ProofNote != selected.Findings[len(selected.Findings)-1].ProofNote {
+		t.Fatal("Go client did not assemble the pinned detail", err)
+	}
+	if prior := projectionRead(t, f, detailPath+"?snapshot="+original.SnapshotID, &reviews.RunDetailResponse{}); !bytes.Equal(whole, prior) {
+		t.Fatal("settlement rewrote the original snapshot")
+	}
+	replay := f.request("POST", path, f.writer, "settle-paged", request)
+	if replay.Code != http.StatusOK || !bytes.Equal(receipt.Body.Bytes(), replay.Body.Bytes()) || roundRead(t, f, 2, "hosted").Used != 1 {
+		t.Fatal("settlement replay or counted-round identity changed")
 	}
 }
 

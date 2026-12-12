@@ -102,18 +102,15 @@ func preflightNativeAdjudicationDetail(ctx context.Context, tx *sql.Tx, project,
 	setMetaDetail(&response, next)
 	response.Run.Accepted, response.Run.Routed = accepted, routed
 	response.Run.Finalized, response.Run.Fixed = finalized, fixed
-	size, err := encodedRunDetailSize(response)
-	if err != nil {
-		return err
-	}
-	if size > maxRunDetailBytes {
-		return core.Fail("workspace_capacity", "The retained review run exceeds its bounded detail size; no history was dropped.", 409)
-	}
-	return nil
+	return checkRunDetailCapacity(response, response.Run.Source == externalHostedSource)
 }
 
 // Only the touched run is loaded; no unrelated run history is scanned.
 func checkNativeRunDetail(ctx context.Context, tx *sql.Tx, project, snapshot, runID string) error {
+	return checkStoredRunDetail(ctx, tx, project, snapshot, runID, false)
+}
+
+func checkStoredRunDetail(ctx context.Context, tx *sql.Tx, project, snapshot, runID string, paged bool) error {
 	meta, found, err := selectSnapshot(ctx, tx, project, snapshot)
 	if err != nil {
 		return err
@@ -125,12 +122,5 @@ func checkNativeRunDetail(ctx context.Context, tx *sql.Tx, project, snapshot, ru
 	if err != nil {
 		return err
 	}
-	size, err := encodedRunDetailSize(response)
-	if err != nil {
-		return err
-	}
-	if size > maxRunDetailBytes {
-		return core.Fail("workspace_capacity", "The retained review run exceeds its bounded detail size; no history was dropped.", 409)
-	}
-	return nil
+	return checkRunDetailCapacity(response, paged)
 }

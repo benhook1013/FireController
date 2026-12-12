@@ -456,12 +456,12 @@ func runDetail(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		query, err := core.QueryKeys(r, "validation_failed", "snapshot", "view")
+		query, err := core.QueryKeys(r, "validation_failed", "snapshot", "view", "page", "cursor")
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
-		if len(r.URL.RawQuery) > 4096 {
+		if len(r.URL.RawQuery) > maxRunDetailQueryBytes {
 			core.WriteError(w, validationError("The query exceeds its bounded size."))
 			return
 		}
@@ -478,9 +478,25 @@ func runDetail(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, validationError("Use a valid review run identity."))
 			return
 		}
+		paged := query.Get("page") == "true"
+		if query.Has("page") && !paged {
+			core.WriteError(w, validationError("Use page=true to read bounded finding pages."))
+			return
+		}
+		view := query.Get("view")
+		timing := ""
+		if displayTiming(r) {
+			timing = r.Header.Get(displayStartHeader)
+		}
+		filter := "review-run-detail:" + runID + ":" + view + ":" + timing
+		requested, start, err := runDetailPageSelection(store, scope, query, filter)
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
 		response := RunDetailResponse{ProjectID: scope.ProjectID, Findings: []FindingView{}}
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-			meta, found, err := selectSnapshot(ctx, tx, scope.ProjectID, query.Get("snapshot"))
+			meta, found, err := selectSnapshot(ctx, tx, scope.ProjectID, requested)
 			if err != nil {
 				return err
 			}
@@ -502,12 +518,26 @@ func runDetail(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		if query.Get("view") == "display" {
+		if view == "display" {
 			addFindingDisplaySeverity(&response)
+		}
+		if paged {
+			if start > 0 && start >= len(response.Findings) {
+				core.WriteError(w, validationError("The cursor position is unavailable in this review run."))
+				return
+			}
+			snapshot := response.SnapshotID
+			response, err = fitRunDetailPage(response, start, func(position int) string {
+				return store.Cursor(scope, filter, encodePosition(snapshot, position))
+			})
+			if err != nil {
+				core.WriteError(w, err)
+				return
+			}
 		}
 		body, err := json.Marshal(response)
 		if err != nil || len(body)+1 > maxRunDetailBytes {
-			core.WriteError(w, core.Fail("response_too_large", "The review run detail exceeds its bounded response size.", 500))
+			core.WriteError(w, runDetailTooLarge())
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

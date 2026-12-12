@@ -3052,21 +3052,55 @@ export class Api {
       throw new ApiError('invalid_request', 'The review run identifier is invalid.');
     const query = reviewQuery(snapshot);
     query.set('view', 'display');
-    const value = await this.finiteGet(
-      withQuery(this.projectRoute(`reviews/runs/${encodeURIComponent(runId)}`), query),
-      signal,
-      undefined,
-      maxBytes,
-    );
-    if (
-      !conforms(value, 'ReviewRunDetail') ||
-      !validReviewSnapshot(value, this.projectId, snapshot) ||
-      !validReviewRun(value.run, value.pull_number) ||
-      value.run.id !== runId ||
-      !value.findings.every(validReviewFinding)
-    )
-      throw new ApiError('invalid_response', 'The service returned an invalid review run detail.');
-    return value as ReviewRunDetail;
+    query.set('page', 'true');
+    const path = this.projectRoute(`reviews/runs/${encodeURIComponent(runId)}`);
+    const invalid = () => new ApiError('invalid_response', 'The service returned an invalid review run detail.');
+    const findings: ReviewFinding[] = [];
+    const seen = new Set<string>();
+    const cursors = new Set<string>();
+    let first: ReviewRunDetail | undefined;
+    for (;;) {
+      const value = await this.finiteGet(withQuery(path, query), signal);
+      if (
+        !conforms(value, 'ReviewRunDetail') ||
+        !validReviewSnapshot(value, this.projectId, first?.snapshot_id ?? snapshot) ||
+        !validReviewRun(value.run, value.pull_number) ||
+        value.run.id !== runId ||
+        !cursor(value.cursor, true) ||
+        findings.length + value.findings.length > maxItems ||
+        findings.length + value.findings.length > value.run.found ||
+        (first &&
+          (value.revision !== first.revision ||
+            value.source !== first.source ||
+            value.observed_at !== first.observed_at ||
+            value.recorded_at !== first.recorded_at ||
+            value.pull_number !== first.pull_number ||
+            value.run.found !== first.run.found ||
+            value.run.complete !== first.run.complete ||
+            value.findings.length === 0))
+      )
+        throw invalid();
+      first ??= value;
+      for (const finding of value.findings) {
+        if (!validReviewFinding(finding) || seen.has(finding.source_finding_id)) throw invalid();
+        seen.add(finding.source_finding_id);
+        findings.push(finding);
+      }
+      if (!value.cursor) break;
+      if (
+        cursors.has(value.cursor) ||
+        value.findings.length === 0 ||
+        findings.length === maxItems ||
+        findings.length === first.run.found
+      )
+        throw invalid();
+      cursors.add(value.cursor);
+      query.set('snapshot', first.snapshot_id);
+      query.set('cursor', value.cursor);
+    }
+    if (first.run.complete && findings.length !== first.run.found) throw invalid();
+    const { cursor: _, ...detail } = first;
+    return { ...detail, findings };
   }
   async reviewSourceReadiness(number: number, signal?: AbortSignal): Promise<ReviewSourceReadiness | null> {
     if (!pullNumber(number)) throw new ApiError('invalid_request', 'The pull request number is invalid.');

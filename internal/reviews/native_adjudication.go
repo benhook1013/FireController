@@ -291,7 +291,7 @@ func updateSourceAdjudicationWithCorrection(ctx context.Context, tx *sql.Tx, sco
 	if err = write.run(ctx, tx, source, number, order, run); err != nil {
 		return Receipt{}, false, err
 	}
-	if err = checkNativeRunDetail(ctx, tx, scope.ProjectID, id, runID); err != nil {
+	if err = checkStoredRunDetail(ctx, tx, scope.ProjectID, id, runID, source == externalHostedSource); err != nil {
 		return Receipt{}, false, err
 	}
 	body, position, err := retainedPullBody(ctx, tx, scope.ProjectID, previous, number)

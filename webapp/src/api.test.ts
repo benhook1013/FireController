@@ -1173,6 +1173,33 @@ describe('Api stored review workspace', () => {
     }
   });
 
+  it('assembles retained finding pages against the first snapshot', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const run = { ...reviewRun, found: 2, accepted: 2, fixed: 2 };
+    const first = { ...reviewDetail, run, cursor: 'signed-cursor' };
+    const lastFinding = { ...reviewFinding, source_finding_id: 'finding-two', detail: 'Full continuation <&>.' };
+    const last = { ...reviewDetail, run, findings: [lastFinding] };
+    const fetch = vi.fn().mockResolvedValueOnce(json(first)).mockResolvedValueOnce(json(last));
+    vi.stubGlobal('fetch', fetch);
+    expect(await client.reviewRun(run.id)).toEqual({ ...last, findings: [reviewFinding, lastFinding] });
+    const urls = fetch.mock.calls.map(([url]) => new URL(String(url)));
+    expect(urls[0].searchParams.get('page')).toBe('true');
+    expect(urls[0].searchParams.get('snapshot')).toBeNull();
+    expect(urls[1].searchParams.get('snapshot')).toBe(reviewSnapshot.snapshot_id);
+    expect(urls[1].searchParams.get('cursor')).toBe(first.cursor);
+    for (const invalid of [
+      { ...last, snapshot_id: `review_snapshot_${'1'.repeat(32)}` },
+      { ...last, findings: [reviewFinding] },
+      { ...last, findings: [] },
+    ]) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json(first)).mockResolvedValueOnce(json(invalid)));
+      await expect(client.reviewRun(run.id)).rejects.toMatchObject({ code: 'invalid_response' });
+    }
+    client.close();
+  });
+
   it('applies the shared response guard to queue and run-detail reads and cancels review requests', async () => {
     setupLocation();
     const client = api();
