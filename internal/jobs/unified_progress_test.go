@@ -331,8 +331,12 @@ func TestUnifiedProgressProjectionSeesAtomicStateAndRollsBack(t *testing.T) {
 	a, p, token, worker, base := progressFixture(t)
 	calls, fail := 0, true
 	mux := http.NewServeMux()
-	jobs.Register(mux, a.store, jobs.WithPublicProjection(func(ctx context.Context, tx *sql.Tx, project, id string) error {
+	jobs.Register(mux, a.store, jobs.WithPublicProjection(func(ctx context.Context, tx *sql.Tx, project string, ids []string) error {
 		calls++
+		if len(ids) != 1 {
+			t.Fatalf("expected one changed job, got %v", ids)
+		}
+		id := ids[0]
 		var status, assigned, summary string
 		if err := tx.QueryRowContext(ctx, `SELECT j.status,COALESCE(j.worker_id,''),p.summary FROM jobs j JOIN job_progress p ON p.project_id=j.project_id AND p.job_id=j.id WHERE j.project_id=? AND j.id=?`, project, id).Scan(&status, &assigned, &summary); err != nil {
 			return err
