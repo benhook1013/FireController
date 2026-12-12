@@ -88,6 +88,7 @@ AND ((? AND o.reason='supervisor_interrupted') OR (o.reason='source_unavailable'
 		ELSE 0 END))
 AND a.provider=? AND a.account=? AND o.capability_fingerprint=?
 AND (v.id IS NULL OR NOT (json_valid(v.body_json) AND json_extract(v.body_json,'$.capture.review.Complete')=1 AND json_extract(v.body_json,'$.capture.review.Outcome')='completed'))
+AND (o.reason<>'supervisor_interrupted' OR NOT (`+cliExactEmptyFallbackSQL+`))
 AND a.id>? ORDER BY a.id LIMIT 32`, e.restartEndsCLI, capability.Provider, capability.Account, capability.Fingerprint, after)
 		if err != nil {
 			return err
@@ -175,7 +176,9 @@ func (e *Engine) SettleRestartedCLI(ctx context.Context, x RestartedCLIAttempt) 
 	}
 	return e.advanceGuarded(ctx, x.ProjectID, x.AttemptID, x.Revision, "failed", CLIRestartSettlementReason, "", nil, func(ctx context.Context, tx *sql.Tx, a Attempt, o Operation) error {
 		var eligible bool
-		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations r WHERE r.attempt_id=? AND r.action_class='cli' AND r.execution_ended_at<>'') AND NOT EXISTS(SELECT 1 FROM review_execution_evidence v WHERE v.attempt_id=? AND json_valid(v.body_json) AND json_extract(v.body_json,'$.capture.review.Complete')=1 AND json_extract(v.body_json,'$.capture.review.Outcome')='completed')`, a.ID, a.ID).Scan(&eligible)
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations r WHERE r.attempt_id=? AND r.action_class='cli' AND r.execution_ended_at<>'') AND NOT EXISTS(SELECT 1 FROM review_execution_evidence v WHERE v.attempt_id=? AND
+ ((CASE WHEN json_valid(v.body_json) THEN json_extract(v.body_json,'$.capture.review.Complete')=1 AND json_extract(v.body_json,'$.capture.review.Outcome')='completed' ELSE 0 END)
+ OR (`+cliExactEmptyFallbackSQL+`)))`, a.ID, a.ID).Scan(&eligible)
 		if err != nil {
 			return err
 		}

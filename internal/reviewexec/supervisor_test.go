@@ -149,21 +149,13 @@ func TestSupervisorPendingUsesRetainedAccountAndStableTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	operations, err := f.e.pending(context.Background())
-	// The retained earlier CLI intent also preserves project queue priority.
-	if err != nil || len(operations) != 1 || operations[0].ID != hosted.ID {
-		t.Fatalf("reserved target or earlier queue intent was bypassed: %v %v", operations, err)
+	// The stale intent reaches the configuration hold even though its former account
+	// is busy. Its candidate status must not allow execution on the new account.
+	if err != nil || len(operations) != 2 || operations[0].ID != original.ID || operations[1].ID != hosted.ID {
+		t.Fatalf("stale intent hidden or reserved target became eligible: %v %v", operations, err)
 	}
 	if _, err := f.store.DB().Exec(`UPDATE review_operations SET state='held',reason='synthetic_release' WHERE id='reserved-target-other-account'`); err != nil {
 		t.Fatal(err)
-	}
-	operations, err = f.e.pending(context.Background())
-	if err != nil || len(operations) != 2 {
-		t.Fatalf("retained account/target filtering failed: %d %v", len(operations), err)
-	}
-	for _, o := range operations {
-		if o.ID != free.ID && o.ID != hosted.ID {
-			t.Fatal("selected reserved original account or stable target after rename")
-		}
 	}
 	// Removed capabilities still reach StartAttempt's normal hold handling;
 	// absence of a binding is not proof that a current account is occupied.
@@ -174,6 +166,23 @@ func TestSupervisorPendingUsesRetainedAccountAndStableTarget(t *testing.T) {
 	operations, err = withoutCapabilities.pending(context.Background())
 	if err != nil || len(operations) != 3 {
 		t.Fatalf("unavailable capabilities were silently hidden: %d %v", len(operations), err)
+	}
+	attempt, err := f.e.StartAttempt(t.Context(), attemptProject, original.ID)
+	if err != nil || attempt.ID != "" {
+		t.Fatalf("stale binding started a review: %+v %v", attempt, err)
+	}
+	held := cliWaitRead(t, f, original.ID)
+	if held.State != "held" || held.Reason != "configuration_changed" {
+		t.Fatalf("expected normal configuration hold: %+v", held)
+	}
+	operations, err = f.e.pending(context.Background())
+	if err != nil || len(operations) != 2 {
+		t.Fatalf("retained account/target filtering failed: %d %v", len(operations), err)
+	}
+	for _, o := range operations {
+		if o.ID != free.ID && o.ID != hosted.ID {
+			t.Fatal("selected reserved original account or stable target after rename")
+		}
 	}
 }
 
@@ -1827,6 +1836,10 @@ func TestAutomaticUnusedPreparationRoundTripsAsHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer tx.Rollback()
+			op, err := readOperationBase(t.Context(), tx, attemptProject, id)
+			if err != nil || op.State != "queued" || op.AttemptID != "" {
+				t.Fatalf("requeue did not detach the unused attempt: %+v %v", op, err)
+			}
 			if err = ValidateOperationWaitsSnapshot(t.Context(), tx); err != nil {
 				t.Fatalf("proven unused retry failed historical validation: %v", err)
 			}

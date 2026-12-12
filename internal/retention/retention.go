@@ -12,6 +12,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/backupphase"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviewexec"
 )
 
 const (
@@ -106,7 +107,11 @@ func Run(ctx context.Context, store *core.Store, cfg Config, report func(Report)
 				for _, phase := range r.additionalFailures {
 					failed(errors.New(phase))
 				}
-				if errors.Is(err, errPassRecord) {
+				recordFailed := errors.Is(err, errPassRecord)
+				if report == nil && r.Error != "" && r.Error != errPassRecord.Error() {
+					failed(errors.New(r.Error))
+				}
+				if recordFailed {
 					failed(errPassRecord)
 				} else if r.Error == "" {
 					failed(err)
@@ -251,13 +256,20 @@ func wait(ctx context.Context, d time.Duration) error {
 }
 
 func pruneDiagnostics(ctx context.Context, p *pass, cutoff time.Time) error {
-	return p.delete(ctx, "review_selection_decision_history", legacyTime("last_seen_at")+" < ?", stamp(cutoff))
+	return pruneArchiveHistory(ctx, p, "review_selection_decision_history", reviewexec.DecisionHistoryTimeKeySQL+"<(?,?)", cutoff)
 }
 
 func reclaim(ctx context.Context, p *pass, batches int) error {
 	for batch := 0; batch < batches; batch++ {
 		var before, after int64
 		err := p.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			var mode int
+			if err := tx.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+				return err
+			}
+			if mode != 2 {
+				return nil
+			}
 			if err := tx.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&before); err != nil {
 				return err
 			}

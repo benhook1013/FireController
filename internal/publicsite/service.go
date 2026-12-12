@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -414,10 +415,10 @@ func publishContent(ctx context.Context, tx *sql.Tx, r record, content string) e
 	return nil
 }
 
-// RefreshForJob avoids rebuilding a publication for an unselected job. It runs
-// inside the assignment/status transaction and retains Refresh's optional
-// projection failure boundary. Private prose edits do not invoke this hook.
-func RefreshForJob(ctx context.Context, tx *sql.Tx, project, job string, reader SourceReader) error {
+// RefreshForJobs runs once for all assignment/status changes in one job
+// transaction. Unselected changes do not rebuild the publication, and a
+// failed final projection keeps the pre-mutation public snapshot.
+func RefreshForJobs(ctx context.Context, tx *sql.Tx, project string, jobs []string, reader SourceReader) error {
 	r, found, err := readRecord(ctx, tx, project)
 	if err != nil {
 		return Refresh(ctx, tx, project, reader)
@@ -430,7 +431,7 @@ func RefreshForJob(ctx context.Context, tx *sql.Tx, project, job string, reader 
 		return Refresh(ctx, tx, project, reader)
 	}
 	for _, selected := range m.JobRefs {
-		if selected.JobID == job {
+		if slices.Contains(jobs, selected.JobID) {
 			return Refresh(ctx, tx, project, reader)
 		}
 	}

@@ -31,6 +31,8 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 		return nil, err
 	}
 	now := e.sampleExecutionTime()
+	// Operation acceptance events supply durable ordering, including for cancelled requests.
+	// Keep the timestamp fence only for legacy competing rows with no acceptance event.
 	rows, err := tx.QueryContext(ctx, `
 		SELECT o.id,s.id,a.pull_basis_sha256 FROM json_each(?) q
 		CROSS JOIN review_operations o ON o.project_id=? AND o.pull_number=q.value AND o.channel=?
@@ -48,7 +50,16 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 		AND julianday(o.updated_at)<=julianday(?)
 		AND NOT EXISTS(SELECT 1 FROM review_operations newer WHERE newer.project_id=o.project_id
 			AND newer.pull_number=o.pull_number AND newer.channel=o.channel AND newer.id<>o.id
-			AND julianday(newer.created_at)>=julianday(o.created_at))
+			AND (
+				EXISTS(SELECT 1 FROM events accepted WHERE accepted.project_id=newer.project_id
+					AND accepted.resource_id=newer.id AND accepted.event_type='review.requested' AND accepted.revision=1
+					AND accepted.sequence>COALESCE((SELECT min(original.sequence) FROM events original
+						WHERE original.project_id=o.project_id AND original.resource_id=o.id
+						AND original.event_type='review.requested' AND original.revision=1),0))
+				OR (julianday(newer.created_at)>=julianday(o.created_at)
+					AND NOT EXISTS(SELECT 1 FROM events accepted WHERE accepted.project_id=newer.project_id
+						AND accepted.resource_id=newer.id AND accepted.event_type='review.requested' AND accepted.revision=1))
+			))
 		AND NOT EXISTS(SELECT 1 FROM review_execution_attempts old
 			JOIN review_execution_transitions t ON t.attempt_id=old.id AND t.revision=2
 			WHERE (old.operation_id=s.operation_id OR old.operation_id IN (

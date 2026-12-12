@@ -58,7 +58,7 @@ func TestRetentionPreservesExactMutationReceipt(t *testing.T) {
 	if _, err = store.DB().ExecContext(ctx, `CREATE TABLE review_selection_decision_history(sequence INTEGER PRIMARY KEY,last_seen_at TEXT NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	lease := filepath.Join(t.TempDir(), "phase.lock")
+	lease := filepath.Join(retentionLeaseTestDir(t), "phase.lock")
 	if err = os.WriteFile(lease, nil, 0600); err != nil {
 		t.Fatal(err)
 	}

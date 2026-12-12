@@ -63,6 +63,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	backupInterval := flags.Duration("backup-interval", 0, "managed backup interval, 1m through 720h")
 	backupKeep := flags.Int("backup-keep", 0, "managed verified bundles to retain, 1 through 1000")
 	backupPhaseLease := flags.String("backup-phase-lease", "", "optional absolute path to the shared managed backup phase lease")
+	convertVacuum := flags.Bool("convert-incremental-vacuum", false, "opt into rebuilding an existing SQLite database for incremental reclamation before listening; provision temporary disk space first")
 	backupTimeout := flags.Duration("backup-timeout", 0, "managed attempt deadline, default 5m and maximum 24h")
 	schemaMigrationTimeout := flags.String("schema-migration-timeout", core.DefaultSchemaMigrationTimeout.String(), "startup deadline per domain schema including backfill, positive and at most 24h (does not change live write deadlines)")
 	if err := flags.Parse(args); err != nil {
@@ -192,9 +193,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		diagnosticError(stderr, err)
 		return 3
 	}
-	if err = store.EnsureIncrementalVacuum(ctx); err != nil {
+	incrementalReady, err := store.PrepareIncrementalVacuum(ctx, *convertVacuum || errors.Is(existingErr, os.ErrNotExist))
+	if err != nil {
 		diagnosticError(stderr, err)
 		return 3
+	}
+	if !incrementalReady {
+		diagnostic(stderr, "incremental_vacuum_not_enabled", "The existing database is not configured for incremental reclamation. With a verified backup and temporary disk space, use --convert-incremental-vacuum during maintenance.")
 	}
 	backupManager, err := backup.NewManager(store, *dataDir, schedule)
 	if err != nil {
@@ -309,8 +314,8 @@ func newDaemonRoutes(ctx context.Context, store *core.Store, execution *reviewex
 	mux := apiroutes.New()
 	server.Register(mux, store, options...)
 	apiroutes.RegisterIndex(mux, store)
-	jobs.Register(mux, store, jobs.WithPublicProjection(func(ctx context.Context, tx *sql.Tx, project, job string) error {
-		return publicsite.RefreshForJob(ctx, tx, project, job, reviews.PublicSiteReviewFacts)
+	jobs.Register(mux, store, jobs.WithPublicProjection(func(ctx context.Context, tx *sql.Tx, project string, changedJobs []string) error {
+		return publicsite.RefreshForJobs(ctx, tx, project, changedJobs, reviews.PublicSiteReviewFacts)
 	}))
 	projectmap.Register(mux, store)
 	presentation.Register(mux, store)

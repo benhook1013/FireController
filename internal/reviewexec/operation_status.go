@@ -140,6 +140,7 @@ func (e *Engine) WaitOperationStatus(ctx context.Context, scope core.Scope, id s
 }
 func (e *Engine) readOperationStatusHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", operationWaitHeader)
+	w.Header().Add("Vary", operationSourceRetryHeader)
 	w.Header().Add("Vary", "Prefer")
 	w.Header().Add("Vary", "X-FC-Hosted-Observer")
 	scope, err := e.store.Scope(r, "read")
@@ -174,7 +175,7 @@ func (e *Engine) readOperationStatusHTTP(w http.ResponseWriter, r *http.Request)
 	if r.Header.Get("X-FC-Hosted-Observer") != "1" {
 		value.Observer = nil
 	}
-	value.Wait = operationWaitForResponse(value.Wait, value.Channel, r.Header.Get(operationWaitHeader))
+	value.Wait = operationWaitForResponse(value.Wait, value.Channel, r.Header.Get(operationWaitHeader), operationSourceRetryRequested(r))
 	if value.Wait == nil && value.NextAction == "resume_or_cancel" {
 		value.NextAction = "wait"
 	}

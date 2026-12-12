@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 var errAutomaticParentCycle = errors.New("automatic scheduling retained parent cycle")
@@ -297,13 +298,9 @@ func automaticDependencies(ctx context.Context, tx *sql.Tx, project string, pull
 
 func automaticDependenciesChannel(ctx context.Context, tx *sql.Tx, project string, pull int64, channel string) ([]any, error) {
 	out := []any{}
-	frame, found, err := automaticDependencyFrame(ctx, tx, project, channel)
+	byNumber, found, err := automaticDependencyFrame(ctx, tx, project, channel)
 	if err != nil || !found {
 		return out, err
-	}
-	byNumber := make(map[int64]frontPull, len(frame.prefix))
-	for _, p := range frame.prefix {
-		byNumber[p.Number] = p
 	}
 	current, found := byNumber[pull]
 	if !found {
@@ -360,7 +357,7 @@ func automaticPlanningBasisChannel(ctx context.Context, tx *sql.Tx, project stri
 	// This context never escapes this plan or its transaction. Writer admission
 	// constructs and validates a new frame when it repeats the plan.
 	if readErr == nil {
-		ctx = context.WithValue(ctx, automaticFrameKey{}, automaticFrameSnapshot{project, channel, frame, found, nil})
+		ctx = context.WithValue(ctx, automaticFrameKey{}, automaticFrameSnapshot{project, channel, indexAutomaticDependencyFrame(frame), found, nil})
 	}
 	if readErr == nil && found {
 		for _, p := range frame.plans() {
@@ -370,6 +367,19 @@ func automaticPlanningBasisChannel(ctx context.Context, tx *sql.Tx, project stri
 	values := make([]any, 0, len(c.Queue))
 	remaining := []int64{}
 	for position, pull := range c.Queue {
+		p, err := readPullScheduling(ctx, tx, project, pull)
+		if err != nil {
+			return "", false, err
+		}
+		if p.Paused {
+			values = append(values, []any{pull, "paused", p.Revision})
+			if position >= limit {
+				traceDecision(ctx, pull, heads[pull], "held", "queued_prefix", 0)
+			} else {
+				traceDecision(ctx, pull, heads[pull], "held", "pull_scheduling_paused", 0)
+			}
+			continue
+		}
 		basis, err := automaticPullBasisAtRevision(ctx, tx, project, pull, channel, revision)
 		if err != nil {
 			return "", false, err
@@ -378,14 +388,6 @@ func automaticPlanningBasisChannel(ctx context.Context, tx *sql.Tx, project stri
 		traceDecision(ctx, pull, heads[pull], "candidate", "source_selection_required", 0)
 		if position >= limit {
 			traceDecision(ctx, pull, heads[pull], "held", "queued_prefix", 0)
-			continue
-		}
-		p, err := readPullScheduling(ctx, tx, project, pull)
-		if err != nil {
-			return "", false, err
-		}
-		if p.Paused {
-			traceDecision(ctx, pull, heads[pull], "held", "pull_scheduling_paused", 0)
 			continue
 		}
 		pending, err := automaticHostedPendingPullChannel(ctx, tx, project, pull, channel)
@@ -434,64 +436,82 @@ func automaticHostedPendingPullChannel(ctx context.Context, tx *sql.Tx, project 
 	return pending, err
 }
 
-func (e *Engine) automaticPullSuppressed(ctx context.Context, tx *sql.Tx, r Run, plan *SourcePlan) (bool, error) {
+func (e *Engine) automaticPullSuppressionReason(ctx context.Context, tx *sql.Tx, r Run, plan *SourcePlan) (string, error) {
 	pull := plan.Pull.Number
 	var automatic bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE selection_id=? AND project_id=?)`, r.ID, r.ProjectID).Scan(&automatic); err != nil {
-		return false, err
+		return "", err
 	}
 	if !automatic {
-		return false, nil
+		return "", nil
 	}
 	if r.Channel == "cli" {
 		exists, err := partialCLIComparisonExists(ctx, tx, r.ProjectID, plan.Repository.ID, pull,
 			plan.Pull.HeadSHA, plan.Pull.BaseSHA, plan.Pull.BaseRef, plan.ParentSHA, plan.ParentPullNumber)
 		if err != nil || exists {
-			return exists, err
+			if err != nil {
+				return "", err
+			}
+			return "automatic_intent_already_served", nil
 		}
 	}
 	pending, err := automaticHostedPendingPullChannel(ctx, tx, r.ProjectID, pull, r.Channel)
 	if err != nil || pending {
-		return pending, err
+		if err != nil {
+			return "", err
+		}
+		return "automatic_intent_already_served", nil
 	}
 	c, _, err := readConfiguration(ctx, tx, r.ProjectID)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	c.Queue, err = orderedConfiguredQueue(ctx, tx, r.ProjectID, c)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	limit, err := automaticHostedQueuedPrefixChannel(ctx, tx, r.ProjectID, c, r.Channel)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if position := slices.Index(c.Queue, pull); position < 0 || position >= limit {
-		return true, nil
+		return "automatic_intent_already_served", nil
 	}
 	basis, err := automaticPullBasisChannel(ctx, tx, r.ProjectID, pull, r.Channel)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	cRetry, retryErr := continuationForSelection(ctx, tx, r.ProjectID, r.ID)
 	if retryErr != nil {
-		return false, retryErr
+		return "", retryErr
 	}
 	if cRetry != nil && plan.Pull.Number == cRetry.Anchor.PullNumber {
 		if err := e.validateHostedContinuation(ctx, tx, cRetry); err != nil {
-			return false, err
+			return "", err
 		}
-		return !continuationMatches(cRetry, plan), nil
+		if !continuationMatches(cRetry, plan) {
+			return "hosted_continuation_changed", nil
+		}
+		return "", nil
 	}
 	if r.Channel == "hosted" && cRetry == nil {
 		reserved, err := e.continuationOwnsPull(ctx, tx, r.ProjectID, pull)
 		if err != nil || reserved {
-			return reserved, err
+			if err != nil {
+				return "", err
+			}
+			return "automatic_intent_already_served", nil
 		}
 	}
 	var seen bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE project_id=? AND selection_id<>? AND pull_number=? AND pull_basis_sha256=?)`, r.ProjectID, r.ID, pull, basis).Scan(&seen)
-	return seen, err
+	if err != nil {
+		return "", err
+	}
+	if seen {
+		return "automatic_intent_already_served", nil
+	}
+	return "", nil
 }
 
 // The write-side plan may publish a genuinely new comparison; compare
@@ -503,15 +523,23 @@ func automaticSourceProjectionMatches(ctx context.Context, tx *sql.Tx, project s
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='review_current_pulls' AND type='table')`).Scan(&hasProjection); err != nil || !hasProjection {
 		return !hasProjection, err
 	}
-	var head, baseRef, base string
-	err := tx.QueryRowContext(ctx, `SELECT p.head_sha,p.base_ref,p.base_sha FROM review_current_pulls c
+	var head, baseRef, base, state, metadata string
+	err := tx.QueryRowContext(ctx, `SELECT p.head_sha,p.base_ref,p.base_sha,p.state,p.metadata_json FROM review_current_pulls c
  JOIN review_pull_memberships m ON (m.project_id,m.number,m.start_revision)=(c.project_id,c.number,c.start_revision)
  JOIN review_pull_versions p ON (p.project_id,p.number,p.version_revision)=(m.project_id,m.number,m.version_revision)
- WHERE c.project_id=? AND c.number=?`, project, plan.Pull.Number).Scan(&head, &baseRef, &base)
+ WHERE c.project_id=? AND c.number=?`, project, plan.Pull.Number).Scan(&head, &baseRef, &base, &state, &metadata)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
-	return head == plan.Pull.HeadSHA && baseRef == plan.Pull.BaseRef && base == plan.Pull.BaseSHA, err
+	if err != nil {
+		return false, err
+	}
+	display, err := reviews.ReadPullMetadata(metadata, state)
+	if err != nil {
+		return false, err
+	}
+	return head == plan.Pull.HeadSHA && baseRef == plan.Pull.BaseRef && base == plan.Pull.BaseSHA &&
+		(display.IsDraft == nil || !*display.IsDraft), nil
 }
 
 func (e *Engine) settleAutomaticBasis(ctx context.Context, tx *sql.Tx, r Run, pull int64, acceptedOnly bool) error {
@@ -671,6 +699,9 @@ func (e *Engine) planAutomaticProject(ctx context.Context, tx *sql.Tx, project, 
 	}
 	c, _, err := readConfiguration(ctx, tx, project)
 	if err != nil {
+		if isStoredUnavailable(err, storedConfigurationHistory) {
+			return nil, &automaticProjectStateError{err}
+		}
 		var failure *core.Error
 		if errors.As(err, &failure) && failure.Code == "reviews_unconfigured" {
 			traceReason(ctx, "reviews_unconfigured")
@@ -915,7 +946,14 @@ func (e *Engine) acceptAutomaticProjectWithEnqueue(ctx context.Context, project,
 			if current.operationRetry.ID != candidate.operationRetry.ID || current.operationRetry.Revision != candidate.operationRetry.Revision {
 				return nil
 			}
+			available, err := reviewRequestCapacityAvailable(ctx, tx, project)
+			if err != nil || !available {
+				return err
+			}
 			err = e.requeueUnusedPreparation(ctx, tx, *current.operationRetry)
+			if err != nil {
+				return err
+			}
 			requeued = current.operationRetry.ID
 		} else if current.retry != nil {
 			if current.retry.ID != candidate.retry.ID || current.retry.Revision != candidate.retry.Revision {

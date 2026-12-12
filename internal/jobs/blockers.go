@@ -143,19 +143,19 @@ func readDependentIDs(rows *sql.Rows, err error) ([]string, error) {
 // releaseDependents runs when a job completes. Each dependent job that is
 // blocked and now has no open blocker returns to active, in the same
 // transaction, so agents see it again. No polling or background worker.
-func releaseDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, completedID string, projection func(context.Context, *sql.Tx, string, string) error) error {
-	return changeDependents(ctx, tx, scope, completedID, "blocked", "active", completedID, readyDependentPage, projection)
+func releaseDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, completedID string, recordChange func(string)) error {
+	return changeDependents(ctx, tx, scope, completedID, "blocked", "active", completedID, readyDependentPage, recordChange)
 }
 
 // Reopening a completed prerequisite makes its active direct dependents
 // blocked again. Both active and blocked already block any jobs further down.
-func reblockDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, reopenedID string, projection func(context.Context, *sql.Tx, string, string) error) error {
-	return changeDependents(ctx, tx, scope, reopenedID, "active", "blocked", "", activeDependentPage, projection)
+func reblockDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, reopenedID string, recordChange func(string)) error {
+	return changeDependents(ctx, tx, scope, reopenedID, "active", "blocked", "", activeDependentPage, recordChange)
 }
 
 func changeDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, blockerID, from, to, unblockedBy string,
 	page func(context.Context, *sql.Tx, string, string, string) ([]string, error),
-	projection func(context.Context, *sql.Tx, string, string) error,
+	recordChange func(string),
 ) error {
 	after := ""
 	for {
@@ -192,10 +192,8 @@ func changeDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, blocker
 			if err = appendJobUpdatedEvent(ctx, tx, scope, item, unblockedBy); err != nil {
 				return err
 			}
-			if projection != nil {
-				if err = projection(ctx, tx, scope.ProjectID, id); err != nil {
-					return err
-				}
+			if recordChange != nil {
+				recordChange(id)
 			}
 			after = id
 		}

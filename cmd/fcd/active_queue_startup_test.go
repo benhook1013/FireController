@@ -167,7 +167,7 @@ func TestDaemonMigratesOnlyInstalledActiveQueueProjection(t *testing.T) {
 		}
 	})
 	go func() { done <- run(runCtx, []string{"--data-dir", target, "--listen", "127.0.0.1:0"}, stdout, stderr) }()
-	started := awaitDaemonListening(t, cancel, stdout, stderr, done)
+	started := awaitDaemonListening(t, cancel, stdout, stderr, done, &joined)
 	if started["event"] != "listening" || started["instance_id"] != restored.InstanceID {
 		t.Fatalf("unexpected restored daemon identity: %+v", started)
 	}
