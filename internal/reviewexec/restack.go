@@ -13,9 +13,9 @@ import (
 )
 
 // Auto-restack: when a stacked PR's parent moved or merged and its review is
-// blocked on that, the controller rebases the PR's own commits onto the new
-// base and pushes with a lease. It never merges and never pushes over commits
-// it did not read. Conflicts go to the PR's owner through the PR's existing
+// blocked on that, the controller merges the new base into the PR's branch
+// and pushes with a lease. It never rebases (that drops merge-carried
+// changes), never merges the PR and never pushes over commits it did not read. Conflicts go to the PR's owner through the PR's existing
 // "review blocked" notice. See docs/review-source.md#auto-restack.
 
 // RestackTarget is one PR whose review is held because its parent moved
@@ -170,20 +170,11 @@ func RestackConflict(project string, pull int64, head string) string {
 	if len(base) > 12 {
 		base = base[:12]
 	}
-	return fmt.Sprintf("Review blocked by conflict: FireController tried to restack this PR onto %s and it conflicts in %s. Rebase it yourself and push; nothing was pushed for you.", base, strings.Join(record.outcome.Conflicts, ", "))
+	return fmt.Sprintf("Review blocked by conflict: FireController tried to restack this PR onto %s and it conflicts in %s. Merge the parent in yourself, resolve the conflict and push; nothing was pushed for you.", base, strings.Join(record.outcome.Conflicts, ", "))
 }
-
-// restacksPaused stops every automatic restack push.
-const restacksPaused = true
 
 // RunRestacks attempts restacks for blocked stacked PRs until ctx ends.
 func (e *Engine) RunRestacks(ctx context.Context, diagnostics io.Writer) {
-	// Paused 12 Dec 2026: a rebase restack dropped three published commits
-	// from #163. Restacks resume once they merge instead of rebasing.
-	if restacksPaused {
-		unreadDiagnostic(diagnostics, "Auto-restack is paused; no restack will push.")
-		return
-	}
 	restacks.mu.Lock()
 	restackRunning.Store(len(e.restackers) > 0)
 	restacks.mu.Unlock()

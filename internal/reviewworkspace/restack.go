@@ -11,14 +11,13 @@ import (
 	"time"
 )
 
-// RestackRequest moves one PR branch's own commits (OldBase..Head) onto
-// NewBase. OldBase may be empty. Branch is the PR's head branch in the same repository.
+// RestackRequest brings one PR branch up to NewBase by merging NewBase into
+// Head. Branch is the PR's head branch in the same repository.
 type RestackRequest struct {
 	RepositoryID int64
 	Repository   string // canonical owner/name
 	Branch       string
 	Head         string
-	OldBase      string
 	NewBase      string
 	// QuietFor skips a head committed more recently than this: its owner is
 	// probably still working on it.
@@ -42,12 +41,13 @@ var (
 
 const restackCommitter = "FireController"
 
-// Restack rebases in a private scratch clone and pushes with a lease on the
-// exact head it read, so it never overwrites commits pushed meanwhile. It
-// never merges and never touches any other branch.
+// Restack merges the new base into the PR's head in a private scratch clone
+// and pushes the result, which descends from the head it read, with a lease
+// on that head: no commit already on the branch is ever dropped or rewritten.
+// It never merges the PR and never touches any other branch.
 func (m *Manager) Restack(ctx context.Context, token string, r RestackRequest) (RestackResult, error) {
 	if m == nil || token == "" || !restackRepo.MatchString(r.Repository) || !restackBranch.MatchString(r.Branch) || strings.Contains(r.Branch, "..") || strings.HasPrefix(r.Branch, "-") ||
-		!restackSHA.MatchString(r.Head) || r.OldBase != "" && !restackSHA.MatchString(r.OldBase) || !restackSHA.MatchString(r.NewBase) {
+		!restackSHA.MatchString(r.Head) || !restackSHA.MatchString(r.NewBase) {
 		return RestackResult{}, errConfiguration
 	}
 	// The private bare cache holds the objects; the scratch clone borrows
@@ -83,14 +83,6 @@ func (m *Manager) restackFrom(ctx context.Context, token, cache, remote string, 
 	if err = os.WriteFile(filepath.Join(scratch, ".git", "objects", "info", "alternates"), []byte(filepath.Join(cache, "objects")+"\n"), 0o600); err != nil {
 		return RestackResult{}, errRestack
 	}
-	// OldBase is where the PR's own commits start: the parent head it was
-	// built on. Without a usable one, fall back to the merge base; git then
-	// drops commits already upstream by patch id.
-	if _, err = git("", "merge-base", "--is-ancestor", r.OldBase, r.Head); r.OldBase == "" || err != nil {
-		if r.OldBase, err = git("", "merge-base", r.Head, r.NewBase); err != nil || !restackSHA.MatchString(r.OldBase) {
-			return RestackResult{}, errRestack
-		}
-	}
 	if r.QuietFor > 0 {
 		committed, err := git("", "log", "-1", "--format=%ct", r.Head)
 		seconds, parseErr := strconv.ParseInt(committed, 10, 64)
@@ -104,9 +96,12 @@ func (m *Manager) restackFrom(ctx context.Context, token, cache, remote string, 
 	if _, err = git("", "checkout", "--quiet", "--detach", r.Head); err != nil {
 		return RestackResult{}, errRestack
 	}
-	if _, err = git("", "rebase", "--quiet", "--no-autosquash", "--onto", r.NewBase, r.OldBase); err != nil {
+	// A merge, never a rebase: a rebase drops merge commits and the changes
+	// they carried, and rewrites published commits (#163 lost three Hosted
+	// parser commits that way on 12 Dec 2026).
+	if _, err = git("", "merge", "--quiet", "--no-edit", "-m", "Restack onto parent "+r.NewBase, r.NewBase); err != nil {
 		conflicts, _ := git("", "diff", "--name-only", "--diff-filter=U")
-		_, _ = git("", "rebase", "--abort")
+		_, _ = git("", "merge", "--abort")
 		var files []string
 		for _, f := range strings.Split(conflicts, "\n") {
 			if f = strings.TrimSpace(f); f != "" && len(files) < 20 {
@@ -124,6 +119,10 @@ func (m *Manager) restackFrom(ctx context.Context, token, cache, remote string, 
 	}
 	if head == r.Head {
 		return RestackResult{Outcome: "pushed", NewHead: head}, nil
+	}
+	// The pushed head must keep every commit of the head that was read.
+	if _, err = git("", "merge-base", "--is-ancestor", r.Head, head); err != nil {
+		return RestackResult{}, errRestack
 	}
 	if _, err = git(token, "push", "--quiet", "--no-verify", "--force-with-lease=refs/heads/"+r.Branch+":"+r.Head, "--", remote, head+":refs/heads/"+r.Branch); err != nil {
 		return RestackResult{}, errRestack

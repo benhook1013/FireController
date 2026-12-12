@@ -14,9 +14,8 @@ import (
 
 // NewRestacker restacks with one capability's GitHub credential and review
 // workspace. Only a same-repository, open PR whose head is still the held one
-// is touched. A moved parent rebases the PR onto the parent's current head;
-// a merged parent rebases it onto the merged parent's base and then retargets
-// the PR there. Nothing is pushed or retargeted on a conflict.
+// is touched. A moved parent's current head is merged into the PR; a merged
+// parent's base branch tip is merged in and the PR is then retargeted there. Nothing is pushed or retargeted on a conflict.
 func NewRestacker(provider *reviewprovider.GitHub, manager *reviewworkspace.Manager, token string) reviewexec.Restacker {
 	return func(ctx context.Context, t reviewexec.RestackTarget) (reviewexec.RestackOutcome, error) {
 		repo, err := provider.Repository(ctx, t.RepositoryID)
@@ -31,14 +30,11 @@ func NewRestacker(provider *reviewprovider.GitHub, manager *reviewworkspace.Mana
 			return reviewexec.RestackOutcome{Outcome: "skipped"}, nil
 		}
 		var outcome reviewexec.RestackOutcome
-		var oldBase, retarget string
+		var retarget string
 		parent, err := provider.ParentPull(ctx, repo.FullName, pull.BaseRef)
 		switch {
 		case err == nil && parent.State == "open" && !parent.Merged && parent.HeadRef == pull.BaseRef:
 			outcome.Parent, outcome.NewBase = parent.Number, parent.HeadSHA
-			// GitHub's recorded base is usually the parent head this PR was
-			// built on; the workspace falls back to the merge base if not.
-			oldBase = pull.BaseSHA
 		default:
 			merged, found, mergedErr := provider.MergedParentPull(ctx, repo.FullName, pull.BaseRef)
 			if mergedErr != nil {
@@ -52,12 +48,12 @@ func NewRestacker(provider *reviewprovider.GitHub, manager *reviewworkspace.Mana
 				return reviewexec.RestackOutcome{}, err
 			}
 			outcome.Parent, outcome.NewBase = merged.Number, target
-			oldBase, retarget = merged.HeadSHA, merged.BaseRef
+			retarget = merged.BaseRef
 		}
 		if outcome.NewBase == pull.BaseSHA && retarget == "" {
 			return reviewexec.RestackOutcome{Outcome: "skipped"}, nil
 		}
-		result, err := manager.Restack(ctx, token, reviewworkspace.RestackRequest{RepositoryID: repo.ID, Repository: repo.FullName, Branch: pull.HeadRef, Head: pull.HeadSHA, OldBase: oldBase, NewBase: outcome.NewBase, QuietFor: 15 * time.Minute})
+		result, err := manager.Restack(ctx, token, reviewworkspace.RestackRequest{RepositoryID: repo.ID, Repository: repo.FullName, Branch: pull.HeadRef, Head: pull.HeadSHA, NewBase: outcome.NewBase, QuietFor: 15 * time.Minute})
 		if err != nil {
 			return reviewexec.RestackOutcome{}, err
 		}
