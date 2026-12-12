@@ -15,7 +15,6 @@ import (
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/jobs"
-	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviews"
 	"modernc.org/sqlite"
 )
@@ -68,9 +67,6 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 			put("INSERT INTO review_snapshots VALUES('p-ret',?,1,1,'fixture',?,?,printf('%064d',1)),('p-ret',?,2,1,'fixture',?,?,printf('%064d',2)),('p-ret',?,3,1,'fixture',?,?,printf('%064d',3))", a, old, old, b, old, old, c, now, now)
 			put("INSERT INTO review_workspace VALUES('p-ret',3,?)", c)
 			put("INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at) VALUES('p-ret','review.observed',?,1,'fixture','{}',?)", a, old)
-			if tc.failRecord {
-				put(reviewexec.ReviewObservedEventIndexSQL)
-			}
 			put("CREATE TRIGGER test_snapshot_failure AFTER DELETE ON review_snapshots WHEN OLD.project_id='p-ret' AND OLD.revision=1 BEGIN SELECT " + tc.expr + "; END")
 			put("INSERT INTO projects(id,name,github_repository_id,repository) VALUES('p-z','Healthy',2,'test/healthy')")
 			healthyOld, healthyFloor, healthyCurrent := core.NewID("review_snapshot"), core.NewID("review_snapshot"), core.NewID("review_snapshot")

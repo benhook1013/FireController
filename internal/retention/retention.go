@@ -110,6 +110,8 @@ func Run(ctx context.Context, store *core.Store, cfg Config, report func(Report)
 					failed(errPassRecord)
 				} else if r.Error == "" {
 					failed(err)
+				} else if report == nil {
+					failed(errors.New(r.Error))
 				}
 			}
 		}
@@ -258,6 +260,13 @@ func reclaim(ctx context.Context, p *pass, batches int) error {
 	for batch := 0; batch < batches; batch++ {
 		var before, after int64
 		err := p.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			var mode int
+			if err := tx.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+				return err
+			}
+			if mode != 2 {
+				return nil
+			}
 			if err := tx.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&before); err != nil {
 				return err
 			}
