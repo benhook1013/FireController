@@ -295,6 +295,13 @@ describe('current review position badges', () => {
       'Review front',
     );
   });
+  it('keeps closure from the PR lanes when the channel set could not be read', () => {
+    const progress: ReviewProgressItem = { pull_number: 2, channels: [control('hosted', true), control('cli', true)] };
+    expect(reviewQueueBadges(pull(2), snapshot, undefined, progress)[0]?.text).toBe('Review closed');
+    expect(reviewQueueBadges(pull(2), snapshot, undefined, { ...progress, pull_number: 3 })).toEqual([]);
+    progress.channels[1] = { ...control('cli'), configured: false, revision: 0, epoch: 0, maximum: 0, taper: 0 };
+    expect(reviewQueueBadges(pull(2), snapshot, undefined, progress)).toEqual([]);
+  });
   it('does not close an unbounded grant at its required zero placeholder', () => {
     const progress: ReviewProgressItem = {
       pull_number: 2,

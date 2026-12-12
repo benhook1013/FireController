@@ -329,7 +329,16 @@ export function reviewQueueBadges(
       (value.closed || value.tapered || (!value.maximum_unbounded && value.used >= value.maximum))
     );
   };
-  const selected = channels ?? (fronts?.configured ? fronts.channels.map((channel) => channel.channel) : []);
+  // Without a readable channel set (the fronts read can fail, e.g. while the
+  // service restarts), the PR's own lanes still decide closure; an
+  // unconfigured one still never counts as closed.
+  const selected =
+    channels ??
+    (fronts?.configured
+      ? fronts.channels.map((channel) => channel.channel)
+      : progress?.pull_number === pull.number
+        ? progress.channels.map((item) => item.channel)
+        : []);
   // Closure is retained PR/channel control state, independent of the source
   // snapshot that happens to be loading. Missing controls never mean closed.
   // Closed lanes only stop new rounds: while findings still need a decision
