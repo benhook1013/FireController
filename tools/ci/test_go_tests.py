@@ -40,6 +40,30 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(count, 1, (package, name))
         self.assertEqual(sum(c.remainder for c in calls), 1)
 
+    def test_declared_new_tests_spread_and_each_runs_once(self):
+        backup = GO.BACKUP
+        recorded = {f"TestCase{i:03}": 20.0 for i in range(60)}
+        added = {f"TestAdded{i:02}" for i in range(40)}
+        durations = GO.with_declared({backup: (1200, recorded)}, lambda package: set(recorded) | added)
+        self.assertEqual({n: durations[backup][1][n] for n in added}, {n: 20.0 for n in added})
+        self.assertEqual(durations[backup][0], 1200 + 40 * 20.0)
+        plan = GO.pack(GO.units_for([backup], durations))
+        calls = [call for units in plan for call in GO.invocations(units, durations)]
+        for name in [*recorded, *added, "TestUndeclared"]:
+            count = sum(re.search(c.run, name) is not None and not (c.skip and re.fullmatch(c.skip, name)) for c in calls)
+            self.assertEqual(count, 1, name)
+        # The forty new tests no longer share one call.
+        self.assertLess(max(c.seconds for c in calls), 40 * 20.0)
+
+    def test_declared_tests_reads_package_sources(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(GO, "ROOT", Path(root)):
+            package = Path(root, "internal/pkg")
+            package.mkdir(parents=True)
+            package.joinpath("a_test.go").write_text("func TestMain(m *testing.M) {}\nfunc TestOne(t *testing.T) {}\nfunc Testing(t *testing.T) {}\n  func TestIndented() {}\nfunc ExampleOne() {}\nfunc FuzzOne(f *testing.F) {}\n")
+            package.joinpath("a.go").write_text("func TestNotATestFile(t *testing.T) {}\n")
+            self.assertEqual(GO.declared_tests(GO.MODULE + "/internal/pkg"), {"TestOne", "ExampleOne", "FuzzOne"})
+            self.assertEqual(GO.declared_tests(GO.MODULE + "/internal/missing"), set())
+
     def test_remainder_and_its_recorded_names_share_one_invocation(self):
         durations = {GO.BACKUP: (15, {"TestA": 1, "TestB": 4})}
         units = list(GO.units_for([GO.BACKUP], durations))
