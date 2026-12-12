@@ -114,6 +114,15 @@ func latestCLICapacityAllowance(ctx context.Context, q EvidenceQuery, provider, 
 			THEN json_extract(p.body_json,'$.observation.observed_at') END AS observed
 		FROM review_cli_preflight p JOIN review_execution_attempts a ON a.id=p.attempt_id
 		WHERE a.provider=? AND a.account=?
+		-- An unused preparation detached by a pause keeps its historical
+		-- observation, but must not replace a live account forecast.
+		AND NOT (a.state='held' AND a.revision=2 AND a.anchor_json='null' AND a.intent='' AND a.external_id=''
+		    AND EXISTS(SELECT 1 FROM review_operations o WHERE o.id=a.operation_id AND o.project_id=a.project_id
+		        AND o.channel='cli' AND o.attempt_id<>a.id)
+		    AND EXISTS(SELECT 1 FROM review_execution_transitions t WHERE t.attempt_id=a.id AND t.revision=a.revision
+		        AND t.state='held' AND t.reason='pull_scheduling_paused' AND t.external_id='')
+		    AND NOT EXISTS(SELECT 1 FROM review_execution_reservations r WHERE r.attempt_id=a.id)
+		    AND NOT EXISTS(SELECT 1 FROM review_execution_evidence v WHERE v.attempt_id=a.id))
 	)
 	SELECT project_id,id FROM candidates WHERE typeof(observed)='text' AND julianday(observed) IS NOT NULL
 	ORDER BY julianday(observed) DESC, observed DESC, id LIMIT ?`, provider, account, cliCapacityObservationCandidates)

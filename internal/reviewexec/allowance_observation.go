@@ -79,6 +79,9 @@ func readCLIAllowanceRecord(ctx context.Context, q EvidenceQuery, o Operation, a
 		if err == nil && !unused {
 			historical, unused, err = historicalCLIDraftOperation(ctx, q, o, a)
 		}
+		if err == nil && !unused {
+			historical, unused, err = historicalUnusedPreparationOperation(ctx, q, o, a)
+		}
 		if err == nil {
 			if unused {
 				o = historical

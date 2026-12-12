@@ -191,6 +191,9 @@ func retryRunSelectionLocal(ctx context.Context, local func() error) error {
 			return err
 		}
 		err := local()
+		if automaticProjectRefused(err) {
+			return err
+		}
 		var failure *core.Error
 		if !errors.As(err, &failure) || failure.Code != "overloaded" {
 			return err
@@ -554,45 +557,63 @@ func (e *Engine) runNext(ctx context.Context, readers map[string]TargetReader) (
 	}
 	if readErr != nil {
 		if automaticProjectRefused(readErr) {
-			return true, e.holdRetainedFront(ctx, r)
+			changed, err := e.holdRetainedFront(ctx, r)
+			if err == nil && changed {
+				e.notifyOperation(r.ID)
+			}
+			return true, err
 		}
 		var failure *core.Error
 		if errors.As(readErr, &failure) && failure.Code == "local_read_unavailable" {
 			// The basis read exhausted its bounded budget before producing a
 			// usable snapshot. Retry only this exact claimed selection.
-			err := retryRunSelectionLocal(ctx, func() error {
-				return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-					current, err := readRun(ctx, tx, r.ProjectID, r.ID)
-					if err != nil || current.State != r.State || current.Revision != r.Revision {
-						return err
-					}
-					return updateRun(ctx, tx, current, "queued", "", "")
-				})
-			})
-			return false, err // use the ordinary idle delay under contention
+			return false, e.requeueClaimedRun(ctx, r) // ordinary idle delay under contention
 		}
 		return true, readErr
 	}
 	return e.finishRunChoice(ctx, r, repo, metadataPins, choice)
 }
 
+// Reset only the exact claim that could not finish. A different revision
+// may have settled or been cancelled independently and must stay untouched.
+func (e *Engine) requeueClaimedRun(ctx context.Context, r Run) error {
+	return retryRunSelectionLocal(ctx, func() error {
+		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			current, err := readRun(ctx, tx, r.ProjectID, r.ID)
+			if err != nil || current.State != "selecting" || current.Revision != r.Revision {
+				return err
+			}
+			return updateRun(ctx, tx, current, "queued", "", "")
+		})
+	})
+}
+
 // Keep this malformed project held without stopping independent projects.
 // Ordinary query and transaction errors still propagate.
-func (e *Engine) holdRetainedFront(ctx context.Context, r Run) error {
-	return retryRunSelectionLocal(ctx, func() error {
+func (e *Engine) holdRetainedFront(ctx context.Context, r Run) (bool, error) {
+	changed := false
+	err := retryRunSelectionLocal(ctx, func() error {
+		changed = false
 		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			current, err := readRun(ctx, tx, r.ProjectID, r.ID)
 			if err != nil || current.State != r.State || current.Revision != r.Revision {
 				return err
 			}
-			return updateRun(ctx, tx, current, "held", "retained_front_unavailable", "")
+			if err := updateRun(ctx, tx, current, "held", "retained_front_unavailable", ""); err != nil {
+				return err
+			}
+			changed = true
+			return nil
 		})
 	})
+	return changed && err == nil, err
 }
 
 // finishRunChoice validates and records a source selection in one local write.
 func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadataPins map[int64]reviews.SourceMetadataPin, choice runChoice) (bool, error) {
+	frontReadFailed := false
 	err := retryRunSelectionLocal(ctx, func() error {
+		frontReadFailed = false
 		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) (resultErr error) {
 			current, err := readRun(ctx, tx, r.ProjectID, r.ID)
 			if err != nil {
@@ -669,15 +690,19 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 					}
 				}
 			}
-			// A selected comparison cannot borrow authority from a newer retained
-			// projection. Check the original pin before publishing any source plan.
+			// The winner and every earlier verified source decision must
+			// still describe the acquired prefix before publishing it.
 			if choice.state == "selected" && choice.automaticBasisRevision > 0 {
-				if pin, known := metadataPins[choice.number]; known {
-					_, continuous, _, err := reviews.CheckSourceMetadataPin(ctx, tx, pin)
+				for _, plan := range choice.prefix {
+					pin, known := metadataPins[plan.Pull.Number]
+					if !known {
+						continue
+					}
+					_, continuous, sameDisplay, err := reviews.CheckSourceMetadataPin(ctx, tx, pin)
 					if err != nil {
 						return err
 					}
-					if !continuous {
+					if !continuous || (plan.Pull.Number != choice.number && plan.SourceReason != "" && !sameDisplay) {
 						return updateRun(ctx, tx, current, "held", "selection_changed", "")
 					}
 				}
@@ -697,6 +722,7 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 					// facts rather than dispatch directly from this recheck.
 					_, reason, err := e.runFront(ctx, tx, current, repo, choice.prefix)
 					if err != nil {
+						frontReadFailed = true
 						return err
 					}
 					if reason != choice.reason {
@@ -707,6 +733,7 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			}
 			front, reason, err := e.runFront(ctx, tx, current, repo, choice.prefix)
 			if err != nil {
+				frontReadFailed = true
 				return err
 			}
 			if reason != "" {
@@ -793,9 +820,19 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			return nil
 		})
 	})
-	// The failed write has rolled back; record only the local hold.
+	// A failed final read is returned directly by the write callback,
+	// before any child request is enqueued. The transaction has not
+	// committed. Do not reset a claim on write or commit ambiguity.
+	var storageFailure *core.Error
 	if automaticProjectRefused(err) {
-		err = e.holdRetainedFront(ctx, r)
+		changed, holdErr := e.holdRetainedFront(ctx, r)
+		if !changed {
+			return true, holdErr
+		}
+		err = holdErr
+	} else if err != nil && frontReadFailed && ctx.Err() == nil &&
+		errors.As(core.NormalizeStorageError(err), &storageFailure) && storageFailure.Code == "overloaded" {
+		return false, e.requeueClaimedRun(ctx, r)
 	}
 	if err == nil {
 		e.notifyOperation(r.ID)

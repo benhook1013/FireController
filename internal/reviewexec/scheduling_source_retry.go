@@ -196,7 +196,13 @@ func automaticSourceRetryHistory(ctx context.Context, tx *sql.Tx, r Run) (bool, 
 	var count, distinct, first, last, invalid, holds, currentHold int64
 	err := tx.QueryRowContext(ctx, `SELECT count(*),count(DISTINCT revision),COALESCE(min(revision),0),COALESCE(max(revision),0),COALESCE(sum(
  CASE WHEN typeof(revision)='integer' AND json_valid(payload_json) THEN
-  CASE WHEN json_extract(payload_json,'$.state') IN ('queued','selecting') AND json_extract(payload_json,'$.reason')='' THEN 0
+  CASE WHEN json_extract(payload_json,'$.state')='queued' AND json_extract(payload_json,'$.reason')='' THEN 0
+   WHEN json_extract(payload_json,'$.state')='selecting' AND json_extract(payload_json,'$.reason')=''
+    AND (revision=2 OR EXISTS(SELECT 1 FROM events prev WHERE prev.project_id=events.project_id AND prev.resource_id=events.resource_id
+     AND prev.event_type=events.event_type AND prev.revision=events.revision-1
+     AND CASE WHEN json_valid(prev.payload_json) THEN json_extract(prev.payload_json,'$.state')='queued'
+     AND json_extract(prev.payload_json,'$.reason')='' ELSE 0 END))
+    THEN 0
    WHEN revision BETWEEN 3 AND 6 AND json_extract(payload_json,'$.state')='held' AND json_extract(payload_json,'$.reason') IN (?,?,?,?,?,?)
     AND EXISTS(SELECT 1 FROM events prev WHERE prev.project_id=events.project_id AND prev.resource_id=events.resource_id
      AND prev.event_type=events.event_type AND prev.revision=events.revision-1
@@ -228,6 +234,20 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
 		return false, err
 	}
 	var superseded bool
-	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections WHERE project_id=? AND channel=? AND id<>? AND julianday(created_at)>=julianday(?)) OR EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel=? AND julianday(created_at)>=julianday(?)) OR EXISTS(SELECT 1 FROM events e JOIN review_selections s ON s.project_id=e.project_id AND s.id=e.resource_id WHERE e.project_id=? AND e.sequence>? AND e.event_type='review.selection_requested' AND s.channel=?) OR EXISTS(SELECT 1 FROM events e JOIN review_operations o ON o.project_id=e.project_id AND o.id=e.resource_id WHERE e.project_id=? AND e.sequence>? AND e.event_type='review.requested' AND o.channel=?)`, r.ProjectID, r.Channel, r.ID, r.CreatedAt, r.ProjectID, r.Channel, r.CreatedAt, r.ProjectID, accepted, r.Channel, r.ProjectID, accepted, r.Channel).Scan(&superseded)
+	err = tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM review_selections s WHERE s.project_id=? AND s.channel=? AND s.id<>?
+  AND julianday(s.created_at)>=julianday(?) AND NOT EXISTS (
+   SELECT 1 FROM events e WHERE e.project_id=s.project_id AND e.resource_id=s.id
+    AND e.event_type='review.selection_requested' AND e.revision=1))
+ OR EXISTS(SELECT 1 FROM review_operations o WHERE o.project_id=? AND o.channel=?
+  AND julianday(o.created_at)>=julianday(?) AND NOT EXISTS (
+   SELECT 1 FROM events e WHERE e.project_id=o.project_id AND e.resource_id=o.id
+    AND e.event_type='review.requested' AND e.revision=1))
+ OR EXISTS(SELECT 1 FROM events e JOIN review_selections s ON s.project_id=e.project_id AND s.id=e.resource_id
+  WHERE e.project_id=? AND e.sequence>? AND e.event_type='review.selection_requested' AND s.channel=?)
+ OR EXISTS(SELECT 1 FROM events e JOIN review_operations o ON o.project_id=e.project_id AND o.id=e.resource_id
+  WHERE e.project_id=? AND e.sequence>? AND e.event_type='review.requested' AND o.channel=?)`,
+		r.ProjectID, r.Channel, r.ID, r.CreatedAt, r.ProjectID, r.Channel, r.CreatedAt,
+		r.ProjectID, accepted, r.Channel, r.ProjectID, accepted, r.Channel).Scan(&superseded)
 	return superseded, err
 }

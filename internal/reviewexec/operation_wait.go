@@ -141,13 +141,18 @@ func (e *Engine) WaitOperation(ctx context.Context, scope core.Scope, id string,
 	}()
 	window, stopWindow := context.WithTimeoutCause(waitCtx, time.Duration(waitSeconds)*time.Second, errOperationWaitWindow)
 	defer stopWindow()
+	windowExpired := func() bool {
+		deadline, ok := window.Deadline()
+		return errors.Is(context.Cause(window), errOperationWaitWindow) ||
+			ok && !time.Now().Before(deadline)
+	}
 	// Speculative reads share the polling window. Reserve only one final
 	// authorized read on expiry, using the outer context as before.
 	for {
 		if waitCtx.Err() != nil {
 			return Operation{}, false, canceled()
 		}
-		if errors.Is(context.Cause(window), errOperationWaitWindow) {
+		if windowExpired() {
 			value, err := read(waitCtx)
 			return value, err == nil && !operationPending(value.State), err
 		}
@@ -155,7 +160,7 @@ func (e *Engine) WaitOperation(ctx context.Context, scope core.Scope, id string,
 		if waitCtx.Err() != nil {
 			return Operation{}, false, canceled()
 		}
-		if errors.Is(context.Cause(window), errOperationWaitWindow) {
+		if windowExpired() {
 			continue
 		}
 		if err != nil {

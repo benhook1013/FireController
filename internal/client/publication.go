@@ -110,13 +110,13 @@ func ValidatePublicationUnpublish(key string, revision int64) error {
 	return nil
 }
 
-func canonicalPublicationManifest(manifest PublicationManifest) bool {
-	normalized, err := publicsitemodel.NormalizeManifest(manifest)
+func canonicalRetainedPublicationManifest(manifest PublicationManifest) bool {
+	normalized, err := publicsitemodel.NormalizeRetainedManifest(manifest)
 	return err == nil && reflect.DeepEqual(normalized, manifest)
 }
 
-func decodeCanonicalPublicationManifest(raw []byte) (PublicationManifest, error) {
-	manifest, err := publicsitemodel.DecodeManifest(raw)
+func decodeCanonicalPublicationManifest(raw []byte, decode func([]byte) (PublicationManifest, error)) (PublicationManifest, error) {
+	manifest, err := decode(raw)
 	if err != nil {
 		return PublicationManifest{}, invalidResponse()
 	}
@@ -147,7 +147,7 @@ func (c *Client) Publication(ctx context.Context) (PublicationConfiguration, err
 		}
 		result = PublicationConfiguration{Revision: *wire.Revision, Enabled: *wire.Enabled, RefreshError: *wire.RefreshError}
 		if !bytes.Equal(bytes.TrimSpace(fields["manifest"]), []byte("null")) {
-			manifest, err := decodeCanonicalPublicationManifest(fields["manifest"])
+			manifest, err := decodeCanonicalPublicationManifest(fields["manifest"], publicsitemodel.DecodeRetainedManifest)
 			if err != nil {
 				return err
 			}
@@ -158,7 +158,7 @@ func (c *Client) Publication(ctx context.Context) (PublicationConfiguration, err
 	if err := c.requestBounded(ctx, http.MethodGet, c.projectPath("publication"), nil, true, "", nil, http.StatusOK, false, &result, MaxPublicationDocumentBytes+1024, decode); err != nil {
 		return PublicationConfiguration{}, err
 	}
-	if result.Revision < 0 || result.RefreshError != "" && result.RefreshError != "projection_unavailable" || result.Revision == 0 && (result.Enabled || result.Manifest != nil || result.RefreshError != "") || result.Revision > 0 && (result.Manifest == nil || !canonicalPublicationManifest(*result.Manifest)) {
+	if result.Revision < 0 || result.RefreshError != "" && result.RefreshError != "projection_unavailable" || result.Revision == 0 && (result.Enabled || result.Manifest != nil || result.RefreshError != "") || result.Revision > 0 && (result.Manifest == nil || !canonicalRetainedPublicationManifest(*result.Manifest)) {
 		return PublicationConfiguration{}, invalidResponse()
 	}
 	return result, nil
@@ -189,7 +189,7 @@ func (c *Client) PreviewPublication(ctx context.Context, input PublicationInput)
 		if json.Unmarshal(data, &fields) != nil || len(fields) != 5 {
 			return invalidResponse()
 		}
-		manifest, err := decodeCanonicalPublicationManifest(fields["manifest"])
+		manifest, err := decodeCanonicalPublicationManifest(fields["manifest"], publicsitemodel.DecodeManifest)
 		if err != nil {
 			return err
 		}

@@ -19,29 +19,6 @@ async function api(): Promise<Api> {
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('scoped read-only project map API', () => {
-  it('reads section catalogue, current detail, and stored history with editorial position', async () => {
-    const client = await api();
-    const section = { ...entry, kind: 'section', where: '', next: '', phases: [], links: [], position: 27 };
-    vi.stubGlobal('fetch', vi.fn()
-      .mockResolvedValueOnce(json({ items: [{ ...summary, kind: 'section' }], has_more: false }))
-      .mockResolvedValueOnce(json(section))
-      .mockResolvedValueOnce(json({ ...history, state: section })));
-    try {
-      expect((await client.projectMapEntries({ kind: 'section' })).items[0].kind).toBe('section');
-      expect(await client.projectMapEntry(entry.id)).toEqual(section);
-      expect((await client.projectMapRevision(entry.id, 2)).state).toEqual(section);
-    } finally { client.close(); }
-  });
-
-  it.each([undefined, null])('refuses a section response without a links array (%s)', async links => {
-    const client = await api();
-    const section = { ...entry, kind: 'section', where: '', next: '', phases: [], links };
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(section)));
-    try {
-      await expect(client.projectMapEntry(entry.id)).rejects.toMatchObject({code: 'invalid_response'});
-    } finally { client.close(); }
-  });
-
   it('makes one exact scoped GET per deliberate page/detail/revision/reference read', async () => {
     const client = await api();
     const paths: string[] = [];

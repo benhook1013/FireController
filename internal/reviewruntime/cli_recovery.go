@@ -126,7 +126,7 @@ func (d *CLIDriver) recoverOneRawCLI(ctx context.Context, a reviewexec.Attempt) 
 	if err != nil {
 		return err
 	}
-	_, err = RetainCLI(ctx, d.captures, d.engine, d.manager, a, w, record.Capture, record.StartedAt, record.FinishedAt)
+	_, err = retainCLI(ctx, d.captures, d.engine, d.manager, a, w, record.Capture, record.StartedAt, record.FinishedAt, true)
 	return err
 }
 
@@ -144,19 +144,30 @@ func (d *CLIDriver) settleRestartedCLI(ctx context.Context) error {
 		d.restartCursor = ""
 		return nil
 	}
-	d.restartCursor = attempts[len(attempts)-1].AttemptID
 	var failures []error
 	for _, a := range attempts {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
 		if !a.HasEvidence {
 			exists, err := d.captures.Exists(a.AttemptID)
+			if stop := ctx.Err(); stop != nil {
+				return errors.Join(append(failures, stop)...)
+			}
 			if err != nil {
+				d.restartCursor = a.AttemptID
 				failures = append(failures, retainedCLICustodyFailure(ctx, a.AttemptID, err))
 				continue
 			}
 			if exists {
+				d.restartCursor = a.AttemptID
 				continue
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		d.restartCursor = a.AttemptID
 		if _, err := d.engine.SettleRestartedCLI(ctx, a); err != nil {
 			failures = append(failures, err)
 			continue

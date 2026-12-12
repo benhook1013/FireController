@@ -32,14 +32,14 @@ var validStatuses = map[string]bool{
 }
 
 type registration struct {
-	publicProjection func(context.Context, *sql.Tx, string, string) error
+	publicProjection func(context.Context, *sql.Tx, string, []string) error
 }
 
 type Option func(*registration)
 
 // WithPublicProjection supplies the optional publication owner's transactional
 // refresh. Only assignment/status changes can affect approved job cards.
-func WithPublicProjection(refresh func(context.Context, *sql.Tx, string, string) error) Option {
+func WithPublicProjection(refresh func(context.Context, *sql.Tx, string, []string) error) Option {
 	return func(r *registration) { r.publicProjection = refresh }
 }
 
@@ -435,7 +435,7 @@ func getJob(store *core.Store) http.HandlerFunc {
 	}
 }
 
-func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string, string) error) http.HandlerFunc {
+func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string, []string) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scope, err := store.Scope(r, "write")
 		if err != nil {
@@ -581,17 +581,27 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 			if err := appendAssignmentEvents(ctx, tx, scope, current.WorkerID, next); err != nil {
 				return nil, err
 			}
+			var changedJobs []string
+			var recordChange func(string)
+			if projection != nil {
+				recordChange = func(id string) { changedJobs = append(changedJobs, id) }
+				if current.WorkerID != next.WorkerID || current.Status != next.Status {
+					recordChange(jobID)
+				}
+			}
 			if current.Status != "completed" && next.Status == "completed" {
-				if err := releaseDependents(ctx, tx, scope, next.ID, projection); err != nil {
+				if err := releaseDependents(ctx, tx, scope, next.ID, recordChange); err != nil {
 					return nil, err
 				}
 			} else if current.Status == "completed" && next.Status != "completed" {
-				if err := reblockDependents(ctx, tx, scope, next.ID, projection); err != nil {
+				if err := reblockDependents(ctx, tx, scope, next.ID, recordChange); err != nil {
 					return nil, err
 				}
 			}
-			if (current.WorkerID != next.WorkerID || current.Status != next.Status) && projection != nil {
-				if err := projection(ctx, tx, scope.ProjectID, jobID); err != nil {
+			// Refresh once, after all authoritative status and assignment
+			// changes, so public history cannot retain an intermediate state.
+			if len(changedJobs) != 0 {
+				if err := projection(ctx, tx, scope.ProjectID, changedJobs); err != nil {
 					return nil, err
 				}
 			}

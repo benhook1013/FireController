@@ -40,9 +40,7 @@ function validContrast(theme: Record<string, unknown>): boolean {
     const family = key.slice(0, -'_background'.length);
     const foreground = `${family}_text` as ThemeToken;
     if (!Object.hasOwn(defaults.theme, foreground)) continue;
-    if (!pair(foreground, key, 4.5)) return false;
-    // Global focus does not outline either merged color; validate their text pairs.
-    if (family !== 'merged' && !pair('focus', key, 3)) return false;
+    if (!pair(foreground, key, 4.5) || family !== 'merged' && !pair('focus', key, 3)) return false;
     const muted = `${family}_muted` as ThemeToken;
     if (Object.hasOwn(defaults.theme, muted) && !pair(muted, key, 4.5)) return false;
   }

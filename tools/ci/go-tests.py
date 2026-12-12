@@ -47,6 +47,38 @@ def load_durations(path=DURATIONS):
     return result
 
 
+DECLARED = re.compile(r"^func ((?:Test|Example|Fuzz)(?:[^a-z\W]\w*)?)\(", re.M)
+
+
+def declared_tests(package):
+    """Top-level test names declared in a package's _test.go files."""
+    directory = ROOT / relative_package(package)
+    names = set()
+    for path in sorted(directory.glob("*_test.go")):
+        names.update(DECLARED.findall(path.read_text(encoding="utf-8")))
+    names.discard("TestMain")
+    return names
+
+
+def with_declared(durations, declared=declared_tests):
+    """Plan tests a split package declares but the record does not name yet.
+
+    A slice that adds many tests (#139) would otherwise put all of them in the
+    one remainder call at a ten-second estimate. Each new name is planned as
+    its own unit at the package's mean recorded test time, so new tests
+    spread across shards; the remainder still runs anything undeclared.
+    """
+    result = dict(durations)
+    for package in SPLIT_PACKAGES:
+        if package not in durations or not durations[package][1]:
+            continue
+        seconds, tests = durations[package]
+        mean = max(sum(tests.values()) / len(tests), UNKNOWN_TESTS_SECONDS)
+        new = sorted(declared(package) - set(tests))
+        result[package] = (seconds + mean * len(new), {**tests, **{name: mean for name in new}})
+    return result
+
+
 @dataclass(frozen=True)
 class Unit:
     package: str
@@ -195,7 +227,7 @@ def main():
             record(args.directory, DURATIONS, args.run_id)
             return 0
         go = os.environ.get("GO", "go")
-        durations = load_durations()
+        durations = with_declared(load_durations())
         calls = invocations(pack(units_for(packages_from(go), durations))[args.shard], durations)
         if not calls:
             raise ValueError(f"empty Go race shard {args.shard}")

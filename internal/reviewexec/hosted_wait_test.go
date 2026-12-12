@@ -1119,14 +1119,6 @@ func TestHostedContinuationSupersessionUsesAcceptedEventFloor(t *testing.T) {
 				return receipt.ID
 			}
 			prior := request("same-target-before")
-			if kind == "explicit selection" {
-				selectionNext(t, f, &refreshTestReader{})
-				run := selectionRead(t, f, prior)
-				if run.State != "selected" || run.OperationID == "" {
-					t.Fatal("expected a selected same-target operation", run)
-				}
-				timerControl(t, f, run.OperationID, "cancel", "cancel-before-floor")
-			}
 			var accepted int64
 			if err := f.store.DB().QueryRow(`SELECT sequence FROM events WHERE project_id=? AND resource_id=?
 				AND event_type IN('review.requested','review.selection_requested')`, attemptProject, prior).Scan(&accepted); err != nil || accepted <= 0 {
@@ -1144,12 +1136,20 @@ func TestHostedContinuationSupersessionUsesAcceptedEventFloor(t *testing.T) {
 					t.Fatalf("event floor %d: superseded=%t, want %t, err=%v", floor, got, want, err)
 				}
 			}
+			// At the exact acceptance boundary an explicit selection has
+			// not created a separate, legitimately newer child request.
+			check(accepted, false)
+			if kind == "explicit selection" {
+				selectionNext(t, f, &refreshTestReader{})
+				run := selectionRead(t, f, prior)
+				if run.State != "selected" || run.OperationID == "" {
+					t.Fatal("expected a selected same-target operation", run)
+				}
+				timerControl(t, f, run.OperationID, "cancel", "cancel-before-floor")
+			}
 			var floor int64
 			if err := f.store.DB().QueryRow("SELECT max(sequence) FROM events").Scan(&floor); err != nil || floor < accepted {
 				t.Fatalf("missing archived cutoff: %d %v", floor, err)
-			}
-			if kind == "native request" {
-				check(accepted, false)
 			}
 			check(floor, false)
 			check(floor+1, false)
@@ -1208,5 +1208,9 @@ func TestHostedContinuationKeepsOrdinaryRoutedFindingWait(t *testing.T) {
 	run.OperationID = "already-owned"
 	if continuationSelectionWait(run) {
 		t.Fatal("an owned operation is not a read-only selection")
+	}
+	run = Run{Channel: "hosted", State: "held", Reason: "predecessor_unfinished"}
+	if !continuationSelectionWait(run) {
+		t.Fatal("an unfinished predecessor stranded a read-only continuation")
 	}
 }

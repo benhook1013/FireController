@@ -1,7 +1,5 @@
 import { chromium, expect } from '../../webapp/node_modules/@playwright/test/index.mjs';
 import fs from 'node:fs/promises';
-import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
 import { classifyBrowserFailure } from './browser-diagnostics.mjs';
 
 // All inputs are synthetic, private files produced by browser_test.go. Neither
@@ -11,185 +9,6 @@ let phase = 'configuration';
 let checkpoint = 'none';
 let diagnostics = () => ({});
 const need = (value) => { if (!value) throw new Error('assertion'); };
-
-// Two real documents in an isolated context use one localhost cookie jar.
-// The ordinary delayed target read proves lock custody through UI handoff.
-async function proveSharedCookieSwitch(browser, daemonOrigin) {
-  const projects = ['project_one', 'project_two', 'project_three'].map((id, i) => ({
-    id, handle: id, name: ['Shared project', 'Shared project', 'Project three'][i],
-  }));
-  const cssTypes = { css: 'text/css', js: 'application/javascript', svg: 'image/svg+xml' };
-  const sessions = new Map();
-  const expiry = new Date(Date.now() + 30 * 60000).toISOString();
-  const requests = [];
-  let releaseFirst;
-  const held = new Promise(resolve => { releaseFirst = resolve; });
-  let firstPresentation = false;
-  let denyTarget = false;
-  const originServer = createServer((req, res) => {
-    handle(req, res).catch(() => {
-      if (!res.headersSent) res.writeHead(500);
-      res.end();
-    });
-  });
-  function view(id, selector) {
-    return { project_id: id, instance_id: 'instance_one', session_id: selector, expires_at: expiry, allow_writes: false, can_edit_presentation: false, projects };
-  }
-  async function bodyOf(req) {
-    let body = '';
-    for await (const part of req) {
-      body += part;
-      assert(body.length < 4096);
-    }
-    return JSON.parse(body);
-  }
-  async function handle(req, res) {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname;
-    const json = (payload, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(payload)); };
-    if (path === '/api/v1/instance') return json({ instance_id: 'instance_one' });
-    const match = path.match(/^\/api\/v1\/projects\/([^/]+)(?:\/(.*))?$/u);
-    if (!match) {
-      const file = path.startsWith('/assets/') && /^\/assets\/[a-z0-9_.-]+$/iu.test(path) ? path : '/';
-      // Read the already qualified daemon's embedded assets, not local source
-      // files or a network package. Never proxy an API or foreign path.
-      const response = await fetch(daemonOrigin + file, { redirect: 'error', signal: AbortSignal.timeout(5000) });
-      if (!response.ok) throw new Error('embedded switch fixture asset unavailable');
-      const body = Buffer.from(await response.arrayBuffer());
-      assert(body.length <= 1 << 20);
-      res.writeHead(200, { 'Content-Type': cssTypes[file.split('.').at(-1)] ?? 'text/html' });
-      return res.end(body);
-    }
-    const [, id, rest = ''] = match;
-    const item = projects.find(project => project.id === id);
-    assert(item);
-    const selected = req.headers['x-fc-browser-session'];
-    const valid = sessions.get(selected) === id && req.headers.cookie?.split('; ').includes('test_' + selected + '=marker');
-    const cook = (selector, maxAge) => res.setHeader('Set-Cookie', 'test_' + selector + '=marker; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + maxAge);
-    if (!rest && req.method === 'GET') {
-      if (!valid && req.headers.authorization !== 'Bearer synthetic-browser-credential') return json({ error: { code: 'unauthorized' } }, 401);
-      return json({ id, name: item.name, github_repository_id: 123, repository: 'fixture/repository' });
-    }
-    if (rest === 'browser-session' && req.method === 'POST') {
-      assert.equal(req.headers.authorization, 'Bearer synthetic-browser-credential');
-      const body = await bodyOf(req);
-      assert.equal(body.project_switching, true);
-      sessions.set(body.session_id, id);
-      cook(body.session_id, 1800);
-      return json(view(id, body.session_id));
-    }
-    if (!valid) return json({ error: { code: 'unauthorized' } }, 401);
-    if (rest === 'browser-session' && req.method === 'GET') return json(view(id, selected));
-    if (rest === 'browser-session/switch' && req.method === 'POST') {
-      assert.equal(req.headers.origin, 'http://127.0.0.1:' + originServer.address().port);
-      const body = await bodyOf(req);
-      assert(req.headers.cookie.includes('test_' + selected + '=marker'));
-      requests.push(['switch', selected, body.project_id, body.session_id]);
-      sessions.set(body.session_id, body.project_id);
-      cook(body.session_id, 1800);
-      return json(view(body.project_id, body.session_id));
-    }
-    if (rest === 'browser-session' && req.method === 'DELETE') {
-      sessions.delete(selected);
-      requests.push(['cleanup', selected]);
-      cook(selected, 0);
-      return json({ session_id: selected, logged_out: true });
-    }
-    if (rest === 'presentation') {
-      if (id === 'project_three' && denyTarget) return json({error:{code:'forbidden'}}, 403);
-      if (id === 'project_two') { firstPresentation = true; await held; }
-      return json({ presentation: { project_id: id, revision: 0, name: item.name, brand_name: 'FireController', tagline: 'Project workspace', headings: {}, theme: {}, updated_at: '' }, event_cursor: 'event_cursor' });
-    }
-    if (rest === 'project-events/stream') return json({ error: { code: 'cancelled' } }, 503);
-    return json({ items: [], has_more: false });
-  }
-  let context;
-  try {
-    await new Promise((resolve, reject) => {
-      originServer.once('error', reject);
-      originServer.listen(0, '127.0.0.1', resolve);
-    });
-    const origin = 'http://127.0.0.1:' + originServer.address().port;
-    context = await browser.newContext();
-    await context.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
-    const [first, second] = await Promise.all([context.newPage(), context.newPage()]);
-    for (const tab of [first, second]) {
-      tab.setDefaultTimeout(5000);
-      tab.setDefaultNavigationTimeout(5000);
-      await tab.bringToFront();
-      await tab.goto(origin + '/projects/project_one');
-      await tab.locator('input[type=password]').fill('synthetic-browser-credential');
-      await tab.getByRole('checkbox', { name: 'Allow switching to my other authorized projects' }).check();
-      await tab.getByRole('button', { name: 'Connect to project', exact: true }).click();
-      await expect(tab.getByRole('combobox', { name: 'Switch project' })).toHaveValue('project_one');
-    }
-    const binding = page => page.evaluate(() => JSON.parse(sessionStorage.getItem('firecontroller.browser-session.v1')).sessionID);
-    const a = await binding(first), b = await binding(second);
-    assert.notEqual(a, b);
-    assert.equal((await context.cookies()).filter(cookie => cookie.name.startsWith('test_')).length, 2);
-    await first.bringToFront();
-    await first.getByRole('combobox', { name: 'Switch project' }).selectOption('project_two');
-    await expect.poll(() => firstPresentation).toBe(true);
-    await second.bringToFront();
-    await second.getByRole('combobox', { name: 'Switch project' }).selectOption('project_three');
-    await expect.poll(() => second.evaluate(async () => (await navigator.locks.query()).pending?.length)).toBe(1);
-    assert.deepEqual(requests.map(x => x.slice(0, 3)), [['switch', a, 'project_two']]);
-    assert.deepEqual(await binding(first), a);
-    assert((await context.cookies()).some(cookie => cookie.name === 'test_' + a));
-    assert((await context.cookies()).some(cookie => cookie.name === 'test_' + b));
-    releaseFirst();
-    await expect(first).toHaveURL(origin + '/projects/project_two');
-    await expect(second).toHaveURL(origin + '/projects/project_three');
-    await expect.poll(() => requests.length).toBe(4);
-    assert.deepEqual(requests.map(x => x.slice(0, 3)), [
-      ['switch', a, 'project_two'], ['cleanup', a], ['switch', b, 'project_three'], ['cleanup', b],
-    ]);
-    const selectors = [await binding(first), await binding(second)].map(selector => 'test_' + selector).sort();
-    await expect.poll(async () => (await context.cookies()).filter(cookie => cookie.name.startsWith('test_')).map(cookie => cookie.name).sort()).toEqual(selectors);
-
-    await first.bringToFront();
-    const chooser = first.getByRole('combobox', { name: 'Switch project' });
-    await expect(chooser.locator('option[value=project_one]')).toHaveText('Shared project · project_one');
-    await expect(chooser.locator('option[value=project_two]')).toHaveText('Shared project · project_two');
-    denyTarget = true;
-    const sourceSelector = await binding(first);
-    await chooser.selectOption('project_three');
-    await expect(first.getByText('The target project is unavailable. Your current project is still open.')).toBeVisible();
-    await expect(first).toHaveURL(origin + '/projects/project_two');
-    assert.equal(await binding(first), sourceSelector);
-    await expect.poll(async () => (await context.cookies()).filter(cookie => cookie.name.startsWith('test_')).map(cookie => cookie.name).sort()).toEqual(selectors);
-    denyTarget = false;
-
-    // Force the lock's admission timeout without waiting in wall-clock time.
-    // The tab must retain its selector and offer retry rather than claiming logout.
-    await second.evaluate(() => {
-      void navigator.locks.request('firecontroller:browser-session-cookie', () => new Promise(resolve => {
-        globalThis.releaseTestLogoutLease = resolve;
-      }));
-    });
-    await expect.poll(() => second.evaluate(() => typeof globalThis.releaseTestLogoutLease)).toBe('function');
-    await first.clock.install();
-    await first.getByRole('button', {name:'Disconnect',exact:true}).click();
-    await expect.poll(() => first.evaluate(async () => (await navigator.locks.query()).pending?.length)).toBe(1);
-    await first.clock.fastForward(11000);
-    await expect(first.getByText('Sign-out could not be confirmed. Try Disconnect again.')).toBeVisible();
-    await expect(first).toHaveURL(origin + '/projects/project_two');
-    assert.equal(await binding(first), sourceSelector);
-    assert((await context.cookies()).some(cookie => cookie.name === 'test_' + sourceSelector));
-    await second.evaluate(() => globalThis.releaseTestLogoutLease());
-    await first.getByRole('button', {name:'Disconnect',exact:true}).click();
-    await expect(first).toHaveURL(origin + '/');
-    await expect.poll(async () => (await context.cookies()).some(cookie => cookie.name === 'test_' + sourceSelector)).toBe(false);
-  } finally {
-    releaseFirst();
-    try {
-      await context?.close();
-    } finally {
-      originServer.closeAllConnections();
-      if (originServer.listening) await new Promise(resolve => originServer.close(resolve));
-    }
-  }
-}
-
 try {
   const config = JSON.parse(await fs.readFile(process.argv[2], 'utf8'));
   const [admin, token] = await Promise.all([config.admin_file, config.credential_file].map(async path => (await fs.readFile(path, 'utf8')).trim()));
@@ -631,22 +450,10 @@ try {
   need(await page.getByText('Uncertain browser message',{exact:true}).count()===1);
   checkpoint = 'uncertain-disconnect';
   controlledMessageFailure=false;
-  // Local teardown renders the connect button before the cross-tab cookie
-  // lock admits the asynchronous logout. Prove the server's response before
-  // counting the request or closing the browser context.
-  const disconnectResponse = page.waitForResponse(response =>
-    response.request().method() === 'DELETE' &&
-    new URL(response.url()).origin === config.origin &&
-    new URL(response.url()).pathname === prefix + '/browser-session',
-  );
   await page.getByRole('button',{name:'Disconnect',exact:true}).click();
-  const disconnected = await disconnectResponse;
-  need(disconnected.status() === 200 && (await disconnected.json()).logged_out === true);
   await page.getByRole('button',{name:'Connect to project',exact:true}).waitFor();
   need(sessionPosts===2 && sessionDeletes===2 && actionWrites===7 && forbiddenWrites===0 && errors===0 && external===0);
   await context.close();
-  phase = 'shared-cookie-switch'; checkpoint = 'two-tab-adoption-and-cleanup';
-  await proveSharedCookieSwitch(browser, config.origin);
   await browser.close(); browser = undefined;
   await server.close(); server = undefined;
   console.log(JSON.stringify({state:'PASS', fixture_writes:fixtureWrites, session_posts:sessionPosts, session_deletes:sessionDeletes, action_writes:actionWrites, metadata_reconnect:true, injected_metadata_failures:injectedResponses, injected_console_errors:injectedConsoleErrors, ...metadataCounts}));

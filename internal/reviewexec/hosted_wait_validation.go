@@ -13,7 +13,7 @@ import (
 func ValidateOperationWaitsSnapshot(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT coalesce(o.project_id,''),w.operation_id FROM review_operation_waits w LEFT JOIN review_operations o ON o.id=w.operation_id
 		UNION SELECT project_id,id FROM review_operations WHERE reason IN (?,?,?)
-		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason IN (?,?,?)
+		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason IN (?,?,?,'intent_source_changed')
 		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a
 		LEFT JOIN review_operations o ON o.id=a.operation_id
 		JOIN review_execution_transitions t ON t.attempt_id=a.id
@@ -82,7 +82,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 	foundDraft := false
 	foundBusy := false
 	foundSource := false
-	foundGate, foundUnused := false, false
+	foundGate, foundUnused, foundReplacement := false, false, false
 	for _, id := range ids {
 		a, err := readAttempt(ctx, tx, o.ProjectID, id)
 		if err != nil {
@@ -98,6 +98,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 		if replacement, err := historicalIntentReplacement(ctx, tx, o, a); err != nil {
 			return waitDependencyError(err)
 		} else if replacement {
+			foundReplacement = true
 			continue
 		}
 		if a.State == "cancelled" && hasBaseline {
@@ -211,7 +212,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			return waitUnavailable()
 		}
 	}
-	if !foundCurrent || o.Reason == sourceGateReason && !foundGate || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundDraft && !foundSource && !foundBusy && !foundUnused {
+	if !foundCurrent || o.Reason == sourceGateReason && !foundGate || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundDraft && !foundSource && !foundBusy && !foundUnused && !foundReplacement {
 		return waitUnavailable()
 	}
 	if hasBaseline {

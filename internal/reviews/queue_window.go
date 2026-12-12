@@ -462,8 +462,20 @@ func ValidPriorityPulls(pulls []int64) bool {
 	return true
 }
 
+type retainedQueuePriorityError struct{ error }
+
+func (e *retainedQueuePriorityError) Unwrap() error { return e.error }
+
+// IsRetainedQueuePriorityError reports malformed persisted priority data, not a failed SQL read.
+func IsRetainedQueuePriorityError(err error) bool {
+	var priority *retainedQueuePriorityError
+	return errors.As(err, &priority)
+}
+
 func unavailableQueuePriority() error {
-	return core.Fail("storage_unavailable", "Stored review queue priority is unavailable.", 503)
+	return &retainedQueuePriorityError{
+		core.Fail("storage_unavailable", "Stored review queue priority is unavailable.", 503),
+	}
 }
 
 func decodeQueuePriority(result *QueuePriority, raw sql.NullString) error {

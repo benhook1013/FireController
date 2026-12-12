@@ -143,6 +143,10 @@ func resolvePreparationSource(ctx context.Context, engine *reviewexec.Engine, re
 	request.HeadSHA = pull.HeadSHA
 	verified, replacementErr := reviewexec.ResolveSource(ctx, reads, repositoryID, configuration, request)
 	if replacementErr != nil {
+		var provider *reviewprovider.Error
+		if errors.As(replacementErr, &provider) && ((provider.Code == "provider_rate_limited" && !provider.OutcomeUnknown) || (operation.Channel == "cli" && provider.RetryableSourceRead())) {
+			return plan, predecessors, replacementErr
+		}
 		return plan, predecessors, err
 	}
 	return plan, predecessors, &reviewexec.IntentSourceChanged{Source: reviewexec.SourceObservation{

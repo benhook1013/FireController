@@ -34,21 +34,3 @@
 .review-round.review-outcome-active .review-channel,.review-round.review-outcome-posting .review-channel,.review-round.review-outcome-prepared .review-channel{color:var(--fc-parked_text,#a25a4b)}
 .review-round.review-outcome-active .review-warning,.review-round.review-outcome-posting .review-warning,.review-round.review-outcome-prepared .review-warning{color:var(--fc-parked_text,#9d592d)}
 .review-round.review-outcome-active:hover,.review-round.review-outcome-posting:hover,.review-round.review-outcome-prepared:hover{background:var(--fc-parked_background,#f4dfd5)}
-
-/* Retained merged review roles, shared with the service palette. */
-.badge.review-merged-badge{background:var(--fc-merged_background,#f2ebf8);color:var(--fc-merged_text,#392451)}
-.review-merged-row .review-number{background:var(--fc-merged_rail,#7042a0);color:var(--fc-merged_rail_text,#ffffff)}
-
-/* Configured merged rows use their paired foreground and background; retain default row fallbacks. */
-.review-merged-row{background:var(--fc-merged_background,transparent);color:var(--fc-merged_text,inherit)}
-.review-merged-row .review-pull-heading h3 a{color:var(--fc-merged_text,var(--fc-surface_text,#332d37))}
-.review-merged-row .review-pull-heading h3 a:hover{color:var(--fc-merged_text,var(--fc-accent_background,#a4282c))}
-.review-merged-row .review-pull-facts{color:var(--fc-merged_text,var(--fc-surface_muted,#82727a))}
-.review-merged-row .review-head{color:var(--fc-merged_text,var(--fc-surface_muted,#96858a))}
-.review-merged-row .review-head code{color:var(--fc-merged_text,var(--fc-surface_muted,#6b5964))}
-.review-merged-row>.detail-link{color:var(--fc-merged_text,var(--fc-accent_background,#a51e28))}
-.review-merged-row :is(a,button,input,select,summary):focus-visible{
-  background:var(--fc-merged_background,#f2ebf8);color:var(--fc-merged_text,#392451);
-  outline:3px solid var(--fc-merged_text,#392451);outline-offset:-3px;
-}
-.review-group-label{font-size:.75rem;font-weight:650;overflow-wrap:anywhere;min-width:0}
