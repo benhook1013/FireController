@@ -115,27 +115,57 @@ func (m *Manager) capacityDestinationKeys(ctx context.Context) (string, error) {
 	return string(encoded), nil
 }
 
+// sameCapacityDestination verifies directory identity for read-only alias use.
+func (m *Manager) sameCapacityDestination(ctx context.Context, path string, root os.FileInfo) bool {
+	stat := os.Stat
+	if path == m.config.Destination {
+		stat = os.Lstat
+	}
+	current, err := stat(path)
+	return err == nil && current.IsDir() && os.SameFile(root, current) && ctx.Err() == nil
+}
+
 // A bounded byte total charges set-aside copies without trusting their
 // contents. An unreadable directory is not attributed zero bytes.
 func (m *Manager) setAsideBytes(ctx context.Context, budget int64) (int64, error) {
-	rows, err := m.store.DB().QueryContext(ctx, `SELECT u.bundle_id
+	destinations, err := m.capacityDestinationKeys(ctx)
+	if err != nil {
+		return 0, err
+	}
+	// Bundle IDs are globally unique in the ledger. A physical directory's
+	// child with this ID can appear under multiple parent spellings, but its
+	// exact receipt contributes only one row to this query.
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT u.bundle_id,u.destination
 	FROM managed_backup_unusable u JOIN managed_backup_bundles b ON b.id=u.bundle_id
 	 AND b.destination=u.destination AND b.source_instance_id=u.source_instance_id
 	 AND b.manifest_sha256=u.manifest_sha256 AND b.state='retained'
-	WHERE u.destination=? AND u.source_instance_id=?`, m.config.Destination, m.store.InstanceID())
+	WHERE u.destination IN (SELECT value FROM json_each(?)) AND u.source_instance_id=?`, destinations, m.store.InstanceID())
 	if err != nil {
 		return 0, unavailable()
 	}
 	defer rows.Close()
 	remaining := budget
+	var root os.FileInfo
 	for rows.Next() {
-		var id string
-		if rows.Scan(&id) != nil || !backupID.MatchString(id) {
+		var id, destination string
+		if rows.Scan(&id, &destination) != nil || !backupID.MatchString(id) {
 			return 0, invalid()
 		}
-		path := filepath.Join(m.config.Destination, id)
+		if root == nil {
+			root, err = os.Lstat(m.config.Destination)
+			if err != nil || !root.IsDir() {
+				return 0, unavailable()
+			}
+		}
+		if !m.sameCapacityDestination(ctx, destination, root) {
+			return 0, unavailable()
+		}
+		path := filepath.Join(destination, id)
 		_, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) && ctx.Err() == nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if !m.sameCapacityDestination(ctx, destination, root) {
+				return 0, unavailable()
+			}
 			continue
 		}
 		if err != nil {
@@ -145,12 +175,15 @@ func (m *Manager) setAsideBytes(ctx context.Context, budget int64) (int64, error
 		if err != nil {
 			return 0, err
 		}
+		if !m.sameCapacityDestination(ctx, destination, root) || !m.sameCapacityDestination(ctx, m.config.Destination, root) {
+			return 0, unavailable()
+		}
 		if size >= remaining {
 			return budget, nil
 		}
 		remaining -= size
 	}
-	if rows.Err() != nil || ctx.Err() != nil {
+	if rows.Err() != nil || ctx.Err() != nil || root != nil && !m.sameCapacityDestination(ctx, m.config.Destination, root) {
 		return 0, unavailable()
 	}
 	return budget - remaining, nil
@@ -315,7 +348,7 @@ func (m *Manager) retainedByteBudgetForDestinations(ctx context.Context, destina
 		return false, unavailable()
 	}
 	if len(absent) > 0 {
-		witness, err := m.managedDestinationWitness(ctx, absent[0])
+		witness, err := m.managedDestinationWitness(ctx, absent[0], destinations)
 		if err != nil || !os.SameFile(rootBefore, witness) {
 			return false, unavailable()
 		}
@@ -398,7 +431,7 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 		if err != nil || missing == "" {
 			return err
 		}
-		_, err = m.managedDestinationWitness(ctx, missing)
+		_, err = m.managedDestinationWitness(ctx, missing, destinations)
 		return err
 	}
 	reached, err := m.retainedByteBudgetForDestinations(ctx, destinations)
