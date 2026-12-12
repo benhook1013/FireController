@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -122,24 +121,59 @@ func TestDeferredMaintenanceCompletesBeforeNewSnapshot(t *testing.T) {
 	}
 }
 
-func TestDeferredMaintenanceTrueErrorBlocksNewGrowth(t *testing.T) {
-	f, m := deferredFixture(t)
-	bundles := retainedIntegrityBundles(t, m)
-	if e := os.WriteFile(filepath.Join(bundles[0].destination, bundles[0].id, "manifest.json"), []byte("corrupt keeper"), 0600); e != nil {
-		t.Fatal(e)
-	}
-	m.create = func(context.Context, *core.Store, string, string) (createdBundle, error) {
-		t.Fatal("created despite failed keeper proof")
-		return createdBundle{}, nil
-	}
-	for i := 0; i < 2; i++ {
-		if e := m.attempt(t.Context()); e == nil {
-			t.Fatal("true corruption masked")
-		}
-	}
-	status, e := ReadStatus(t.Context(), f.dir)
-	if e != nil || status.Retention.State != "failed" || status.Retention.Reason != "backup_retention_failed" {
-		t.Fatal(status, e)
+func TestInconclusiveKeeperGrowthRespectsRetainedBudget(t *testing.T) {
+	for _, atBudget := range []bool{false, true} {
+		t.Run(map[bool]string{false: "under budget", true: "at budget"}[atBudget], func(t *testing.T) {
+			f, m := deferredFixture(t)
+			bundles := retainedIntegrityBundles(t, m)
+			// The exact historical copy is registered, but this process
+			// cannot prove its restore semantics.
+			registerLegacyKeeperForRetention(t, m, bundles[0])
+			if atBudget {
+				var sum int64
+				for _, b := range bundles {
+					size, err := bundleDiskBytes(t.Context(), filepath.Join(b.destination, b.id))
+					if err != nil {
+						t.Fatal(err)
+					}
+					sum += size
+				}
+				cfg := m.config
+				cfg.MaxBytes = sum
+				var err error
+				m, err = NewManager(f.store, f.dir, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			creates := 0
+			m.create = func(context.Context, *core.Store, string, string) (createdBundle, error) {
+				creates++
+				return createdBundle{}, unavailable()
+			}
+			m.remove = func(context.Context, string, Manifest) error {
+				t.Fatal("inconclusive keeper check admitted a deletion")
+				return nil
+			}
+			if err := m.attempt(t.Context()); err == nil {
+				t.Fatal("failed attempt was masked")
+			}
+			want := 1
+			if atBudget {
+				want = 0
+			}
+			if creates != want {
+				t.Fatalf("creation attempts: got %d, want %d", creates, want)
+			}
+			var exclusions int
+			if err := f.store.DB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM managed_backup_unusable").Scan(&exclusions); err != nil || exclusions != 0 {
+				t.Fatalf("inconclusive verification recorded %d exclusions: %v", exclusions, err)
+			}
+			status, err := ReadStatus(t.Context(), f.dir)
+			if err != nil || status.Retention == nil || status.Retention.State != "failed" || status.Retention.Reason != "backup_retention_failed" {
+				t.Fatal(status, err)
+			}
+		})
 	}
 }
 

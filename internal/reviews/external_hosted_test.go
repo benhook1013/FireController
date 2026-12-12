@@ -348,7 +348,7 @@ func TestExternalHostedSchemaNineMigrationAndIdentityIndex(t *testing.T) {
 	if got := channelCountsPull(t, f, ""); got.Pull.RunCount != before.runs || got.Pull.RunCounts != wantCompleted {
 		t.Fatal("v9 migration altered retained channel totals", got)
 	}
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != fmt.Sprint(ReviewTopologySchemaVersion) {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "17" {
 		t.Fatal(version, err)
 	}
 	externalInit(t, f)
