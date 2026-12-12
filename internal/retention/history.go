@@ -11,6 +11,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewqueueprojection"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 type historyKind struct {
@@ -415,12 +416,21 @@ func pruneActiveQueueProjections(ctx context.Context, p *pass, project string, f
 }
 
 func shiftHistoryMemberships(ctx context.Context, p *pass, k historyKind, project string, floor int64) error {
-	// One membership plus at most one current reference: count both against
-	// the transaction budget. Deferred FK checking validates the atomic pair.
-	limit := BatchRows / 2
+	// Count the membership, current pointer and any installed worker front
+	// against one transaction budget. Move all three atomically.
 	for {
+		limit := BatchRows / 2
 		var n int64
 		err := p.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			var shiftWorkerFront bool
+			if k.current == "review_current_runs" {
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:'||? AND value='1')`, reviews.RunOrderBasisDomain).Scan(&shiftWorkerFront); err != nil {
+					return err
+				}
+				if shiftWorkerFront {
+					limit = BatchRows / 3
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `PRAGMA defer_foreign_keys=ON`); err != nil {
 				return err
 			}
@@ -457,8 +467,20 @@ func shiftHistoryMemberships(ctx context.Context, p *pass, k historyKind, projec
 			for _, row := range candidates {
 				condition := "project_id=? AND start_revision=? AND " + strings.Join(eq, " AND ")
 				args := append([]any{floor, project, row.start}, row.key...)
-				if _, err = tx.ExecContext(ctx, "UPDATE "+ident(k.current)+" SET start_revision=? WHERE "+condition, args...); err != nil {
+				updated, err := tx.ExecContext(ctx, "UPDATE "+ident(k.current)+" SET start_revision=? WHERE "+condition, args...)
+				if err != nil {
 					return err
+				}
+				if shiftWorkerFront {
+					changed, err := updated.RowsAffected()
+					if err != nil {
+						return err
+					}
+					if changed == 1 {
+						if _, err := tx.ExecContext(ctx, `UPDATE review_worker_run_front SET start_revision=? WHERE project_id=? AND start_revision=? AND id=?`, args...); err != nil {
+							return err
+						}
+					}
 				}
 				if _, err = tx.ExecContext(ctx, "UPDATE "+ident(k.members)+" SET start_revision=? WHERE rowid=?", floor, row.id); err != nil {
 					return err
