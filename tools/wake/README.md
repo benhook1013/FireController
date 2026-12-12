@@ -44,3 +44,13 @@ journalctl --user -u fc-wake -f                           # watch wakes
 When `systemctl --user` cannot reach the user service manager (on WSL its control socket `$XDG_RUNTIME_DIR/systemd/private` can be replaced by a dead socket file, and Ubuntu has no user D-Bus unless `dbus-user-session` is installed), `install.sh` stops the running helper instead and lets `Restart=always` start the new binary, then confirms the new process. A changed unit file then waits for the next `daemon-reload` or WSL restart.
 
 A routine bound to a claude.ai project chat is not listed at claude.ai/code/routines, so no token can be made for it. List it in `routine_runs` instead (`"*"` covers every routine a worker claims, for a machine that is the only one holding the login): the helper runs it with this machine's Claude Code login (`POST /v1/code/triggers/{id}/run`, read from `~/.claude/.credentials.json`, never refreshed by the helper). Such a routine accepts no caller text, so the chat gets the routine's stored prompt. An expired login raises `wake_failed`; starting Claude Code refreshes it.
+
+## Start a chat for a new worker
+
+`fc-wake -launch` starts a new Codex chat on the shared app-server (`codex app-server daemon`), so a new worker needs no hand-made chat or paste. The chat appears in the Codex app under the project of its folder, named as given, and its first message runs at once:
+
+```sh
+fc-wake -launch -cwd /abs/project/checkout -name "Worker name" -message-file /private/first-message.txt [-model MODEL] [-effort EFFORT]
+```
+
+It prints `{"thread_id": ..., "started": true}` once the first turn is running and exits; the app-server keeps running the turn. Model and reasoning effort are fixed when the chat is created (omit them for the user's defaults). The first message is sent with no per-turn overrides, and wakes send text only, so nothing later changes the chat's settings. The first message is normally the worker's onboarding text: who it is, which tools to use, claim wakes with `worker_wake_location_claim`, then read and do its assigned job. See the onboarding skill's "Add a worker for a new chat".
