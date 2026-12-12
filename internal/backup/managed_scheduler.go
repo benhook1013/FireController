@@ -201,8 +201,27 @@ func NewManager(store *core.Store, dataDir string, cfg ScheduleConfig) (*Manager
 					origin = old.SourceInstanceID
 				}
 				s.LastAttempt = &AttemptStatus{StartedAt: s.LastAttempt.StartedAt, FinishedAt: managedFinish(s.LastAttempt.StartedAt, now), State: "interrupted", Reason: "backup_interrupted", SourceInstanceID: origin}
-			} else if s.LastAttempt != nil && s.LastAttempt.State == "complete" && !retentionSettledAfter(s.Retention, s.LastAttempt.FinishedAt) {
-				s.Retention = &RetentionStatus{AttemptedAt: managedStamp(now), State: "failed", Reason: "backup_retention_interrupted"}
+			} else if s.LastAttempt != nil && s.LastAttempt.State == "complete" {
+				// Modern running records have a durable scoped pending bit.
+				// A warning carried forward at registration belongs to the
+				// preceding phase even if its wall time appears later.
+				interrupted := !retentionSettledAfter(s.Retention, s.LastAttempt.FinishedAt)
+				if currentGeneration && old.Configuration.Destination != "" {
+					var pending int
+					err := tx.QueryRowContext(ctx, `SELECT pending FROM managed_backup_retention_scopes WHERE source_instance_id=? AND destination=?`,
+						store.InstanceID(), old.Configuration.Destination).Scan(&pending)
+					if err == nil {
+						if pending != 0 && pending != 1 {
+							return invalid()
+						}
+						interrupted = pending == 1
+					} else if !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+				}
+				if interrupted {
+					s.Retention = &RetentionStatus{AttemptedAt: managedStamp(now), State: "failed", Reason: "backup_retention_interrupted"}
+				}
 			}
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE managed_backup_bundles SET state='cleanup_failed' WHERE state='deleting' AND source_instance_id=?`, store.InstanceID()); err != nil {

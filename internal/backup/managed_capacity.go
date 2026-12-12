@@ -2,7 +2,6 @@ package backup
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"io"
 	"io/fs"
@@ -276,6 +275,33 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+func (m *Manager) firstMissingRetainedRoot(ctx context.Context) (string, error) {
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles
+		WHERE destination=? AND source_instance_id=? AND state='retained'
+		ORDER BY sequence DESC`, m.config.Destination, m.store.InstanceID())
+	if err != nil {
+		return "", unavailable()
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil || !backupID.MatchString(id) || ctx.Err() != nil {
+			return "", unavailable()
+		}
+		info, err := os.Lstat(filepath.Join(m.config.Destination, id))
+		if errors.Is(err, os.ErrNotExist) {
+			return id, nil
+		}
+		if err != nil || !info.IsDir() {
+			return "", unavailable()
+		}
+	}
+	if rows.Err() != nil || ctx.Err() != nil {
+		return "", unavailable()
+	}
+	return "", nil
+}
+
 // Unresolved deletion custody belongs to the selected destination, not the
 // latest singleton maintenance status. Available bytes cannot release it.
 func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
@@ -300,28 +326,14 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 		return unavailable()
 	}
 	if !setAside {
-		// Normal retention still allows a new snapshot to replace an
-		// oversized keeper. Check destination presence without applying
-		// the special set-aside byte threshold to ordinary creation.
-		var newest string
-		err := m.store.DB().QueryRowContext(ctx, `SELECT id FROM managed_backup_bundles
-			WHERE destination=? AND source_instance_id=? AND state='retained'
-			ORDER BY sequence DESC LIMIT 1`, m.config.Destination, m.store.InstanceID()).Scan(&newest)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil || !backupID.MatchString(newest) {
-			return unavailable()
-		}
-		info, err := os.Lstat(filepath.Join(m.config.Destination, newest))
-		if errors.Is(err, os.ErrNotExist) {
-			_, err = m.managedDestinationWitness(ctx, newest)
+		// Check receipt paths, not the byte threshold: ordinary retention
+		// can still replace a verified oversized keeper.
+		missing, err := m.firstMissingRetainedRoot(ctx)
+		if err != nil || missing == "" {
 			return err
 		}
-		if err != nil || !info.IsDir() {
-			return unavailable()
-		}
-		return nil
+		_, err = m.managedDestinationWitness(ctx, missing)
+		return err
 	}
 	reached, err := m.retainedByteBudgetReached(ctx)
 	if err != nil {
