@@ -416,6 +416,7 @@ func (m *Manager) attempt(parent context.Context) error {
 		return readErr
 	}
 	carryKeeperWarning := false
+	requireRetainedBudget := false
 	if pending {
 		// Keep the existing fail-closed rule for legacy data with no recorded creation.
 		if prior == nil || prior.Status.LastAttempt == nil {
@@ -435,6 +436,7 @@ func (m *Manager) attempt(parent context.Context) error {
 				return err
 			}
 			carryKeeperWarning = outcome.keeperSetAside
+			requireRetainedBudget = true
 		}
 	}
 
@@ -451,9 +453,13 @@ func (m *Manager) attempt(parent context.Context) error {
 		return err
 	}
 	var result createdBundle
-	err = m.admitSnapshotGrowth(ctx)
+	witness, err := m.admitSnapshotGrowth(ctx, requireRetainedBudget)
 	if err == nil {
-		result, err = m.create(ctx, m.store, m.dataDir, m.config.Destination)
+		creationContext := ctx
+		if witness != nil {
+			creationContext = context.WithValue(ctx, managedDestinationWitnessKey{}, witness)
+		}
+		result, err = m.create(creationContext, m.store, m.dataDir, m.config.Destination)
 	}
 	if err == nil {
 		// Creation already verified these exact bytes. Settlement must not use
