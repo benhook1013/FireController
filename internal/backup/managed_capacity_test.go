@@ -419,7 +419,7 @@ func TestManagedBundleCapacityCountsAcrossDirectoryBatches(t *testing.T) {
 	}
 }
 
-func TestManagedMissingSoleCopyDoesNotPreventReplacement(t *testing.T) {
+func TestManagedMissingSoleCopyHoldsUntilDestinationCanBeVerified(t *testing.T) {
 	f, m := newManagedFixture(t, 1)
 	if err := m.attempt(t.Context()); err != nil {
 		t.Fatal(err)
@@ -428,28 +428,39 @@ func TestManagedMissingSoleCopyDoesNotPreventReplacement(t *testing.T) {
 	if err != nil || prior.LastSuccess == nil {
 		t.Fatal(prior, err)
 	}
-	if err := os.Rename(prior.LastSuccess.Path, filepath.Join(t.TempDir(), "old-volume-copy")); err != nil {
+	saved := filepath.Join(t.TempDir(), "unavailable-volume-copy")
+	if err := os.Rename(prior.LastSuccess.Path, saved); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.update(t.Context(), func(r *managedRecord, _ *sql.Tx) error {
-		r.Status.Retention = &RetentionStatus{AttemptedAt: managedStamp(m.now()), State: "failed", Reason: "backup_retention_failed"}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	// The only retained root is missing. Without an intact sibling we
+	// cannot distinguish a deleted copy from an unavailable destination.
+	if err := m.attempt(t.Context()); err == nil {
+		t.Fatal("unverified destination admitted a snapshot")
 	}
-	// The post-creation pass may hold old custody, but it must not prevent
-	// creation of a fresh restorable backup or pretend the old copy was deleted.
-	_ = m.attempt(t.Context())
 	current, err := ReadStatus(t.Context(), f.dir)
+	if err != nil || current.LastSuccess == nil || current.LastSuccess.ID != prior.LastSuccess.ID {
+		t.Fatal("unverified destination replaced the last known backup", current, err)
+	}
+	var oldState string
+	var exclusions int
+	if err := f.store.DB().QueryRow(`SELECT state FROM managed_backup_bundles WHERE id=?`, prior.LastSuccess.ID).Scan(&oldState); err != nil || oldState != "retained" {
+		t.Fatal("unverified destination changed custody", oldState, err)
+	}
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_unusable`).Scan(&exclusions); err != nil || exclusions != 0 {
+		t.Fatal("unverified destination excluded a keeper", exclusions, err)
+	}
+	if err := os.Rename(saved, prior.LastSuccess.Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.attempt(t.Context()); err != nil {
+		t.Fatal("verified destination could not take a new backup", err)
+	}
+	current, err = ReadStatus(t.Context(), f.dir)
 	if err != nil || current.LastSuccess == nil || current.LastSuccess.ID == prior.LastSuccess.ID {
-		t.Fatal(current, err)
+		t.Fatal("restored destination did not publish a fresh backup", current, err)
 	}
 	if _, err := Inspect(t.Context(), current.LastSuccess.Path); err != nil {
 		t.Fatal(err)
-	}
-	var oldState string
-	if err := f.store.DB().QueryRow(`SELECT state FROM managed_backup_bundles WHERE id=?`, prior.LastSuccess.ID).Scan(&oldState); err != nil || oldState == "deleted" {
-		t.Fatal(oldState, err)
 	}
 }
 
