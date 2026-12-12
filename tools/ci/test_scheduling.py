@@ -12,8 +12,35 @@ WORKFLOW_SUPERSESSION = """concurrency:
 """
 
 
+def structure(text):
+    """Drop comments and block-scalar bodies (step scripts), leaving YAML keys.
+
+    The checks below read keys as text, so a script line or a comment must not
+    look like a key, and a commented-out key must not satisfy a check.
+    """
+    kept, scalar = [], None
+    for line in text.split('\n'):
+        indent = len(line) - len(line.lstrip(' '))
+        if scalar is not None:
+            if not line.strip() or indent > scalar:
+                continue
+            scalar = None
+        if line.lstrip().startswith('#'):
+            continue
+        if re.search(r':[ \t]*[|>][-+0-9]*[ \t]*$', line):
+            scalar = indent
+        kept.append(line)
+    return '\n'.join(kept)
+
+
+def key(name, indent=r'\s*'):
+    """A YAML key at the given indent; YAML allows spaces before its colon."""
+    return re.compile(r'^' + indent + name + r'[ \t]*:', re.M)
+
+
 def inventory(text):
     """Read the deliberately explicit workflow shape; reject unmapped jobs."""
+    text = structure(text)
     header, body = text.split('\njobs:\n', 1)
     assert WORKFLOW_SUPERSESSION in header
     assert len(re.findall(r'^  group:', header, re.M)) == 1
@@ -29,8 +56,8 @@ def inventory(text):
     assert not re.search(r'''^\s*(- )?['"][^'"]+['"]\s*:''', text, re.M), 'workflow keys must be unquoted'
     # Jobs share no repository-wide lanes; GitHub's account limit admits them.
     assert 'firecontroller-ci-slot' not in text
-    assert not re.search(r'^\s*queue:', text, re.M)
-    assert len(re.findall(r'^\s*concurrency:', text, re.M)) == 1
+    assert not key('queue').search(text)
+    assert len(key('concurrency').findall(text)) == 1
     expected_names = {
         'changes': 'Select checks', 'static': 'Source and browser checks', 'linux': 'Go race (${{ matrix.shard }})',
         'qualification': 'Packaged qualification',
@@ -46,17 +73,18 @@ def inventory(text):
             assert re.findall(r'^      - name: (.+)$', timing, re.M) == ['Collate race timings', 'Upload race timings']
             assert timing.count('continue-on-error: true') == 2
             assert timing.count('if: ${{ success() }}') == 2
-        assert not re.search(r'^\s+ref:', block, re.M), 'Checkout must retain the event revision'
-        assert not re.search(r'^\s+max-parallel:', block, re.M)
-        assert 'concurrency:' not in block, f'job {job} must not join a shared lane'
+        assert not key('ref', r'\s+').search(block), 'Checkout must retain the event revision'
+        assert not key('max-parallel', r'\s+').search(block)
+        assert not key('concurrency').search(block), f'job {job} must not join a shared lane'
+        assert len(key('runs-on', '    ').findall(block)) == 1
         if job in ('linux', 'native-smoke'):
             axis = 'shard' if job == 'linux' else 'os'
             # Extra matrix dimensions/rows would invalidate the expanded inventory.
             matrix = block.split('      matrix:\n', 1)[1].split('    steps:', 1)[0]
             if job == 'native-smoke':
-                assert '    runs-on: ${{ matrix.os }}\n' in block, 'native smoke must run on its matrix OS'
+                assert re.search(r'^    runs-on: \$\{\{ matrix\.os \}\}$', block, re.M), 'native smoke must run on its matrix OS'
                 matrix = matrix.split('    env:', 1)[0]
-            assert set(re.findall(r'^        ([\w-]+):', matrix, re.M)) == {axis}
+            assert set(re.findall(r'^        ([\w-]+)[ \t]*:', matrix, re.M)) == {axis}
             values = re.search(r'^        '+axis+r': \[([^]]+)\]$', block, re.M)[1].split(', ')
             assert len(values) == len(set(values))
             for value in values:
@@ -115,12 +143,22 @@ class SchedulingTests(unittest.TestCase):
             self.text.replace('        shard:', "        'exclude': [{shard: 0}]\n        shard:", 1),
             self.text.replace('    runs-on: ubuntu-latest\n', "    'concurrency': shared\n    runs-on: ubuntu-latest\n", 1),
             self.text.replace('        shard:', '        other: [one, two]\n        shard:', 1),
+            self.text.replace('    runs-on: ubuntu-latest\n', '    concurrency : shared\n    runs-on: ubuntu-latest\n', 1),
+            self.text.replace('    runs-on: ${{ matrix.os }}\n', '    # runs-on: ${{ matrix.os }}\n    runs-on: ubuntu-latest\n', 1),
+            self.text.replace('        shard:', '        exclude :\n          - shard: 0\n        shard:', 1),
         ]
         for changed in mutations:
             self.assertNotEqual(changed, self.text, 'a mutation must change the workflow')
             with self.subTest(changed=changed[-100:]):
                 with self.assertRaises(AssertionError):
                     inventory(changed)
+
+    def test_script_and_comment_text_is_not_read_as_keys(self):
+        script = re.search(r'(?m)^(        run: \|\n)(          \S.*\n)', self.text)
+        self.assertIsNotNone(script, 'workflow needs a run block for this check')
+        changed = self.text.replace(script[0], script[1] + "          'transport': 'rclone'\n          # concurrency: shared\n" + script[2], 1)
+        self.assertNotEqual(changed, self.text)
+        self.assertEqual(inventory(changed), self.jobs)
 
     def test_latest_arrival_supersedes_only_the_same_pr_or_push_ref(self):
         admission = WorkflowAdmission()
