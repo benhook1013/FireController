@@ -94,3 +94,10 @@ Add an entry when Ben decides how something should behave. Keep it to: what the 
 - **Why:** worker identity under a shared plugin login is honour-based, so a gate that only stops a dishonest worker adds onboarding friction and no safety. Gates stay where an honest mistake does real damage (credentials, paid reviews, project delete, health settings).
 - **Origin:** manager opt-in added in 26f35964 (10 Dec 2026); removed 12 Dec 2026.
 - **Pinned by:** `internal/jobs/host_wake_test.go`: `TestHostWakeAttention` (self-claim enrolled without host_wake, claim made for another worker excluded); `internal/server/worker_rename_test.go`: `TestWorkerRenamePreservesIdentityAndRequiresProjectWrite`. Gap: the helper following every managed project is proven live with `fc-wake -check`, not by a test.
+
+### B13 Watched branches are picked at project setup, never derived
+
+- **Rule:** the branches whose head CI raises a `branch_ci_failed` health alert are each project's own explicit list, picked at project setup (usually `main` and `develop`) and changed only by a project writer. Nothing is added automatically, for example from the base branches of queued PRs.
+- **Why:** FireController is generic: each project decides which of its branches matter, and a derived list would watch branches nobody chose.
+- **Origin:** Ben, 12 Dec 2026, after FireMUD develop broke unnoticed.
+- **Pinned by:** `internal/instancehealth/branch_ci_test.go`: `TestWatchedBranchCIAlertsOperators`.

@@ -22,7 +22,7 @@ The browser settings page offers archive, restore and delete, the access list wi
 
 ## Registering a project
 
-`POST /api/v1/projects` with `{name, repository, handle?, worker_name?}` verifies the GitHub repository and creates the project. A non-administrator creator's credential receives `manage` on the new project in the same transaction, and the receipt names it as `manager_credential_id`. An optional `worker_name` creates the first worker in the same transaction and returns `worker_id`. One repository belongs to one project; a manager who is not the administrator gets `repository_already_configured` without the other project's identity.
+`POST /api/v1/projects` with `{name, repository, handle?, worker_name?, watched_branches?}` verifies the GitHub repository and creates the project. A non-administrator creator's credential receives `manage` on the new project in the same transaction, and the receipt names it as `manager_credential_id`. An optional `worker_name` creates the first worker in the same transaction and returns `worker_id`. Optional `watched_branches` (usually `main` and `develop`) start the project's [watched branch CI](instance-health.md#watched-branch-ci) list. One repository belongs to one project; a manager who is not the administrator gets `repository_already_configured` without the other project's identity.
 
 Setup calls in the new project use the same credential. `fc` and MCP address it with `--project PROJECT_ID` or `target_project`, which sends no acting worker there. This applies to `workers create`, `workers retire`, `workers restore`, `workers wake-clear`, `credentials grant|add|list|update|revoke`, and `projects archive|restore|delete`.
 
@@ -74,7 +74,7 @@ A new project has no review execution configuration. A manager turns reviews on 
 With a manager's own `fc` profile:
 
 ```sh
-fc projects create --name NAME --repository OWNER/REPO --worker WORKER_NAME --key KEY
+fc projects create --name NAME --repository OWNER/REPO --worker WORKER_NAME --watch-branch main --watch-branch develop --key KEY
 fc credentials grant --project PROJECT_ID --credential-file /private/worker.token --permission read --permission write --key KEY
 fc credentials list                       # in a project you manage: find the connector's ID
 fc credentials add CREDENTIAL_ID --project PROJECT_ID --permission read --permission write --worker WORKER_ID --key KEY
