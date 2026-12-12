@@ -52,7 +52,14 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		`ALTER TABLE review_execution_reservations_next RENAME TO review_execution_reservations`,
 		`CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli'`,
 		`CREATE UNIQUE INDEX review_reservations_hosted_account_repository ON review_execution_reservations(provider,account,repository_id,action_class) WHERE action_class='hosted'`,
+	}, {
+		`ALTER TABLE review_execution_reservations ADD COLUMN execution_ended_at TEXT NOT NULL DEFAULT ''`,
+		`DROP INDEX review_reservations_cli_account`,
+		`CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli' AND execution_ended_at=''`,
 	}}, backfillExecutionSchema); err != nil {
+		return err
+	}
+	if err := store.EnsureSchema(ctx, "review_source_refusals", []string{`ALTER TABLE review_execution_transitions ADD COLUMN source_refusal_json TEXT NOT NULL DEFAULT 'null' CHECK(length(CAST(source_refusal_json AS BLOB))<=512)`}, []string{`SELECT 1 /* source-refusal format: unavailable parent facts */`}, []string{`SELECT 1 /* source-refusal format: unfinished predecessor cause */`}, []string{`SELECT 1 /* source-refusal format: selected parent mismatch */`}); err != nil {
 		return err
 	}
 	// Index maintenance has its own version so newer execution-table

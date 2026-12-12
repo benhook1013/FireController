@@ -80,8 +80,13 @@ func (r *runReads) Pull(ctx context.Context, repo string, n int64) (reviewprovid
 }
 
 type runPullResult struct {
-	pull reviewprovider.Pull
-	err  error
+	pull       reviewprovider.Pull
+	terminalAt string
+	err        error
+}
+
+type selectionTerminalReader interface {
+	PullWithTerminalTime(context.Context, string, int64) (reviewprovider.Pull, string, error)
 }
 
 // At most four raw metadata GETs are in flight per selection (eight across its
@@ -93,6 +98,7 @@ func (r *runReads) pullWindow(ctx context.Context, repo string, repositoryID int
 	results := make([]runPullResult, len(numbers))
 	completed := make([]chan struct{}, len(numbers))
 	var workers sync.WaitGroup
+	terminalReader, _ := r.reader.(selectionTerminalReader)
 	for i, number := range numbers {
 		completed[i] = make(chan struct{})
 		if value, ok := r.pulls[repo][number]; ok {
@@ -102,7 +108,11 @@ func (r *runReads) pullWindow(ctx context.Context, repo string, repositoryID int
 		}
 		workers.Go(func() {
 			defer close(completed[i])
-			results[i].pull, results[i].err = r.reader.Pull(ctx, repo, number)
+			if terminalReader != nil {
+				results[i].pull, results[i].terminalAt, results[i].err = terminalReader.PullWithTerminalTime(ctx, repo, number)
+			} else {
+				results[i].pull, results[i].err = r.reader.Pull(ctx, repo, number)
+			}
 		})
 	}
 	consumed := len(numbers)
@@ -165,6 +175,7 @@ type runChoice struct {
 	state, reason string
 	sourceReason  string
 	prefix        []SourcePlan
+	terminalTimes map[int64]string
 	number        int64
 	head          string
 }
@@ -258,7 +269,8 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 				return sourceFailure(runReason(err)), nil
 			}
 		}
-		pull, err := window[i-windowStart].pull, window[i-windowStart].err
+		observed := window[i-windowStart]
+		pull, err := observed.pull, observed.err
 		if err != nil {
 			return sourceFailure(runReason(err)), nil
 		}
@@ -284,6 +296,19 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 			}
 		}
 		choice.prefix = append(choice.prefix, plan)
+		if pull.State == "closed" {
+			at := observed.terminalAt
+			if at == "" && pull.Merged {
+				// An ordinary same-read Pull can prove a merge, but cannot infer a closure time.
+				at = pull.MergedAt
+			}
+			if at != "" {
+				if choice.terminalTimes == nil {
+					choice.terminalTimes = make(map[int64]string)
+				}
+				choice.terminalTimes[n] = at
+			}
+		}
 		var target int64
 		var reason string
 		bindingHeld := false
@@ -533,7 +558,7 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			if reason != "" {
 				return updateRun(ctx, tx, current, "held", reason, "")
 			}
-			if err = publishSourcePlans(ctx, tx, core.Scope{ProjectID: current.ProjectID, PrincipalID: current.ActorID, WorkerID: current.WorkerID}, repo, metadataPins, choice.prefix); err != nil {
+			if err = publishSourcePlans(ctx, tx, core.Scope{ProjectID: current.ProjectID, PrincipalID: current.ActorID, WorkerID: current.WorkerID}, repo, metadataPins, choice.prefix, choice.terminalTimes); err != nil {
 				return err
 			}
 			if err = writeFrontFrame(ctx, tx, current, repo, c, choice); err != nil {

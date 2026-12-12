@@ -70,8 +70,13 @@ func TestExecutionIndexVersionsRequireWaitSchemaClassification(t *testing.T) {
 			if err := reviewexec.EnsureSchema(t.Context(), store); err != nil {
 				t.Fatal(err)
 			}
-			// Remove the v9-only wait table rather than merely rewinding its marker.
-			if _, err := store.DB().Exec(`DROP TABLE review_operation_waits; DROP INDEX review_operations_draft_probe; UPDATE metadata SET value='8' WHERE key='schema:review_execution'; UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'`); err != nil {
+			// Use the released v8 layout, including its attempt and reservation schemas.
+			for _, statement := range rewindExecutionInventoryFixture(t, store, 8) {
+				if _, err := store.DB().ExecContext(t.Context(), statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := store.DB().ExecContext(t.Context(), `UPDATE metadata SET value='8' WHERE key='schema:review_execution'`); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := validateSchema(t.Context(), store.DB(), false); err != nil {

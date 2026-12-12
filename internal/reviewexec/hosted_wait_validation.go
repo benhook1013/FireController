@@ -11,6 +11,12 @@ import (
 // without provider calls or current freshness checks. A wait row may remain as
 // immutable-history attribution after its current scheduling intent has ended.
 func ValidateOperationWaitsSnapshot(ctx context.Context, tx *sql.Tx) error {
+	// This slice cannot create or interpret the later source-retry domain.
+	// Refuse that schema before interpreting an ordinary predecessor wait.
+	if _, err := restoredDomain(ctx, tx, "review_source_retries", "review_source_retries"); err != nil {
+		return err
+	}
+
 	rows, err := tx.QueryContext(ctx, `SELECT coalesce(o.project_id,''),w.operation_id FROM review_operation_waits w LEFT JOIN review_operations o ON o.id=w.operation_id
 		UNION SELECT project_id,id FROM review_operations WHERE reason=?
 		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason=?

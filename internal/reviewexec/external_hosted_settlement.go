@@ -74,9 +74,6 @@ func (e *Engine) SettleExternalHosted(ctx context.Context, scope core.Scope, key
 	if pull < 1 || pull > 2147483647 || !request.valid() {
 		return nil, invalid()
 	}
-	if *request.CountRound {
-		return nil, core.Fail("external_hosted_round_credit_unavailable", "This endpoint only settles without granting a review round.", http.StatusConflict)
-	}
 	var held []string
 	result, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.external_hosted.settle", Target: strconv.FormatInt(pull, 10), Key: key, Request: request}, func(ctx context.Context, tx *sql.Tx) (any, error) {
 		var repo int64
@@ -94,6 +91,7 @@ func (e *Engine) SettleExternalHosted(ctx context.Context, scope core.Scope, key
 			return nil, core.Fail("review_busy", "Wait for the active Hosted review to settle before settling external results.", 409)
 		}
 		id, at := core.NewID("review_hosted_batch"), stamp()
+		var accepted int64
 		ids := make([]string, 0, len(request.Runs))
 		for _, selected := range request.Runs {
 			detail, err := reviews.ExternalHostedSettlementRun(ctx, tx, scope.ProjectID, repo, pull, selected.RunID)
@@ -111,11 +109,17 @@ func (e *Engine) SettleExternalHosted(ctx context.Context, scope core.Scope, key
 				return nil, err
 			}
 			ids = append(ids, selected.RunID)
+			accepted += input.FrozenCounts.Accepted
 		}
 		var err error
 		held, err = holdQueuedExternalHosted(ctx, tx, scope.ProjectID, pull)
 		if err != nil {
 			return nil, err
+		}
+		if *request.CountRound {
+			if err := creditExternalHostedRound(ctx, tx, scope.ProjectID, pull, id, ids, accepted, at); err != nil {
+				return nil, err
+			}
 		}
 		receipt := map[string]any{"id": id, "state": "external_hosted_settled", "runs": len(ids), "round_counted": *request.CountRound}
 		if err := core.AppendEvent(ctx, tx, scope, "reviews.external_hosted_settled", id, 1, map[string]any{"pull_number": pull, "run_ids": ids, "round_counted": *request.CountRound}); err != nil {
@@ -295,6 +299,27 @@ func (e *Engine) settleExternalHostedHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 	core.WriteJSON(w, http.StatusOK, receipt)
+}
+
+func requireExternalHostedSettled(ctx context.Context, tx *sql.Tx, project string, pull int64, channel string) error {
+	if channel != "hosted" {
+		return nil
+	}
+	var repository int64
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce(github_repository_id,0) FROM projects WHERE id=?`, project).Scan(&repository); err != nil {
+		return err
+	}
+	ids, err := reviews.PendingExternalHosted(ctx, tx, project, repository, pull, externalSettlementMaxRuns+1)
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	more := len(ids) > externalSettlementMaxRuns
+	if more {
+		ids = ids[:externalSettlementMaxRuns]
+	}
+	return &core.Error{Code: "external_hosted_pending", Status: 409,
+		Message: "Settle the pending manual Hosted results before starting another Hosted review for this PR.",
+		Details: map[string]any{"pull_number": pull, "run_ids": ids, "has_more": more}}
 }
 
 // Retire unposted intent before it can hold priority or consume a round that

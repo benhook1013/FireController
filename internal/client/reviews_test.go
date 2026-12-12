@@ -967,7 +967,45 @@ func TestReviewRunExplicitUnassignedRouteRoundTrip(t *testing.T) {
 			checkError(t, err, "invalid_response")
 		})
 	}
-	if err := client.ValidateReviewRouteRequest(client.ReviewRouteRequest{TargetPullNumber: 0, Reason: "route"}); err == nil {
-		t.Fatal("native route creation accepted unassigned target")
+}
+
+func TestReviewClientCreatesAndReadsExplicitUnassignedRoute(t *testing.T) {
+	detail := sampleRouteDetail()
+	detail.Route.TargetPullNumber = 0
+	detail.Route.RoutingReason = "Track this finding without a receiver."
+	var creates, reads atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/instance":
+			handshake(w)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/project-one/reviews/evidence/"+detail.Route.SourceEvidenceID+"/routes":
+			creates.Add(1)
+			var request struct {
+				Target *int64 `json:"target_pull_number"`
+				Reason string `json:"reason"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Target == nil || *request.Target != 0 || request.Reason != detail.Route.RoutingReason {
+				t.Error("create did not send the explicit unassigned target and reason")
+			}
+			write(w, http.StatusOK, client.ReviewRouteReceipt{ID: detail.Route.ID, State: "routed", Revision: 1, SourceRevision: 4})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/project-one/reviews/routes/"+detail.Route.ID:
+			reads.Add(1)
+			write(w, http.StatusOK, detail)
+		default:
+			t.Error("unexpected route request", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	c := newClient(t, server)
+	receipt, err := c.CreateReviewFindingRoute(t.Context(), "unassigned-route", detail.Route.SourceEvidenceID, client.ReviewRouteRequest{
+		ExpectedRevision: 3, Finding: 0, TargetPullNumber: 0, Reason: detail.Route.RoutingReason,
+	})
+	if err != nil || receipt.ID != detail.Route.ID || receipt.SourceRevision != 4 || creates.Load() != 1 {
+		t.Fatalf("unassigned route receipt: %+v, %v", receipt, err)
+	}
+	got, err := c.ReviewFindingRoute(t.Context(), receipt.ID)
+	if err != nil || got.Route.TargetPullNumber != 0 || got.Route.RoutingReason != detail.Route.RoutingReason || reads.Load() != 1 {
+		t.Fatalf("unassigned route detail: %+v, %v", got, err)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
@@ -241,11 +242,15 @@ func (c *Client) ReviewEvidence(ctx context.Context, id string) (ReviewEvidence,
 		}
 		seen[path] = true
 	}
+	titleLimit := 500
+	if value.Channel == "cli" {
+		titleLimit = reviewprovider.MaxFindingTitleBytes
+	}
 	for i, f := range r.Findings {
 		if value.Channel == "cli" && f.Source != nil {
 			return ReviewEvidence{}, invalidResponse()
 		}
-		if f.Finding != int64(i) || !controlText(f.Title, 500, true) || !controlText(f.Detail, 16<<10, false) || !oneReviewOf(f.Severity, "info", "low", "medium", "high", "critical", "unknown") || f.Path != "" && !controlPath(f.Path) || f.StartLine < 0 || f.EndLine < 0 || f.StartLine != 0 && f.EndLine != 0 && f.EndLine < f.StartLine {
+		if f.Finding != int64(i) || !controlText(f.Title, titleLimit, true) || !controlText(f.Detail, 16<<10, false) || !oneReviewOf(f.Severity, "info", "low", "medium", "high", "critical", "unknown") || f.Path != "" && !controlPath(f.Path) || f.StartLine < 0 || f.EndLine < 0 || f.StartLine != 0 && f.EndLine != 0 && f.EndLine < f.StartLine {
 			return ReviewEvidence{}, invalidResponse()
 		}
 	}

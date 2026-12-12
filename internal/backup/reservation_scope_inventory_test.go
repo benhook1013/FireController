@@ -10,9 +10,15 @@ import (
 
 func TestReservationScopeBackupRestoreAndPhysicalGuards(t *testing.T) {
 	f := newRestoreFixture(t)
-	var version int
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_execution'`).Scan(&version); err != nil || version != 10 {
-		t.Fatalf("reservation schema not current: %d %v", version, err)
+	// The predecessor used the same index name, but its predicate did not
+	// distinguish CLI rows that no longer occupy a live slot.
+	if _, err := f.store.DB().Exec(`
+DROP INDEX review_reservations_cli_account;
+ALTER TABLE review_execution_reservations DROP COLUMN execution_ended_at;
+CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli';
+UPDATE metadata SET value='10' WHERE key='schema:review_execution';
+`); err != nil {
+		t.Fatal("reconstruct execution schema ten", err)
 	}
 	before := backupRows(t, f.store.DB())
 	bundle := restoreBundle(t, f)
@@ -61,6 +67,28 @@ func TestReservationScopeBackupRestoreAndPhysicalGuards(t *testing.T) {
 				t.Fatal("rejection changed retained bundle data")
 			}
 		})
+	}
+}
+
+func TestReservationScopeV11BackupRestore(t *testing.T) {
+	f := newRestoreFixture(t)
+	before := backupRows(t, f.store.DB())
+	bundle := restoreBundle(t, f)
+	destination := filepath.Join(t.TempDir(), "inactive")
+	if _, err := Restore(t.Context(), bundle.Path, destination); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openSnapshot(t.Context(), filepath.Join(destination, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.QueryRow(`SELECT value FROM metadata WHERE key='schema:review_execution'`).Scan(&version); err != nil || version != 11 {
+		t.Fatal("restore did not retain execution schema eleven", version, err)
+	}
+	if got := backupRows(t, db)["review_execution_reservations"]; got != before["review_execution_reservations"] {
+		t.Fatal("inactive restore changed v11 reservations")
 	}
 }
 

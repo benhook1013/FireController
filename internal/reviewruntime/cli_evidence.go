@@ -26,6 +26,10 @@ type CapturedCLI struct {
 // source-mismatched results remain inspectable without completed coverage.
 // This is a trusted in-process boundary, never a client evidence-upload API.
 func RetainCLI(ctx context.Context, captures *CaptureStore, engine *reviewexec.Engine, manager *reviewworkspace.Manager, attempt reviewexec.Attempt, workspace reviewworkspace.Workspace, capture reviewprocess.Capture, started, finished time.Time) (CapturedCLI, error) {
+	return retainCLI(ctx, captures, engine, manager, attempt, workspace, capture, started, finished, false)
+}
+
+func retainCLI(ctx context.Context, captures *CaptureStore, engine *reviewexec.Engine, manager *reviewworkspace.Manager, attempt reviewexec.Attempt, workspace reviewworkspace.Workspace, capture reviewprocess.Capture, started, finished time.Time, recovering bool) (CapturedCLI, error) {
 	if captures == nil || engine == nil || manager == nil || attempt.Anchor == nil {
 		return CapturedCLI{}, core.Fail("validation_failed", "Use the admitted attempt and its owned review workspace.", 400)
 	}
@@ -41,7 +45,11 @@ func RetainCLI(ctx context.Context, captures *CaptureStore, engine *reviewexec.E
 		return CapturedCLI{}, captureError("capture_unavailable")
 	}
 	capture = retained.Capture
-	review, parseErr := reviewprovider.ParseCLIReview(capture.Stdout, capture.ExitCode, reviewprovider.CLIContext{BaseBranch: workspace.ComparisonRef, WorkingDirectory: workspace.Directory})
+	parse := reviewprovider.ParseCLIReview
+	if recovering {
+		parse = reviewprovider.ParseCLIReviewRecovery
+	}
+	review, parseErr := parse(capture.Stdout, capture.ExitCode, reviewprovider.CLIContext{BaseBranch: workspace.ComparisonRef, WorkingDirectory: workspace.Directory})
 	reason := "capture_retained"
 	if parseErr != nil {
 		review = reviewprovider.ParsedReview{Outcome: "uncertain", Findings: []reviewprovider.ParsedFinding{}, ReviewedFiles: []string{}}
@@ -71,7 +79,7 @@ func RetainCLI(ctx context.Context, captures *CaptureStore, engine *reviewexec.E
 			review.Outcome, review.Complete, reason = "uncertain", false, "coverage_incomplete"
 		}
 	}
-	input := reviewexec.ReviewEvidenceInput{CaptureID: reference.ID, CaptureSHA256: reference.SHA256, CaptureBytes: reference.Bytes, StartedAt: retained.StartedAt.Format(time.RFC3339Nano), FinishedAt: retained.FinishedAt.Format(time.RFC3339Nano), ExpectedAnchor: anchor, Review: review}
+	input := reviewexec.ReviewEvidenceInput{CaptureID: reference.ID, CaptureSHA256: reference.SHA256, CaptureBytes: reference.Bytes, StartedAt: retained.StartedAt.Format(time.RFC3339Nano), FinishedAt: retained.FinishedAt.Format(time.RFC3339Nano), ExpectedAnchor: anchor, Review: review, CLISourceUnavailable: reason == "source_unavailable"}
 	if exitUnproven && reason == "capture_retained" {
 		if review.Complete {
 			// Only the exact old projection may retrieve an already-retained
@@ -90,13 +98,18 @@ func RetainCLI(ctx context.Context, captures *CaptureStore, engine *reviewexec.E
 	}
 	receipt, err := engine.RecordReviewEvidence(ctx, attempt.ProjectID, attempt.ID, input)
 	var failure *core.Error
+	if review.Complete && errors.As(err, &failure) && failure.Code == "review_conflict" {
+		receipt, err = engine.RecoverInvalidCLIProjection(ctx, attempt.ProjectID, attempt.ID, attempt.Revision, input)
+	}
 	if errors.As(err, &failure) && failure.Code == "validation_failed" {
 		// The raw artifact remains authoritative when parsed projection fields
 		// exceed the ledger's stricter text or aggregate bounds. Retry only this
 		// local recording step, retaining the original capture, anchor and times.
 		review = reviewprovider.ParsedReview{Outcome: "uncertain", Findings: []reviewprovider.ParsedFinding{}, ReviewedFiles: []string{}}
 		input.Review = review
-		reason = "capture_invalid"
+		if !input.CLISourceUnavailable {
+			reason = "capture_invalid"
+		}
 		receipt, err = engine.RecordReviewEvidence(ctx, attempt.ProjectID, attempt.ID, input)
 	}
 	if err != nil {

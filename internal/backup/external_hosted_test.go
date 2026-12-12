@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -129,7 +130,7 @@ func TestExternalHostedAuthenticSchemaTenBackupRemainsSupported(t *testing.T) {
 
 func TestExternalHostedEvidenceThreeBackupRemainsSupported(t *testing.T) {
 	f := externalHostedInventoryFixture(t)
-	if _, err := f.store.DB().Exec(`DROP INDEX review_evidence_hosted_publication; DROP INDEX review_evidence_hosted_run; UPDATE metadata SET value='3' WHERE key='schema:review_evidence'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE review_cli_evidence_recovery; DROP TABLE review_activity_evidence; DROP INDEX review_evidence_hosted_publication; DROP INDEX review_evidence_hosted_run; UPDATE metadata SET value='3' WHERE key='schema:review_evidence'`); err != nil {
 		t.Fatal(err)
 	}
 	before := backupRows(t, f.store.DB())
@@ -270,5 +271,89 @@ func TestExternalHostedIdentityCanonicalBackupAndInactiveRestore(t *testing.T) {
 	}
 	if !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
 		t.Fatal("inspect or restore changed the signed source bundle")
+	}
+}
+
+func TestExternalHostedRoundCreditRestoresExactSelectedRun(t *testing.T) {
+	f := externalHostedInventoryFixture(t)
+	ctx := t.Context()
+	const pull = 7
+	tuple := reviews.ExternalHostedIdentityTuple{
+		SourceRunID: "publication:24890636-bda3-4920-9354-902f85a8a198",
+		HeadSHA:     strings.Repeat("c", 40), ProviderAttemptID: "bbce5383-c5a0-4586-8aec-af6d586d2412",
+		ReviewIDs: []int64{1041},
+	}
+	run := reviews.RunInput{
+		SourceRunID: tuple.SourceRunID, Channel: "hosted", HeadSHA: tuple.HeadSHA,
+		Reviewer: "CodeRabbit", Scope: "Original external source comparison", Outcome: "completed",
+		Complete: true, Attributable: true, StartedAt: "2026-10-20T00:02:00Z", FinishedAt: "2026-10-20T00:03:00Z",
+		Findings: []reviews.Finding{},
+	}
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, _, err := reviews.PublishObservedExternalHosted(ctx, tx,
+			core.Scope{ProjectID: f.project, PrincipalID: "service-hosted-observer"},
+			991, pull, []reviews.RunInput{run}, map[string]reviews.ExternalHostedIdentityTuple{tuple.SourceRunID: tuple})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	e, err := reviewexec.New(f.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := routePolicyInventoryScope(t, f)
+	zero, max := int64(0), int64(2)
+	if _, err = e.ConfigureRoundControl(ctx, scope, "restore-external-round-grant", pull, "hosted",
+		reviewexec.RoundControlRequest{ExpectedRevision: &zero, Action: "grant", Minimum: &zero, Maximum: &max}); err != nil {
+		t.Fatal(err)
+	}
+	runID := reviews.ExternalHostedRunID(f.project, tuple.SourceRunID)
+	count := true
+	raw, err := e.SettleExternalHosted(ctx, scope, "restore-external-round-settle", pull, reviewexec.ExternalHostedSettlement{
+		CountRound: &count, Runs: []reviewexec.ExternalHostedSelectedRun{{RunID: runID, Findings: []reviewexec.ExternalHostedDecision{}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt struct {
+		ID           string `json:"id"`
+		RoundCounted bool   `json:"round_counted"`
+	}
+	if err = json.Unmarshal(raw, &receipt); err != nil || receipt.ID == "" || !receipt.RoundCounted {
+		t.Fatal("settlement must count the selected run", string(raw), err)
+	}
+
+	before := backupRows(t, f.store.DB())
+	bundle := restoreBundle(t, f)
+	if _, err = Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "inactive-external-round")
+	restored, err := Restore(ctx, bundle.Path, target)
+	if err != nil || restored.State != "inactive" {
+		t.Fatal(restored, err)
+	}
+	db, err := openSnapshot(ctx, filepath.Join(target, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var used, members int64
+	var restoredRun, batch string
+	if err = db.QueryRowContext(ctx, `SELECT used FROM review_round_controls WHERE project_id=? AND pull_number=? AND channel='hosted'`,
+		f.project, pull).Scan(&used); err != nil || used != 1 {
+		t.Fatal("restored round control must retain one used round", used, err)
+	}
+	if err = db.QueryRowContext(ctx, `SELECT count(*), coalesce(min(run_id),''), coalesce(min(batch_id),'') FROM review_round_external_members WHERE project_id=?`,
+		f.project).Scan(&members, &restoredRun, &batch); err != nil || members != 1 || restoredRun != runID || batch != receipt.ID {
+		t.Fatal("restored credit must belong to exactly the selected run and batch", members, restoredRun, batch, err)
+	}
+	after := backupRows(t, db)
+	for _, table := range []string{"review_round_controls", "review_round_changes", "review_round_external_credits", "review_round_external_members"} {
+		if before[table] != after[table] {
+			t.Fatal("restore changed retained credit state", table)
+		}
 	}
 }

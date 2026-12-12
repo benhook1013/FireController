@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -242,6 +243,25 @@ func (s *CaptureStore) Read(ctx context.Context, attemptID string) (CaptureRecor
 	return capture, ref, nil
 }
 
+// Exists reports whether a raw capture file is present for an attempt. A
+// missing file is a definite false; any other filesystem state is an error.
+func (s *CaptureStore) Exists(attemptID string) (bool, error) {
+	if !validIdentifier(attemptID) {
+		return false, captureError("validation_failed")
+	}
+	if s == nil || captureDirectories(s.root, false) != nil {
+		return false, captureError("capture_unavailable")
+	}
+	_, err := os.Lstat(filepath.Join(s.root, attemptID+".json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, captureError("capture_unavailable")
+	}
+	return true, nil
+}
+
 func (s *CaptureStore) readCapture(ctx context.Context, attemptID string) ([]byte, CaptureRecord, error) {
 	var empty CaptureRecord
 	if ctx.Err() != nil {
@@ -259,38 +279,55 @@ func (s *CaptureStore) readCapture(ctx context.Context, attemptID string) ([]byt
 		return nil, empty, captureError("capture_unavailable")
 	}
 	data, _, err := readPrivateFile(path, maxCaptureFile)
-	var envelope captureReadEnvelope
-	if err != nil || strictjson.Decode(data, &envelope) != nil || envelope.Version == nil ||
-		envelope.AttemptID == nil || *envelope.AttemptID != attemptID || envelope.StartedAt == nil ||
-		envelope.FinishedAt == nil || envelope.Capture == nil {
+	if err != nil {
 		return nil, empty, captureError("capture_unavailable")
 	}
-	version, wire := *envelope.Version, envelope.Capture
-	if version < 2 || version > 4 || wire.Stdout == nil || wire.Stderr == nil ||
-		wire.ExitCode == nil || wire.Started == nil {
-		return nil, empty, captureError("capture_unavailable")
-	}
-	exitPresent := wire.Exited != nil
-	if version == 2 && exitPresent || version == 3 && !exitPresent || exitPresent && string(wire.Exited) != "true" {
-		return nil, empty, captureError("capture_unavailable")
-	}
-	interruptedPresent := wire.Interrupted != nil
-	if version < 4 && interruptedPresent || version == 4 && (!interruptedPresent || string(wire.Interrupted) != "true") {
-		return nil, empty, captureError("capture_unavailable")
-	}
-	stdout, outErr := base64.StdEncoding.Strict().DecodeString(*wire.Stdout)
-	stderr, errErr := base64.StdEncoding.Strict().DecodeString(*wire.Stderr)
-	capture := reviewprocess.Capture{Stdout: stdout, Stderr: stderr, ExitCode: *wire.ExitCode, Started: *wire.Started, Exited: exitPresent, Interrupted: interruptedPresent}
-	start, startErr := time.Parse(time.RFC3339Nano, *envelope.StartedAt)
-	finish, finishErr := time.Parse(time.RFC3339Nano, *envelope.FinishedAt)
-	if outErr != nil || errErr != nil || !validCapture(capture) || startErr != nil || finishErr != nil || !validCaptureTiming(start, finish) || *envelope.StartedAt != start.UTC().Format(time.RFC3339Nano) || *envelope.FinishedAt != finish.UTC().Format(time.RFC3339Nano) || ctx.Err() != nil || captureDirectories(s.root, false) != nil {
+	record, err := DecodeCaptureArtifact(attemptID, data)
+	if err != nil || ctx.Err() != nil || captureDirectories(s.root, false) != nil {
 		return nil, empty, captureError("capture_unavailable")
 	}
 	after, err := os.Lstat(path)
 	if err != nil || !privateRegular(after) || !captureMode(after, 0600) || !os.SameFile(info, after) || ctx.Err() != nil {
 		return nil, empty, captureError("capture_unavailable")
 	}
-	return data, CaptureRecord{Capture: capture, StartedAt: start.UTC(), FinishedAt: finish.UTC()}, nil
+	return data, record, nil
+}
+
+// DecodeCaptureArtifact validates the bounded v2–v4 wire envelope without
+// opening a capture store. Callers own file custody and reference verification.
+func DecodeCaptureArtifact(attemptID string, data []byte) (CaptureRecord, error) {
+	var empty CaptureRecord
+	if !validIdentifier(attemptID) || len(data) > maxCaptureFile {
+		return empty, captureError("capture_unavailable")
+	}
+	var envelope captureReadEnvelope
+	if strictjson.Decode(data, &envelope) != nil || envelope.Version == nil ||
+		envelope.AttemptID == nil || *envelope.AttemptID != attemptID || envelope.StartedAt == nil ||
+		envelope.FinishedAt == nil || envelope.Capture == nil {
+		return empty, captureError("capture_unavailable")
+	}
+	version, wire := *envelope.Version, envelope.Capture
+	if version < 2 || version > 4 || wire.Stdout == nil || wire.Stderr == nil ||
+		wire.ExitCode == nil || wire.Started == nil {
+		return empty, captureError("capture_unavailable")
+	}
+	exitPresent := wire.Exited != nil
+	if version == 2 && exitPresent || version == 3 && !exitPresent || exitPresent && string(wire.Exited) != "true" {
+		return empty, captureError("capture_unavailable")
+	}
+	interruptedPresent := wire.Interrupted != nil
+	if version < 4 && interruptedPresent || version == 4 && (!interruptedPresent || string(wire.Interrupted) != "true") {
+		return empty, captureError("capture_unavailable")
+	}
+	stdout, outErr := base64.StdEncoding.Strict().DecodeString(*wire.Stdout)
+	stderr, errErr := base64.StdEncoding.Strict().DecodeString(*wire.Stderr)
+	capture := reviewprocess.Capture{Stdout: stdout, Stderr: stderr, ExitCode: *wire.ExitCode, Started: *wire.Started, Exited: exitPresent, Interrupted: interruptedPresent}
+	start, startErr := time.Parse(time.RFC3339Nano, *envelope.StartedAt)
+	finish, finishErr := time.Parse(time.RFC3339Nano, *envelope.FinishedAt)
+	if outErr != nil || errErr != nil || !validCapture(capture) || startErr != nil || finishErr != nil || !validCaptureTiming(start, finish) || *envelope.StartedAt != start.UTC().Format(time.RFC3339Nano) || *envelope.FinishedAt != finish.UTC().Format(time.RFC3339Nano) {
+		return empty, captureError("capture_unavailable")
+	}
+	return CaptureRecord{Capture: capture, StartedAt: start.UTC(), FinishedAt: finish.UTC()}, nil
 }
 
 func validCaptureTiming(start, finish time.Time) bool {

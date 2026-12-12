@@ -24,17 +24,25 @@ const MaxEvidenceInputBytes = evidenceInputLimit
 
 // ReviewEvidenceInput is trusted parsed capture metadata, never a raw upload.
 type ReviewEvidenceInput struct {
-	CaptureID      string                      `json:"capture_id"`
-	CaptureSHA256  string                      `json:"capture_sha256"`
-	CaptureBytes   int64                       `json:"capture_bytes"`
-	StartedAt      string                      `json:"started_at"`
-	FinishedAt     string                      `json:"finished_at"`
-	Review         reviewprovider.ParsedReview `json:"review"`
-	ExpectedAnchor Anchor                      `json:"expected_anchor"`
-	Hosted         *HostedEvidenceMetadata     `json:"hosted,omitempty"`
+	CaptureID            string                      `json:"capture_id"`
+	CaptureSHA256        string                      `json:"capture_sha256"`
+	CaptureBytes         int64                       `json:"capture_bytes"`
+	StartedAt            string                      `json:"started_at"`
+	FinishedAt           string                      `json:"finished_at"`
+	Review               reviewprovider.ParsedReview `json:"review"`
+	ExpectedAnchor       Anchor                      `json:"expected_anchor"`
+	Hosted               *HostedEvidenceMetadata     `json:"hosted,omitempty"`
+	CLISourceUnavailable bool                        `json:"cli_source_unavailable,omitempty"`
+}
+
+type EvidenceRecovery struct {
+	PriorFingerprint string `json:"prior_fingerprint"`
+	RecoveredAt      string `json:"recovered_at"`
+	Reason           string `json:"reason"`
 }
 
 type ReviewEvidence struct {
+	Recovery              *EvidenceRecovery   `json:"recovery,omitempty"`
 	ID                    string              `json:"id"`
 	ProjectID             string              `json:"project_id"`
 	AttemptID             string              `json:"attempt_id"`
@@ -102,6 +110,9 @@ func validateReviewEvidence(in ReviewEvidenceInput) error {
 		}
 	}
 	r := in.Review
+	if in.CLISourceUnavailable && (in.Hosted != nil || r.Outcome != "uncertain" || r.Complete) {
+		return invalid()
+	}
 	switch r.Outcome {
 	case "completed", "failed", "cancelled", "rate_limited", "uncertain":
 	default:
@@ -117,8 +128,12 @@ func validateReviewEvidence(in ReviewEvidenceInput) error {
 		}
 		seen[path] = true
 	}
+	titleLimit := 500
+	if in.Hosted == nil {
+		titleLimit = reviewprovider.MaxFindingTitleBytes
+	}
 	for _, f := range r.Findings {
-		if !safeText(f.Title, 500) || strings.TrimSpace(f.Title) == "" || !safeText(f.Detail, 16<<10) || f.Path != "" && !validEvidencePath(f.Path) || f.StartLine < 0 || f.EndLine < 0 || f.StartLine != 0 && f.EndLine != 0 && f.EndLine < f.StartLine {
+		if !safeText(f.Title, titleLimit) || strings.TrimSpace(f.Title) == "" || !safeText(f.Detail, 16<<10) || f.Path != "" && !validEvidencePath(f.Path) || f.StartLine < 0 || f.EndLine < 0 || f.StartLine != 0 && f.EndLine != 0 && f.EndLine < f.StartLine {
 			return invalid()
 		}
 		switch f.Severity {

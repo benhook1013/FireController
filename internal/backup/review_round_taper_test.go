@@ -10,6 +10,16 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewexec"
 )
 
+const removeRoundExternalLedger = `DROP TABLE review_round_external_members; DROP TABLE review_round_external_credits`
+
+// roundV5Predecessor removes the empty v6 ledger from a native-only fixture.
+func roundV5Predecessor(t *testing.T, f *restoreFixture) {
+	t.Helper()
+	if _, err := f.store.DB().Exec(removeRoundExternalLedger + `; UPDATE metadata SET value='5' WHERE key='schema:review_rounds'`); err != nil {
+		t.Fatal("reconstruct populated version five", err)
+	}
+}
+
 // Reconstruct the exact populated predecessor CHECK before exercising the real
 // migration. Native evidence and pending work stay intact.
 func roundTaperPredecessor(t *testing.T, f *restoreFixture) {
@@ -23,6 +33,7 @@ func roundTaperPredecessor(t *testing.T, f *restoreFixture) {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{
+		removeRoundExternalLedger,
 		`CREATE TEMP TABLE taper_predecessor_changes AS SELECT * FROM review_round_changes`,
 		`DROP TABLE review_round_changes`,
 		reviewexec.RoundSchemaV4SQL()[1],
@@ -95,6 +106,7 @@ func TestRoundTaperInventoryPopulatedUpgradeAndInactiveRestore(t *testing.T) {
 	for _, version := range []int{4, 5} {
 		if version == 5 {
 			lowerRoundTaper(t, f)
+			roundV5Predecessor(t, f)
 		}
 		before := backupRows(t, f.store.DB())
 		bundle := restoreBundle(t, f)
