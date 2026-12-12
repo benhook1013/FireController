@@ -219,6 +219,10 @@ func TestHostedDriverQueryAdmitPublishThenSupervisorSettlement(t *testing.T) {
 	if hostedDriverJournal(t, f, a.ID) != "active" || cliCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 1 {
 		t.Fatal("driver settled supervisor-owned journal")
 	}
+	bound, err := f.engine.ReadHostedRecovery(t.Context(), f.project, a.ID, f.hosted.capability.ID)
+	if err != nil || bound.SubmissionAt == "" {
+		t.Fatal("verified trigger submission receipt was not retained", err)
+	}
 	var evidenceID string
 	if err := f.store.DB().QueryRow(`SELECT id FROM review_execution_evidence WHERE attempt_id=?`, a.ID).Scan(&evidenceID); err != nil {
 		t.Fatal(err)

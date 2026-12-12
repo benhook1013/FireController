@@ -204,6 +204,10 @@ func observeHostedAttempt(ctx context.Context, reader HostedRecoveryReader, capt
 		}
 		result.State = attempt.State
 	}
+	if bound.SubmissionAt == "" {
+		// Optional diagnostics do not stop capture or change scheduling.
+		_ = engine.RecordHostedSubmissionEvidence(ctx, project, attempt.ID, anchor, trigger, retained.Snapshot.ObservedAt)
+	}
 	captured, err := RetainHosted(ctx, captures, engine, attempt, retained)
 	if err != nil || !captured.Complete {
 		result.Reason = captured.Reason
