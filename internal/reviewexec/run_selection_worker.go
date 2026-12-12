@@ -690,15 +690,19 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 					}
 				}
 			}
-			// A selected comparison cannot borrow authority from a newer retained
-			// projection. Check the original pin before publishing any source plan.
+			// The winner and every earlier verified source decision must
+			// still describe the acquired prefix before publishing it.
 			if choice.state == "selected" && choice.automaticBasisRevision > 0 {
-				if pin, known := metadataPins[choice.number]; known {
-					_, continuous, _, err := reviews.CheckSourceMetadataPin(ctx, tx, pin)
+				for _, plan := range choice.prefix {
+					pin, known := metadataPins[plan.Pull.Number]
+					if !known {
+						continue
+					}
+					_, continuous, sameDisplay, err := reviews.CheckSourceMetadataPin(ctx, tx, pin)
 					if err != nil {
 						return err
 					}
-					if !continuous {
+					if !continuous || (plan.Pull.Number != choice.number && plan.SourceReason != "" && !sameDisplay) {
 						return updateRun(ctx, tx, current, "held", "selection_changed", "")
 					}
 				}
@@ -819,13 +823,15 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 	// A failed final read is returned directly by the write callback,
 	// before any child request is enqueued. The transaction has not
 	// committed. Do not reset a claim on write or commit ambiguity.
+	var storageFailure *core.Error
 	if automaticProjectRefused(err) {
 		changed, holdErr := e.holdRetainedFront(ctx, r)
 		if !changed {
 			return true, holdErr
 		}
 		err = holdErr
-	} else if err != nil && frontReadFailed && ctx.Err() == nil {
+	} else if err != nil && frontReadFailed && ctx.Err() == nil &&
+		errors.As(core.NormalizeStorageError(err), &storageFailure) && storageFailure.Code == "overloaded" {
 		return false, e.requeueClaimedRun(ctx, r)
 	}
 	if err == nil {

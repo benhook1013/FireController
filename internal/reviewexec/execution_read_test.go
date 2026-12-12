@@ -43,6 +43,22 @@ func TestExecutionConfigurationReadStoredFactsWithoutCapabilityOrMutation(t *tes
 	}
 }
 
+func TestExecutionConfigurationReadExplicitManualQueueSort(t *testing.T) {
+	f := newAttemptFixture(t)
+	f.configure(t, attemptProject, "test-capability", 0, false)
+	revision := int64(1)
+	config := Configuration{ExpectedRevision: &revision, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{2, 4}, Channels: []string{"cli", "hosted"}, QueueSortMode: "manual"}
+	if _, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "explicit-manual-sort", config); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/projects/" + attemptProject + "/reviews/execution/configuration"
+	w := f.request("GET", path, f.reader, "", "")
+	var result ExecutionConfiguration
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Revision != 2 || result.QueueSortMode != "manual" {
+		t.Fatal("explicit queue sort mode did not round trip", w.Code, w.Body.String())
+	}
+}
+
 func TestExecutionConfigurationReadScopeQueryAndInstanceFailures(t *testing.T) {
 	f := newAttemptFixture(t)
 	path := "/api/v1/projects/" + attemptProject + "/reviews/execution/configuration"
