@@ -238,31 +238,40 @@ func TestRetentionDiagnosticsExactCutoffAndDryRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := time.Date(2026, 11, 19, 0, 0, 0, 0, time.UTC)
-	for i, d := range []time.Duration{-time.Nanosecond, 0, time.Nanosecond} {
-		if _, err = store.DB().Exec(`INSERT INTO review_selection_decision_history VALUES(?,?)`, i+1, base.Add(d).Format(time.RFC3339Nano)); err != nil {
+	ahead := time.FixedZone("ahead", 2*60*60)
+	behind := time.FixedZone("behind", -2*60*60)
+	for i, at := range []time.Time{
+		base.Add(-time.Nanosecond),
+		base,
+		base.Add(time.Nanosecond),
+		base.Add(-time.Nanosecond).In(ahead),
+		base.In(behind),
+		base.Add(time.Nanosecond).In(behind),
+	} {
+		if _, err = store.DB().Exec(`INSERT INTO review_selection_decision_history VALUES(?,?)`, i+1, at.Format(time.RFC3339Nano)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	p := &pass{store: store, dryRun: true, deleted: map[string]int64{}}
 	const table = "review_selection_decision_history"
-	if err = pruneDiagnostics(t.Context(), p, base); err != nil || p.deleted[table] != 1 {
+	if err = pruneDiagnostics(t.Context(), p, base); err != nil || p.deleted[table] != 2 {
 		t.Fatal(p.deleted, err)
 	}
 	var remaining int
-	if err = store.DB().QueryRow(`SELECT count(*) FROM review_selection_decision_history`).Scan(&remaining); err != nil || remaining != 3 {
+	if err = store.DB().QueryRow(`SELECT count(*) FROM review_selection_decision_history`).Scan(&remaining); err != nil || remaining != 6 {
 		t.Fatal(remaining, err)
 	}
 	p.dryRun = false
 	p.deleted = map[string]int64{}
-	if err = pruneDiagnostics(t.Context(), p, base); err != nil || p.deleted[table] != 1 {
+	if err = pruneDiagnostics(t.Context(), p, base); err != nil || p.deleted[table] != 2 {
 		t.Fatal(p.deleted, err)
 	}
-	if err = store.DB().QueryRow(`SELECT count(*) FROM review_selection_decision_history`).Scan(&remaining); err != nil || remaining != 2 {
+	if err = store.DB().QueryRow(`SELECT count(*) FROM review_selection_decision_history`).Scan(&remaining); err != nil || remaining != 4 {
 		t.Fatal(remaining, err)
 	}
-	var first, last int
-	if err = store.DB().QueryRow(`SELECT min(sequence),max(sequence) FROM review_selection_decision_history`).Scan(&first, &last); err != nil || first != 2 || last != 3 {
-		t.Fatalf("wrong cutoff survivors: %d, %d: %v", first, last, err)
+	var survivors string
+	if err = store.DB().QueryRow(`SELECT group_concat(sequence) FROM (SELECT sequence FROM review_selection_decision_history ORDER BY sequence)`).Scan(&survivors); err != nil || survivors != "2,3,5,6" {
+		t.Fatalf("wrong cutoff survivors: %s: %v", survivors, err)
 	}
 	if reportFinish(base, base.Add(-time.Second)) != stamp(base) {
 		t.Fatal("backdated status")

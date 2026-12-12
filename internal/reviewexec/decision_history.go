@@ -59,6 +59,10 @@ func traceReason(ctx context.Context, reason string) {
 const decisionTimeZoneLength = `(CASE WHEN substr(last_seen_at,-1)='Z' THEN 1 ELSE 6 END)`
 const decisionTimeKey = `(unixepoch(substr(last_seen_at,1,19)||substr(last_seen_at,-` + decisionTimeZoneLength + `)),CAST(substr((CASE WHEN substr(last_seen_at,20,1) IN ('.',',') THEN substr(last_seen_at,21,length(last_seen_at)-20-` + decisionTimeZoneLength + `) ELSE '' END)||'000000000',1,9) AS INTEGER))`
 
+// DecisionHistoryTimeKeySQL is the review decision storage comparator, shared
+// with scheduled retention so readers and cleanup agree on exact instants.
+const DecisionHistoryTimeKeySQL = decisionTimeKey
+
 func writeSelectionDecision(ctx context.Context, tx *sql.Tx, project, channel string, d SelectionDecision, now time.Time) error {
 	if !validChannel(channel) || !validSelectionDecision(d) {
 		return invalid()

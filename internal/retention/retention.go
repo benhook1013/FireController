@@ -12,6 +12,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/backupphase"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviewexec"
 )
 
 const (
@@ -255,7 +256,7 @@ func wait(ctx context.Context, d time.Duration) error {
 }
 
 func pruneDiagnostics(ctx context.Context, p *pass, cutoff time.Time) error {
-	return p.delete(ctx, "review_selection_decision_history", legacyTime("last_seen_at")+" < ?", stamp(cutoff))
+	return p.delete(ctx, "review_selection_decision_history", reviewexec.DecisionHistoryTimeKeySQL+"<(?,?)", cutoff.Unix(), cutoff.Nanosecond())
 }
 
 func reclaim(ctx context.Context, p *pass, batches int) error {
