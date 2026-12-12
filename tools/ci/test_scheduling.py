@@ -10,7 +10,7 @@ DOCS_SKIPPED = ('native-smoke', 'qualification', 'container', 'publish')
 STAND_IN = "needs.changes.outputs.develop_stand_in == 'true'"
 WORKFLOW_SUPERSESSION = """concurrency:
   group: firecontroller-ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 """
 
 
@@ -154,16 +154,31 @@ class DevelopmentRun:
 
 
 class WorkflowAdmission:
-    """Model GitHub's captured workflow group and latest-arrival replacement."""
+    """Model GitHub's workflow group: a PR's newest arrival cancels its running
+    run; a push run runs to the end and only the newest pending push waits."""
     def __init__(self):
         self.active = {}
+        self.pending = {}
         self.cancelled = []
 
     def submit(self, run, event, ref):
         group = f'firecontroller-ci-{event}-{ref}'.lower()
-        if group in self.active:
+        if group not in self.active:
+            self.active[group] = run
+        elif event == 'push':
+            if group in self.pending:
+                self.cancelled.append(self.pending[group])
+            self.pending[group] = run
+        else:
             self.cancelled.append(self.active[group])
-        self.active[group] = run
+            self.active[group] = run
+
+    def finish(self, run):
+        for group, current in list(self.active.items()):
+            if current == run:
+                del self.active[group]
+                if group in self.pending:
+                    self.active[group] = self.pending.pop(group)
 
 
 class DevelopmentSchedulingTests(unittest.TestCase):
@@ -244,7 +259,8 @@ class DevelopmentSchedulingTests(unittest.TestCase):
                         self.text.replace('      fail-fast: false\n      matrix:', '      fail-fast: false\n      max-parallel: 6\n      matrix:', 1),
                         self.text.replace(WORKFLOW_SUPERSESSION, WORKFLOW_SUPERSESSION.replace('github.ref', 'github.run_id'), 1),
                         self.text.replace(WORKFLOW_SUPERSESSION, WORKFLOW_SUPERSESSION.replace('github.event_name', 'github.run_id'), 1),
-                        self.text.replace(WORKFLOW_SUPERSESSION, WORKFLOW_SUPERSESSION.replace('  cancel-in-progress: true', '  queue: max\n  cancel-in-progress: false'), 1),
+                        self.text.replace(WORKFLOW_SUPERSESSION, WORKFLOW_SUPERSESSION.replace("  cancel-in-progress: ${{ github.event_name != 'push' }}", '  queue: max\n  cancel-in-progress: false'), 1),
+                        self.text.replace(WORKFLOW_SUPERSESSION, WORKFLOW_SUPERSESSION.replace("${{ github.event_name != 'push' }}", 'true'), 1),
                         self.text + '\n  unnoticed:\n    runs-on: ubuntu-latest\n',
                         self.text.replace('    name: Publish tested container', '    name: changed'),
                         self.text.replace('        shard:', '        extra: [a, b]\n        shard:', 1)]:
@@ -264,8 +280,25 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         ]
         for request in requests:
             admission.submit(*request)
-        self.assertEqual(admission.cancelled, ['pr-45-old', 'develop-old', 'main-old'])
-        self.assertEqual(set(admission.active.values()), {'pr-45-new', 'pr-89', 'develop-new', 'main-new'})
+        # Only the PR run is cancelled; the running push runs finish and the
+        # newest push of each branch waits to run next.
+        self.assertEqual(admission.cancelled, ['pr-45-old'])
+        self.assertEqual(set(admission.active.values()), {'pr-45-new', 'pr-89', 'develop-old', 'main-old'})
+        self.assertEqual(set(admission.pending.values()), {'develop-new', 'main-new'})
+
+    def test_develop_pushes_faster_than_a_run_still_get_verdicts(self):
+        # 12 Dec 2026: pushes every 10-15 min, runs of ~25 min; cancelling
+        # left develop with no finished run for hours.
+        admission, finished = WorkflowAdmission(), []
+        for revision in range(12):
+            admission.submit(revision, 'push', 'refs/heads/develop')
+            if revision % 2 == 1:  # a run finishes every second push
+                run = admission.active['firecontroller-ci-push-refs/heads/develop']
+                admission.finish(run)
+                finished.append(run)
+        self.assertGreaterEqual(len(finished), 5)
+        self.assertEqual(admission.cancelled, [2, 4, 6, 8, 10])
+        self.assertEqual(admission.active['firecontroller-ci-push-refs/heads/develop'], 11)
 
     def test_many_revisions_keep_one_run_per_pr(self):
         admission = WorkflowAdmission()

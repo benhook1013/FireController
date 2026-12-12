@@ -17,9 +17,13 @@ env:
   CHECKOUT_REF: ${{ github.event_name == 'pull_request' && github.run_attempt != '1' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
 
 # Supersede a PR or branch push independently. Different PRs and pushes run at once.
+# A newer PR head cancels its PR's running run (89662f32a). A push run is never
+# cancelled: develop pushes land faster than a run finishes, so cancelling gave
+# develop no verdict for hours (12 Dec 2026). GitHub keeps the running push run
+# and only the newest pending one, so each finished run covers the latest head.
 concurrency:
   group: firecontroller-ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   changes:
