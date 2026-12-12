@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	_ "modernc.org/sqlite"
 )
@@ -349,5 +350,79 @@ func TestLateArchiveEligibleAfterProtectedPage(t *testing.T) {
 		if p.deleted[spec.table] != tc.count || remains != tc.remains || protected != BatchRows+2 {
 			t.Fatalf("dry=%t count=%d remains=%d protected=%d", tc.dry, p.deleted[spec.table], remains, protected)
 		}
+	}
+}
+
+func TestPositiveLegacyAssignmentHistoryRetention(t *testing.T) {
+	ctx := t.Context()
+	store, err := core.Open(ctx, filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cutoff := time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)
+	old := stamp(cutoff.Add(-time.Hour))
+	exec := func(q string, a ...any) {
+		t.Helper()
+		if _, err := store.DB().ExecContext(ctx, q, a...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('p','Project',1,'test/retention');
+ INSERT INTO workers(project_id,id,name) VALUES('p','w1','First'),('p','w2','Second')`)
+	// A valid legacy assignment is part of the immutable prefix when Jobs upgrades.
+	exec(`INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
+ VALUES('p','job.assigned','j',3,'actor','{"recipient_worker_id":"w1"}',?)`, old)
+	if err := jobs.EnsureSchema(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.EnsureSchema(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO jobs(project_id,id,title,brief,worker_id,status,revision,created_at,updated_at)
+ VALUES('p','j','Job','','w2','active',5,?,?)`, old, old)
+	exec(`WITH RECURSIVE rev(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rev WHERE n<25)
+ INSERT INTO job_history(project_id,job_id,revision,actor_id,state_json,created_at)
+ SELECT 'p','j',n,'actor',json_object('project_id','p','id','j','revision',n,
+      'worker_id',CASE WHEN n<3 THEN '' WHEN n<5 THEN 'w1' ELSE 'w2' END), ? FROM rev`, old)
+	// These ordinary native notices are accepted only with their exact witness.
+	exec(`INSERT INTO job_assignment_provenance(project_id,job_id,revision,actor_principal_id,previous_worker_id,next_worker_id)
+ VALUES('p','j',5,'actor','w1','w2')`)
+	exec(`INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
+ VALUES('p','job.unassigned','j',5,'actor','{"recipient_worker_id":"w1"}',?),
+       ('p','job.assigned','j',5,'actor','{"recipient_worker_id":"w2"}',?)`, old, old)
+	exec("UPDATE jobs SET revision=25 WHERE project_id='p' AND id='j'")
+	validate := func() {
+		t.Helper()
+		tx, err := store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := inbox.ValidateSnapshot(ctx, tx, inbox.WorkerCreationSchemaVersion); err != nil {
+			t.Fatal(err)
+		}
+	}
+	validate()
+	for _, step := range []struct {
+		dry     bool
+		deleted int64
+		remain  string
+	}{
+		{true, 2, "1,2,3,4,5"}, {false, 2, "1,2,3"}, {false, 0, "1,2,3"},
+	} {
+		p := &pass{store: store, dryRun: step.dry, deleted: map[string]int64{}, yield: time.Millisecond}
+		if err := pruneJobHistory(ctx, p, cutoff); err != nil {
+			t.Fatal(err)
+		}
+		var remaining string
+		if err := store.DB().QueryRowContext(ctx, `SELECT group_concat(revision) FROM
+      (SELECT revision FROM job_history WHERE revision<6 ORDER BY revision)`).Scan(&remaining); err != nil {
+			t.Fatal(err)
+		}
+		if p.deleted["job_history"] != step.deleted || remaining != step.remain {
+			t.Fatalf("dry=%t deleted=%d remaining=%s, want %d %s", step.dry, p.deleted["job_history"], remaining, step.deleted, step.remain)
+		}
+		validate()
 	}
 }

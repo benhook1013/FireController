@@ -9,6 +9,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/jobs"
 )
 
@@ -45,10 +46,28 @@ func pruneJobHistory(ctx context.Context, p *pass, cutoff time.Time) error {
 			continue
 		}
 		where := spec.where()
+		var proofArgs []any
+		if spec.table == "job_history" {
+			boundary, err := core.ReadAssignmentEventBoundary(ctx, p.store.DB())
+			if err != nil {
+				failures = append(failures, fmt.Errorf("prune %s: %w", spec.table, err))
+				continue
+			}
+			// The installed cutover cannot move. Before it is installed,
+			// treating all events as legacy is conservative.
+			legacyThrough := int64(math.MaxInt64)
+			if boundary.Installed {
+				legacyThrough = boundary.LegacyThrough
+			}
+			if legacyThrough > 0 {
+				where += legacyAssignmentHistoryGuard
+				proofArgs = append(proofArgs, legacyThrough)
+			}
+		}
 		if publications && spec.table == "job_summary_history" {
 			where += publicationSummaryGuard
 		}
-		if err := pruneArchiveHistory(ctx, p, spec.table, where, cutoff); err != nil {
+		if err := pruneArchiveHistory(ctx, p, spec.table, where, cutoff, proofArgs...); err != nil {
 			failures = append(failures, fmt.Errorf("prune %s: %w", spec.table, err))
 		}
 	}
@@ -58,7 +77,7 @@ func pruneJobHistory(ctx context.Context, p *pass, cutoff time.Time) error {
 // Page by physical row ID before evaluating age, revision and live-publication
 // policy. A sparse or entirely protected page still advances, and foreground
 // appends cannot move the end of this pass.
-func pruneArchiveHistory(ctx context.Context, p *pass, table, where string, cutoff time.Time) error {
+func pruneArchiveHistory(ctx context.Context, p *pass, table, where string, cutoff time.Time, proofArgs ...any) error {
 	quoted := ident(table)
 	var end sql.NullInt64
 	if err := p.store.DB().QueryRowContext(ctx, "SELECT max(rowid) FROM "+quoted).Scan(&end); err != nil {
@@ -75,7 +94,8 @@ func pruneArchiveHistory(ctx context.Context, p *pass, table, where string, cuto
 		var last sql.NullInt64
 		var count int64
 		scan := func(ctx context.Context, q progressRetentionReader) ([]int64, error) {
-			rows, err := q.QueryContext(ctx, page, start, end.Int64, BatchRows, cutoff.Unix(), cutoff.Nanosecond())
+			args := append([]any{start, end.Int64, BatchRows, cutoff.Unix(), cutoff.Nanosecond()}, proofArgs...)
+			rows, err := q.QueryContext(ctx, page, args...)
 			if err != nil {
 				return nil, err
 			}
@@ -149,6 +169,16 @@ func (s jobHistoryPolicy) where() string {
 		historyTimeTuple(s.table+"."+s.timestamp), s.table, s.revision, s.table, s.table, s.owner, s.table, s.owner, s.revision, s.table, s.revision, s.revision, retainedJobHistoryRevisions-1,
 	)
 }
+
+// Legacy assignment notices need the current and preceding archived job
+// revision to prove ownership on backup inspection. Post-cutover notices
+// have an independent witness and do not pin history.
+const legacyAssignmentHistoryGuard = ` AND NOT EXISTS (
+	SELECT 1 FROM events e
+	WHERE e.project_id=job_history.project_id AND e.resource_id=job_history.job_id
+	AND e.event_type IN ('job.assigned','job.unassigned') AND e.sequence<=?
+	AND (e.revision=job_history.revision OR (e.revision>1 AND e.revision-1=job_history.revision))
+)`
 
 // An enabled publication pins an exact explicitly approved summary. Preserve it
 // regardless of age or position, but do not suppress retention for other
