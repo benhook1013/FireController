@@ -301,3 +301,53 @@ func TestJobHistoryProgressPageSpendsBoundOnExaminedRows(t *testing.T) {
 		t.Fatalf("second page cursor=%d eligible=%v: %v", cursor, ids, err)
 	}
 }
+
+func TestLateArchiveEligibleAfterProtectedPage(t *testing.T) {
+	ctx := t.Context()
+	store, err := core.Open(ctx, filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.DB().ExecContext(ctx, `CREATE TABLE note_revisions(
+        project_id TEXT, note_id TEXT, revision INTEGER, recorded_at TEXT,
+        PRIMARY KEY(project_id,note_id,revision))`); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)
+	old := stamp(cutoff.Add(-time.Hour))
+	for _, ins := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO note_revisions(rowid,project_id,note_id,revision,recorded_at) VALUES(-7,'p','negative',1,?)`, []any{old}},
+		{`WITH RECURSIVE rows(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM rows WHERE i<?)
+          INSERT INTO note_revisions(rowid,project_id,note_id,revision,recorded_at)
+          SELECT i,'p','new-note-'||i,1,? FROM rows`, []any{BatchRows, old}},
+		{`WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<22)
+          INSERT INTO note_revisions(project_id,note_id,revision,recorded_at)
+          SELECT 'p','late',i,? FROM rows`, []any{old}},
+	} {
+		if _, err := store.DB().ExecContext(ctx, ins.sql, ins.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spec := jobHistoryPolicies[3]
+	for _, tc := range []struct {
+		dry            bool
+		count, remains int64
+	}{{true, 1, 1}, {false, 1, 0}, {false, 0, 0}} {
+		p := &pass{store: store, dryRun: tc.dry, deleted: map[string]int64{}, yield: time.Millisecond}
+		if err := pruneArchiveHistory(ctx, p, spec.table, spec.where(), cutoff); err != nil {
+			t.Fatal(err)
+		}
+		var remains, protected int64
+		if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE note_id='late' AND revision=2),
+             COUNT(*) FILTER (WHERE revision=1) FROM note_revisions`).Scan(&remains, &protected); err != nil {
+			t.Fatal(err)
+		}
+		if p.deleted[spec.table] != tc.count || remains != tc.remains || protected != BatchRows+2 {
+			t.Fatalf("dry=%t count=%d remains=%d protected=%d", tc.dry, p.deleted[spec.table], remains, protected)
+		}
+	}
+}

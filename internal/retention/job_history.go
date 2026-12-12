@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/jobs"
@@ -47,11 +48,87 @@ func pruneJobHistory(ctx context.Context, p *pass, cutoff time.Time) error {
 		if publications && spec.table == "job_summary_history" {
 			where += publicationSummaryGuard
 		}
-		if err := p.delete(ctx, spec.table, where, cutoff.Unix(), cutoff.Nanosecond()); err != nil {
+		if err := pruneArchiveHistory(ctx, p, spec.table, where, cutoff); err != nil {
 			failures = append(failures, fmt.Errorf("prune %s: %w", spec.table, err))
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// Page by physical row ID before evaluating age, revision and live-publication
+// policy. A sparse or entirely protected page still advances, and foreground
+// appends cannot move the end of this pass.
+func pruneArchiveHistory(ctx context.Context, p *pass, table, where string, cutoff time.Time) error {
+	quoted := ident(table)
+	var end sql.NullInt64
+	if err := p.store.DB().QueryRowContext(ctx, "SELECT max(rowid) FROM "+quoted).Scan(&end); err != nil {
+		return err
+	}
+	page := "WITH page AS MATERIALIZED (SELECT rowid AS id FROM " + quoted +
+		" WHERE rowid BETWEEN ? AND ? ORDER BY rowid LIMIT ?) SELECT page.id, CASE WHEN " + where +
+		" THEN 1 ELSE 0 END FROM page CROSS JOIN " + quoted + " ON " + quoted + ".rowid=page.id ORDER BY page.id"
+	if !end.Valid {
+		p.deleted[table] += 0
+		return nil
+	}
+	for start := int64(math.MinInt64); ; {
+		var last sql.NullInt64
+		var count int64
+		scan := func(ctx context.Context, q progressRetentionReader) ([]int64, error) {
+			rows, err := q.QueryContext(ctx, page, start, end.Int64, BatchRows, cutoff.Unix(), cutoff.Nanosecond())
+			if err != nil {
+				return nil, err
+			}
+			var keys []int64
+			for rows.Next() {
+				var id int64
+				var eligible bool
+				if err = rows.Scan(&id, &eligible); err != nil {
+					break
+				}
+				last = sql.NullInt64{Int64: id, Valid: true}
+				if eligible {
+					keys = append(keys, id)
+				}
+			}
+			return keys, errors.Join(err, rows.Err(), rows.Close())
+		}
+
+		var err error
+		if p.dryRun {
+			var keys []int64
+			keys, err = scan(ctx, p.store.DB())
+			count = int64(len(keys))
+		} else {
+			err = p.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				keys, err := scan(ctx, tx)
+				if err != nil || len(keys) == 0 {
+					return err
+				}
+				encoded, err := json.Marshal(keys)
+				if err != nil {
+					return err
+				}
+				result, err := tx.ExecContext(ctx, "DELETE FROM "+quoted+" WHERE rowid IN (SELECT value FROM json_each(?))", string(encoded))
+				if err != nil {
+					return err
+				}
+				count, err = result.RowsAffected()
+				return err
+			})
+		}
+		if err != nil {
+			return err
+		}
+		p.deleted[table] += count
+		if !last.Valid || last.Int64 == end.Int64 {
+			return nil
+		}
+		start = last.Int64 + 1
+		if err = wait(ctx, p.yield); err != nil {
+			return err
+		}
+	}
 }
 
 func historyTimeTuple(at string) string {
