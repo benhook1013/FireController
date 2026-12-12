@@ -75,7 +75,7 @@ it('requests the staged view once and accepts mixed staged and legacy channel fi
     expect(await api.reviewProgress([31])).toEqual(result);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(String(fetch.mock.calls[0][0])).toBe(
-      'https://service.example/api/v1/projects/project_one/reviews/rounds/progress?pull_numbers=31&view=stages&include_activity_evidence=true&include_source_retry=true&include_reply_wait=true&include_queued_since=true',
+      'https://service.example/api/v1/projects/project_one/reviews/rounds/progress?pull_numbers=31&view=stages&include_activity_evidence=true&include_source_retry=true&include_reply_wait=true&include_queued_since=true&include_deployment_draining=true',
     );
   } finally {
     api.close();

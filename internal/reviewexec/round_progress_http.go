@@ -14,7 +14,7 @@ func roundProgressNumbers(r *http.Request) ([]int64, error) {
 	if len(r.URL.RawQuery) > 4096 {
 		return nil, invalid()
 	}
-	query, err := core.QueryKeys(r, "validation_failed", "pull_numbers", "view", "include_activity_evidence", "include_source_retry", "include_source_retry_timing", "include_reply_wait", "include_queued_since")
+	query, err := core.QueryKeys(r, "validation_failed", "pull_numbers", "view", "include_activity_evidence", "include_source_retry", "include_source_retry_timing", "include_reply_wait", "include_queued_since", "include_deployment_draining")
 	if err != nil {
 		return nil, err
 	}
@@ -31,6 +31,9 @@ func roundProgressNumbers(r *http.Request) ([]int64, error) {
 		return nil, invalid()
 	}
 	if query.Has("include_queued_since") && (query.Get("include_queued_since") != "true" || query.Get("view") != "stages") {
+		return nil, invalid()
+	}
+	if query.Has("include_deployment_draining") && (query.Get("include_deployment_draining") != "true" || query.Get("include_queued_since") != "true") {
 		return nil, invalid()
 	}
 	if query.Has("view") && query.Get("view") != "stages" {
@@ -84,11 +87,12 @@ func (e *Engine) readRoundProgressHTTP(w http.ResponseWriter, r *http.Request) {
 		stages: stages, queuePriority: !queueDetails && r.Header.Get(operationWaitHeader) == "5", queueDetails: queueDetails, queueCount: queueCount,
 		hostedLaneHold: hostedLaneHold,
 		activity:       query.Get("include_activity_evidence") == "true", sourceRetry: query.Get("include_source_retry") == "true",
-		sourceRetryTiming: query.Get("include_source_retry_timing") == "true",
-		replyWait:         query.Get("include_reply_wait") == "true",
-		queuedSince:       stages && query.Get("include_queued_since") == "true",
-		fixes:             stages && (r.Header.Get(reviewFixStatusHeader) == "v1" || r.Header.Get(reviewFixStatusHeader) == "v2"),
-		incomingRoutes:    stages && r.Header.Get(reviewFixStatusHeader) == "v2",
+		sourceRetryTiming:  query.Get("include_source_retry_timing") == "true",
+		replyWait:          query.Get("include_reply_wait") == "true",
+		queuedSince:        stages && query.Get("include_queued_since") == "true",
+		deploymentDraining: stages && query.Get("include_deployment_draining") == "true",
+		fixes:              stages && (r.Header.Get(reviewFixStatusHeader) == "v1" || r.Header.Get(reviewFixStatusHeader) == "v2"),
+		incomingRoutes:     stages && r.Header.Get(reviewFixStatusHeader) == "v2",
 	})
 	if err != nil {
 		core.WriteError(w, err)

@@ -271,6 +271,11 @@ export function reviewAttemptStatus(
   const githubHold = stopped && isGitHubPreparationHold(attempt.reason);
   const priorSourceWait = stopped && attempt.reason === sourceRateLimitWait;
   if ((githubHold || priorSourceWait) && (progress?.pending_execution ?? 0) > 0) return { text: 'Queued' };
+  if ((progress?.pending_execution ?? 0) > 0 && progress?.deployment_draining)
+    return {
+      text: 'Waiting for FireController update',
+      description: 'FireController is updating to a new version. This review starts when the update finishes.',
+    };
   if ((progress?.pending_execution ?? 0) > 0)
     return {
       text: 'Queued',

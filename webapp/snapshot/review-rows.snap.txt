@@ -4,6 +4,12 @@
   Hosted CodeRabbit [muted]: 0 runs | 1st in Hosted queue · 14m | 1 to 3 further reviews · Clean streak 0/2
   CLI CodeRabbit [muted]: 0 runs | 1st in CLI queue · 14m | 1 to 3 further reviews · Clean streak 0/2
 
+## Queued lanes waiting for a FireController update
+  heading: +01 | #25 Change 25
+  strip: Based on develop | Required CI: Success {ok} | Merge: Ready {ok}
+  Hosted CodeRabbit [muted]: 0 runs | Waiting for FireController update | 1 to 3 further reviews · Clean streak 0/2 · 1 awaiting review result
+  CLI CodeRabbit [muted]: 0 runs | Waiting for FireController update | 1 to 3 further reviews · Clean streak 0/2 · 1 awaiting review result
+
 ## Review queue, CI pending, merge hooks
   heading: +01 | #2 Change 2
   strip: Review queue | Based on develop | CI pending {working} | Merge: Hooks {waiting}

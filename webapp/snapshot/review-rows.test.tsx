@@ -119,6 +119,12 @@ const rows: Row[] = [
     progress: both({ pending: 1, pending_execution: 1, queue: { ahead_count: 0 }, queued_since: queuedSince }),
   },
   {
+    // review-attempt-status.ts "Waiting for FireController update": queued while dispatch drains for a controller deploy.
+    name: 'Queued lanes waiting for a FireController update',
+    pull: pull(25, {}),
+    progress: both({ pending: 1, pending_execution: 1, queued_since: queuedSince, deployment_draining: true }),
+  },
+  {
     // review-fronts.ts:404 "Review queue"; CI pending; merge waiting on hooks.
     name: 'Review queue, CI pending, merge hooks',
     pull: pull(2, {

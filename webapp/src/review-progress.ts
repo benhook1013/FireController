@@ -75,6 +75,8 @@ export interface ReviewRoundProgress {
   source_retry?: ReviewSourceRetry;
   reply_wait?: ReviewReplyWait;
   queued_since?: string;
+  /** The queued request waits only because the controller is draining dispatch for a deploy. */
+  deployment_draining?: boolean;
 }
 export interface HostedLaneHold {
   pull_number: number;
@@ -304,6 +306,11 @@ export function validRoundProgress(value: unknown, channel: string): value is Re
       !Number.isFinite(Date.parse(value.queued_since)) ||
       !natural(value.pending_execution) ||
       value.pending_execution < 1)
+  )
+    return false;
+  if (
+    Object.hasOwn(value, 'deployment_draining') &&
+    (value.deployment_draining !== true || !Object.hasOwn(value, 'queued_since'))
   )
     return false;
   const numbers = ['revision', 'epoch', 'minimum', 'maximum', 'taper', 'used', 'dry', 'pending'] as const;

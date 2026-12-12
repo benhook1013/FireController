@@ -43,6 +43,9 @@ type RoundProgressChannel struct {
 	UnreadReviews bool `json:"unread_reviews,omitempty"`
 	// QueuedSince is when the oldest request no attempt has taken was accepted.
 	QueuedSince string `json:"queued_since,omitempty"`
+	// DeploymentDraining marks a queued request that waits only because this
+	// controller is draining new dispatch for a deployment.
+	DeploymentDraining bool `json:"deployment_draining,omitempty"`
 }
 
 // CancelledWait identifies the unused baseline of an explicitly cancelled queued request.
@@ -92,7 +95,7 @@ func (e *Engine) ReadRoundProgressStages(ctx context.Context, scope core.Scope, 
 }
 
 type roundProgressView struct {
-	stages, queuePriority, queueDetails, queueCount, hostedLaneHold, activity, sourceRetry, sourceRetryTiming, replyWait, queuedSince, fixes, incomingRoutes bool
+	stages, queuePriority, queueDetails, queueCount, hostedLaneHold, activity, sourceRetry, sourceRetryTiming, replyWait, queuedSince, deploymentDraining, fixes, incomingRoutes bool
 }
 
 func (e *Engine) readRoundProgress(ctx context.Context, scope core.Scope, numbers []int64, view roundProgressView) (RoundProgress, error) {
@@ -101,6 +104,7 @@ func (e *Engine) readRoundProgress(ctx context.Context, scope core.Scope, number
 	}
 	numbers = append([]int64(nil), numbers...)
 	out := RoundProgress{ProjectID: scope.ProjectID, Items: make([]RoundProgressItem, 0, len(numbers))}
+	draining := view.deploymentDraining && e.deploymentDrain("status").Draining
 	err := e.store.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
 		var queueConfig Configuration
 		var queueRevision int64
@@ -185,6 +189,7 @@ func (e *Engine) readRoundProgress(ctx context.Context, scope core.Scope, number
 					if err != nil {
 						return err
 					}
+					progress.DeploymentDraining = view.deploymentDraining && progress.QueuedSince != "" && draining
 				}
 				if view.sourceRetryTiming && progress.SourceRetry != nil {
 					progress.SourceRetry.TimingState, err = sourceRetryTimingState(ctx, tx, progress.SourceRetry.AttemptID)

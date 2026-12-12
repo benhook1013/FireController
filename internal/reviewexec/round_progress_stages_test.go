@@ -81,6 +81,22 @@ func TestRoundProgressQueuedSinceOnlyWhileUndispatched(t *testing.T) {
 	if operation := cliWaitRead(t, f, queued.ID); progressStageChannel(t, f, "view=stages&include_queued_since=true", 1)["queued_since"] != operation.CreatedAt {
 		t.Fatal("queued_since is not the request time", operation.CreatedAt)
 	}
+	// A queued request held back only by a deployment drain says so, opt-in.
+	mux := http.NewServeMux()
+	f.e.Register(mux)
+	f.handler = mux
+	const draining = "view=stages&include_queued_since=true&include_deployment_draining=true"
+	if _, ok := progressStageChannel(t, f, draining, 1)["deployment_draining"]; ok {
+		t.Fatal("deployment_draining reported without a drain")
+	}
+	f.e.deploymentDrain("begin")
+	if progressStageChannel(t, f, draining, 1)["deployment_draining"] != true {
+		t.Fatal("queued request during a drain not marked")
+	}
+	if _, ok := progressStageChannel(t, f, "view=stages&include_queued_since=true", 1)["deployment_draining"]; ok {
+		t.Fatal("deployment_draining escaped opt-in")
+	}
+	f.e.deploymentDrain("cancel")
 	f.start(t, attemptProject, queued)
 	if got, ok := progressStageChannel(t, f, "view=stages&include_queued_since=true", 1)["queued_since"]; ok {
 		t.Fatal("running request still reports a queue time", got)

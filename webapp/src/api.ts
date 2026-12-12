@@ -2833,6 +2833,7 @@ export class Api {
           include_source_retry: 'true',
           include_reply_wait: 'true',
           include_queued_since: 'true',
+          include_deployment_draining: 'true',
         }),
       ),
       signal,
