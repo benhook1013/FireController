@@ -191,6 +191,9 @@ func retryRunSelectionLocal(ctx context.Context, local func() error) error {
 			return err
 		}
 		err := local()
+		if automaticProjectRefused(err) {
+			return err
+		}
 		var failure *core.Error
 		if !errors.As(err, &failure) || failure.Code != "overloaded" {
 			return err
@@ -560,20 +563,25 @@ func (e *Engine) runNext(ctx context.Context, readers map[string]TargetReader) (
 		if errors.As(readErr, &failure) && failure.Code == "local_read_unavailable" {
 			// The basis read exhausted its bounded budget before producing a
 			// usable snapshot. Retry only this exact claimed selection.
-			err := retryRunSelectionLocal(ctx, func() error {
-				return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-					current, err := readRun(ctx, tx, r.ProjectID, r.ID)
-					if err != nil || current.State != r.State || current.Revision != r.Revision {
-						return err
-					}
-					return updateRun(ctx, tx, current, "queued", "", "")
-				})
-			})
-			return false, err // use the ordinary idle delay under contention
+			return false, e.requeueClaimedRun(ctx, r) // ordinary idle delay under contention
 		}
 		return true, readErr
 	}
 	return e.finishRunChoice(ctx, r, repo, metadataPins, choice)
+}
+
+// Reset only the exact claim that could not finish. A different revision
+// may have settled or been cancelled independently and must stay untouched.
+func (e *Engine) requeueClaimedRun(ctx context.Context, r Run) error {
+	return retryRunSelectionLocal(ctx, func() error {
+		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			current, err := readRun(ctx, tx, r.ProjectID, r.ID)
+			if err != nil || current.State != "selecting" || current.Revision != r.Revision {
+				return err
+			}
+			return updateRun(ctx, tx, current, "queued", "", "")
+		})
+	})
 }
 
 // Keep this malformed project held without stopping independent projects.
@@ -592,7 +600,9 @@ func (e *Engine) holdRetainedFront(ctx context.Context, r Run) error {
 
 // finishRunChoice validates and records a source selection in one local write.
 func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadataPins map[int64]reviews.SourceMetadataPin, choice runChoice) (bool, error) {
+	frontReadFailed := false
 	err := retryRunSelectionLocal(ctx, func() error {
+		frontReadFailed = false
 		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) (resultErr error) {
 			current, err := readRun(ctx, tx, r.ProjectID, r.ID)
 			if err != nil {
@@ -697,6 +707,7 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 					// facts rather than dispatch directly from this recheck.
 					_, reason, err := e.runFront(ctx, tx, current, repo, choice.prefix)
 					if err != nil {
+						frontReadFailed = true
 						return err
 					}
 					if reason != choice.reason {
@@ -707,6 +718,7 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			}
 			front, reason, err := e.runFront(ctx, tx, current, repo, choice.prefix)
 			if err != nil {
+				frontReadFailed = true
 				return err
 			}
 			if reason != "" {
@@ -793,9 +805,13 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			return nil
 		})
 	})
-	// The failed write has rolled back; record only the local hold.
+	// A failed final read is returned directly by the write callback,
+	// before any child request is enqueued. The transaction has not
+	// committed. Do not reset a claim on write or commit ambiguity.
 	if automaticProjectRefused(err) {
 		err = e.holdRetainedFront(ctx, r)
+	} else if err != nil && frontReadFailed && ctx.Err() == nil {
+		return false, e.requeueClaimedRun(ctx, r)
 	}
 	if err == nil {
 		e.notifyOperation(r.ID)

@@ -176,6 +176,10 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 		if errors.As(err, &provider) && provider.Code == "provider_rate_limited" && !provider.OutcomeUnknown {
 			return preparation, sourceResolutionError(err)
 		}
+		var sourceChanged *reviewexec.IntentSourceChanged
+		if errors.As(err, &sourceChanged) {
+			return preparation, err
+		}
 		var refusal *core.Error
 		if baseline != nil && ctx.Err() == nil && !errors.As(err, &refusal) {
 			return preparation, reviewHold("source_unavailable")

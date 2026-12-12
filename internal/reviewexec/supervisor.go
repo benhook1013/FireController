@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Preparation is the adapter's verified exact target and action body. Preparing
@@ -142,7 +143,7 @@ func (e *Engine) pending(ctx context.Context) ([]Operation, error) {
 type pendingScanPosition struct{ createdAt, id string }
 
 type pendingExhaustion struct {
-	beforeTimedOut, timedOut pendingScanPosition
+	beforeTimedOut, timedOut, afterFullBatch pendingScanPosition
 }
 
 // Record the slow row only after retaining the prefix replay cursor. A Draft
@@ -153,7 +154,7 @@ func retainPendingExhaustion(advance func(pendingScanPosition), cursor pendingSc
 	}
 	advance(cursor)
 	if receipt != nil {
-		*receipt = pendingExhaustion{before, timedOut}
+		*receipt = pendingExhaustion{beforeTimedOut: before, timedOut: timedOut}
 	}
 }
 
@@ -167,8 +168,17 @@ func pendingCandidateReadError(ctx context.Context, o Operation, err error, char
 }
 
 func (e *Engine) finishPendingBatch(worker int, receipt pendingExhaustion, examined, overloaded bool) {
-	if examined && !overloaded && receipt.timedOut != (pendingScanPosition{}) {
+	if !examined || overloaded {
+		return
+	}
+	if receipt.timedOut != (pendingScanPosition{}) {
 		e.rewindTimedOutPendingCandidate(worker, receipt.beforeTimedOut, receipt.timedOut)
+		return
+	}
+	if receipt.afterFullBatch != (pendingScanPosition{}) {
+		e.pendingScanMu.Lock()
+		e.pendingScanCursor[worker] = receipt.afterFullBatch
+		e.pendingScanMu.Unlock()
 	}
 }
 
@@ -245,8 +255,12 @@ func pendingCLIQuotaCheck(scan, budget context.Context, check func(context.Conte
 	account, cancel := context.WithTimeout(budget, pendingCLIQuotaPerAccount)
 	defer cancel()
 	held, err := check(account)
-	if scan.Err() == nil && account.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
-		return false, nil
+	if scan.Err() == nil && account.Err() == context.DeadlineExceeded {
+		var coded interface{ Code() int }
+		if errors.Is(err, context.DeadlineExceeded) ||
+			(errors.As(err, &coded) && coded.Code()&0xff == sqlite3.SQLITE_INTERRUPT) {
+			return false, nil
+		}
 	}
 	return held, err
 }
@@ -317,7 +331,10 @@ func (e *Engine) scanPendingWithQuotaBudget(ctx context.Context, probeDrafts boo
 	JOIN projects p ON p.id=o.project_id
 	LEFT JOIN installed i ON i.id=CASE WHEN json_valid(c.body_json) THEN json_extract(c.body_json,'$.capability_id') END AND i.fingerprint=o.capability_fingerprint
 	WHERE o.state='queued'
-	AND NOT (o.channel='cli' AND COALESCE(i.cli_quota_held,0)=1)
+	AND NOT (o.channel='cli' AND COALESCE(i.cli_quota_held,0)=1 AND EXISTS (
+  SELECT 1 FROM review_execution_config latest WHERE latest.project_id=o.project_id
+  AND latest.revision=(SELECT MAX(revision) FROM review_execution_config WHERE project_id=o.project_id)
+  AND CASE WHEN json_valid(latest.body_json) THEN json_extract(latest.body_json,'$.capability_id') END=i.id))
 	AND NOT EXISTS (SELECT 1 FROM review_operation_waits w WHERE w.operation_id=o.id AND (w.paused=1 OR (w.retry_not_before<>'' AND julianday(w.retry_not_before)>julianday(?))))
 	AND NOT EXISTS (SELECT 1 FROM review_execution_config latest WHERE latest.project_id=o.project_id AND latest.revision=(SELECT MAX(revision) FROM review_execution_config WHERE project_id=o.project_id) AND json_valid(latest.body_json) AND json_extract(latest.body_json,'$.paused')=1)
 	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.account=i.account AND r.action_class=o.channel AND o.channel='hosted' AND r.repository_id=p.github_repository_id)
@@ -547,9 +564,12 @@ func (e *Engine) scanPendingWithQuotaBudget(ctx context.Context, probeDrafts boo
 		e.pendingScanTimeout[worker] = pendingScanPosition{}
 		e.pendingScanMu.Unlock()
 	} else {
-		// Selection processes at most one returned candidate. Do not rotate past
-		// the unprocessed remainder merely because the scan filled its batch.
+		// Keep the replay position until admission confirms the full batch
+		// was examined without a claim, timeout or writer overload.
 		resumeReturned()
+		if receipt != nil {
+			receipt.afterFullBatch = position
+		}
 	} // End of snapshot: wrap to oldest next pass.
 	return out, nil
 }
@@ -981,13 +1001,6 @@ func (e *Engine) persistAdvance(a Attempt, state, reason, externalID string, ref
 			var recordedReason, recordedFacts string
 			if lookupErr == nil {
 				lookupErr = tx.QueryRowContext(ctx, `SELECT reason,source_refusal_json FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, current.Revision).Scan(&recordedReason, &recordedFacts)
-			}
-			if lookupErr == nil && facts != nil {
-				var proof string
-				lookupErr = tx.QueryRowContext(ctx, `SELECT source_refusal_json FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, current.Revision).Scan(&proof)
-				if lookupErr == nil && proof != sourceRefusalJSON(facts) {
-					lookupErr = conflict()
-				}
 			}
 			_ = tx.Rollback()
 			wantID := externalID

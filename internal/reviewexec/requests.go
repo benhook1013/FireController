@@ -169,6 +169,12 @@ const (
 )
 
 // enqueueRequestTx preserves ordinary admission inside a selection child transaction.
+func reviewRequestCapacityAvailable(ctx context.Context, tx *sql.Tx, project string) (bool, error) {
+	var local, total int
+	err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(CASE WHEN project_id=? THEN 1 ELSE 0 END),0) FROM review_operations WHERE state IN ('queued','preparing','posting','active','uncertain')`, project).Scan(&total, &local)
+	return err == nil && local < requestProjectCapacity && total < requestGlobalCapacity, err
+}
+
 func (e *Engine) enqueueRequestTx(ctx context.Context, tx *sql.Tx, scope core.Scope, r Request) (Receipt, error) {
 	return e.enqueueRequestInLane(ctx, tx, scope, r, false)
 }
@@ -228,11 +234,11 @@ func (e *Engine) enqueueRequestInLane(ctx context.Context, tx *sql.Tx, scope cor
 	if slices.Contains(policy.Policy.PausedChannels, r.Channel) {
 		return Receipt{}, core.Fail("reviews_paused", "Review execution is paused for this channel.", 409)
 	}
-	var local, total int
-	if err = tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(CASE WHEN project_id=? THEN 1 ELSE 0 END),0) FROM review_operations WHERE state IN ('queued','preparing','posting','active','uncertain')`, scope.ProjectID).Scan(&total, &local); err != nil {
+	available, err := reviewRequestCapacityAvailable(ctx, tx, scope.ProjectID)
+	if err != nil {
 		return Receipt{}, err
 	}
-	if local >= requestProjectCapacity || total >= requestGlobalCapacity {
+	if !available {
 		return Receipt{}, core.Fail("overloaded", "Review request capacity is occupied; recover or finish existing operations.", 503)
 	}
 	id, at := core.NewID("review_operation"), stamp()

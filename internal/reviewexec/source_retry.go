@@ -185,9 +185,15 @@ func validateSourceRetry(ctx context.Context, q EvidenceQuery, o Operation, a At
  FROM review_execution_transitions first JOIN review_execution_transitions last ON last.attempt_id=first.attempt_id AND last.revision=2
  WHERE first.attempt_id=? AND first.revision=1 AND first.state='preparing' AND first.reason='preparing' AND first.external_id=''
  AND last.state='held' AND last.reason=? AND last.external_id=''`, a.ID, sourceRetryReason).Scan(&start, &ended, &occupied)
+	if errors.Is(err, sql.ErrNoRows) {
+		return waitUnavailable()
+	}
+	if err != nil {
+		return err
+	}
 	began, validStart := attemptRecordedTime(start)
 	finished, validEnd := attemptRecordedTime(ended)
-	if err != nil || occupied || !validStart || !validEnd || observed.Before(began) || finished.Before(observed) || !due.After(finished) {
+	if occupied || !validStart || !validEnd || observed.Before(began) || finished.Before(observed) || !due.After(finished) {
 		return waitUnavailable()
 	}
 	return nil
@@ -306,7 +312,7 @@ func (e *Engine) deferRetainedSourceGate(ctx context.Context, a Attempt, failure
 			return fn(ctx, tx)
 		})
 	}
-	_, err := e.advanceGuardedWithWrite(ctx, a.ProjectID, a.ID, a.Revision, "held", sourceGateReason, "", nil, func(ctx context.Context, tx *sql.Tx, a Attempt, o Operation) error {
+	guard := func(ctx context.Context, tx *sql.Tx, a Attempt, o Operation) error {
 		if a.Revision != 1 || a.State != "preparing" || o.State != "preparing" || o.AttemptID != a.ID ||
 			a.Anchor != nil || a.Intent != "" || a.ExternalID != "" || o.Revision == math.MaxInt64 ||
 			(o.Channel != "hosted" && (o.Channel != "cli" || stage.stage != "source_resolution")) {
@@ -338,7 +344,23 @@ func (e *Engine) deferRetainedSourceGate(ctx context.Context, a Attempt, failure
 			return waitUnavailable()
 		}
 		return nil
-	}, write)
+	}
+	local, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var settlementErr error
+	retryErr := retryRunSelectionLocal(local, func() error {
+		_, settlementErr = e.advanceGuardedWithWrite(local, a.ProjectID, a.ID, a.Revision, "held", sourceGateReason, "", nil, guard, write)
+		if !entered {
+			// Only errors before callback entry can be safely retried, and
+			// retryRunSelectionLocal retries only write-admission overload.
+			return settlementErr
+		}
+		return nil
+	})
+	err := settlementErr
+	if retryErr != nil {
+		err = retryErr
+	}
 	if err != nil && !entered && ctx.Err() != nil {
 		return false, &unusedSourceRetryShutdown{ctx.Err()}
 	}
@@ -450,6 +472,18 @@ func (e *Engine) scheduleSourceRetryWithWrite(ctx context.Context, project, atte
 		previous := projectedSourceRetry(o)
 		sequence := 1
 		if previous != nil {
+			// readOperationBase validated the full retained chain in this
+			// transaction. Preserve its credential group on later retries.
+			var previousGroup string
+			if err := tx.QueryRowContext(ctx, `SELECT source_group FROM review_source_retries WHERE operation_id=? AND attempt_id=? AND sequence=?`,
+				o.ID, previous.AttemptID, previous.Sequence).Scan(&previousGroup); err != nil {
+				return err
+			}
+			if previousGroup != group {
+				// The supervisor settles this as an ordinary preparation
+				// hold, without extending or rebinding the retained history.
+				return nil
+			}
 			sequence = previous.Sequence + 1
 		}
 		lineage, err := readIntentLineage(ctx, tx, o.ProjectID, o.ID)

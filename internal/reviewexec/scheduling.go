@@ -35,9 +35,7 @@ type SchedulingRequest struct {
 func (r *SchedulingRequest) UnmarshalJSON(data []byte) error {
 	type plain SchedulingRequest
 	var value plain
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&value); err != nil {
+	if err := strictjson.Decode(data, &value); err != nil {
 		return err
 	}
 	var fields map[string]json.RawMessage
@@ -171,12 +169,12 @@ func schedulingBasisRevisions(ctx context.Context, tx *sql.Tx, s schedulingRecor
 			CLIBasis    json.RawMessage `json:"cli_basis_revision"`
 		}
 		if count != 1 || actor != s.actor || !payload.Valid || strictjson.Decode([]byte(payload.String), &event) != nil || event.Hosted == nil || *event.Hosted != s.AutomaticHosted || event.CLI == nil && s.AutomaticCLI || event.CLI != nil && *event.CLI != s.AutomaticCLI {
-			return 0, 0, schedulingUnavailable()
+			return 0, 0, &automaticProjectStateError{schedulingUnavailable()}
 		}
 		hosted, cli = s.Revision, s.Revision
 		if len(event.HostedBasis) != 0 || len(event.CLIBasis) != 0 {
 			if json.Unmarshal(event.HostedBasis, &hosted) != nil || json.Unmarshal(event.CLIBasis, &cli) != nil || string(event.HostedBasis) == "null" || string(event.CLIBasis) == "null" || hosted < 1 || cli < 1 || hosted > s.Revision || cli > s.Revision {
-				return 0, 0, schedulingUnavailable()
+				return 0, 0, &automaticProjectStateError{schedulingUnavailable()}
 			}
 		}
 	}
@@ -187,7 +185,7 @@ func schedulingBasisRevisions(ctx context.Context, tx *sql.Tx, s schedulingRecor
 		return 0, 0, err
 	}
 	if count != 1 {
-		return 0, 0, schedulingUnavailable()
+		return 0, 0, &automaticProjectStateError{schedulingUnavailable()}
 	}
 	return hosted, cli, nil
 }
