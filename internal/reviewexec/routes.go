@@ -354,7 +354,7 @@ func (e *Engine) CreateFindingRoute(ctx context.Context, scope core.Scope, key, 
 	}
 	var receipt findingRouteReceipt
 	if err == nil && json.Unmarshal(raw, &receipt) == nil && validFindingRouteID(receipt.ID) {
-		go e.resolveRoutedThread(scope.ProjectID, receipt.ID, evidenceID, request.Finding, request.TargetPullNumber, request.Reason)
+		go e.resolveRoutedThread(scope.ProjectID, evidenceID, request.Finding)
 	}
 	return raw, err
 }

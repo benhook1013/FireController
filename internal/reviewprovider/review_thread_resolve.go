@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strconv"
 	"strings"
 )
 
@@ -51,13 +50,12 @@ type reviewThreadRootsResponse struct {
 }
 
 // ResolveCommentThread resolves the unresolved review thread whose first
-// comment is commentID on an open PR, replying first only when reply is not
-// empty: every reply in a CodeRabbit thread counts against the account's
-// hourly CodeRabbit chat allowance. It reports false, with no
-// write, when the PR is not open or no such unresolved thread exists, so a
-// repeat call is harmless.
-func (g *GitHub) ResolveCommentThread(ctx context.Context, repository string, number, commentID int64, reply string) (bool, error) {
-	if ctx == nil || !validRepositorySelector(repository) || !validPullNumber(number) || commentID <= 0 || reply != "" && !validBody(reply) {
+// comment is commentID on an open PR, without posting in it: every reply in a
+// CodeRabbit thread counts against the account's hourly CodeRabbit chat
+// allowance. It reports false, with no write, when the PR is not open or no
+// such unresolved thread exists, so a repeat call is harmless.
+func (g *GitHub) ResolveCommentThread(ctx context.Context, repository string, number, commentID int64) (bool, error) {
+	if ctx == nil || !validRepositorySelector(repository) || !validPullNumber(number) || commentID <= 0 {
 		return false, invalidSelector()
 	}
 	if g == nil || g.httpClient == nil || !validBaseURL(g.baseURL) {
@@ -97,21 +95,6 @@ func (g *GitHub) ResolveCommentThread(ctx context.Context, repository string, nu
 			return false, nil
 		}
 		cursor = threads.PageInfo.Cursor
-	}
-	if reply != "" {
-		encoded, err := json.Marshal(struct {
-			Body string `json:"body"`
-		}{reply})
-		if err != nil {
-			return false, invalidSelector()
-		}
-		path := "/repos/" + repository + "/pulls/" + strconv.FormatInt(number, 10) + "/comments/" + strconv.FormatInt(commentID, 10) + "/replies"
-		var posted struct {
-			ID int64 `json:"id"`
-		}
-		if err := g.requestJSON(ctx, http.MethodPost, path, nil, encoded, http.StatusCreated, &posted); err != nil {
-			return false, err
-		}
 	}
 	var resolved struct {
 		Data struct {

@@ -93,13 +93,13 @@ func (e *Engine) DecideReviewFindings(ctx context.Context, scope core.Scope, key
 		e.wakeCheckpoints()
 	}
 	if err == nil {
-		replies := map[int64]string{}
+		var settled []int64
 		for _, item := range request.Items {
 			if item.Disposition == "rejected" || item.Disposition == "deferred" {
-				replies[*item.Finding] = ""
+				settled = append(settled, *item.Finding)
 			}
 		}
-		go e.resolveFindingThreads(scope.ProjectID, id, replies)
+		go e.resolveFindingThreads(scope.ProjectID, id, settled)
 	}
 	return raw, err
 }
@@ -138,11 +138,11 @@ func (e *Engine) RecordFindingFixes(ctx context.Context, scope core.Scope, key, 
 		return e.persistReviewAdjudication(ctx, tx, scope, state, "fixes_recorded_batch", -1, request, at)
 	})
 	if err == nil {
-		replies := map[int64]string{}
+		fixed := make([]int64, 0, len(request.Items))
 		for _, item := range request.Items {
-			replies[*item.Finding] = ""
+			fixed = append(fixed, *item.Finding)
 		}
-		go e.resolveFindingThreads(scope.ProjectID, id, replies)
+		go e.resolveFindingThreads(scope.ProjectID, id, fixed)
 	}
 	return raw, err
 }

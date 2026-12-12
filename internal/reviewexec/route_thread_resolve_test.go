@@ -2,7 +2,6 @@ package reviewexec
 
 import (
 	"context"
-	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -12,7 +11,7 @@ type countingThreadResolver struct {
 	calls atomic.Int64
 }
 
-func (r *countingThreadResolver) ResolveCommentThread(context.Context, string, int64, int64, string) (bool, error) {
+func (r *countingThreadResolver) ResolveCommentThread(context.Context, string, int64, int64) (bool, error) {
 	r.calls.Add(1)
 	return true, nil
 }
@@ -29,15 +28,6 @@ func TestRoutedThreadSweepSkipsFindingsWithoutConversation(t *testing.T) {
 	}
 	if resolver.calls.Load() != 0 {
 		t.Fatal("a CLI finding has no GitHub conversation to resolve")
-	}
-}
-
-func TestRoutedThreadReplyNamesTarget(t *testing.T) {
-	if got := routedThreadReply("review_route_1", 4, "Account owner fixes it"); !strings.Contains(got, "to #4 (route review_route_1)") || !strings.HasSuffix(got, "Reason: Account owner fixes it") {
-		t.Fatal(got)
-	}
-	if got := routedThreadReply("review_route_2", 0, strings.Repeat("x", 1200)); !strings.Contains(got, "FireController (route review_route_2)") || len(got) > 1200 {
-		t.Fatal(len(got))
 	}
 }
 
@@ -60,7 +50,7 @@ func TestFindingThreadsSkipCLIEvidence(t *testing.T) {
 	f, _, evidence := routeFixture(t, 2)
 	resolver := &countingThreadResolver{}
 	f.e.setRouteThreadReaders(map[string]TargetReader{"test-capability": resolver})
-	f.e.resolveFindingThreads(attemptProject, evidence, map[int64]string{0: "", 1: ""})
+	f.e.resolveFindingThreads(attemptProject, evidence, []int64{0, 1})
 	if resolver.calls.Load() != 0 {
 		t.Fatal("a CLI finding has no GitHub conversation to resolve")
 	}

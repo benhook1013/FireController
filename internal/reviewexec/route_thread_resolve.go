@@ -3,7 +3,6 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
@@ -12,7 +11,7 @@ import (
 
 // routedThreadResolver is the GitHub write a routed Hosted finding needs.
 type routedThreadResolver interface {
-	ResolveCommentThread(ctx context.Context, repository string, number, commentID int64, reply string) (bool, error)
+	ResolveCommentThread(ctx context.Context, repository string, number, commentID int64) (bool, error)
 }
 
 // routeThreadReaders holds the lifecycle readers by capability, so routing a
@@ -34,28 +33,12 @@ func (e *Engine) routeThreadReader(capability string) TargetReader {
 	return e.routeThreads.readers[capability]
 }
 
-// routedThreadReply names the route, its receiving PR if any, and its reason.
-func routedThreadReply(route string, target int64, reason string) string {
-	reason = clipThreadText(reason)
-	where := ""
-	if target > 0 {
-		where = fmt.Sprintf(" to #%d", target)
-	}
-	return fmt.Sprintf("Routed by FireController%s (route %s), so this conversation is resolved here.\n\nReason: %s", where, route, reason)
-}
-
-// resolveRoutedThread replies on and resolves the GitHub conversation of a
-// routed inline Hosted finding. Routing means the finding is handled
-// elsewhere, so its conversation must not keep blocking this PR's merge.
-func (e *Engine) resolveRoutedThread(project, route, evidenceID string, finding, target int64, reason string) {
-	e.resolveFindingThreads(project, evidenceID, map[int64]string{finding: routedThreadReply(route, target, reason)})
-}
-
-func clipThreadText(text string) string {
-	if len(text) > 1000 {
-		return text[:1000] + "…"
-	}
-	return text
+// resolveRoutedThread resolves the GitHub conversation of a routed inline
+// Hosted finding. Routing means the finding is handled elsewhere, so its
+// conversation must not keep blocking this PR's merge; the route record is
+// where it went.
+func (e *Engine) resolveRoutedThread(project, evidenceID string, finding int64) {
+	e.resolveFindingThreads(project, evidenceID, []int64{finding})
 }
 
 // inlineThreadComments maps findings to the root comment of their GitHub
@@ -74,15 +57,17 @@ func inlineThreadComments(hosted *HostedEvidenceMetadata, findings []int64) map[
 	return out
 }
 
-// resolveFindingThreads replies on and resolves the GitHub conversations of
+// resolveFindingThreads resolves, without replying, the GitHub conversations of
 // inline Hosted findings that need nothing more on this PR: routed, fixed,
 // rejected or deferred. A repository that requires conversation resolution
 // otherwise blocks the merge on threads FireController already settled
 // (#168, 12 Dec 2026). It is best effort after the decision commits: a
 // failure is logged and leaves the thread for the worker, and resolving an
-// already resolved thread writes nothing.
-func (e *Engine) resolveFindingThreads(project, evidenceID string, replies map[int64]string) {
-	if len(replies) == 0 {
+// already resolved thread writes nothing. It never posts in the thread:
+// every reply in a CodeRabbit thread counts against the account's hourly
+// CodeRabbit chat allowance (12 Dec 2026).
+func (e *Engine) resolveFindingThreads(project, evidenceID string, findings []int64) {
+	if len(findings) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -94,10 +79,6 @@ func (e *Engine) resolveFindingThreads(project, evidenceID string, replies map[i
 		evidence, _, err := sourceRouteState(ctx, tx, project, evidenceID)
 		if err != nil {
 			return err
-		}
-		findings := make([]int64, 0, len(replies))
-		for finding := range replies {
-			findings = append(findings, finding)
 		}
 		if comments = inlineThreadComments(evidence.Capture.Hosted, findings); len(comments) == 0 {
 			return nil
@@ -124,13 +105,13 @@ func (e *Engine) resolveFindingThreads(project, evidenceID string, replies map[i
 		slog.WarnContext(ctx, "finding conversation not resolved", "evidence_id", evidenceID, "reason", "resolver_unavailable")
 		return
 	}
-	findings := make([]int64, 0, len(comments))
+	ordered := make([]int64, 0, len(comments))
 	for finding := range comments {
-		findings = append(findings, finding)
+		ordered = append(ordered, finding)
 	}
-	slices.Sort(findings)
-	for _, finding := range findings {
-		if _, err := resolver.ResolveCommentThread(ctx, repository, number, comments[finding], replies[finding]); err != nil {
+	slices.Sort(ordered)
+	for _, finding := range ordered {
+		if _, err := resolver.ResolveCommentThread(ctx, repository, number, comments[finding]); err != nil {
 			slog.WarnContext(ctx, "finding conversation not resolved", "evidence_id", evidenceID, "finding", finding, "reason", lifecycleErrorCode(err))
 		}
 	}
@@ -145,8 +126,8 @@ func (e *Engine) ResolveRoutedThreads(ctx context.Context) int {
 		return 0
 	}
 	type routed struct {
-		project, id, evidence, reason string
-		finding, target               int64
+		project, evidence string
+		finding           int64
 	}
 	var routes []routed
 	since := time.Now().UTC().Add(-30 * 24 * time.Hour).Format(time.RFC3339Nano)
@@ -173,7 +154,7 @@ func (e *Engine) ResolveRoutedThreads(ctx context.Context) int {
 			if err != nil {
 				continue
 			}
-			routes = append(routes, routed{pair[0], route.ID, route.SourceEvidenceID, route.RoutingReason, route.Finding, route.TargetPullNumber})
+			routes = append(routes, routed{pair[0], route.SourceEvidenceID, route.Finding})
 		}
 		return nil
 	})
@@ -185,7 +166,7 @@ func (e *Engine) ResolveRoutedThreads(ctx context.Context) int {
 		if ctx.Err() != nil {
 			break
 		}
-		e.resolveRoutedThread(r.project, r.id, r.evidence, r.finding, r.target, r.reason)
+		e.resolveRoutedThread(r.project, r.evidence, r.finding)
 	}
 	return len(routes)
 }
