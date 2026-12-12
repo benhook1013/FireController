@@ -72,7 +72,7 @@ On first observation of a PR, the service freezes a durable discovery frontier f
 
 Unknown provider groups with a valid finish time at or before the frozen discovery frontier are outside automatic discovery, including unsupported historical groups. They neither create rounds nor mark current discovery incomplete. Missing timestamps and incomplete relevant newer groups remain explicit diagnostics. Already retained source identities still undergo identity checks and exact native reconciliation on either side of the frontier; the boundary cannot hide an identity contradiction or discard historical evidence.
 
-The browser labels an incomplete Hosted-inventory diagnostic as **Hosted history: Incomplete**, with the last successful PR check in its details. Provider outages and rate limits remain GitHub retry diagnostics. Incomplete Hosted history does not imply that successful PR metadata checks stopped.
+The browser does not show an incomplete Hosted-inventory diagnostic on its own; it stays in the PR's observation (`hosted_error`) for agents. Provider outages and rate limits remain GitHub retry diagnostics. Incomplete Hosted history does not imply that successful PR metadata checks stopped.
 
 Automatic CI observation assesses the selected base branch's required checks, not all current-head workflows. When that requirement set is empty, it records `ci_state: not_required` and the browser shows **Required CI: None**. This is distinct from unknown, passing or failing CI. It does not fetch optional check runs or workflow jobs and cannot report their failures. It publishes observed state; this scheduler is not a separate inbox CI-failure alert service. A repository-owned monitor, if separately configured, needs its own workflow-health contract.
 
