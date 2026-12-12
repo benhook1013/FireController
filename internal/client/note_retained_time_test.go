@@ -61,10 +61,10 @@ func TestRetainedNoteOffsetDetailAndCursorMatchStoredOrder(t *testing.T) {
 		t.Fatal("could not read job linked to retained notes", err)
 	}
 	if unified {
-		if currentJob.Notes == nil || len(currentJob.Notes.Items) != 2 || currentJob.Notes.Items[0].CreatedAt != timestamps[0] || currentJob.Notes.Items[1].ID != notes[1] {
+		if currentJob.Notes.Items == nil || len(currentJob.Notes.Items) != 2 || currentJob.Notes.Items[0].CreatedAt != timestamps[0] || currentJob.Notes.Items[1].ID != notes[1] {
 			t.Fatal("enriched job did not preserve retained timestamp and ordering")
 		}
-	} else if currentJob.Notes != nil {
+	} else if currentJob.Notes.Items != nil {
 		t.Fatal("legacy job read unexpectedly included enriched sections")
 	}
 	filter := client.NoteFilter{JobID: job.ID}

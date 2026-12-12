@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
@@ -208,15 +209,18 @@ UPDATE metadata SET value='4' WHERE key='schema:jobs'`); err != nil {
 	backupCtx, stopBackup := context.WithTimeout(ctx, stepTimeout)
 	bundle, err := backup.CreateFromDirectory(backupCtx, source, filepath.Join(private, "bundles"))
 	stopBackup()
-	if err != nil || bundle.ArtifactCount != 0 {
-		t.Fatalf("canonical jobs4 backup unavailable: %v", err)
+	if err != nil {
+		t.Fatalf("canonical jobs4 backup unavailable (code=%s)", upgradeBackupErrorCode(err))
+	}
+	if bundle.ArtifactCount != 0 {
+		t.Fatalf("canonical jobs4 fixture has unexpected artifacts (count=%d)", bundle.ArtifactCount)
 	}
 	bundleHashes := upgradeFileHashes(t, bundle.Path)
 	inspectCtx, stopInspect := context.WithTimeout(ctx, stepTimeout)
 	_, err = backup.Inspect(inspectCtx, bundle.Path)
 	stopInspect()
 	if err != nil {
-		t.Fatal("canonical jobs4 inspection failed")
+		t.Fatalf("canonical jobs4 inspection failed (code=%s)", upgradeBackupErrorCode(err))
 	}
 	if binaryHash(t, filepath.Join(source, "firecontroller.sqlite")) != sourceHash || !reflect.DeepEqual(before, readUpgradeState(t, ctx, source)) || !reflect.DeepEqual(bundleHashes, upgradeFileHashes(t, bundle.Path)) {
 		t.Fatal("backup or inspection mutated retained source/bundle")
@@ -349,6 +353,25 @@ func requireMigratedProgress(t *testing.T, raw json.RawMessage) {
 	}
 }
 
+// Only fixed local error classifications are diagnostic output. Backup errors
+// may wrap private paths or retained data; never log the raw error here.
+func upgradeBackupErrorCode(err error) string {
+	var failure *core.Error
+	if errors.As(err, &failure) {
+		switch failure.Code {
+		case "backup_invalid", "backup_unavailable", "backup_interrupted":
+			return failure.Code
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "deadline_exceeded"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "cancelled"
+	}
+	return "unclassified"
+}
+
 type upgradeState struct {
 	version                                   int
 	metadata                                  map[string]string
@@ -417,58 +440,58 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 	if rowErr != nil {
 		t.Fatal("upgrade metadata interrupted")
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT s.name,p.wr FROM sqlite_schema s
- LEFT JOIN pragma_table_list p ON p.schema='main' AND p.name=s.name
+	rows, err = tx.QueryContext(ctx, `SELECT s.name,l.wr FROM sqlite_schema s LEFT JOIN pragma_table_list l ON l.schema='main' AND l.name=s.name
  WHERE s.type='table' AND (s.name NOT LIKE 'sqlite_%' OR s.name='sqlite_sequence') ORDER BY s.name`)
 	if err != nil {
 		t.Fatal("upgrade table inventory unavailable")
 	}
-	type retainedTable struct {
+	type table struct {
 		name         string
 		withoutRowID bool
 	}
-	var tables []retainedTable
+	var tables []table
 	for rows.Next() {
-		var table retainedTable
-		if rows.Scan(&table.name, &table.withoutRowID) != nil {
+		var entry table
+		if rows.Scan(&entry.name, &entry.withoutRowID) != nil {
 			t.Fatal("upgrade inventory unreadable")
 		}
-		tables = append(tables, table)
+		tables = append(tables, entry)
 	}
 	rowErr = rows.Err()
 	rows.Close()
 	if rowErr != nil {
 		t.Fatal("upgrade inventory interrupted")
 	}
-	quoteIdentifier := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
-	for _, table := range tables {
-		name, order := table.name, "rowid"
-		if table.withoutRowID {
-			// Preserve the entire table in the comparison, ordered by its
-			// declared key rather than the nonexistent hidden rowid.
-			keys, keyErr := tx.QueryContext(ctx, `SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk`, name)
+	quote := func(identifier string) string { return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"` }
+	for _, entry := range tables {
+		name := entry.name
+		order := "rowid"
+		if entry.withoutRowID {
+			// Preserve full deterministic row-image hashing for sparse projection
+			// tables; unlike legacy tables, their declared primary key is the row order.
+			keys, keyErr := tx.QueryContext(ctx, `SELECT name FROM pragma_table_xinfo(?) WHERE pk>0 ORDER BY pk`, name)
 			if keyErr != nil {
-				t.Fatalf("upgrade retained key unavailable: %s: %v", name, keyErr)
+				t.Fatal("upgrade retained primary key unavailable", name, keyErr)
 			}
-			var keyColumns []string
+			var columns []string
 			for keys.Next() {
-				var key string
-				if err := keys.Scan(&key); err != nil {
+				var column string
+				if keyErr = keys.Scan(&column); keyErr != nil {
 					keys.Close()
-					t.Fatalf("upgrade retained key unreadable: %s: %v", name, err)
+					t.Fatal("upgrade retained primary key unreadable", name, keyErr)
 				}
-				keyColumns = append(keyColumns, quoteIdentifier(key))
+				columns = append(columns, quote(column))
 			}
 			keyErr = keys.Err()
 			keys.Close()
-			if keyErr != nil || len(keyColumns) == 0 {
-				t.Fatalf("upgrade retained key incomplete: %s: %v", name, keyErr)
+			if keyErr != nil || len(columns) == 0 {
+				t.Fatal("upgrade retained primary key incomplete", name, keyErr)
 			}
-			order = strings.Join(keyColumns, ", ")
+			order = strings.Join(columns, ",")
 		}
-		rows, err = tx.QueryContext(ctx, `SELECT * FROM `+quoteIdentifier(name)+` ORDER BY `+order)
+		rows, err = tx.QueryContext(ctx, `SELECT * FROM `+quote(name)+` ORDER BY `+order)
 		if err != nil {
-			t.Fatalf("upgrade retained table unavailable: %s: %v", name, err)
+			t.Fatal("upgrade retained table unavailable", name, err)
 		}
 		cols, err := rows.Columns()
 		if err != nil {
@@ -556,24 +579,58 @@ func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
 		}
 	}
 	for name, hash := range before.tables {
-		if name == "metadata" || name == "sqlite_sequence" {
+		if name == "metadata" {
+			if after.counts[name] != before.counts[name]+2 {
+				t.Fatal("upgrade changed metadata count beyond the new schema stamps")
+			}
+			continue
+		}
+		if name == "sqlite_sequence" {
+			if after.counts[name] != before.counts[name]+1 || !progressUpgradeSequencesMatch(before.sequences, after.sequences) {
+				t.Fatal("progress migration sequence inventory changed unexpectedly")
+			}
 			continue
 		}
 		if after.counts[name] != before.counts[name] || after.tables[name] != hash {
 			t.Fatal("upgrade changed retained table", name)
 		}
 	}
-	if _, exists := before.sequences["job_progress_history"]; exists {
-		t.Fatal("jobs4 fixture contains a future progress allocator")
-	}
-	sequences := maps.Clone(before.sequences)
-	sequences["job_progress_history"] = 1
-	if !reflect.DeepEqual(sequences, after.sequences) || after.assignmentCutover != before.sequences["events"] {
-		t.Fatal("migration changed historical allocation or invented an assignment cutoff")
+	if after.assignmentCutover != before.sequences["events"] {
+		t.Fatal("migration invented an assignment cutoff")
 	}
 	if before.workerStatusIndex != "" || before.progressRetentionIndex != "" ||
 		after.workerStatusIndex != jobs.WorkerStatusIndexSQL || after.progressRetentionIndex != jobs.ProgressRetentionIndexSQL {
 		t.Fatal("migration did not install the expected job indexes")
+	}
+}
+
+func progressUpgradeSequencesMatch(before, after map[string]int64) bool {
+	const progress = "job_progress_history"
+	if _, exists := before[progress]; exists {
+		return false
+	}
+	expected := maps.Clone(before)
+	if expected == nil {
+		expected = map[string]int64{}
+	}
+	expected[progress] = 1
+	return maps.Equal(expected, after)
+}
+
+func TestProgressUpgradeSequencesPreserveExistingCounters(t *testing.T) {
+	before := map[string]int64{"events": 83, "inbox_messages": 2}
+	after := map[string]int64{"events": 83, "inbox_messages": 2, "job_progress_history": 1}
+	if !progressUpgradeSequencesMatch(before, after) {
+		t.Fatal("preserved sequence counters were not recognized")
+	}
+	after["events"] = 82
+	if progressUpgradeSequencesMatch(before, after) {
+		t.Fatal("an existing counter changed without changing the sequence count")
+	}
+	after["events"] = 83
+	after["job_progress_history"] = 2
+	if progressUpgradeSequencesMatch(before, after) {
+		t.Fatal("new one-row progress inventory did not start at sequence 1")
 	}
 }
 

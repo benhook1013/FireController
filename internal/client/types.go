@@ -20,24 +20,15 @@ type CreateJobRequest struct {
 	Status   string `json:"status"`
 }
 
-type EditJobRequest struct {
-	ExpectedRevision int64             `json:"expected_revision"`
-	Title            *string           `json:"title,omitempty"`
-	Brief            *string           `json:"brief,omitempty"`
-	WorkerID         *string           `json:"worker_id,omitempty"`
-	Status           *string           `json:"status,omitempty"`
-	Progress         *JobProgressPatch `json:"progress,omitempty"`
-}
-
-// JobProgressPatch changes only supplied fields. A nil pointer leaves the
-// field unchanged. Point a text field at an empty string to clear it, or
-// set Evidence to a pointer to a non-nil empty []string{} to clear evidence.
-// A pointer to a nil slice is invalid because it would send JSON null.
-type JobProgressPatch struct {
-	Summary  *string   `json:"summary,omitempty"`
-	Next     *string   `json:"next,omitempty"`
-	Blocker  *string   `json:"blocker,omitempty"`
-	Evidence *[]string `json:"evidence,omitempty"`
+type UpdateJobRequest struct {
+	ExpectedRevision int64          `json:"expected_revision"`
+	Title            *string        `json:"title,omitempty"`
+	Brief            *string        `json:"brief,omitempty"`
+	WorkerID         *string        `json:"worker_id,omitempty"`
+	Status           *string        `json:"status,omitempty"`
+	Progress         *ProgressPatch `json:"progress,omitempty"`
+	// BlockedBy replaces the job ids that block this job; an empty list clears it.
+	BlockedBy *[]string `json:"blocked_by,omitempty"`
 }
 
 type SendMessageRequest struct {
@@ -76,48 +67,52 @@ type Worker struct {
 	Name      string `json:"name"`
 }
 type JobSummary struct {
-	ID                string  `json:"id"`
-	Title             string  `json:"title"`
-	WorkerID          string  `json:"worker_id"`
-	Status            string  `json:"status"`
-	Revision          int64   `json:"revision"`
-	ProgressSummary   *string `json:"progress_summary,omitempty"`
-	Blocker           *string `json:"blocker,omitempty"`
-	ProgressTruncated *bool   `json:"progress_truncated,omitempty"`
-	BlockerTruncated  *bool   `json:"blocker_truncated,omitempty"`
+	ID                string `json:"id"`
+	Title             string `json:"title"`
+	WorkerID          string `json:"worker_id"`
+	Status            string `json:"status"`
+	Revision          int64  `json:"revision"`
+	ProgressSummary   string `json:"progress_summary"`
+	Blocker           string `json:"blocker"`
+	ProgressTruncated bool   `json:"progress_truncated"`
+	BlockerTruncated  bool   `json:"blocker_truncated"`
 }
 type Job struct {
-	ID        string             `json:"id"`
-	ProjectID string             `json:"project_id"`
-	Title     string             `json:"title"`
-	Brief     string             `json:"brief"`
-	WorkerID  string             `json:"worker_id"`
-	Status    string             `json:"status"`
-	Revision  int64              `json:"revision"`
-	CreatedAt string             `json:"created_at"`
-	UpdatedAt string             `json:"updated_at"`
-	Progress  *JobProgress       `json:"progress,omitempty"`
-	Checklist *JobReadChecklist  `json:"checklist,omitempty"`
-	Notes     *Page[NoteSummary] `json:"notes,omitempty"`
-	BlockedBy *[]string          `json:"blocked_by,omitempty"`
+	ID        string              `json:"id"`
+	ProjectID string              `json:"project_id"`
+	Title     string              `json:"title"`
+	Brief     string              `json:"brief"`
+	WorkerID  string              `json:"worker_id"`
+	Status    string              `json:"status"`
+	Revision  int64               `json:"revision"`
+	CreatedAt string              `json:"created_at"`
+	UpdatedAt string              `json:"updated_at"`
+	Progress  Progress            `json:"progress"`
+	Checklist JobChecklistSummary `json:"checklist"`
+	Notes     Page[NoteSummary]   `json:"notes"`
+	// BlockedBy lists job ids this job waits on; absent from older servers.
+	BlockedBy []string `json:"blocked_by,omitzero"`
 }
-type JobProgress struct {
-	Summary  string   `json:"summary"`
-	Next     string   `json:"next"`
-	Blocker  string   `json:"blocker"`
-	Evidence []string `json:"evidence"`
-}
-type JobReadChecklist struct {
-	Revision  int64           `json:"revision"`
-	Remaining []ChecklistItem `json:"remaining"`
-	Completed int             `json:"completed"`
-	Total     int             `json:"total"`
+
+// JobState is immutable job history. Older source states may lack progress;
+// that absence does not describe the current job.
+type JobState struct {
+	ID        string    `json:"id"`
+	ProjectID string    `json:"project_id"`
+	Title     string    `json:"title"`
+	Brief     string    `json:"brief"`
+	WorkerID  string    `json:"worker_id"`
+	Status    string    `json:"status"`
+	Revision  int64     `json:"revision"`
+	CreatedAt string    `json:"created_at"`
+	UpdatedAt string    `json:"updated_at"`
+	Progress  *Progress `json:"progress,omitempty"`
 }
 type JobHistoryEntry struct {
-	Revision  int64  `json:"revision"`
-	ActorID   string `json:"actor_id"`
-	State     Job    `json:"state"`
-	CreatedAt string `json:"created_at"`
+	Revision  int64    `json:"revision"`
+	ActorID   string   `json:"actor_id"`
+	State     JobState `json:"state"`
+	CreatedAt string   `json:"created_at"`
 }
 type InboxItem struct {
 	ID                string `json:"id"`

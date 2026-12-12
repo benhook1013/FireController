@@ -1,6 +1,8 @@
 package mcpadapter_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,9 +17,18 @@ func TestExistingManagementOfficialSDKNativePublicationAndCurrentAuthority(t *te
 	if err := publicsite.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.store.DB().Exec(`UPDATE grants SET can_manage=1 WHERE project_id=?`, f.project); err != nil {
-		t.Fatal(err)
+	digest := sha256.Sum256([]byte(token))
+	setManage := func(enabled bool) {
+		t.Helper()
+		result, err := f.store.DB().Exec(`UPDATE grants SET can_manage=? WHERE project_id=? AND credential_id=(SELECT id FROM credentials WHERE token_sha256=?)`, enabled, f.project, hex.EncodeToString(digest[:]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+			t.Fatal("selected fixture grant was not updated", rows, err)
+		}
 	}
+	setManage(true)
 	mux := http.NewServeMux()
 	mux.Handle("/", f.handler)
 	publicsite.New(f.store, nil).Register(mux, t.Context())
@@ -67,22 +78,21 @@ func TestExistingManagementOfficialSDKNativePublicationAndCurrentAuthority(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The project-management grant permits publication without instance administration.
-	setManager := func(enabled bool) {
-		t.Helper()
-		if _, err := f.store.DB().Exec(`UPDATE grants SET can_manage=? WHERE project_id=?`, enabled, f.project); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// Publication uses current project management, independently of instance administration.
+	setManage(false)
+	diagnosticResult(t, call(t, session, "publication_configuration_read", map[string]any{}), "forbidden", false)
+	diagnosticResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), "forbidden", false)
+	diagnosticResult(t, call(t, session, "publication_unpublish", map[string]any{"expected_revision": 0, "idempotency_key": "manager-unpublish"}), "forbidden", false)
+	setManage(true)
 	var preview client.PublicationPreview
 	decodeResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), &preview)
 	if preview.SHA256 == "" {
 		t.Fatal("preview lost native guard")
 	}
 	apply := map[string]any{"document": input, "preview_sha256": preview.SHA256, "idempotency_key": "publish-one"}
-	setManager(false)
+	setManage(false)
 	diagnosticResult(t, call(t, session, "publication_apply", apply), "forbidden", false)
-	setManager(true)
+	setManage(true)
 	var unchanged client.PublicationConfiguration
 	decodeResult(t, call(t, session, "publication_configuration_read", map[string]any{}), &unchanged)
 	if unchanged.Enabled || unchanged.Revision != 0 {
@@ -121,7 +131,7 @@ func TestExistingManagementOfficialSDKNativePublicationAndCurrentAuthority(t *te
 	if afterReplay.Enabled || afterReplay.Revision != disabled.Revision {
 		t.Fatal("publication replay changed the disabled configuration", afterReplay)
 	}
-	setManager(false)
+	setManage(false)
 	diagnosticResult(t, call(t, session, "publication_configuration_read", map[string]any{}), "forbidden", false)
 	diagnosticResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), "forbidden", false)
 	diagnosticResult(t, call(t, session, "publication_apply", apply), "forbidden", false)

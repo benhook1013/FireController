@@ -258,12 +258,14 @@ func packagedCompletionEvidence(t *testing.T, f *restoreFixture, original review
 		t.Fatal(err)
 	}
 	revision = 1
-	if _, err := e.FinalizeReviewEvidence(t.Context(), scope, "packaged-original-finalize", original.ID, reviewexec.FinalizeReviewRequest{ExpectedRevision: &revision}); err != nil {
-		t.Fatal("finalize settled hosted source", err)
+	finalization, err := e.FinalizeReviewEvidence(t.Context(), scope, "packaged-original-finalize", original.ID, reviewexec.FinalizeReviewRequest{ExpectedRevision: &revision})
+	var finalized reviewexec.Receipt
+	if err != nil || json.Unmarshal(finalization, &finalized) != nil || finalized.ID != original.ID || finalized.State != "finalized" || finalized.Revision != revision+1 {
+		t.Fatal("could not finalize the settled hosted source", finalized, err)
 	}
 	state, err := e.ReadReviewAdjudication(t.Context(), scope, original.ID)
-	if err != nil || !state.Finalized || state.Revision != 2 || state.FrozenCounts == nil || *state.FrozenCounts != (reviewexec.FindingCounts{Found: 1}) {
-		t.Fatal("settled hosted source did not retain explicit finalization", state, err)
+	if err != nil || !state.Finalized || state.Revision != finalized.Revision || state.FrozenCounts == nil || *state.FrozenCounts != (reviewexec.FindingCounts{Found: 1}) {
+		t.Fatal("finalization did not freeze the settled hosted source counts", state, err)
 	}
 	head := strings.Repeat("9", 40)
 	body, err := e.Enqueue(t.Context(), scope, "packaged-later-head", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: head})

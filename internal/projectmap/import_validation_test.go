@@ -160,7 +160,7 @@ func TestMapImportStrictInputAuthorityAndNormalizedWireBounds(t *testing.T) {
 		t.Fatal(r)
 	}
 }
-func TestMapImportHashBindsWorkerPrincipalAndDestination(t *testing.T) {
+func TestMapImportHashBindsActualWorkerAndPrincipal(t *testing.T) {
 	f := setup(t)
 	doc := importDocument()
 	preview := f.previewImport(doc)
@@ -203,18 +203,20 @@ func TestMapImportHashBindsWorkerPrincipalAndDestination(t *testing.T) {
 	assertPreviewMismatch(f.call("POST", "/api/v1/projects/"+f.other+"/map/import", f.admin, "changed-destination", request))
 	f.worker = oldWorker
 	// Even an explicitly write-enabled cookie cannot use administrator import.
-	w = f.call("POST", "/api/v1/projects/"+f.project+"/browser-session", f.admin, "", map[string]any{"session_id": strings.Repeat("a", 32), "allow_writes": true})
+	const selector = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	login := "/api/v1/projects/" + f.project + "/browser-session"
+	w = f.call("POST", login, f.admin, "", map[string]any{"session_id": selector, "allow_writes": true})
 	expect(t, w, 200)
 	var connected struct {
 		AllowWrites bool `json:"allow_writes"`
 	}
 	decode(t, w, &connected)
 	if !connected.AllowWrites {
-		t.Fatal("administrator cookie must have browser write allowance for this refusal proof")
+		t.Fatal("administrator cookie must have a write allowance for this refusal proof")
 	}
 	raw, _ := json.Marshal(doc)
 	r := httptest.NewRequest("POST", f.importPath()+"/preview", strings.NewReader(string(raw)))
-	r.Header.Set("X-FC-Browser-Session", strings.Repeat("a", 32))
+	r.Header.Set("X-FC-Browser-Session", selector)
 	r.Header.Set("X-FC-Instance", f.store.InstanceID())
 	r.Header.Set("X-FC-Worker", f.worker)
 	r.Header.Set("Origin", "http://"+r.Host)

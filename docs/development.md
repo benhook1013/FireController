@@ -86,11 +86,9 @@ Supply `FC_PROFILE` through the agent host's process environment or select `--pr
 | `fc jobs primary` | Bound worker’s compact primary-job selection and independent revision. |
 | `fc jobs primary-history` | One explicit bounded page of primary-job changes. |
 | `fc jobs assigned` | One compact page filtered to the bound worker; optional status filter. |
-| `fc jobs read ID` | Current job detail, brief, progress, remaining checklist and one bounded page of pending job-note previews. |
+| `fc jobs read ID` | Current job detail, brief, progress, checklist and pending job notes. See [current job reads](job-context.md) for the separate worker coordination reads. |
 | `fc jobs history ID` | Explicit bounded revision-history page. |
-| `fc jobs checkpoint-latest ID` | Explicit latest checkpoint with current job revision, or an explicit null checkpoint. |
-| `fc jobs checkpoints ID` | Explicit newest-first checkpoint archive page. |
-| `fc jobs updates ID` | Explicit newest-first narrative-update page. |
+| `fc jobs progress-history ID` | One explicit newest-first page of unified progress history. |
 | `fc jobs checklist ID` | Current ordered checklist, its revision and the current job revision. |
 | `fc jobs checklist-history ID` | Explicit newest-first full checklist revision page. |
 | `fc reviews execution` | Stored project execution configuration and revision; no provider check. |
@@ -130,9 +128,7 @@ Quick local mutations use the same private profile and a five-second operation b
 | `fc workers pause --reason TEXT --key KEY --expect-revision N` | Guarded bound-worker coordination pause; reason is explicit, including an empty string. |
 | `fc workers resume --key KEY --expect-revision N` | Explicitly clear the pause and reason without changing jobs or focus. |
 | `fc jobs create --key KEY --title TITLE` | Optional `--brief TEXT`, `--worker ID`, `--status STATUS`; defaults to active. |
-| `fc jobs edit ID --key KEY --expect-revision N` | At least one of `--title`, `--brief`, `--worker`, `--status`, `--progress JSON`, `--progress-file PATH`; use only one progress option; empty brief or worker explicitly clears that field. See [current progress edits](local-api.md#edit-current-job-progress). |
-| `fc jobs checkpoint ID --key KEY --expect-revision N --done TEXT --next TEXT` | [Legacy receipt recovery only](job-progress.md#current-compatibility); original optional `--blocker TEXT` and repeatable `--evidence REF` are accepted. |
-| `fc jobs update ID --key KEY --expect-revision N --body TEXT` | [Legacy receipt recovery only](job-progress.md#current-compatibility); original repeatable `--evidence REF` is accepted. |
+| `fc jobs update ID --key KEY --expect-revision N` | Updates only selected metadata or progress. Progress flags are `--progress`, `--next`, `--blocker` and repeatable `--evidence`; see [job progress](job-progress.md#current-compatibility) for clear semantics. |
 | `fc jobs checklist-set ID --key KEY --expect-revision N --expect-checklist-revision C` | Exactly one of `--items JSON` or `--items-file PATH`; guarded ordered replacement, with unchanged content reported explicitly. |
 | `fc inbox send --key KEY --to WORKER_ID --body TEXT` | Optional `--reply-to MESSAGE_ID`; the bound worker is the sender. |
 | `fc inbox seen MESSAGE_ID --key KEY` | Only the bound actual recipient can change seen state. |
@@ -156,7 +152,9 @@ The combined implementation checkpoint passed `make check build` and reproducibl
 
 The combined 64-file Go/module digest was `a894280351e85316561b1850d18c4a776411be59c99454f288960bc7f76f5bf2`; the 83-file manifest including browser source/config/locks/embedded assets was `f33e653c8bac544fa6dff0052cfd06af825003e5e185d8bab17881c6b64a6a2f`. These identify the tested bytes rather than imply proof for subsequent edits. The earlier detailed [MCP](mcp.md#proof-and-limitations) and [browser](browser-guide.md#proof-and-limits) scenarios and platform/host limitations still apply. Browser testing used the available Chromium 153 headless shell with Playwright 1.64.1; local stdio concurrency does not establish installed-host wakeup behavior.
 
-## Small agent-call calibration
+## Historical agent-call calibration
+
+These measurements used the retired latest-checkpoint client operation, not today's job-detail or progress-history read.
 
 On the checkpoint source identified in [checkpoint proof](job-checkpoints.md#proof-and-limits), thirty actual CLI latest-checkpoint reads had a 4.51 ms median, 7.73 ms observed p95 and 8.13 ms maximum. Thirty sequential reads through one actual MCP stdio connection had a 1.83 ms median, 2.57 ms observed p95 and 2.83 ms maximum. All sixty succeeded; six additional outstanding MCP reads completed in 4.87 ms total. The fixture's SQLite row counts stayed unchanged.
 

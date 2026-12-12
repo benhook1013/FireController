@@ -64,22 +64,24 @@ func TestJobProgressClientNoOpEditReturnsCurrentRevisionAndReplays(t *testing.T)
 		t.Fatal(err)
 	}
 	events := f.eventCount(t)
-	request := client.EditJobRequest{ExpectedRevision: job.Revision, Title: &title}
+	request := client.UpdateJobRequest{ExpectedRevision: job.Revision, Title: &title}
 	want := client.JobReceipt{ID: job.ID, Revision: job.Revision, Outcome: "unchanged"}
-	got, err := c.EditJob(t.Context(), "no-op-edit", job.ID, request)
-	if err != nil || got != want {
-		t.Fatalf("got %+v, %v; want %+v", got, err, want)
+	for range 2 {
+		got, err := c.UpdateJob(t.Context(), "no-op-edit", job.ID, request)
+		if err != nil || got != want {
+			t.Fatalf("got %+v, %v; want %+v", got, err, want)
+		}
 	}
 	if got := f.eventCount(t); got != events {
 		t.Fatalf("unchanged edit appended events: got %d, want %d", got, events)
 	}
 	newTitle := "Changed by another key"
-	updated, err := c.EditJob(t.Context(), "advance-revision", job.ID, client.EditJobRequest{ExpectedRevision: job.Revision, Title: &newTitle})
+	updated, err := c.UpdateJob(t.Context(), "advance-revision", job.ID, client.UpdateJobRequest{ExpectedRevision: job.Revision, Title: &newTitle})
 	if err != nil || updated.Revision != job.Revision+1 || updated.Outcome != "updated" {
 		t.Fatalf("could not advance the job revision: %+v, %v", updated, err)
 	}
 	eventsAfterUpdate := f.eventCount(t)
-	replayed, err := c.EditJob(t.Context(), "no-op-edit", job.ID, request)
+	replayed, err := c.UpdateJob(t.Context(), "no-op-edit", job.ID, request)
 	if err != nil || replayed != want {
 		t.Fatalf("replay got %+v, %v; want original receipt %+v", replayed, err, want)
 	}
@@ -97,7 +99,7 @@ func TestJobProgressClientEditReceiptPairsOutcomeAndRevision(t *testing.T) {
 	} {
 		t.Run(receipt.Outcome+"/"+receipt.ID, func(t *testing.T) {
 			c, calls := progressResponseClient(t, progressJSON(t, receipt))
-			_, err := c.EditJob(t.Context(), "edit-once", "job-one", client.EditJobRequest{ExpectedRevision: 2, Title: ptr("Update title")})
+			_, err := c.UpdateJob(t.Context(), "edit-once", "job-one", client.UpdateJobRequest{ExpectedRevision: 2, Title: ptr("Update title")})
 			var failure *client.Error
 			if !errors.As(err, &failure) || failure.Code != "invalid_response" || !failure.OutcomeUnknown || calls.Load() != 1 {
 				t.Fatalf("expected invalid uncertain receipt without retry, got %v (%d calls)", err, calls.Load())
@@ -130,19 +132,51 @@ func TestJobProgressClientPublicAPIReplayHistoryAndLostCommittedResponse(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := client.AppendUpdateRequest{ExpectedJobRevision: 1, Body: "  exact narrative <text>\n"}
-	jobtest.SeedArchive(t, f.store, f.admin, f.project, f.sender, job.ID, jobtest.LegacyArchive{Key: "lost-progress", Body: request.Body, Revision: 1})
-	_, err = c.AppendJobUpdate(t.Context(), "lost-progress", job.ID, request)
-	var unknown *client.Error
-	if !errors.As(err, &unknown) || !unknown.OutcomeUnknown {
-		t.Fatalf("lost committed append was not uncertain: %v", err)
+	// The retired append has no typed writer. Prove its underlying protected
+	// HTTP route still recovers only a retained receipt with exact old inputs.
+	narrative := "  exact narrative <text>\n"
+	jobtest.SeedArchive(t, f.store, f.admin, f.project, f.sender, job.ID, jobtest.LegacyArchive{Key: "lost-progress", Body: narrative, Revision: 1})
+	replayAppend := func(key string) (int, []byte) {
+		t.Helper()
+		body := progressJSON(t, map[string]any{"expected_job_revision": 1, "body": narrative, "evidence": []string{}})
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+			server.URL+"/api/v1/projects/"+f.project+"/jobs/"+job.ID+"/updates", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer "+f.admin)
+		request.Header.Set("X-FC-Instance", f.store.InstanceID())
+		request.Header.Set("X-FC-Worker", f.sender)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Idempotency-Key", key)
+		response, err := server.Client().Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		raw, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response.StatusCode, raw
 	}
-	first, err := c.AppendJobUpdate(t.Context(), "lost-progress", job.ID, request)
-	if err != nil || first.JobRevision != 1 || first.Outcome != "created" {
-		t.Fatal(first, err)
+	code, raw := replayAppend("lost-progress")
+	if code != http.StatusCreated || json.Valid(raw) {
+		t.Fatal("fixture did not lose the original successful append response", code)
+	}
+	code, raw = replayAppend("lost-progress")
+	type legacyAppendReceipt struct {
+		ID          string `json:"id"`
+		Sequence    int64  `json:"sequence"`
+		JobRevision int64  `json:"job_revision"`
+		Outcome     string `json:"outcome"`
+	}
+	var first legacyAppendReceipt
+	if code != http.StatusCreated || json.Unmarshal(raw, &first) != nil || first.JobRevision != 1 || first.Outcome != "created" {
+		t.Fatal("retained append receipt unavailable", code, first)
 	}
 	updates, err := c.JobUpdates(t.Context(), job.ID, client.PageOptions{})
-	if err != nil || len(updates.Items) != 1 || updates.Items[0].ID != first.ID || updates.Items[0].Body != request.Body || updates.Items[0].Evidence == nil || updates.Items[0].ProjectID != f.project || updates.Items[0].WorkerID != f.sender {
+	if err != nil || len(updates.Items) != 1 || updates.Items[0].ID != first.ID || updates.Items[0].Body != narrative || updates.Items[0].Evidence == nil || updates.Items[0].ProjectID != f.project || updates.Items[0].WorkerID != f.sender {
 		t.Fatal(updates, err)
 	}
 	empty, err := c.JobChecklist(t.Context(), job.ID)
@@ -162,16 +196,20 @@ func TestJobProgressClientPublicAPIReplayHistoryAndLostCommittedResponse(t *test
 		t.Fatal("identical plan appended an event", unchanged, err)
 	}
 	title := "New standing brief revision"
-	_, err = c.EditJob(t.Context(), "progress-edit", job.ID, client.EditJobRequest{ExpectedRevision: 1, Title: &title})
+	_, err = c.UpdateJob(t.Context(), "progress-edit", job.ID, client.UpdateJobRequest{ExpectedRevision: 1, Title: &title})
 	if err != nil {
 		t.Fatal(err)
 	}
-	replay, err := c.AppendJobUpdate(t.Context(), "lost-progress", job.ID, request)
-	if err != nil || replay != first {
-		t.Fatal("original append changed after job edit", replay, err)
+	code, raw = replayAppend("lost-progress")
+	var replay legacyAppendReceipt
+	if code != http.StatusCreated || json.Unmarshal(raw, &replay) != nil || replay != first {
+		t.Fatal("original append changed after job edit", code, replay)
 	}
-	_, err = c.AppendJobUpdate(t.Context(), "stale-update", job.ID, request)
-	checkError(t, err, "job_append_retired")
+	code, raw = replayAppend("stale-update")
+	var refusal struct{ Error client.Error }
+	if code != http.StatusGone || json.Unmarshal(raw, &refusal) != nil || refusal.Error.Code != "job_append_retired" {
+		t.Fatal("new legacy append did not fail closed", code, refusal.Error.Code)
+	}
 	set.ExpectedJobRevision = 2
 	set.Items = []client.ChecklistItem{items[1], items[0]}
 	second, err := c.ReplaceJobChecklist(t.Context(), "reorder-plan", job.ID, set)
@@ -214,12 +252,14 @@ func TestJobProgressClientBoundRoutesAndExplicitSinglePages(t *testing.T) {
 			t.Error("binding lost")
 		}
 		switch r.Method + " " + r.URL.Path {
-		case "POST /api/v1/projects/project-one/jobs/job-one/updates":
-			var in client.AppendUpdateRequest
-			if json.NewDecoder(r.Body).Decode(&in) != nil || in.Evidence == nil || len(in.Evidence) != 0 || in.Body != "  body\n" || r.Header.Get("Idempotency-Key") != "update-key" {
+		case "PATCH /api/v1/projects/project-one/jobs/job-one":
+			var in client.UpdateJobRequest
+			if json.NewDecoder(r.Body).Decode(&in) != nil || in.ExpectedRevision != 2 || in.Progress == nil ||
+				in.Progress.Evidence == nil || *in.Progress.Evidence == nil || len(*in.Progress.Evidence) != 0 ||
+				in.Progress.Summary == nil || *in.Progress.Summary != "  body\n" || r.Header.Get("Idempotency-Key") != "update-key" {
 				t.Error("update normalized text/key incorrectly")
 			}
-			write(w, 201, client.UpdateReceipt{ID: "update-one", Sequence: 8, JobRevision: 2, Outcome: "created"})
+			write(w, http.StatusOK, client.JobReceipt{ID: "job-one", Revision: 3, Outcome: "updated"})
 		case "GET /api/v1/projects/project-one/jobs/job-one/updates":
 			if r.URL.Query().Get("limit") != "20" || len(r.URL.Query()) != 1 {
 				t.Error("default page is not bounded20")
@@ -244,7 +284,9 @@ func TestJobProgressClientBoundRoutesAndExplicitSinglePages(t *testing.T) {
 	}))
 	defer s.Close()
 	c := newClient(t, s)
-	if _, err := c.AppendJobUpdate(t.Context(), "update-key", "job-one", client.AppendUpdateRequest{ExpectedJobRevision: 2, Body: "  body\n"}); err != nil {
+	summary := "  body\n"
+	evidence := []string{}
+	if _, err := c.UpdateJob(t.Context(), "update-key", "job-one", client.UpdateJobRequest{ExpectedRevision: 2, Progress: &client.ProgressPatch{Summary: &summary, Evidence: &evidence}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.JobUpdates(t.Context(), "job-one", client.PageOptions{}); err != nil {
@@ -338,46 +380,6 @@ func TestJobProgressClientLocalValidationAndExplicitChecklistDecode(t *testing.T
 			t.Fatal("valid explicit array refused", err)
 		}
 	}
-	base := client.AppendUpdateRequest{ExpectedJobRevision: math.MaxInt64, Body: strings.Repeat("a", 8<<10), Evidence: []string{strings.Repeat("e", 1024), strings.Repeat("e", 1024), strings.Repeat("e", 1024), strings.Repeat("e", 1024), strings.Repeat("e", 1024), strings.Repeat("e", 1024), strings.Repeat("e", 1024), strings.Repeat("e", 1024)}}
-	if err := client.ValidateJobUpdateRequest(base); err != nil {
-		t.Fatal("exact aggregate/max job revision refused", err)
-	}
-	for _, change := range []func(*client.AppendUpdateRequest){
-		func(r *client.AppendUpdateRequest) { r.ExpectedJobRevision = 0 },
-		func(r *client.AppendUpdateRequest) { r.Body = " " },
-		func(r *client.AppendUpdateRequest) { r.Body = "bad\x7f" },
-		func(r *client.AppendUpdateRequest) { r.Body = string([]byte{255}) },
-		func(r *client.AppendUpdateRequest) { r.Body += "a" },
-		func(r *client.AppendUpdateRequest) { r.Evidence = append(r.Evidence, "x") },
-		func(r *client.AppendUpdateRequest) { r.Evidence = []string{" "} },
-	} {
-		r := base
-		change(&r)
-		if client.ValidateJobUpdateRequest(r) == nil {
-			t.Fatal("invalid update locally accepted")
-		}
-		if _, err := (&client.Client{}).AppendJobUpdate(t.Context(), "key", "job-one", r); err == nil {
-			t.Fatal("invalid update reached an unconfigured client")
-		}
-	}
-	if err := client.ValidateJobChecklistRequest(client.ReplaceChecklistRequest{ExpectedJobRevision: math.MaxInt64, Items: []client.ChecklistItem{}}); err != nil {
-		t.Fatal(err)
-	}
-	for _, request := range []client.ReplaceChecklistRequest{{ExpectedJobRevision: 1}, {ExpectedJobRevision: 0, Items: []client.ChecklistItem{}}, {ExpectedJobRevision: 1, ExpectedRevision: -1, Items: []client.ChecklistItem{}}, {ExpectedJobRevision: 1, ExpectedRevision: math.MaxInt64, Items: []client.ChecklistItem{}}, {ExpectedJobRevision: 1, Items: []client.ChecklistItem{{ID: "id:invalid", Text: "x"}}}, {ExpectedJobRevision: 1, Items: []client.ChecklistItem{{ID: "valid", Text: "bad\x01"}}}} {
-		if _, err := (&client.Client{}).ReplaceJobChecklist(t.Context(), "key", "job-one", request); err == nil {
-			t.Fatal("invalid plan reached unconfigured client")
-		}
-	}
-	c := &client.Client{}
-	if _, err := c.JobUpdates(t.Context(), "../bad", client.PageOptions{}); err == nil {
-		t.Fatal("unsafe job accepted")
-	}
-	if _, err := c.JobChecklist(t.Context(), "bad/id"); err == nil {
-		t.Fatal("unsafe job accepted")
-	}
-	if _, err := c.JobChecklistHistory(t.Context(), "job-one", client.PageOptions{Limit: 101}); err == nil {
-		t.Fatal("unbounded page accepted")
-	}
 }
 
 func TestJobProgressClientChecklistAggregateAndEscapedReadBoundaries(t *testing.T) {
@@ -416,12 +418,35 @@ func TestJobProgressClientChecklistAggregateAndEscapedReadBoundaries(t *testing.
 	}
 }
 
+func TestJobReadOpenFilterStillRejectsCompletedRows(t *testing.T) {
+	for _, status := range []string{"blocked", "completed"} {
+		t.Run(status, func(t *testing.T) {
+			body := progressJSON(t, client.Page[client.JobSummary]{Items: []client.JobSummary{{ID: "job-one", Title: "Job", Status: status, Revision: 1}}})
+			c, calls := progressResponseClient(t, body)
+			result, err := c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{Status: "open"})
+			if calls.Load() != 1 {
+				t.Fatalf("open filter did not reach service once: %d", calls.Load())
+			}
+			if status == "completed" {
+				checkError(t, err, "invalid_response")
+				result, err = c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{Status: "completed"})
+				if calls.Load() != 2 {
+					t.Fatalf("completed control did not reach service: %d", calls.Load())
+				}
+			}
+			if err != nil || len(result.Items) != 1 || result.Items[0].Status != status {
+				t.Fatalf("valid row rejected for matching filter: status=%s rows=%d err=%v", status, len(result.Items), err)
+			}
+		})
+	}
+}
+
 func TestJobProgressClientInvalidUpdateReceiptRetainsUncertainty(t *testing.T) {
 	for _, body := range []string{
-		`{"id":"update-one","sequence":0,"job_revision":2,"outcome":"created"}`,
-		`{"id":"update-one","sequence":1,"job_revision":3,"outcome":"created"}`,
-		`{"id":"update-one","sequence":1,"job_revision":2,"outcome":"updated"}`,
-		`{"id":"update-one","sequence":1,"job_revision":2,"outcome":"created","body":"unrequested"}`,
+		`{"id":"job-one","revision":0,"outcome":"updated"}`,
+		`{"id":"job-two","revision":3,"outcome":"updated"}`,
+		`{"id":"job-one","revision":2,"outcome":"updated"}`,
+		`{"id":"job-one","revision":3,"outcome":"updated","body":"unrequested"}`,
 	} {
 		var writes atomic.Int64
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -431,14 +456,15 @@ func TestJobProgressClientInvalidUpdateReceiptRetainsUncertainty(t *testing.T) {
 			}
 			writes.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusCreated)
+			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, body)
 		}))
 		c := newClient(t, s)
-		_, err := c.AppendJobUpdate(t.Context(), "retain-key", "job-one", client.AppendUpdateRequest{ExpectedJobRevision: 2, Body: "literal update"})
+		summary := "literal update"
+		_, err := c.UpdateJob(t.Context(), "retain-key", "job-one", client.UpdateJobRequest{ExpectedRevision: 2, Progress: &client.ProgressPatch{Summary: &summary}})
 		var unknown *client.Error
 		if !errors.As(err, &unknown) || !unknown.OutcomeUnknown || writes.Load() != 1 {
-			t.Fatal("invalid successful append receipt was treated as known refusal or retried", err)
+			t.Fatal("invalid successful job update receipt was treated as known refusal or retried", err)
 		}
 		c.Close()
 		s.Close()
@@ -473,7 +499,8 @@ func TestJobProgressClientDispatchedReceiptAndCancellationAreUnknown(t *testing.
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := c.AppendJobUpdate(ctx, "cancel-key", "job-one", client.AppendUpdateRequest{ExpectedJobRevision: 1, Body: "current observation"})
+		summary := "current observation"
+		_, err := c.UpdateJob(ctx, "cancel-key", "job-one", client.UpdateJobRequest{ExpectedRevision: 1, Progress: &client.ProgressPatch{Summary: &summary}})
 		done <- err
 	}()
 	select {

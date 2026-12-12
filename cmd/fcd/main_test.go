@@ -3,19 +3,26 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/apiroutes"
+	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/server"
 )
@@ -38,29 +45,56 @@ func (o *output) Write(data []byte) (int, error) {
 }
 func (o *output) String() string { o.Lock(); defer o.Unlock(); return o.data.String() }
 
+// This watchdog preserves the predecessor's cold startup bound. HTTP
+// readiness and shutdown keep their independent, tighter checks.
 func awaitDaemonListening(t *testing.T, cancel context.CancelFunc, stdout, stderr *output, done <-chan int, joined *bool) map[string]string {
 	t.Helper()
+	start := time.Now()
+	watchdog := time.NewTimer(15 * time.Second)
+	defer watchdog.Stop()
 	select {
 	case <-stdout.ready:
 	case code := <-done:
 		*joined = true
 		cancel()
-		t.Fatalf("startup stopped: code=%d diagnostics=%s", code, stderr.String())
-	case <-time.After(15 * time.Second):
+		t.Fatalf("daemon stopped before listening: code=%d diagnostics=%s", code, stderr.String())
+	case <-watchdog.C:
 		cancel()
-		t.Fatalf("startup deadline: %s", stderr.String())
+		select {
+		case code := <-done:
+			t.Fatalf("daemon did not announce listening after %s: canceled with code=%d diagnostics=%s", time.Since(start), code, stderr.String())
+		case <-time.After(6 * time.Second):
+			t.Fatalf("daemon did not announce listening and did not stop after cancellation: diagnostics=%s", stderr.String())
+		}
 	}
 	var started map[string]string
 	if err := json.Unmarshal([]byte(stdout.String()), &started); err != nil {
 		cancel()
-		t.Fatal(err)
+		t.Fatalf("invalid daemon listening event: %v", err)
 	}
+	if started["event"] != "listening" || started["address"] == "" || started["instance_id"] == "" {
+		cancel()
+		t.Fatal("daemon did not announce listening with a bound address and instance identity")
+	}
+	t.Logf("daemon announced listening after %s", time.Since(start))
 	return started
 }
 
 func TestExecutableBootIdentityAndGracefulRestart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private")
-	instance := ""
+	// Seed a pre-conversion database. The daemon must convert it before
+	// announcing readiness and retain the existing instance on restart.
+	original, err := core.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance := original.InstanceID()
+	var originalMode int
+	err = original.DB().QueryRowContext(t.Context(), "PRAGMA auto_vacuum").Scan(&originalMode)
+	closeErr := original.Close()
+	if err != nil || closeErr != nil || originalMode != 0 {
+		t.Fatalf("expected legacy NONE database: mode=%d, query=%v, close=%v", originalMode, err, closeErr)
+	}
 	for _, listen := range []string{"127.0.0.1:0", "localhost:0"} {
 		ctx, cancel := context.WithCancel(t.Context())
 		stdout := &output{ready: make(chan struct{})}
@@ -99,18 +133,32 @@ func TestExecutableBootIdentityAndGracefulRestart(t *testing.T) {
 		var started map[string]string
 		if err := json.Unmarshal([]byte(stdout.String()), &started); err != nil {
 			cancel()
+			t.Fatalf("invalid daemon listening event: %v", err)
+		}
+		if started["event"] != "listening" || started["address"] == "" || started["instance_id"] == "" {
+			cancel()
+			t.Fatal("daemon did not announce listening with a bound address and instance identity")
+		}
+		db, err := sql.Open("sqlite", filepath.Join(dir, "firecontroller.sqlite"))
+		if err != nil {
+			cancel()
 			t.Fatal(err)
+		}
+		var vacuumMode int
+		err = db.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&vacuumMode)
+		closeErr := db.Close()
+		if err != nil || closeErr != nil || vacuumMode != 2 {
+			cancel()
+			t.Fatalf("daemon listened before enabling incremental vacuum: mode=%d, query=%v, close=%v", vacuumMode, err, closeErr)
 		}
 		host, _, err := net.SplitHostPort(started["address"])
 		if err != nil || host != "127.0.0.1" {
 			cancel()
 			t.Fatalf("listener %s did not bind pinned IPv4 loopback: %s", listen, started["address"])
 		}
-		if instance == "" {
-			instance = started["instance_id"]
-		} else if instance != started["instance_id"] {
+		if instance != started["instance_id"] {
 			cancel()
-			t.Fatal("restart changed instance")
+			t.Fatal("daemon changed existing instance")
 		}
 		transport := &http.Transport{DisableKeepAlives: true}
 		client := &http.Client{Timeout: time.Second, Transport: transport}
@@ -530,5 +578,110 @@ func TestHTTPShutdownDetachesLongReviewWaitsAndKeepsAcceptedWork(t *testing.T) {
 	}
 	if err = f.store.DB().QueryRow(`SELECT count(*) FROM receipts WHERE operation='reviews.request'`).Scan(&receipts); err != nil || receipts != 2 {
 		t.Fatal("shutdown changed accepted receipts", receipts, err)
+	}
+}
+
+func TestDaemonRouteIndex(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "private")
+	store, err := core.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	adminBytes, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := strings.TrimSpace(string(adminBytes))
+	const reader = "synthetic-route-index-reader-token-000000"
+	sum := sha256.Sum256([]byte(reader))
+	for _, statement := range []string{
+		`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('index-project','Private project name',1,'private/repository')`,
+		`INSERT INTO credentials(id,principal_id,token_sha256,is_admin,revoked) VALUES('index-credential','private-principal','` + fmt.Sprintf("%x", sum) + `',0,0)`,
+		`INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('index-credential','index-project',1,0)`,
+	} {
+		if _, err := store.DB().ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execution, err := reviewexec.New(store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := newDaemonRoutes(ctx, store, execution, server.WithBrowser(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	})))
+	request := func(path, credential string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if credential != "" {
+			req.Header.Set("Authorization", "Bearer "+credential)
+			req.Header.Set("X-FC-Instance", store.InstanceID())
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+	if got := request("/api/v1", ""); got.Code != http.StatusUnauthorized || strings.Contains(got.Body.String(), `"routes"`) {
+		t.Fatalf("unauthenticated index returned status %d", got.Code)
+	}
+	got := request("/api/v1", reader)
+	if got.Code != http.StatusOK {
+		t.Fatalf("scoped index returned status %d", got.Code)
+	}
+	if adminIndex := request("/api/v1", admin); adminIndex.Code != http.StatusOK || !bytes.Equal(got.Body.Bytes(), adminIndex.Body.Bytes()) {
+		t.Fatal("different credentials must receive the same static index")
+	}
+	for _, sensitive := range []string{reader, admin, "index-project", "private-principal", "private/repository", "Private project name", store.InstanceID()} {
+		if strings.Contains(got.Body.String(), sensitive) {
+			t.Fatal("index includes instance data")
+		}
+	}
+	var index apiroutes.Index
+	if err := json.Unmarshal(got.Body.Bytes(), &index); err != nil {
+		t.Fatal(err)
+	}
+	if index.MethodScope == "" || !slices.Equal(index.Routes, mux.Index().Routes) {
+		t.Fatal("index does not match the production recorder")
+	}
+	for i, route := range index.Routes {
+		if !strings.HasPrefix(route.Path, "/api/v1") || route.Method == http.MethodHead {
+			t.Fatalf("unexpected route %v", route)
+		}
+		if i > 0 {
+			prev := index.Routes[i-1]
+			if prev.Path > route.Path || prev.Path == route.Path && prev.Method >= route.Method {
+				t.Fatalf("index not strictly ordered: %v before %v", prev, route)
+			}
+		}
+		if route.Method == http.MethodPost && (strings.HasSuffix(route.Path, "/{job_id}/updates") || strings.HasSuffix(route.Path, "/{job_id}/checkpoints")) {
+			t.Fatalf("compatibility write advertised: %v", route)
+		}
+		for _, excluded := range []string{"/browser-session", "/credentials", "/operator/", "/hooks/", "/{project_id}/publication", "/map/import", "/adoption-obligations/preview", "/adoption-obligations/apply"} {
+			if strings.Contains(route.Path, excluded) {
+				t.Fatalf("non-client route advertised: %v", route)
+			}
+		}
+	}
+	for _, route := range []apiroutes.Route{
+		{Method: "GET", Path: "/api/v1"},
+		{Method: "GET", Path: "/api/v1/instance"},
+		{Method: "GET", Path: "/api/v1/projects/{project_id}/jobs"},
+		{Method: "GET", Path: "/api/v1/projects/{project_id}/presentation"},
+		{Method: "GET", Path: "/api/v1/projects/{project_id}/map/entries"},
+		{Method: "GET", Path: "/api/v1/projects/{project_id}/reviews/activity"},
+		{Method: "GET", Path: "/api/v1/projects/{project_id}/inbox/{worker_id}"},
+		{Method: "POST", Path: "/api/v1/projects/{project_id}/reviews/requests"},
+		{Method: "POST", Path: "/api/v1/projects/{project_id}/reviews/ci/watch"},
+		{Method: "GET", Path: "/api/v1/projects/{project_id}/message-events/stream"},
+		{Method: "GET", Path: "/api/v1/projects/{project_id}/project-events/stream"},
+		{Method: "GET", Path: "/api/v1/public/projects/{slug}/events"},
+	} {
+		if !slices.Contains(index.Routes, route) {
+			t.Errorf("missing production route %v", route)
+		}
+	}
+	if fallback := request("/", ""); fallback.Code != http.StatusTeapot {
+		t.Fatalf("browser fallback no longer mounted: %d", fallback.Code)
 	}
 }

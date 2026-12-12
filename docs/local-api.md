@@ -86,11 +86,11 @@ A changed progress value advances the job revision and records history atomicall
 
 ## Job checkpoints
 
-[Job checkpoints](job-checkpoints.md) retain guarded historical records independently of job state. That page owns latest/archive reads, legacy append receipt replay, content limits and client commands. Use [current job progress](#edit-current-job-progress) for new progress.
+[Legacy job checkpoints](job-checkpoints.md) retain explicit HTTP archive reads and exact receipt recovery only. Use ordinary job progress for new writes.
 
 ## Job updates and checklist
 
-[Job progress](job-progress.md) documents retained narrative-update receipt replay and explicit archive reads, plus independently versioned checklist replacement/current/history routes. Neither operation changes the job brief or its revision history. Legacy append receipt replay and checklist replacement both require an explicit idempotency key. For retained append replay, reuse the original request, including its original job revision; checklist replacement requires the current job and checklist revisions.
+[Job progress](job-progress.md#current-compatibility) documents the guarded job PATCH and explicit unified progress archive. The [checklist](job-progress.md#checklist-replacement-and-history) has an independent revision and explicit current/history reads.
 
 ## Durable messages
 

@@ -1,6 +1,8 @@
 package mcpadapter_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -62,12 +64,20 @@ func TestReviewQueueEditMCPActualAPIWriteLostReceiptAndReplay(t *testing.T) {
 	if len(encoded) <= 16<<10 {
 		t.Fatal("fixture did not exercise full native document budget")
 	}
-	// The fixture has project read/write but not management. Raw edits
-	// need management even though this selects no execution policy.
-	diagnosticResult(t, call(t, session, "review_queue_edit", input), "forbidden", false)
-	if _, err := f.store.DB().Exec(`UPDATE grants SET can_manage=1 WHERE project_id=?`, f.project); err != nil {
-		t.Fatal(err)
+	digest := sha256.Sum256([]byte(token))
+	setManage := func(enabled bool) {
+		t.Helper()
+		result, err := f.store.DB().Exec(`UPDATE grants SET can_manage=? WHERE project_id=? AND credential_id=(SELECT id FROM credentials WHERE token_sha256=?)`, enabled, f.project, hex.EncodeToString(digest[:]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			t.Fatal("selected fixture grant not updated", n, err)
+		}
 	}
+	// Project read/write alone must not grant queue management.
+	diagnosticResult(t, call(t, session, "review_queue_edit", input), "forbidden", false)
+	setManage(true)
 	diagnosticResult(t, call(t, session, "review_queue_edit", input), "invalid_response", true)
 	var first, replay client.ReviewQueueEditReceipt
 	decodeResult(t, call(t, session, "review_queue_edit", input), &first)
@@ -91,6 +101,8 @@ func TestReviewQueueEditMCPActualAPIWriteLostReceiptAndReplay(t *testing.T) {
 			t.Fatal("retirement changed omitted metadata", p)
 		}
 	}
+	setManage(false)
+	diagnosticResult(t, call(t, session, "review_queue_edit", input), "forbidden", false)
 	var snapshots, receipts int
 	if err := f.store.DB().QueryRow(`SELECT (SELECT count(*) FROM review_snapshots),(SELECT count(*) FROM receipts WHERE operation='reviews.queue.edit')`).Scan(&snapshots, &receipts); err != nil || snapshots != 2 || receipts != 2 || f.providers.Load() != 1 {
 		t.Fatal("replay or queue edit performed extra work", snapshots, receipts, err)

@@ -1,17 +1,13 @@
 package client
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"math"
 	"net/http"
 	"time"
-
-	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
-type AppendUpdateRequest struct {
+type updateArchiveContent struct {
 	ExpectedJobRevision int64    `json:"expected_job_revision"`
 	Body                string   `json:"body"`
 	Evidence            []string `json:"evidence"`
@@ -28,13 +24,6 @@ type Update struct {
 	Body        string   `json:"body"`
 	Evidence    []string `json:"evidence"`
 	CreatedAt   string   `json:"created_at"`
-}
-
-type UpdateReceipt struct {
-	ID          string `json:"id"`
-	Sequence    int64  `json:"sequence"`
-	JobRevision int64  `json:"job_revision"`
-	Outcome     string `json:"outcome"`
 }
 
 type ChecklistItem struct {
@@ -72,60 +61,7 @@ type ChecklistHistoryEntry struct {
 	CreatedAt   string          `json:"created_at"`
 }
 
-// DecodeJobProgressPatch admits the same explicit progress object for CLI
-// and MCP before either adapter loads credentials. The server also validates
-// the merged value, including fields omitted here.
-func DecodeJobProgressPatch(data []byte) (*JobProgressPatch, error) {
-	var patch JobProgressPatch
-	var fields map[string]json.RawMessage
-	if len(data) > 128<<10 || strictjson.Decode(data, &patch) != nil || json.Unmarshal(data, &fields) != nil {
-		return nil, mutationValidation()
-	}
-	for _, raw := range fields {
-		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return nil, mutationValidation()
-		}
-	}
-	if !validJobProgressPatch(&patch) {
-		return nil, mutationValidation()
-	}
-	return &patch, nil
-}
-
-func validJobProgressPatch(p *JobProgressPatch) bool {
-	if p.Summary == nil && p.Next == nil && p.Blocker == nil && p.Evidence == nil {
-		return false
-	}
-	size := 0
-	for _, field := range []struct {
-		text *string
-		max  int
-	}{{p.Summary, 8 << 10}, {p.Next, 8 << 10}, {p.Blocker, 4 << 10}} {
-		if field.text == nil {
-			continue
-		}
-		if !checkpointText(*field.text, field.max, false) {
-			return false
-		}
-		size += len(*field.text)
-	}
-	if p.Evidence != nil {
-		if *p.Evidence == nil || len(*p.Evidence) > 10 {
-			return false
-		}
-		for _, ref := range *p.Evidence {
-			if !checkpointText(ref, 1024, true) {
-				return false
-			}
-			size += len(ref)
-		}
-	}
-	return size <= 16<<10
-}
-
-// ValidateJobUpdateRequest performs local admission without loading a profile,
-// reading a credential, or contacting a service. Nil evidence means no references.
-func ValidateJobUpdateRequest(request AppendUpdateRequest) error {
+func validateUpdateArchiveContent(request updateArchiveContent) error {
 	if request.ExpectedJobRevision < 1 {
 		return fail("invalid_revision", "A positive expected job revision is required.", "Read the current job revision and supply it explicitly.", 400)
 	}
@@ -199,31 +135,11 @@ func validJobProgressTime(value string) bool {
 	return err == nil && !at.IsZero()
 }
 
-func (c *Client) AppendJobUpdate(ctx context.Context, key, jobID string, request AppendUpdateRequest) (UpdateReceipt, error) {
-	if !validMutationKey(key) || !validID(jobID) {
-		return UpdateReceipt{}, mutationValidation()
-	}
-	if err := ValidateJobUpdateRequest(request); err != nil {
-		return UpdateReceipt{}, err
-	}
-	if request.Evidence == nil {
-		request.Evidence = []string{}
-	}
-	var result UpdateReceipt
-	if err := c.mutate(ctx, http.MethodPost, c.projectPath("jobs", jobID, "updates"), key, request, http.StatusCreated, &result); err != nil {
-		return UpdateReceipt{}, err
-	}
-	if !validID(result.ID) || result.Sequence < 1 || result.JobRevision != request.ExpectedJobRevision || result.Outcome != "created" {
-		return UpdateReceipt{}, unknownMutation("invalid_response", "The service returned an invalid update receipt; its outcome is unknown.", http.StatusCreated)
-	}
-	return result, nil
-}
-
 func (c *Client) validJobUpdate(update Update, jobID string) bool {
 	return validID(update.ID) && update.ProjectID == c.identity.ProjectID && update.JobID == jobID &&
 		update.Sequence > 0 && validID(update.ActorID) && (update.WorkerID == "" || validID(update.WorkerID)) &&
 		update.Evidence != nil && validJobProgressTime(update.CreatedAt) &&
-		ValidateJobUpdateRequest(AppendUpdateRequest{ExpectedJobRevision: update.JobRevision, Body: update.Body, Evidence: update.Evidence}) == nil
+		validateUpdateArchiveContent(updateArchiveContent{ExpectedJobRevision: update.JobRevision, Body: update.Body, Evidence: update.Evidence}) == nil
 }
 
 // JobUpdates fetches exactly one explicit newest-first archive page.

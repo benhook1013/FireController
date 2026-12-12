@@ -10,11 +10,12 @@ import (
 	"github.com/benhook1013/FireController/internal/profile"
 )
 
-// TransportPool shares connections only. It retains no binding, credential or
-// authenticated client. Its owner closes it when that owner's session ends.
+// TransportPool shares connections and their ephemeral session label. It
+// retains no binding, credential or authenticated client. Its owner closes it when that owner's session ends.
 type TransportPool struct {
 	mu        sync.Mutex
 	transport *http.Transport
+	sessionID string
 	closed    bool
 }
 
@@ -40,19 +41,20 @@ func newTransport() *http.Transport {
 	return transport
 }
 
-func (p *TransportPool) borrow() (*http.Transport, error) {
+func (p *TransportPool) borrow() (*http.Transport, string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
-		return nil, contextError(context.Canceled)
+		return nil, "", contextError(context.Canceled)
 	}
 	if p.transport == nil {
 		p.transport = newTransport()
+		p.sessionID = newSessionID()
 		// The pool is shared by independent finite calls, including bounded
 		// waits. Limit retained idle sockets, not concurrent request admission.
 		p.transport.MaxConnsPerHost = 0
 	}
-	return p.transport, nil
+	return p.transport, p.sessionID, nil
 }
 
 func (p *TransportPool) Close() {
