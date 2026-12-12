@@ -1120,36 +1120,22 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 		return nil, invalid()
 	}
-	if versions["review_evidence"] >= 5 {
-		const table = "review_activity_evidence"
-		if err = validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{table: {"table", historyDefinitionSQL(reviewexec.ActivityEvidenceTableSQL)}}, []string{table}); err != nil {
-			return nil, err
+	for _, object := range []struct {
+		installed bool
+		name      string
+		schema    []string
+	}{
+		{versions["review_evidence"] >= 5, "review_activity_evidence", []string{reviewexec.ActivityEvidenceTableSQL}},
+		{versions["review_evidence"] >= 6, "review_cli_evidence_recovery", reviewexec.CLIEvidenceRecoverySchemaSQL()},
+		{versions["review_hosted_submission_evidence"] > 0, "review_hosted_submission_evidence", []string{reviewexec.HostedSubmissionEvidenceTableSQL}},
+	} {
+		if err = validateDomainPhysicalSchemaPresence(ctx, db, object.installed, object.schema, object.name); err != nil {
+			return nil, schemaInventoryError(ctx)
 		}
 	}
-	if versions["review_evidence"] >= 6 {
-		if err = validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{"review_cli_evidence_recovery": {"table", historyDefinitionSQL(reviewexec.CLIEvidenceRecoverySchemaSQL()[0])}}, []string{"review_cli_evidence_recovery"}); err != nil {
-			if contextErr := checkContext(ctx); contextErr != nil {
-				return nil, contextErr
-			}
-			return nil, err
-		}
-	}
-	if versions["review_hosted_submission_evidence"] > 0 {
-		const table = "review_hosted_submission_evidence"
-		if err = validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{table: {"table", historyDefinitionSQL(reviewexec.HostedSubmissionEvidenceTableSQL)}}, []string{table}); err != nil {
-			return nil, err
-		}
-	}
-	if versions["review_rounds"] >= 6 {
-		definitions := reviewexec.RoundSchemaSQL()[len(reviewexec.RoundSchemaV5SQL()):]
-		objects := map[string]physicalSchemaObject{
-			"review_round_external_credits":       {"table", historyDefinitionSQL(definitions[0])},
-			"review_round_external_members":       {"table", historyDefinitionSQL(definitions[1])},
-			"review_round_external_members_batch": {"index", historyDefinitionSQL(definitions[2])},
-		}
-		if err := validatePhysicalSchemaObjects(ctx, db, objects, []string{"review_round_external_credits", "review_round_external_members"}); err != nil {
-			return nil, err
-		}
+	definitions := reviewexec.RoundSchemaSQL()[len(reviewexec.RoundSchemaV5SQL()):]
+	if err := validateDomainPhysicalSchemaPresence(ctx, db, versions["review_rounds"] >= 6, definitions, "review_round_external_credits", "review_round_external_members"); err != nil {
+		return nil, err
 	}
 	if err = validateExternalHostedEvidenceIndexes(ctx, db, versions["review_evidence"]); err != nil {
 		return nil, err
@@ -1969,6 +1955,11 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		if err = validateEvidenceReferences(ctx, tx, refs); err != nil {
 			return err
 		}
+		if versions["review_evidence"] >= 6 {
+			if err = validateCLIEvidenceRecoveryReferences(ctx, tx); err != nil {
+				return err
+			}
+		}
 	}
 	if versions["review_evidence"] >= 3 {
 		if err = validateObservationReferences(ctx, tx, refs); err != nil {
@@ -2119,6 +2110,52 @@ func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[stri
 	}
 	return nil
 }
+
+// Current evidence has already been checked by validateEvidenceReferences.
+// The recovery descriptor and archive must agree in both directions.
+func validateCLIEvidenceRecoveryReferences(ctx context.Context, db sqlReader) error {
+	rows, err := db.QueryContext(ctx, `SELECT
+ CASE WHEN typeof(a.original_fingerprint)='text' AND length(a.original_fingerprint)=64 THEN a.original_fingerprint END,
+ CASE WHEN typeof(a.recovered_at)='text' AND length(a.recovered_at)<=64 THEN a.recovered_at END,
+ e.id IS NOT NULL AND a.recovered_fingerprint IS e.fingerprint
+    AND a.original_fingerprint IS NOT e.fingerprint
+    AND a.original_fingerprint IS json_extract(e.body_json,'$.recovery.prior_fingerprint')
+    AND a.recovered_at IS json_extract(e.body_json,'$.recovery.recovered_at')
+    AND json_extract(e.body_json,'$.recovery.reason') IS 'cli_capture_reparsed'
+    AND json_type(e.body_json,'$.capture.hosted') IS NULL
+ FROM review_cli_evidence_recovery a
+ LEFT JOIN review_execution_evidence e ON e.id=a.evidence_id AND e.project_id=a.project_id`)
+	if err != nil {
+		return schemaInventoryError(ctx)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var original, at string
+		var matches bool
+		if rows.Scan(&original, &at, &matches) != nil || !matches || !digest.MatchString(original) {
+			return schemaInventoryError(ctx)
+		}
+		t, err := time.Parse(time.RFC3339Nano, at)
+		if err != nil || t.IsZero() {
+			return schemaInventoryError(ctx)
+		}
+	}
+	if rows.Err() != nil {
+		return schemaInventoryError(ctx)
+	}
+	if err := rows.Close(); err != nil {
+		return schemaInventoryError(ctx)
+	}
+	var inconsistent bool
+	if err = db.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM review_execution_evidence e
+ LEFT JOIN review_cli_evidence_recovery a ON a.evidence_id=e.id AND a.project_id=e.project_id
+ WHERE json_type(e.body_json,'$.recovery') IS 'object' AND a.evidence_id IS NULL)`).Scan(&inconsistent); err != nil || inconsistent {
+		return schemaInventoryError(ctx)
+	}
+	return nil
+}
+
 func validateObservationReferences(ctx context.Context, db sqlReader, refs map[string]Artifact) error {
 	rows, err := db.QueryContext(ctx, `SELECT id,project_id,attempt_id,operation_id,position,capture_sha256,capture_bytes,CASE WHEN length(CAST(body_json AS BLOB))<=24576 THEN body_json ELSE NULL END FROM review_hosted_observations`)
 	if err != nil {

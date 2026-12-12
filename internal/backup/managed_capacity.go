@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -51,7 +52,7 @@ func (m *Manager) retentionCount(ctx context.Context) (int, bool, error) {
 			if ctx.Err() != nil {
 				return 0, false, unavailable()
 			}
-			return 0, false, &unusableManagedKeeper{b, "missing"}
+			return 0, false, &unusableManagedKeeper{bundle: b, reason: "missing"}
 		}
 		size, err := bundleDiskBytes(ctx, path)
 		if err != nil {
@@ -67,6 +68,51 @@ func (m *Manager) retentionCount(ctx context.Context) (int, bool, error) {
 		keep++
 	}
 	return keep, false, nil
+}
+
+// capacityDestinationKeys takes a fresh physical view for accounting only.
+// A receipt keeps its original path and deletion never follows an alias.
+func (m *Manager) capacityDestinationKeys(ctx context.Context) (string, error) {
+	root := m.config.Destination
+	keys := []string{root}
+	info, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) && ctx.Err() == nil {
+		// Nothing else can name the current, not-yet-created directory.
+		encoded, _ := json.Marshal(keys)
+		return string(encoded), nil
+	}
+	if err != nil || !info.IsDir() || ctx.Err() != nil {
+		return "", unavailable()
+	}
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT DISTINCT destination
+        FROM managed_backup_bundles WHERE source_instance_id=? AND state='retained' AND destination<>?`,
+		m.store.InstanceID(), root)
+	if err != nil {
+		return "", unavailable()
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var path string
+		if rows.Scan(&path) != nil || ctx.Err() != nil {
+			return "", unavailable()
+		}
+		other, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", unavailable()
+		}
+		if os.SameFile(info, other) {
+			keys = append(keys, path)
+		}
+	}
+	after, err := os.Lstat(root)
+	if rows.Err() != nil || err != nil || !os.SameFile(info, after) || ctx.Err() != nil {
+		return "", unavailable()
+	}
+	encoded, _ := json.Marshal(keys)
+	return string(encoded), nil
 }
 
 // A bounded byte total charges set-aside copies without trusting their
@@ -217,13 +263,21 @@ func capacityReadError(err error) error {
 // Count all retained copies (not just the newest Keep) until their cumulative
 // bytes meet the budget. Count overflow alone does not exhaust the byte budget.
 func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
-	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC`, m.config.Destination, m.store.InstanceID())
+	destinations, err := m.capacityDestinationKeys(ctx)
+	if err != nil {
+		return false, err
+	}
+	return m.retainedByteBudgetForDestinations(ctx, destinations)
+}
+
+func (m *Manager) retainedByteBudgetForDestinations(ctx context.Context, destinations string) (bool, error) {
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles WHERE destination IN (SELECT value FROM json_each(?)) AND source_instance_id=? AND state='retained' ORDER BY sequence DESC`, destinations, m.store.InstanceID())
 	if err != nil {
 		return false, unavailable()
 	}
 	defer rows.Close()
 	remaining := m.retainedByteBudget()
-	var missingID string
+	var absent []string
 	var rootBefore os.FileInfo
 	for rows.Next() {
 		var id string
@@ -242,7 +296,7 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 			if ctx.Err() != nil {
 				return false, unavailable()
 			}
-			missingID = id
+			absent = append(absent, id)
 			continue
 		}
 		size, err := bundleDiskBytes(ctx, path)
@@ -260,10 +314,18 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 	if err := rows.Close(); err != nil {
 		return false, unavailable()
 	}
-	if missingID != "" {
-		witness, err := m.managedDestinationWitness(ctx, missingID)
+	if len(absent) > 0 {
+		witness, err := m.managedDestinationWitness(ctx, absent[0])
 		if err != nil || !os.SameFile(rootBefore, witness) {
 			return false, unavailable()
+		}
+		// Sibling verification can outlast a copy being returned. An
+		// unknown or changed path must not be counted as zero.
+		for _, id := range absent {
+			_, err := os.Lstat(filepath.Join(m.config.Destination, id))
+			if !errors.Is(err, os.ErrNotExist) || ctx.Err() != nil {
+				return false, unavailable()
+			}
 		}
 	}
 	if rootBefore != nil {
@@ -275,10 +337,10 @@ func (m *Manager) retainedByteBudgetReached(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-func (m *Manager) firstMissingRetainedRoot(ctx context.Context) (string, error) {
+func (m *Manager) firstMissingRetainedRoot(ctx context.Context, destinations string) (string, error) {
 	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles
-		WHERE destination=? AND source_instance_id=? AND state='retained'
-		ORDER BY sequence DESC`, m.config.Destination, m.store.InstanceID())
+		WHERE destination IN (SELECT value FROM json_each(?)) AND source_instance_id=? AND state='retained'
+		ORDER BY sequence DESC`, destinations, m.store.InstanceID())
 	if err != nil {
 		return "", unavailable()
 	}
@@ -316,26 +378,30 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 	}
 	// The reservation budget cannot be bypassed by a clean pass that
 	// follows an earlier exclusion; the excluded copies are still retained.
+	destinations, err := m.capacityDestinationKeys(ctx)
+	if err != nil {
+		return err
+	}
 	var setAside bool
 	err = m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1
 	FROM managed_backup_unusable u JOIN managed_backup_bundles b ON b.id=u.bundle_id
 	 AND b.destination=u.destination AND b.source_instance_id=u.source_instance_id
 	 AND b.manifest_sha256=u.manifest_sha256 AND b.state='retained'
-	WHERE u.destination=? AND u.source_instance_id=?)`, m.config.Destination, m.store.InstanceID()).Scan(&setAside)
+	WHERE u.destination IN (SELECT value FROM json_each(?)) AND u.source_instance_id=?)`, destinations, m.store.InstanceID()).Scan(&setAside)
 	if err != nil {
 		return unavailable()
 	}
 	if !setAside {
 		// Check receipt paths, not the byte threshold: ordinary retention
 		// can still replace a verified oversized keeper.
-		missing, err := m.firstMissingRetainedRoot(ctx)
+		missing, err := m.firstMissingRetainedRoot(ctx, destinations)
 		if err != nil || missing == "" {
 			return err
 		}
 		_, err = m.managedDestinationWitness(ctx, missing)
 		return err
 	}
-	reached, err := m.retainedByteBudgetReached(ctx)
+	reached, err := m.retainedByteBudgetForDestinations(ctx, destinations)
 	if err != nil {
 		return err
 	}

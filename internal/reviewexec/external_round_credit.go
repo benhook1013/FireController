@@ -143,9 +143,8 @@ func validateExternalRoundProviderIDs(ctx context.Context, tx *sql.Tx, project s
 		return nil
 	}
 
-	// Bound independent, indexed historical member reads. The canonical
-	// observer identities outlive their run body; compare across all epochs.
-	const maxPriorMembers = 256
+	// Stream indexed history one bounded identity at a time. Identities
+	// outlive their run bodies and the check must cover every epoch.
 	rows, err := tx.QueryContext(ctx, `SELECT m.run_id,
 		 CASE WHEN x.repository_id=? AND x.pull_number=? THEN x.source_run_id END,
 		 x.head_sha,x.provider_attempt_id,
@@ -153,16 +152,13 @@ func validateExternalRoundProviderIDs(ctx context.Context, tx *sql.Tx, project s
 		 FROM review_round_external_credits c
 		 CROSS JOIN review_round_external_members m INDEXED BY review_round_external_members_batch ON m.batch_id=c.batch_id
 		 LEFT JOIN review_external_hosted_identities x ON x.project_id=m.project_id AND x.run_id=m.run_id AND m.project_id=c.project_id
-		 WHERE c.project_id=? AND c.pull_number=? AND c.channel='hosted' LIMIT ?`,
-		repository, pull, project, pull, maxPriorMembers+1)
+		 WHERE c.project_id=? AND c.pull_number=? AND c.channel='hosted'`,
+		repository, pull, project, pull)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	for count := 0; rows.Next(); count++ {
-		if count == maxPriorMembers {
-			return roundUnavailable()
-		}
+	for rows.Next() {
 		var id string
 		var source, head, attempt, raw sql.NullString
 		if err := rows.Scan(&id, &source, &head, &attempt, &raw); err != nil {

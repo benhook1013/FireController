@@ -28,6 +28,7 @@ type hostedComparisonFrame struct {
 // One scanner owns both visibility and HTML scopes: removing blockquote lines
 // before matching their details closers would corrupt the surrounding context.
 type hostedComparisonScanner struct {
+	visibilityOnly            bool
 	frames                    []hostedComparisonFrame
 	blocked                   int
 	comment, summary          bool
@@ -49,7 +50,7 @@ func (s *hostedComparisonScanner) text(text, line string) bool {
 		s.label.WriteString(text)
 		return true
 	}
-	if s.blocked != 0 || !strings.Contains(strings.ToLower(text), "reviewing files") {
+	if s.visibilityOnly || s.blocked != 0 || !strings.Contains(strings.ToLower(text), "reviewing files") {
 		return true
 	}
 	declaration := hostedComparisonLine.FindStringSubmatch(line)
