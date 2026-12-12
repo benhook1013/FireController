@@ -27,7 +27,7 @@ permissions: {}
 jobs:
   rerun-ci:
     if: github.event.changes.base != null
-    uses: benhook1013/FireController/.github/workflows/rerun-ci-on-base-change.yml@main
+    uses: FireController-FireDevOps/FireController/.github/workflows/rerun-ci-on-base-change.yml@develop
     permissions:
       actions: write
       contents: read

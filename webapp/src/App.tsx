@@ -954,7 +954,11 @@ function PrivateApp() {
       <footer className="footer">
         <span className="attribution">
           Powered by{' '}
-          <a href="https://github.com/benhook1013/FireController" target="_blank" rel="noreferrer noopener">
+          <a
+            href="https://github.com/FireController-FireDevOps/FireController"
+            target="_blank"
+            rel="noreferrer noopener"
+          >
             FireController
           </a>
         </span>

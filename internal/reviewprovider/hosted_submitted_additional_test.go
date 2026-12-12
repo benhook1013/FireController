@@ -8,8 +8,8 @@ import (
 )
 
 // Sanitized structural fixture from the public additional-only submission:
-// https://github.com/benhook1013/FireController/pull/76#pullrequestreview-5849632157
-// https://github.com/benhook1013/FireController/pull/76#issuecomment-6779242468
+// https://github.com/FireController-FireDevOps/FireController/pull/76#pullrequestreview-5849632157
+// https://github.com/FireController-FireDevOps/FireController/pull/76#issuecomment-6779242468
 // Repository, branch, hashes, run/invocation IDs, paths, coordinates and finding
 // prose are synthetic. Provider envelope, count 77, icons and layout are retained.
 const submittedAdditionalBody = "<!-- coderabbit-ai-generated:v1 -->\n" +

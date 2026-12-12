@@ -24,7 +24,7 @@ You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openss
 1. Clone the repository on `develop` and install the web app's dependencies:
 
    ```sh
-   git clone --branch develop https://github.com/benhook1013/FireController.git
+   git clone --branch develop https://github.com/FireController-FireDevOps/FireController.git
    cd FireController
    npm --prefix webapp ci --ignore-scripts --no-audit --no-fund
    ```
@@ -44,7 +44,7 @@ You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openss
    API=http://127.0.0.1:8080/api/v1
    curl -s -H "Authorization: Bearer $ADMIN" -H "Idempotency-Key: demo-project" \
      -H "Content-Type: application/json" \
-     -d '{"name":"Demo","repository":"benhook1013/FireController","handle":"demo"}' \
+     -d '{"name":"Demo","repository":"FireController-FireDevOps/FireController","handle":"demo"}' \
      "$API/projects"
    openssl rand -hex 32 > "$DATA/designer.token"
    HASH="$(tr -d '\n' < "$DATA/designer.token" | sha256sum | cut -d' ' -f1)"

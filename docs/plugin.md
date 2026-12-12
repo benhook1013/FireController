@@ -23,7 +23,7 @@ With `"plugin": {"branch": "plugin"}` in the [deploy settings](hosting.md#one-co
 Claude Code:
 
 ```sh
-claude plugin marketplace add benhook1013/FireController#plugin
+claude plugin marketplace add FireController-FireDevOps/FireController#plugin
 claude plugin install firecontroller@firecontroller
 ```
 

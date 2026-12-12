@@ -45,7 +45,7 @@ The agent sets up or connects to an instance, registers your project, gives each
 You need Go 1.27, Node.js 22.22 or newer, and Make, on Linux, macOS or WSL:
 
 ```sh
-git clone --branch develop https://github.com/benhook1013/FireController.git
+git clone --branch develop https://github.com/FireController-FireDevOps/FireController.git
 cd FireController
 npm --prefix webapp ci --ignore-scripts --no-audit --no-fund
 make build

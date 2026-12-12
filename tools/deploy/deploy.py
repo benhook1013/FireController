@@ -203,7 +203,7 @@ def deploy(a, source):
         with context.open("rb") as stream:
             run(["docker", "buildx", "build", "-q", "--platform", "linux/amd64", "--load", "--provenance=false",
                  "--metadata-file", str(metadata), "-t", tag, "--label", "org.opencontainers.image.revision=" + source,
-                 "--label", "org.opencontainers.image.source=https://github.com/benhook1013/FireController", "-"],
+                 "--label", "org.opencontainers.image.source=https://github.com/FireController-FireDevOps/FireController", "-"],
                 stdin=stream, stdout=subprocess.DEVNULL, env={**os.environ, "DOCKER_CONFIG": str(config)})
         digest = json.loads(metadata.read_text()).get("containerimage.digest", "")
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):

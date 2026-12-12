@@ -16,7 +16,7 @@ import tempfile
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 
-REPOSITORY = "https://github.com/benhook1013/FireController"
+REPOSITORY = "https://github.com/FireController-FireDevOps/FireController"
 OPERATIONAL_SKILLS = ("firecontroller-use", "firecontroller-reviews")
 SKILL_ROOTS = {
     "claude-code": Path(".claude/skills"),
@@ -59,7 +59,7 @@ def installed_skill_guidance(files, revision):
                 if not value.startswith(prefix):
                     return value
                 branch, separator, path = parsed.path.removeprefix(
-                    "/benhook1013/FireController/blob/").partition("/")
+                    "/FireController-FireDevOps/FireController/blob/").partition("/")
                 if not separator or branch not in {"main", "develop", revision}:
                     return value
                 target = unquote(path)
@@ -79,7 +79,7 @@ def installed_skill_guidance(files, revision):
                 output = target
             else:
                 # Pin source references and optional onboarding to the release.
-                return urlunsplit(("https", "github.com", "/benhook1013/FireController/blob/" + revision + "/" + quote(target, safe="/"), parsed.query, parsed.fragment))
+                return urlunsplit(("https", "github.com", "/FireController-FireDevOps/FireController/blob/" + revision + "/" + quote(target, safe="/"), parsed.query, parsed.fragment))
             relative = posixpath.relpath(output, posixpath.dirname(destination))
             return urlunsplit(("", "", quote(relative, safe="/"), parsed.query, parsed.fragment))
 
