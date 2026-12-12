@@ -381,8 +381,8 @@ func pruneHistoryProject(ctx context.Context, p *pass, refs historyReferences, p
 	// After preserving the durable floor, remove its now-inert projection
 	// links before deleting snapshots. A restart between transactions leaves
 	// those links structurally valid, but no old cursor can read through them.
-	if err := pruneActiveQueueProjections(ctx, p, project, floor); err != nil {
-		return historyFailure("active_queue_projection", err)
+	if err := pruneReviewProjections(ctx, p, project, floor); err != nil {
+		return historyFailure("projection_retention", err)
 	}
 	// A finding text row lives while any retained version still names it. A
 	// dry run excludes versions that this same pass would remove.
@@ -392,23 +392,48 @@ func pruneHistoryProject(ctx context.Context, p *pass, refs historyReferences, p
 	return historyFailure("snapshot_batch", pruneHistorySnapshots(ctx, p, refs, project, fence))
 }
 
-func pruneActiveQueueProjections(ctx context.Context, p *pass, project string, floor int64) error {
+func pruneReviewProjections(ctx context.Context, p *pass, project string, floor int64) error {
 	if p.dryRun {
 		// A planned (not committed) visibility-floor advance cannot
-		// authorize removing projection links.
+		// authorize removing projection links or intervals.
 		return nil
 	}
+	steps := []struct {
+		key   string
+		prune func(context.Context, *sql.Tx, string, int64, int) (int, error)
+	}{
+		{"review_active_queue_projection", reviewqueueprojection.PruneActiveQueueProjectionBelowFloor},
+		{"review_size_completions", reviewqueueprojection.PruneReviewSizeCompletionsBelowFloor},
+		{"review_topology_claims", reviewqueueprojection.PruneReviewTopologyBelowFloor},
+	}
 	for {
-		var removed int
+		remaining := BatchRows
+		counts := make([]int, len(steps))
 		err := p.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			var err error
-			removed, err = reviewqueueprojection.PruneActiveQueueProjectionBelowFloor(ctx, tx, project, floor, BatchRows)
-			return err
+			for i, step := range steps {
+				if remaining == 0 {
+					break
+				}
+				removed, err := step.prune(ctx, tx, project, floor, remaining)
+				if err != nil {
+					return err
+				}
+				counts[i] = removed
+				remaining -= removed
+			}
+			return nil
 		})
-		if err != nil || removed == 0 {
+		if err != nil {
 			return err
 		}
-		p.deleted["review_active_queue_projection"] += int64(removed)
+		if remaining == BatchRows {
+			return nil
+		}
+		for i, count := range counts {
+			if count != 0 {
+				p.deleted[steps[i].key] += int64(count)
+			}
+		}
 		if err = wait(ctx, p.yield); err != nil {
 			return err
 		}
