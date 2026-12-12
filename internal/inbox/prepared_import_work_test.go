@@ -15,10 +15,10 @@ import (
 )
 
 type preparedWorkReader struct {
-	tx                                  *sql.Tx
-	graph, native, receipts, rootChecks int
-	lastGraphCache                      string
-	inspectGraph                        func(*sql.Row)
+	tx                       *sql.Tx
+	graph, facts, rootChecks int
+	lastGraphCache           string
+	inspectGraph             func(*sql.Row)
 }
 
 func (r *preparedWorkReader) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
@@ -32,10 +32,9 @@ func (r *preparedWorkReader) QueryRowContext(ctx context.Context, query string, 
 		if rootProved, _ := args[7].(bool); !rootProved {
 			r.rootChecks++
 		}
-	case strings.HasPrefix(query, "SELECT sequence,conversation_id"):
-		r.native++
-	case strings.HasPrefix(query, "SELECT worker_id,seen"):
-		r.receipts++
+	case strings.HasPrefix(query, "SELECT m.sequence,m.conversation_id,") &&
+		strings.Contains(query, PreparedMessageRecipientJoinSQL):
+		r.facts++
 	}
 	return r.tx.QueryRowContext(ctx, query, args...)
 }
@@ -138,9 +137,12 @@ func TestPreparedMessageBatchReusesAncestryAcrossOrdinaryChains(t *testing.T) {
 		if err := fresh.Insert(ctx, message, "conversation", parent, item); err != nil {
 			t.Fatalf("insert %d: %v", i, err)
 		}
+		if proof := fresh.proved[preparedKey("conversation", message, item)]; proof.Sequence <= 0 || proof.Rows != int64(i+1) {
+			t.Fatalf("fresh rooted proof %d = %+v", i, proof)
+		}
 	}
-	if freshReads.graph != 1 {
-		t.Fatalf("fresh recursive proofs=%d, want 1", freshReads.graph)
+	if freshReads.graph != 0 || *fresh.remainingAncestry != preparedAncestryVisits {
+		t.Fatalf("fresh recursive proofs=%d, remaining visits=%d", freshReads.graph, *fresh.remainingAncestry)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
@@ -159,10 +161,13 @@ func TestPreparedMessageBatchReusesAncestryAcrossOrdinaryChains(t *testing.T) {
 		if err := retained.ValidateSnapshot(ctx, message, "conversation", parent, item); err != nil {
 			t.Fatalf("retained %d: %v", i, err)
 		}
+		if proof := retained.proved[preparedKey("conversation", message, item)]; proof.Sequence <= 0 || proof.Rows != int64(i+1) {
+			t.Fatalf("retained rooted proof %d = %+v", i, proof)
+		}
 	}
-	if retainedReads.graph != 1 || retainedReads.native != n || retainedReads.receipts != n {
-		t.Fatalf("retained graph/native/receipt reads=%d/%d/%d, want 1/%d/%d",
-			retainedReads.graph, retainedReads.native, retainedReads.receipts, n, n)
+	if retainedReads.graph != 1 || retainedReads.facts != n {
+		t.Fatalf("retained graph/joined facts reads=%d/%d, want 1/%d",
+			retainedReads.graph, retainedReads.facts, n)
 	}
 	unshared := &preparedWorkReader{tx: tx}
 	for i, item := range items {
@@ -171,9 +176,9 @@ func TestPreparedMessageBatchReusesAncestryAcrossOrdinaryChains(t *testing.T) {
 			t.Fatalf("unshared retained %d: %v", i, err)
 		}
 	}
-	if unshared.graph != n || unshared.rootChecks != n || unshared.native != n || unshared.receipts != n {
-		t.Fatalf("unshared graph/root/native/receipt reads=%d/%d/%d/%d, want %d/%d/%d/%d",
-			unshared.graph, unshared.rootChecks, unshared.native, unshared.receipts, n, n, n, n)
+	if unshared.graph != n || unshared.rootChecks != n || unshared.facts != n {
+		t.Fatalf("unshared graph/root/joined facts reads=%d/%d/%d, want %d/%d/%d",
+			unshared.graph, unshared.rootChecks, unshared.facts, n, n, n)
 	}
 
 }
@@ -213,8 +218,8 @@ func TestPreparedMessageBatchRechecksReceiptWithCachedParent(t *testing.T) {
 	if err := batch.ValidateSnapshot(ctx, "m1", "conversation", "m0", items[1]); err == nil {
 		t.Fatal("cached ancestry skipped the child's receipt check")
 	}
-	if reader.graph != 1 || reader.native != 2 || reader.receipts != 2 {
-		t.Fatalf("graph/native/receipt reads=%d/%d/%d, want 1/2/2", reader.graph, reader.native, reader.receipts)
+	if reader.graph != 1 || reader.facts != 2 {
+		t.Fatalf("graph/joined facts reads=%d/%d, want 1/2", reader.graph, reader.facts)
 	}
 }
 
@@ -477,8 +482,8 @@ func TestPreparedMessageBatchBoundsSparseAncestryProof(t *testing.T) {
 				t.Fatal(i, err)
 			}
 		}
-		if reader.graph != 1 || reader.native != 3 || reader.receipts != 3 || len(batch.proved) != 3 {
-			t.Fatalf("graph/native/receipts/cache = %d/%d/%d/%d, want 1/3/3/3", reader.graph, reader.native, reader.receipts, len(batch.proved))
+		if reader.graph != 1 || reader.facts != 3 || len(batch.proved) != 3 {
+			t.Fatalf("graph/joined facts/cache = %d/%d/%d, want 1/3/3", reader.graph, reader.facts, len(batch.proved))
 		}
 	})
 	t.Run("root to leaf joins a previously proved sparse ancestor", func(t *testing.T) {
@@ -488,8 +493,8 @@ func TestPreparedMessageBatchBoundsSparseAncestryProof(t *testing.T) {
 				t.Fatal(i, err)
 			}
 		}
-		if reader.graph != 3 || reader.rootChecks != 1 || reader.native != 3 || reader.receipts != 3 || len(batch.proved) != 3 {
-			t.Fatalf("graph/root/native/receipts/cache = %d/%d/%d/%d/%d, want 3/1/3/3/3", reader.graph, reader.rootChecks, reader.native, reader.receipts, len(batch.proved))
+		if reader.graph != 3 || reader.rootChecks != 1 || reader.facts != 3 || len(batch.proved) != 3 {
+			t.Fatalf("graph/root/joined facts/cache = %d/%d/%d/%d, want 3/1/3/3", reader.graph, reader.rootChecks, reader.facts, len(batch.proved))
 		}
 		// The witnessed suffix at the same exact proved sequence excludes
 		// m0, even when the SQL request explicitly asks to retain that ID.
@@ -511,8 +516,8 @@ func TestPreparedMessageBatchBoundsSparseAncestryProof(t *testing.T) {
 		if err := validate(batch, 5); err != nil {
 			t.Fatal(err)
 		}
-		if err := validate(batch, 1); err == nil || reader.graph != 1 || reader.receipts != 2 {
-			t.Fatalf("receipt check skipped with witnessed ancestry: graph=%d receipts=%d err=%v", reader.graph, reader.receipts, err)
+		if err := validate(batch, 1); err == nil || reader.graph != 1 || reader.facts != 2 {
+			t.Fatalf("receipt check skipped with witnessed ancestry: graph=%d joined facts=%d err=%v", reader.graph, reader.facts, err)
 		}
 	})
 	if _, err := store.DB().ExecContext(ctx, `UPDATE inbox_messages SET sender_worker_id=recipient_worker_id WHERE project_id='p' AND id='m2'`); err != nil {
@@ -804,5 +809,41 @@ func TestPreparedMessageRejectsCyclicAncestryBelowIntactRoot(t *testing.T) {
 	var failure *core.Error
 	if left != 1 || !errors.As(err, &failure) || failure.Code != "validation_failed" {
 		t.Fatalf("ancestry must stop on the invalid edge before exhausting its budget: left=%d err=%v", left, err)
+	}
+}
+
+func TestPreparedMessageFreshChainDoesNotSpendRetainedAncestryBudget(t *testing.T) {
+	ctx := t.Context()
+	store, items := preparedMessageWorkFixture(t)
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := InsertPreparedMessage(ctx, tx, "p", "retained", "retained-conversation", "", items[0]); err != nil {
+		t.Fatal(err)
+	}
+	batch := NewPreparedMessageBatch(tx, "p")
+	if err := batch.TrackRetained([]string{"retained"}); err != nil {
+		t.Fatal(err)
+	}
+	// Model the exact remaining-budget boundary without manufacturing a
+	// 65,536-row history. Retained proof must still fail with no visits.
+	*batch.remainingAncestry = 0
+	var limit *core.Error
+	if err := batch.ValidateSnapshot(ctx, "retained", "retained-conversation", "", items[0]); !errors.As(err, &limit) || limit.Code != "prepared_import_work_limit" {
+		t.Fatalf("cold retained ancestry did not fail at the existing bound: %v", err)
+	}
+	for i, item := range items[:3] {
+		id, parent := preparedMessageWorkID(i)
+		if err := batch.Insert(ctx, id, "fresh-conversation", parent, item); err != nil {
+			t.Fatalf("batch-owned fresh message %d spent retained ancestry budget: %v", i, err)
+		}
+	}
+	if *batch.remainingAncestry != 0 {
+		t.Fatalf("fresh chain changed remaining retained work: %d", *batch.remainingAncestry)
+	}
+	if err := batch.ValidateSnapshot(ctx, "m2", "fresh-conversation", "m1", items[2]); err != nil {
+		t.Fatalf("completed native writes did not preserve fresh proof: %v", err)
 	}
 }

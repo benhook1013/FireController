@@ -36,7 +36,8 @@ func preparedMessageTime(value string) (time.Time, bool) {
 }
 
 // NormalizePreparedMessage validates without changing original text or times.
-// Missing authors must be explicitly mapped by the caller, never inferred here.
+// Retained ordering follows the historical nanosecond parser. New writes
+// additionally compare full wire precision. Missing authors are never inferred.
 func NormalizePreparedMessage(item PreparedMessage) (PreparedMessage, error) {
 	if !preparedMessageKey(item.SourceKey) || item.ReplyToSourceKey != "" && (!preparedMessageKey(item.ReplyToSourceKey) || item.ReplyToSourceKey == item.SourceKey) || !preparedMessageID.MatchString(item.SenderWorkerID) || !preparedMessageID.MatchString(item.RecipientWorkerID) || len(item.Body) > MaxBodyBytes || !utf8.ValidString(item.Body) || strings.TrimSpace(item.Body) == "" {
 		return PreparedMessage{}, preparedMessageInvalid()
@@ -48,13 +49,13 @@ func NormalizePreparedMessage(item PreparedMessage) (PreparedMessage, error) {
 	var seen time.Time
 	if item.SeenAt != "" {
 		seen, ok = preparedMessageTime(item.SeenAt)
-		if !ok || coordimportmodel.RetainedMessageBefore(seen, item.SeenAt, created, item.CreatedAt) {
+		if !ok || seen.Before(created) {
 			return PreparedMessage{}, preparedMessageInvalid()
 		}
 	}
 	if item.AcknowledgedAt != "" {
 		ack, valid := preparedMessageTime(item.AcknowledgedAt)
-		if item.SeenAt == "" || !valid || coordimportmodel.RetainedMessageBefore(ack, item.AcknowledgedAt, seen, item.SeenAt) {
+		if item.SeenAt == "" || !valid || ack.Before(seen) {
 			return PreparedMessage{}, preparedMessageInvalid()
 		}
 	}
@@ -68,6 +69,21 @@ func NormalizeNewPreparedMessage(item PreparedMessage) (PreparedMessage, error) 
 	item, err := NormalizePreparedMessage(item)
 	if err != nil {
 		return PreparedMessage{}, err
+	}
+	// NormalizePreparedMessage already established parseability and the
+	// retained ordering contract. New facts must also agree at wire precision.
+	created, _ := preparedMessageTime(item.CreatedAt)
+	if item.SeenAt != "" {
+		seen, _ := preparedMessageTime(item.SeenAt)
+		if coordimportmodel.RetainedMessageBefore(seen, item.SeenAt, created, item.CreatedAt) {
+			return PreparedMessage{}, preparedMessageInvalid()
+		}
+		if item.AcknowledgedAt != "" {
+			ack, _ := preparedMessageTime(item.AcknowledgedAt)
+			if coordimportmodel.RetainedMessageBefore(ack, item.AcknowledgedAt, seen, item.SeenAt) {
+				return PreparedMessage{}, preparedMessageInvalid()
+			}
+		}
 	}
 	if !browserInboxID.MatchString(item.SenderWorkerID) || !browserInboxID.MatchString(item.RecipientWorkerID) {
 		return PreparedMessage{}, core.Fail("validation_failed", "Prepared messages require browser-compatible worker IDs. Explicitly map any legacy sender or recipient before importing.", 400)
@@ -96,11 +112,38 @@ func NormalizeNewPreparedMessage(item PreparedMessage) (PreparedMessage, error) 
 	return item, nil
 }
 
-func preparedMessageSelection(project, message, conversation, reply string, item PreparedMessage) error {
-	if !preparedMessageID.MatchString(project) || !browserInboxID.MatchString(message) || !browserInboxID.MatchString(conversation) || reply != "" && !browserInboxID.MatchString(reply) || reply == message || (item.ReplyToSourceKey == "") != (reply == "") {
+// ValidateNewPreparedMessageStorage checks the same encoded-body constraint as
+// the native table, in the destination transaction, only for a new message.
+func ValidateNewPreparedMessageStorage(ctx context.Context, q PreparedMessageSnapshotReader, item PreparedMessage) error {
+	var fits bool
+	// ASCII occupies one byte in UTF-8 and two in either UTF-16 encoding.
+	// Bound destination bytes without widening the Go wire limit.
+	if err := q.QueryRowContext(ctx, `SELECT octet_length(?) BETWEEN 1 AND ?*octet_length('a')`, item.Body, MaxBodyBytes).Scan(&fits); err != nil {
+		return err
+	}
+	if !fits || len(item.Body) > MaxBodyBytes {
+		return core.Fail("validation_failed", "Prepared message body exceeds the destination Inbox storage limit.", 400)
+	}
+	return nil
+}
+
+// ValidatePreparedMessageDestination shares the retained project and native
+// identity rules between import admission, insertion, and snapshot reads.
+func ValidatePreparedMessageDestination(project, message, conversation, reply string, item PreparedMessage) error {
+	if !core.ValidRetainedProjectID(project) || !browserInboxID.MatchString(message) || !browserInboxID.MatchString(conversation) || reply != "" && !browserInboxID.MatchString(reply) || reply == message || (item.ReplyToSourceKey == "") != (reply == "") {
 		return preparedMessageInvalid()
 	}
 	return nil
+}
+
+// PreparedMessageRootAvailable rejects both an allocated conversation and a
+// retained orphan root before treating a fresh conversation as proved.
+func PreparedMessageRootAvailable(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation string) (bool, error) {
+	var available bool
+	err := q.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM inbox_conversations WHERE project_id=? AND id=?)
+		AND NOT EXISTS(SELECT 1 FROM inbox_messages WHERE project_id=? AND conversation_id=? AND reply_to_message_id IS NULL)`,
+		project, conversation, project, conversation).Scan(&available)
+	return available, err
 }
 
 // PreparedMessageBatch is confined to one preparation transaction and project.
@@ -352,7 +395,10 @@ func insertPreparedMessage(ctx context.Context, tx *sql.Tx, projectID, messageID
 	if err != nil {
 		return err
 	}
-	if err = preparedMessageSelection(projectID, messageID, conversationID, replyID, item); err != nil {
+	if err = ValidateNewPreparedMessageStorage(ctx, tx, item); err != nil {
+		return err
+	}
+	if err = ValidatePreparedMessageDestination(projectID, messageID, conversationID, replyID, item); err != nil {
 		return err
 	}
 	for _, worker := range []string{item.SenderWorkerID, item.RecipientWorkerID} {
@@ -367,6 +413,11 @@ func insertPreparedMessage(ctx context.Context, tx *sql.Tx, projectID, messageID
 	}
 	var parentProof preparedRootedProof
 	if replyID == "" {
+		if available, err := PreparedMessageRootAvailable(ctx, tx, projectID, conversationID); err != nil {
+			return err
+		} else if !available {
+			return preparedMessageInvalid()
+		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO inbox_conversations(project_id,id,root_message_id) VALUES(?,?,?)`, projectID, conversationID, messageID); err != nil {
 			return err
 		}
@@ -396,9 +447,13 @@ func insertPreparedMessage(ctx context.Context, tx *sql.Tx, projectID, messageID
 		return core.NormalizeStorageError(err)
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO inbox_recipient_state(project_id,message_id,worker_id,seen,acknowledged,revision) VALUES(?,?,?,?,?,1)`, projectID, messageID, item.RecipientWorkerID, item.SeenAt != "", item.AcknowledgedAt != "")
-	// A new root is proved from stored rows on first use. A new reply extends
-	// its proven parent only after both native inserts have succeeded.
-	if err == nil && batch != nil && replyID != "" && sequence > parentProof.Sequence {
+	// The absent-root check plus native inserts establishes a fresh root;
+	// a new reply extends its proved parent. Cache only after all writes,
+	// so batch-owned new ancestry does not spend retained traversal visits.
+	if err == nil && batch != nil && sequence > parentProof.Sequence {
+		if replyID == "" {
+			batch.uniqueRoots[conversationID] = true
+		}
 		batch.proved[preparedKey(conversationID, messageID, item)] = preparedRootedProof{Sequence: sequence, Rows: parentProof.Rows + 1}
 	}
 	return err
@@ -407,7 +462,25 @@ func insertPreparedMessage(ctx context.Context, tx *sql.Tx, projectID, messageID
 // ValidatePreparedMessageSnapshot checks immutable originals and source graph,
 // allowing only monotone native receipt evolution after the imported flags.
 func ValidatePreparedMessageSnapshot(ctx context.Context, q PreparedMessageSnapshotReader, projectID, messageID, conversationID, replyID string, item PreparedMessage) error {
-	return validatePreparedMessageSnapshot(ctx, q, projectID, messageID, conversationID, replyID, item, nil)
+	return ValidatePreparedMessageSnapshotAtVersion(ctx, q, projectID, messageID, conversationID, replyID, item, WorkerCreationSchemaVersion)
+}
+
+// ValidatePreparedMessageSnapshotAtVersion checks a validated Inbox predecessor
+// or the current native schema without weakening either one's creation rules.
+func ValidatePreparedMessageSnapshotAtVersion(ctx context.Context, q PreparedMessageSnapshotReader, projectID, messageID, conversationID, replyID string, item PreparedMessage, version int) error {
+	return validatePreparedMessageSnapshot(ctx, q, projectID, messageID, conversationID, replyID, item, nil, false, version)
+}
+
+// ValidatePreparedMessageSnapshotEdge checks the retained original, recipient
+// state, and one native reply edge. It is not a complete graph validator: the
+// caller must exhaustively validate a closed set of mappings, where every
+// nonempty reply belongs to another checked member, in one immutable SQL
+// snapshot. Otherwise use ValidatePreparedMessageSnapshot.
+func ValidatePreparedMessageSnapshotEdge(ctx context.Context, tx *sql.Tx, projectID, messageID, conversationID, replyID string, item PreparedMessage, version int) error {
+	if tx == nil {
+		return preparedMessageInvalid()
+	}
+	return validatePreparedMessageSnapshot(ctx, tx, projectID, messageID, conversationID, replyID, item, nil, true, version)
 }
 
 // ValidateSnapshot checks the full original and recipient state for one row.
@@ -415,67 +488,136 @@ func (b *PreparedMessageBatch) ValidateSnapshot(ctx context.Context, messageID, 
 	if b.tx == nil {
 		return preparedMessageInvalid()
 	}
-	return validatePreparedMessageSnapshot(ctx, b.reader, b.project, messageID, conversationID, replyID, item, b)
+	return validatePreparedMessageSnapshot(ctx, b.reader, b.project, messageID, conversationID, replyID, item, b, false, WorkerCreationSchemaVersion)
 }
 
-func validatePreparedMessageSnapshot(ctx context.Context, q PreparedMessageSnapshotReader, projectID, messageID, conversationID, replyID string, item PreparedMessage, batch *PreparedMessageBatch) error {
-	if ctx == nil || q == nil {
+func validatePreparedMessageSnapshot(ctx context.Context, q PreparedMessageSnapshotReader, projectID, messageID, conversationID, replyID string, item PreparedMessage, batch *PreparedMessageBatch, edgeOnly bool, version int) error {
+	if ctx == nil || q == nil || version < 1 || version > WorkerCreationSchemaVersion {
 		return preparedMessageInvalid()
 	}
 	item, err := NormalizePreparedMessage(item)
 	if err != nil {
 		return err
 	}
-	if err = preparedMessageSelection(projectID, messageID, conversationID, replyID, item); err != nil {
+	if err = ValidatePreparedMessageDestination(projectID, messageID, conversationID, replyID, item); err != nil {
 		return err
 	}
-	var sender, recipient, body, created, parent, conversation string
-	// Respect the allocator cutover: retained predecessors can lack a
-	// witness, but a new historical import must have an exact zero marker.
-	var typed, historicalCreation bool
-	var count, sequence int64
-	err = q.QueryRowContext(ctx, `SELECT sequence,conversation_id,sender_worker_id,recipient_worker_id,COALESCE(reply_to_message_id,''),body,created_at,
- typeof(sequence)='integer' AND typeof(project_id)='text' AND typeof(id)='text' AND typeof(conversation_id)='text' AND typeof(sender_worker_id)='text' AND typeof(recipient_worker_id)='text' AND (reply_to_message_id IS NULL OR typeof(reply_to_message_id)='text') AND typeof(body)='text' AND typeof(created_at)='text',
- (SELECT count(*) FROM inbox_messages WHERE project_id=? AND id=?),
- EXISTS(SELECT 1 FROM metadata WHERE key='`+WorkerCreationCutoverKey+`'
-  AND typeof(value)='text' AND CAST(CAST(value AS INTEGER) AS TEXT)=value AND CAST(value AS INTEGER)>=0
-  AND ((m.sequence<=CAST(value AS INTEGER) AND wc.message_sequence IS NULL)
-   OR (m.sequence>CAST(value AS INTEGER) AND typeof(wc.sent_sequence)='integer' AND wc.sent_sequence=0)))
- FROM inbox_messages m LEFT JOIN inbox_worker_creation wc ON wc.message_sequence=m.sequence
- WHERE m.project_id=? AND m.id=?`, projectID, messageID, projectID, messageID).Scan(&sequence, &conversation, &sender, &recipient, &parent, &body, &created, &typed, &count, &historicalCreation)
-	if err != nil {
+	facts := PreparedMessageSnapshotFacts{}
+	creation, creationJoin := "1", ""
+	if version >= WorkerCreationSchemaVersion {
+		creation, creationJoin = PreparedMessageCurrentCreationSQL, PreparedMessageCurrentCreationJoinSQL
+	}
+	columns := PreparedMessageOriginalSQL + "," + creation + "," + PreparedMessageRecipientSQL
+	if err := q.QueryRowContext(ctx, `SELECT `+columns+` FROM inbox_messages m`+creationJoin+
+		PreparedMessageRecipientJoinSQL+` WHERE m.project_id=? AND m.id=?`, projectID, messageID).Scan(facts.ScanTargets()...); err != nil {
 		return err
 	}
-	if !typed || !historicalCreation || count != 1 || sequence < 1 || conversation != conversationID || sender != item.SenderWorkerID || recipient != item.RecipientWorkerID || parent != replyID || body != item.Body || created != item.CreatedAt {
-		return preparedMessageInvalid()
+	if err := facts.Validate(conversationID, replyID, item); err != nil {
+		return err
+	}
+	sequence := facts.sequence
+	if edgeOnly {
+		return validatePreparedMessageEdge(ctx, q, projectID, conversationID, messageID, replyID, sequence, item)
 	}
 	proof, err := batch.prove(ctx, q, projectID, conversationID, messageID, replyID, sequence, item)
 	if err != nil {
 		return err
 	}
-	var seen, ack, revision, states int64
-	var worker string
-	err = q.QueryRowContext(ctx, `SELECT worker_id,seen,acknowledged,revision,(SELECT count(*) FROM inbox_recipient_state WHERE project_id=? AND message_id=?) FROM inbox_recipient_state WHERE project_id=? AND message_id=? AND typeof(project_id)='text' AND typeof(message_id)='text' AND typeof(worker_id)='text' AND typeof(seen)='integer' AND typeof(acknowledged)='integer' AND typeof(revision)='integer'`, projectID, messageID, projectID, messageID).Scan(&worker, &seen, &ack, &revision, &states)
-	if err != nil {
-		return err
-	}
-	if states != 1 || worker != item.RecipientWorkerID || seen < 0 || seen > 1 || ack < 0 || ack > seen || item.SeenAt != "" && seen != 1 || item.AcknowledgedAt != "" && ack != 1 {
-		return preparedMessageInvalid()
-	}
-	// Native transitions never increment an already-satisfied receipt. Starting
-	// unread can reach ack directly (revision2) or through seen (revision3).
-	expected := int64(1)
-	if item.SeenAt == "" && seen == 1 {
-		expected++
-	}
-	if item.AcknowledgedAt == "" && ack == 1 && item.SeenAt != "" {
-		expected++
-	}
-	if revision != expected && !(item.SeenAt == "" && ack == 1 && revision == 3) {
-		return preparedMessageInvalid()
-	}
 	if batch != nil {
 		batch.proved[preparedKey(conversationID, messageID, item)] = proof
 	}
 	return nil
+}
+
+// These SQL fragments and scanner share the exact original creation and
+// recipient-state checks with trusted transaction-bound set readers. The caller
+// must independently verify the graph in the same snapshot. Apply the
+// MaxBodyBytes ceiling in the database's encoding before scanning into Go.
+// An empty projection fails exact matching because a valid item body is nonempty.
+const PreparedMessageOriginalSQL = `m.sequence,m.conversation_id,m.sender_worker_id,m.recipient_worker_id,COALESCE(m.reply_to_message_id,''),
+ COALESCE(CASE WHEN typeof(m.body)='text' AND octet_length(m.body)<=16384*octet_length('a') THEN m.body END,''),m.created_at,
+ typeof(m.sequence)='integer' AND typeof(m.project_id)='text' AND typeof(m.id)='text' AND typeof(m.conversation_id)='text' AND typeof(m.sender_worker_id)='text' AND typeof(m.recipient_worker_id)='text' AND (m.reply_to_message_id IS NULL OR typeof(m.reply_to_message_id)='text') AND typeof(m.body)='text' AND typeof(m.created_at)='text',
+ (SELECT count(*) FROM inbox_messages WHERE project_id=m.project_id AND id=m.id)`
+
+// The shared SQL fragment has no bind arguments. Keep its literal in sync
+// with the wire limit at compile time.
+var _ [MaxBodyBytes]struct{} = [16384]struct{}{}
+
+const PreparedMessageCurrentCreationSQL = `EXISTS(SELECT 1 FROM metadata WHERE key='` + WorkerCreationCutoverKey + `'
+  AND typeof(value)='text' AND CAST(CAST(value AS INTEGER) AS TEXT)=value AND CAST(value AS INTEGER)>=0
+  AND ((m.sequence<=CAST(value AS INTEGER) AND wc.message_sequence IS NULL)
+   OR (m.sequence>CAST(value AS INTEGER) AND typeof(wc.sent_sequence)='integer' AND wc.sent_sequence=0)))`
+const PreparedMessageCurrentCreationJoinSQL = " LEFT JOIN inbox_worker_creation wc ON wc.message_sequence=m.sequence"
+
+const PreparedMessageRecipientSQL = `s.worker_id,s.seen,s.acknowledged,s.revision,
+ (SELECT count(*) FROM inbox_recipient_state WHERE project_id=m.project_id AND message_id=m.id),
+ typeof(s.project_id)='text' AND typeof(s.message_id)='text' AND typeof(s.worker_id)='text' AND typeof(s.seen)='integer' AND typeof(s.acknowledged)='integer' AND typeof(s.revision)='integer'`
+const PreparedMessageRecipientJoinSQL = " JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id"
+
+type PreparedMessageSnapshotFacts struct {
+	sender, recipient, body, created, parent, conversation, worker string
+	sequence, count, seen, ack, revision, states                   int64
+	typed, historicalCreation, typedState                          bool
+}
+
+func (f *PreparedMessageSnapshotFacts) ScanTargets() []any {
+	return []any{&f.sequence, &f.conversation, &f.sender, &f.recipient, &f.parent, &f.body, &f.created,
+		&f.typed, &f.count, &f.historicalCreation, &f.worker, &f.seen, &f.ack, &f.revision, &f.states, &f.typedState}
+}
+
+func (f *PreparedMessageSnapshotFacts) Validate(conversation, reply string, item PreparedMessage) error {
+	if !f.typed || !f.historicalCreation || f.count != 1 || f.sequence < 1 || f.conversation != conversation ||
+		f.sender != item.SenderWorkerID || f.recipient != item.RecipientWorkerID || f.parent != reply || f.body != item.Body || f.created != item.CreatedAt {
+		return preparedMessageInvalid()
+	}
+	if !f.typedState || f.states != 1 || f.worker != item.RecipientWorkerID || f.seen < 0 || f.seen > 1 || f.ack < 0 || f.ack > f.seen || item.SeenAt != "" && f.seen != 1 || item.AcknowledgedAt != "" && f.ack != 1 {
+		return preparedMessageInvalid()
+	}
+	// Native transitions never increment an already-satisfied receipt.
+	expected := int64(1)
+	if item.SeenAt == "" && f.seen == 1 {
+		expected++
+	}
+	if item.AcknowledgedAt == "" && f.ack == 1 && item.SeenAt != "" {
+		expected++
+	}
+	if f.revision != expected && !(item.SeenAt == "" && f.ack == 1 && f.revision == 3) {
+		return preparedMessageInvalid()
+	}
+	return nil
+}
+
+// A certified edge makes progress toward an already bounded root: native
+// sequences are positive and strictly decrease, with the same conversation
+// and participant pair at both endpoints. The exhaustive caller will also
+// check the parent's original, local edge and receipt independently.
+func validatePreparedMessageEdge(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, id, parent string, sequence int64, item PreparedMessage) error {
+	var valid bool
+	var err error
+	if parent != "" {
+		err = q.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM inbox_messages p WHERE p.project_id COLLATE BINARY=? AND p.id COLLATE BINARY=?
+			AND typeof(p.sequence)='integer' AND p.sequence>0 AND p.sequence<?
+			AND typeof(p.conversation_id)='text' AND p.conversation_id COLLATE BINARY=?
+			AND typeof(p.sender_worker_id)='text' AND typeof(p.recipient_worker_id)='text'
+			AND ((p.sender_worker_id COLLATE BINARY=? AND p.recipient_worker_id COLLATE BINARY=?)
+			 OR (p.sender_worker_id COLLATE BINARY=? AND p.recipient_worker_id COLLATE BINARY=?)))`,
+			project, parent, sequence, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID).Scan(&valid)
+	} else {
+		err = q.QueryRowContext(ctx, `SELECT
+			(SELECT count(*) FROM inbox_conversations WHERE project_id COLLATE BINARY=? AND id COLLATE BINARY=?)=1
+			AND EXISTS(SELECT 1 FROM inbox_conversations WHERE project_id COLLATE BINARY=? AND id COLLATE BINARY=? AND root_message_id COLLATE BINARY=?)
+			AND EXISTS(SELECT 1 FROM inbox_messages WHERE project_id COLLATE BINARY=? AND id COLLATE BINARY=? AND reply_to_message_id IS NULL)
+			AND (SELECT count(*) FROM (SELECT 1 FROM inbox_messages WHERE project_id COLLATE BINARY=? AND conversation_id COLLATE BINARY=? AND reply_to_message_id IS NULL LIMIT 2))=1
+			AND (SELECT count(*) FROM workers WHERE project_id COLLATE BINARY=? AND id COLLATE BINARY=?)=1
+			AND (SELECT count(*) FROM workers WHERE project_id COLLATE BINARY=? AND id COLLATE BINARY=?)=1`,
+			project, conversation, project, conversation, id, project, id, project, conversation, project, item.SenderWorkerID, project, item.RecipientWorkerID).Scan(&valid)
+	}
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return preparedMessageInvalid()
+	}
+	return ctx.Err()
 }

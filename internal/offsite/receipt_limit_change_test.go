@@ -149,9 +149,9 @@ type receiptLimitTransport struct {
 	gets int
 }
 
-func (m *receiptLimitTransport) get(ctx context.Context, name, destination string) error {
+func (m *receiptLimitTransport) get(ctx context.Context, name, destination string, limits ...int64) error {
 	m.gets++
-	return m.memoryTransport.get(ctx, name, destination)
+	return m.memoryTransport.get(ctx, name, destination, limits...)
 }
 
 func TestOffsiteLowerTransferLimitPreservesRecoverySpoolPhases(t *testing.T) {
@@ -196,11 +196,21 @@ func TestOffsiteLowerTransferLimitPreservesRecoverySpoolPhases(t *testing.T) {
 			if int64(len(original)) <= lower.MaxBundleBytes {
 				t.Fatal("fixture archive must exceed lowered cap")
 			}
-			_, err = push(t.Context(), lower, remote)
-			wantCode(t, err, "offsite_size_limit")
+			recovered, err := push(t.Context(), lower, remote)
+			if phase == "prepared" {
+				wantCode(t, err, "offsite_size_limit")
+			} else if err != nil || recovered.BackupID != bundle.ID {
+				t.Fatal("exact completed spool was not reclaimable", recovered, err)
+			}
 			after := state(t, lower)
 			if !reflect.DeepEqual(before.Pending, after.Pending) || !reflect.DeepEqual(before.LastSuccess, after.LastSuccess) || !reflect.DeepEqual(before.Owned, after.Owned) || remote.gets != gets || !reflect.DeepEqual(puts, remote.puts) || remote.deletes != 0 {
 				t.Fatal("size refusal changed retained work or remote objects")
+			}
+			if phase == "committed-spool" {
+				if _, err = os.Lstat(spool); !os.IsNotExist(err) {
+					t.Fatal("verified committed spool retained", err)
+				}
+				return
 			}
 			retained, err := os.ReadFile(spool)
 			if err != nil || !bytes.Equal(retained, original) {

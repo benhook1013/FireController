@@ -53,7 +53,7 @@ func TestAttemptPrimaryKeyRejectsRehashedIdentitySubstitution(t *testing.T) {
 	}
 	rebuilt := restoreModifiedBundle(t, bundle, "DROP TABLE review_execution_attempts; "+canonical+attached)
 	if _, err := Inspect(t.Context(), rebuilt); err != nil {
-		t.Fatal("rebuilt canonical baseline", err)
+		t.Fatal("rebuilt canonical attempt table and attached objects must remain readable", err)
 	}
 	for _, mode := range []string{"integer-with-operation-unique", "blob-primary-key", "nocase-primary-key"} {
 		t.Run(mode, func(t *testing.T) {
@@ -73,7 +73,7 @@ func TestAttemptPrimaryKeyRejectsRehashedIdentitySubstitution(t *testing.T) {
 			damaged := restoreModifiedBundle(t, bundle, "DROP TABLE review_execution_attempts; "+altered+attached)
 			before := restoreTree(t, damaged)
 
-			_, err := Inspect(t.Context(), damaged)
+			_, err = Inspect(t.Context(), damaged)
 			backupCode(t, err, "backup_invalid")
 			destination := filepath.Join(t.TempDir(), "inactive")
 			_, err = Restore(t.Context(), damaged, destination)

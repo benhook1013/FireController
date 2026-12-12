@@ -101,10 +101,7 @@ func bundleNativeReferences(t *testing.T, f *restoreFixture) (string, string) {
 		t.Fatal(err)
 	}
 	previous := int64(1)
-	_, err = seedPreRoundBackupConfiguration(t, f, scope, "bundle-config", reviewexec.Configuration{ExpectedRevision: &previous, CapabilityID: "bundle-cli", Mode: "independent", Queue: []int64{4}, Channels: []string{"cli"}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	seedPredecessorExecutionConfiguration(t, f, scope, "bundle-config", reviewexec.Configuration{ExpectedRevision: &previous, CapabilityID: "bundle-cli", Mode: "independent", Queue: []int64{4}, Channels: []string{"cli"}})
 	raw, err := e.Enqueue(ctx, scope, "bundle-cli-review", reviewexec.Request{ExpectedConfigurationRevision: 2, PullNumber: 4, Channel: "cli", HeadSHA: strings.Repeat("a", 40)})
 	if err != nil {
 		t.Fatal(err)
@@ -126,14 +123,19 @@ func bundleNativeReferences(t *testing.T, f *restoreFixture) (string, string) {
 		t.Fatal(err)
 	}
 	at = time.Now().UTC()
-	captureRef, err := cli.Save(ctx, attempt.ID, reviewruntime.CaptureRecord{Capture: reviewprocess.Capture{Stdout: []byte("synthetic captured raw bytes"), Started: true}, StartedAt: at, FinishedAt: at})
+	capture := reviewprocess.Capture{Stdout: []byte("synthetic captured raw bytes"), Started: true}
+	parsed := reviewprovider.ParsedReview{Outcome: "completed", Complete: true, Findings: []reviewprovider.ParsedFinding{}, ReviewedFiles: []string{"example.go"}}
+
+	captureRef, err := cli.Save(ctx, attempt.ID, reviewruntime.CaptureRecord{Capture: capture, StartedAt: at, FinishedAt: at})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.RecordReviewEvidence(ctx, f.project, attempt.ID, reviewexec.ReviewEvidenceInput{CaptureID: captureRef.ID, CaptureSHA256: captureRef.SHA256, CaptureBytes: captureRef.Bytes, StartedAt: at.Format(time.RFC3339Nano), FinishedAt: at.Format(time.RFC3339Nano), ExpectedAnchor: anchor, Review: reviewprovider.ParsedReview{Outcome: "completed", Complete: true, Findings: []reviewprovider.ParsedFinding{}, ReviewedFiles: []string{"example.go"}}})
-	if err != nil {
+	input := reviewexec.ReviewEvidenceInput{CaptureID: captureRef.ID, CaptureSHA256: captureRef.SHA256, CaptureBytes: captureRef.Bytes, StartedAt: at.Format(time.RFC3339Nano), FinishedAt: at.Format(time.RFC3339Nano), ExpectedAnchor: anchor, Review: parsed}
+
+	if _, err = e.RecordReviewEvidence(ctx, f.project, attempt.ID, input); err != nil {
 		t.Fatal(err)
 	}
+
 	return "review-captures/" + attempt.ID + ".json", "hosted-review-captures/" + queryAttempt + "-hosted-" + ref.SHA256 + ".json"
 }
 func TestBundleCreateInspectFullStateReferencesAndForensicFiles(t *testing.T) {

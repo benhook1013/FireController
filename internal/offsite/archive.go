@@ -64,7 +64,7 @@ func packVerified(ctx context.Context, s backup.Summary, destination string, c C
 			os.Remove(destination)
 		}
 	}()
-	gz := gzip.NewWriter(f)
+	gz := gzip.NewWriter(&tarSizeWriter{w: f, remaining: c.MaxBundleBytes})
 	tw := tar.NewWriter(&tarSizeWriter{w: gz, remaining: c.MaxBundleBytes})
 	count := 0
 	err = filepath.WalkDir(source, func(file string, d fs.DirEntry, walkErr error) error {
@@ -122,7 +122,10 @@ func packVerified(ctx context.Context, s backup.Summary, destination string, c C
 		}
 		return Receipt{}, failure("offsite_storage_unavailable")
 	}
-	if gz.Close() != nil {
+	if err = gz.Close(); err != nil {
+		if errors.Is(err, errTarSizeLimit) {
+			return Receipt{}, failure("offsite_size_limit")
+		}
 		return Receipt{}, failure("offsite_storage_unavailable")
 	}
 	h, n, err := finishPackedArchive(ctx, f, c.MaxBundleBytes)
@@ -165,18 +168,40 @@ func receiptTransferSize(ctx context.Context, r Receipt, c Config) error {
 	return nil
 }
 
+// Open and bind a private archive descriptor to the exact receipt before any
+// sizing or extraction can consume its contents. The caller owns the descriptor.
+func openReceiptArchive(ctx context.Context, archive string, r Receipt, c Config) (*os.File, error) {
+	if err := receiptTransferSize(ctx, r, c); err != nil {
+		return nil, err
+	}
+	f, h, n, err := openHashedArchive(ctx, archive, r.ArchiveBytes)
+	if err != nil {
+		return nil, err
+	}
+	if h != r.ArchiveSHA256 || n != r.ArchiveBytes {
+		f.Close()
+		return nil, failure("offsite_archive_invalid")
+	}
+	return f, nil
+}
+
 func unpack(ctx context.Context, archive, destination string, r Receipt, c Config) (backup.Summary, error) {
 	if err := receiptTransferSize(ctx, r, c); err != nil {
 		return backup.Summary{}, err
 	}
-	f, h, n, err := openHashedArchive(ctx, archive, c.MaxBundleBytes)
+	f, err := openReceiptArchive(ctx, archive, r, c)
 	if err != nil {
-		return backup.Summary{}, cancelOrFailure(ctx, "offsite_archive_invalid")
+		if ctx.Err() != nil {
+			return backup.Summary{}, failure("offsite_cancelled")
+		}
+		return backup.Summary{}, err
 	}
 	defer f.Close()
-	if h != r.ArchiveSHA256 || n != r.ArchiveBytes {
-		return backup.Summary{}, failure("offsite_archive_invalid")
-	}
+	return unpackVerifiedArchive(ctx, f, destination, r, c)
+}
+
+// Only called with a descriptor already bound by openReceiptArchive.
+func unpackVerifiedArchive(ctx context.Context, f *os.File, destination string, r Receipt, c Config) (backup.Summary, error) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return backup.Summary{}, failure("offsite_archive_invalid")
 	}

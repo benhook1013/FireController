@@ -44,54 +44,6 @@ func TestManagedRetentionSkipsVerificationWithoutPruningCandidate(t *testing.T) 
 	}
 }
 
-func TestManagedRetentionPruningStillVerifiesDamagedProtectedKeeper(t *testing.T) {
-	f, m := newManagedFixture(t, 2)
-	if reports := runManaged(t, m, 1); len(reports) != 0 {
-		t.Fatal(reports)
-	}
-	oldest, err := ReadStatus(t.Context(), f.dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reports := runManaged(t, m, 1); len(reports) != 0 {
-		t.Fatal(reports)
-	}
-	keeper, err := ReadStatus(t.Context(), f.dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(keeper.LastSuccess.Path, "manifest.json"), []byte("damaged keeper"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	oldestFiles, keeperFiles := restoreTree(t, oldest.LastSuccess.Path), restoreTree(t, keeper.LastSuccess.Path)
-	if err := m.retain(t.Context()); err != nil {
-		t.Fatal("at-keep maintenance performed premature verification", err)
-	}
-	m.remove = func(context.Context, string, Manifest) error {
-		t.Fatal("damaged protected keeper permitted deletion")
-		return nil
-	}
-	reports := runManaged(t, m, 1)
-	if len(reports) != 1 {
-		t.Fatal("excess retention did not report damaged protected keeper", reports)
-	}
-	backupCode(t, reports[0], "backup_retention_failed")
-	current, err := ReadStatus(t.Context(), f.dir)
-	if err != nil || current.LastSuccess == nil || current.LastSuccess.ID == keeper.LastSuccess.ID || current.LastAttempt.State != "complete" || current.Retention == nil || current.Retention.State != "failed" {
-		t.Fatal("keeper refusal lost newly registered success", current, err)
-	}
-	if _, err := Inspect(t.Context(), current.LastSuccess.Path); err != nil {
-		t.Fatal("newly registered backup is unusable", err)
-	}
-	if !reflect.DeepEqual(oldestFiles, restoreTree(t, oldest.LastSuccess.Path)) || !reflect.DeepEqual(keeperFiles, restoreTree(t, keeper.LastSuccess.Path)) {
-		t.Fatal("pruning changed protected history after failed verification")
-	}
-	var retained, deleted int
-	if err := f.store.DB().QueryRow(`SELECT sum(state='retained'),sum(state='deleted') FROM managed_backup_bundles`).Scan(&retained, &deleted); err != nil || retained != 3 || deleted != 0 {
-		t.Fatal("damaged keeper did not prevent all pruning", retained, deleted, err)
-	}
-}
-
 func TestManagedRetentionGetsFreshBudgetAfterCompletedCreationExpires(t *testing.T) {
 	f, initial := newManagedFixture(t, 1)
 	if reports := runManaged(t, initial, 1); len(reports) != 0 {

@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -41,10 +42,10 @@ func (m *preparedCheckingTransport) put(ctx context.Context, source, name string
 	return m.memoryTransport.put(ctx, source, name)
 }
 
-func (m *preparedCheckingTransport) get(ctx context.Context, name, destination string) error {
+func (m *preparedCheckingTransport) get(ctx context.Context, name, destination string, limits ...int64) error {
 	m.checkWorkspace()
 	m.gets++
-	return m.memoryTransport.get(ctx, name, destination)
+	return m.memoryTransport.get(ctx, name, destination, limits...)
 }
 
 func TestOffsitePreparedCopyRemovedBeforeUploadAndRecovery(t *testing.T) {
@@ -75,5 +76,31 @@ func TestOffsitePreparedCopyRemovedBeforeUploadAndRecovery(t *testing.T) {
 	receipt := f.c.Remote + "/" + f.c.InstanceID + "/" + bundle.ID + "/receipt.json"
 	if m.memoryTransport.puts[archive] != 1 || m.memoryTransport.puts[receipt] != 1 {
 		t.Fatal("uncertain response caused duplicate publication", m.memoryTransport.puts)
+	}
+}
+
+func TestOffsiteUnchangedPushLeavesPreparationAlone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix mode contract")
+	}
+	f := newFixture(t)
+	m := memory()
+	bundle := f.bundle(t)
+	if got, err := push(t.Context(), f.c, m); err != nil || got.BackupID != bundle.ID {
+		t.Fatal(got, err)
+	}
+	prepared := filepath.Join(f.c.StateDir, "prepare.tar.gz")
+	const contents = "unrelated local file"
+	if err := os.WriteFile(prepared, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(prepared, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := push(t.Context(), f.c, m); err != nil || got.State != "unchanged" || got.BackupID != bundle.ID {
+		t.Fatal(got, err)
+	}
+	if b, err := os.ReadFile(prepared); err != nil || string(b) != contents {
+		t.Fatal("unchanged push did not preserve unrelated file", err)
 	}
 }
