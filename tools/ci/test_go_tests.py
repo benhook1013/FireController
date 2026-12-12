@@ -59,6 +59,36 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(set(seen), expected, (shards, jobs))
             self.assertEqual(set(seen.values()), {1}, (shards, jobs))
 
+    def test_declared_new_tests_spread_as_their_own_units(self):
+        # A slice adding many tests the record does not know (FireController
+        # #139): each is planned at the package mean, not lumped into one
+        # remainder, and every test still runs exactly once.
+        record = durations()
+        new = {f"TestBigAdded{i:02}" for i in range(30)}
+        declared = lambda package: set(record[package]["tests"]) | new if package == P + "internal/big" else set()
+        actual = {p: set(r["tests"]) for p, r in record.items()}
+        actual[P + "internal/big"] |= new | {"TestBigUndeclared"}
+        actual[P + "internal/new"] = {"TestNew"}
+        units = GO.units_for(self.packages, record, 12, declared)
+        mean = max(sum(record[P + "internal/big"]["tests"].values()) / 60, GO.UNKNOWN_TESTS_SECONDS)
+        self.assertEqual({u["test"]: u["seconds"] for u in units if u.get("test", "").startswith("TestBigAdded")}, {n: mean for n in new})
+        seen = {}
+        for units in GO.pack(units, 12):
+            for call in GO.invocations(units, []):
+                for name in self.selected(call, actual[call["package"]]):
+                    seen[(call["package"], name)] = seen.get((call["package"], name), 0) + 1
+        self.assertEqual(set(seen), {(p, n) for p, names in actual.items() for n in names})
+        self.assertEqual(set(seen.values()), {1})
+
+    def test_declared_tests_reads_package_sources(self):
+        self.assertEqual(GO.declared_tests(P + "internal/no-such-package"), set())
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(GO, "ROOT", Path(root)):
+            package = Path(root, "internal/pkg")
+            package.mkdir(parents=True)
+            package.joinpath("a_test.go").write_text("func TestMain(m *testing.M) {}\nfunc TestOne(t *testing.T) {}\nfunc Testing(t *testing.T) {}\nfunc Testable() {}\n  func TestIndented() {}\nfunc ExampleOne() {}\nfunc FuzzOne(f *testing.F) {}\n")
+            package.joinpath("a.go").write_text("func TestNotATestFile(t *testing.T) {}\n")
+            self.assertEqual(GO.declared_tests(P + "internal/pkg"), {"TestOne", "ExampleOne", "FuzzOne"})
+
     def test_budget_tests_are_always_skipped(self):
         for workers in plan(self.packages, durations(), 3, 4):
             for calls in workers:

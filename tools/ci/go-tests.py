@@ -53,12 +53,29 @@ def load_durations(path=DURATIONS):
     return result
 
 
-def units_for(packages, durations, bins):
+DECLARED = re.compile(r"^func ((?:Test|Example|Fuzz)(?:[^a-z\W]\w*)?)\(", re.M)
+
+
+def declared_tests(package):
+    """Top-level test names declared in a package's _test.go files."""
+    directory = ROOT / package.removeprefix(PREFIX) if package.startswith(PREFIX) else ROOT
+    names = set()
+    for path in sorted(directory.glob("*_test.go")):
+        names.update(DECLARED.findall(path.read_text(encoding="utf-8")))
+    names.discard("TestMain")
+    return names
+
+
+def units_for(packages, durations, bins, declared=declared_tests):
     """Return planning units: whole packages, or one test of a split package.
 
     A package is split when it alone would take more than half a bin. Its
-    recorded tests become separate units, and one remainder unit runs every
-    test the record does not name, so new tests are never left out.
+    recorded tests become separate units. Tests its source declares that the
+    record does not name yet (a slice or PR adding tests) also become separate
+    units, each estimated at the package's mean recorded test time, so a batch
+    of new tests spreads across bins instead of landing in one call. One
+    remainder unit still runs every test neither list names, so nothing is
+    left out.
     """
     total = sum(durations.get(p, {}).get("seconds", UNKNOWN_PACKAGE_SECONDS) for p in packages)
     target = total / bins
@@ -70,7 +87,11 @@ def units_for(packages, durations, bins):
         elif bins > 1 and record["seconds"] > target / 2 and len(record["tests"]) > 1:
             for name, seconds in record["tests"].items():
                 units.append({"package": package, "test": name, "seconds": seconds})
-            units.append({"package": package, "remainder": sorted(record["tests"]), "seconds": UNKNOWN_TESTS_SECONDS})
+            mean = max(sum(record["tests"].values()) / len(record["tests"]), UNKNOWN_TESTS_SECONDS)
+            new = sorted(declared(package) - set(record["tests"]))
+            for name in new:
+                units.append({"package": package, "test": name, "seconds": mean})
+            units.append({"package": package, "remainder": sorted(set(record["tests"]).union(new)), "seconds": UNKNOWN_TESTS_SECONDS})
         else:
             units.append({"package": package, "seconds": record["seconds"]})
     return units
