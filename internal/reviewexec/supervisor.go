@@ -682,7 +682,7 @@ func (e *Engine) processNext(ctx context.Context, drivers map[string]Driver) err
 			if explicitCLI && reason == "pull_draft" {
 				reason = cliDraftWait
 			}
-			if o.Channel == "hosted" && reason == "hosted_allowance_cooldown" || o.Channel == "cli" && reason == "allowance_exhausted" {
+			if o.Channel == "hosted" && (reason == "hosted_allowance_cooldown" || reason == "hosted_chat_cooldown") || o.Channel == "cli" && reason == "allowance_exhausted" {
 				// Shutdown cannot discard already-retained quota proof. Keep the
 				// unused preparation reserved for startup's evidence-based recovery.
 				if ctx.Err() != nil {

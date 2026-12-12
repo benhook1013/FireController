@@ -218,7 +218,7 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 	}
 	stopped := scheduling && reason == "supervisor_stopping"
 	draft := reason == cliDraftWait
-	retryableCLI := scheduling && retryableUnusedPreparationReason(o.Channel, reason)
+	retryableCLI := scheduling && (retryableUnusedPreparationReason(o.Channel, reason) || o.Channel == "hosted" && reason == hostedChatGateHold)
 	gated := reason == sourceGateReason
 	if !gated && !draft && !retryableCLI && !stopped && !(scheduling && (reason == "pull_scheduling_paused" || reason == "automation_authorization_changed")) {
 		return Operation{}, false, nil

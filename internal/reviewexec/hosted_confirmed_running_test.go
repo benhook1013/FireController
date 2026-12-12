@@ -1,8 +1,12 @@
 package reviewexec
 
 import (
+	"context"
+	"database/sql"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // confirmHostedRunning marks attemptID as triggered with external ID trigger
@@ -83,5 +87,61 @@ func TestHostedCooldownHoldsTheWholeLane(t *testing.T) {
 			t.Fatal(err)
 		}
 		schedulingGenerate(t, f, ended)
+	}
+}
+
+// CodeRabbit's chat limit is the account's: while a chat cooldown met in
+// any project is live, no Hosted lane on the account starts anything, and the
+// automatic front its gate stopped retries by itself once it passes, instead
+// of counting its commit as tried (12 Dec 2026, FireMUD #3461).
+func TestHostedChatCooldownHoldsTheLaneThenRetriesTheStoppedFront(t *testing.T) {
+	f := schedulingFixtureWithQueue(t, []int64{2, 4})
+	schedulingEnable(t, f, 0, true)
+	schedulingGenerate(t, f, true)
+	selectionNext(t, f, &refreshTestReader{})
+	front := cliWaitRead(t, f, schedulingLatest(t, f).OperationID)
+	if front.PullNumber != 2 {
+		t.Fatal(front)
+	}
+	holdAutomaticCLISource(t, f, front, hostedChatGateHold)
+	stopped := cliWaitRead(t, f, front.ID)
+
+	// The chat limit was met by a query in another project on the same account.
+	f.configure(t, otherAttemptProject, "test-capability", 0, false)
+	other := f.enqueue(t, otherAttemptProject, "chat-limit-elsewhere", "hosted", 2, 1)
+	heldAt, _ := attemptRecordedTime(stopped.UpdatedAt)
+	due := heldAt.Add(40 * time.Minute)
+	if _, err := f.store.DB().Exec(`INSERT INTO review_execution_attempts(id,operation_id,project_id,provider,account,state,revision,anchor_json,intent,external_id) VALUES('review_attempt_chat_limit',?,?,'coderabbit','test-account','held',2,'null','','')`, other.ID, otherAttemptProject); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"input":{"observation":{"State":"cooldown_observed","Reason":"` + reviewprovider.HostedChatCooldownReason + `","RetryNotBefore":"` + due.UTC().Format(time.RFC3339Nano) + `"}}}`
+	if _, err := f.store.DB().Exec(`INSERT INTO review_hosted_preflight(attempt_id,project_id,body_json) VALUES('review_attempt_chat_limit',?,?)`, otherAttemptProject, body); err != nil {
+		t.Fatal(err)
+	}
+
+	now := due.Add(-time.Second)
+	f.e.schedulingNow = func() time.Time { return now }
+	schedulingGenerate(t, f, false)
+	if n := attemptCount(t, f.store, "SELECT count(*) FROM review_operations WHERE project_id='"+attemptProject+"'"); n != 1 {
+		t.Fatal("a request started during the chat cooldown", n)
+	}
+	if held := cliWaitRead(t, f, front.ID); held.State != "held" {
+		t.Fatal("front retried before the chat cooldown passed", held)
+	}
+
+	now = due.Add(time.Second)
+	schedulingGenerate(t, f, true)
+	retried := cliWaitRead(t, f, front.ID)
+	if retried.State != "queued" || retried.Revision != stopped.Revision+1 || retried.AttemptID != "" || retried.Wait != nil {
+		t.Fatal("stopped front did not retry after the chat cooldown", retried)
+	}
+	var action string
+	if err := f.store.DB().QueryRow(`SELECT json_extract(payload_json,'$.action') FROM events WHERE event_type='review.operation_updated' AND resource_id=? AND revision=?`, retried.ID, retried.Revision).Scan(&action); err != nil || action != "retry_chat_cooldown" {
+		t.Fatal(action, err)
+	}
+	if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		return ValidateOperationWaitsSnapshot(ctx, tx)
+	}); err != nil {
+		t.Fatal("retried chat hold failed backup validation", err)
 	}
 }

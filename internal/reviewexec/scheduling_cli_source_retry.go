@@ -22,6 +22,9 @@ const (
 	// blip and happens before any provider work, so it retries the same way.
 	overloadedCLISourceHold = "preparation_source_resolution_overloaded"
 	transientSourceDelay    = 30 * time.Second
+	// hostedChatGateHold stops a Hosted preparation that met a live
+	// CodeRabbit chat cooldown; it retries when the cooldown has passed.
+	hostedChatGateHold = "hosted_chat_cooldown"
 )
 
 // An unused preparation stopped by a transient failure (a GitHub source read
@@ -74,7 +77,7 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 		JOIN review_execution_attempts current ON current.id=o.attempt_id AND current.operation_id=o.id
 		JOIN review_automatic_selections a ON a.project_id=o.project_id AND a.pull_number=o.pull_number
 		JOIN review_selections s ON s.id=a.selection_id AND s.project_id=o.project_id AND s.operation_id=o.id
-			WHERE ((o.state='held' AND `+unusedRetrySQL("o", "o.reason")+`) OR (o.state='cancelled' AND o.reason='supervisor_stopping'))
+			WHERE ((o.state='held' AND (`+unusedRetrySQL("o", "o.reason")+` OR o.channel='hosted' AND o.reason='`+hostedChatGateHold+`')) OR (o.state='cancelled' AND o.reason='supervisor_stopping'))
 		AND current.state=o.state AND current.revision=2 AND current.anchor_json='null'
 		AND current.intent='' AND current.external_id=''
 		AND NOT EXISTS(SELECT 1 FROM review_cli_preflight p WHERE p.attempt_id=current.id)
@@ -124,7 +127,20 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 		}
 		heldAt, valid := attemptRecordedTime(o.UpdatedAt)
 		delay := transientSourceDelay
-		if retryableUnusedPreparationReason(o.Channel, o.Reason) {
+		if o.Channel == "hosted" && o.Reason == hostedChatGateHold {
+			// Stopped by CodeRabbit's chat limit before any comment: retry
+			// once the account's chat cooldown has passed, whatever its
+			// length. Without this the commit counted as tried and its lane
+			// stalled with no notice (12 Dec 2026, FireMUD #3461).
+			capability := e.capabilities[c.CapabilityID]
+			until, err := hostedChatCooldownUntil(ctx, tx, capability.Provider, capability.Account, now.UTC())
+			if err != nil {
+				return nil, err
+			}
+			if !until.IsZero() {
+				continue
+			}
+		} else if retryableUnusedPreparationReason(o.Channel, o.Reason) {
 			if candidate.retries >= len(unusedPreparationRetrySchedule) {
 				continue
 			}
@@ -233,6 +249,8 @@ func (e *Engine) requeueUnusedPreparation(ctx context.Context, tx *sql.Tx, o Ope
 	}
 	action := "retry_transient_source"
 	switch o.Reason {
+	case hostedChatGateHold:
+		action = "retry_chat_cooldown"
 	case cliAllowanceLookupHold, cliAllowanceTimeoutHold:
 		action = "retry_allowance_lookup"
 	case "supervisor_stopping":

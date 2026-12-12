@@ -57,8 +57,9 @@ func publishStoppedOperationNotice(ctx context.Context, tx *sql.Tx, operation Op
 	// A wait the controller rechecks by itself needs nothing from anyone yet:
 	// a reply-pending hold keeps a durable recheck that files the follow-up
 	// request (adopted from exactly these held operations), and an automatic
-	// lane retries after a cooldown. If the reply wait runs out with no
-	// follow-up, instance health reports it as a fault stop.
+	// lane retries after a cooldown (a chat cooldown stop on its own since
+	// 12 Dec 2026). If the reply wait runs out with no follow-up, or a cooldown
+	// hold outlives any timer, instance health reports it as a fault stop.
 	replyWait := operation.Channel == "hosted" && state == "held" && reason == HostedReplyWaitReason && operation.AttemptID != ""
 	if replyWait || automatic && operation.Channel == "hosted" && state == "held" && (reason == "hosted_chat_cooldown" || reason == "hosted_allowance_cooldown") {
 		return nil

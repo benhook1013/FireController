@@ -13,7 +13,7 @@ import (
 // treats every other stop that stays the newest for its PR lane as a
 // controller fault, so a new reason alerts until it is listed here.
 var normalStopReasons = []string{
-	"allowance_exhausted", "hosted_allowance_cooldown", "hosted_chat_cooldown", HostedReplyWaitReason, hostedCaptureAttentionHold,
+	"allowance_exhausted", HostedReplyWaitReason, hostedCaptureAttentionHold,
 	"provider_rate_limited", "provider_activity_rate_limited", "source_rate_limited",
 	"preparation_source_refresh_provider_rate_limited", "preparation_source_resolution_provider_rate_limited",
 	"routed_findings_pending", "review_evidence_pending", "source_obligations_pending", "source_not_finalized",
@@ -48,5 +48,10 @@ func FaultStopSQL(o string) string {
 	// waits on nobody; the same deliberate close normalStopReasons lists, seen
 	// after the stop (11 Dec 2026, #140 closed while preparing).
 	closedLane := `EXISTS(SELECT 1 FROM review_round_controls rc WHERE rc.project_id=` + o + `.project_id AND rc.pull_number=` + o + `.pull_number AND rc.channel=` + o + `.channel AND rc.closed=1)`
-	return `(` + o + `.state IN ('held','failed') AND NOT (` + retrying + `) AND NOT ` + closedLane + ` AND ` + o + `.reason NOT IN (` + strings.Join(quoted, ",") + `))`
+	// A Hosted cooldown waits on a timer: the allowance cooldown requeues
+	// with one, and a chat cooldown stop retries once the account's chat
+	// cooldown (at most an hour) has passed. One still held past that is a
+	// cooldown with no timer, which stalled #3461 with no notice (12 Dec 2026).
+	cooling := o + `.channel='hosted' AND ` + o + `.reason='` + hostedChatGateHold + `' AND julianday(` + o + `.updated_at)>julianday('now','-75 minutes')`
+	return `(` + o + `.state IN ('held','failed') AND NOT (` + retrying + `) AND NOT (` + cooling + `) AND NOT ` + closedLane + ` AND ` + o + `.reason NOT IN (` + strings.Join(quoted, ",") + `))`
 }

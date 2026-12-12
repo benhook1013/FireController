@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"os"
-	"reflect"
 	"testing"
+	"time"
 
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"github.com/FireController-FireDevOps/FireController/internal/instancehealth"
@@ -73,7 +73,11 @@ func hostedChatCooldownBlocks(t *testing.T, reply string, alerted bool) {
 	}
 }
 
-func TestHostedChatCooldownSupervisorDoesNotAutomaticallyRetry(t *testing.T) {
+// A chat cooldown the query itself met keeps the same request queued on
+// CodeRabbit's stated deadline, like the review allowance cooldown, so it
+// retries by itself; a terminal hold left the commit counted as tried and its
+// lane stalled with no notice (12 Dec 2026, FireMUD #3461).
+func TestHostedChatCooldownSupervisorRetriesOnTheStatedDeadline(t *testing.T) {
 	f := newHostedDriverFixture(t)
 	f.provider.reply = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated reply by CodeRabbit -->\n### Rate Limit Exceeded\n\n`@synthetic-poster` have exceeded the limit for the number of chat messages per hour. Please wait **52 minutes and 17 seconds** before sending another message."
 	raw, err := f.engine.Enqueue(t.Context(), f.scope(t, f.writer, false), "chat-supervisor-request", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: f.headSHA})
@@ -90,21 +94,29 @@ func TestHostedChatCooldownSupervisorDoesNotAutomaticallyRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, terminal, err := f.engine.WaitOperation(t.Context(), f.scope(t, f.writer, false), receipt.ID, 5)
-	cancel()
-	workerErr := <-done
-	if err != nil || workerErr != nil || !terminal || result.State != "held" || result.Reason != "hosted_chat_cooldown" || result.Wait != nil || result.Allowance == nil || result.Allowance.Kind != "hosted_chat_cooldown" {
-		t.Fatal(result, terminal, err, workerErr)
+	var result reviewexec.Operation
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if result, err = f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), receipt.ID); err != nil || result.State == "queued" && result.Wait != nil {
+			break
+		}
 	}
-	if f.provider.queries != 1 || f.provider.reviews != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_operation_waits`) != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 0 {
-		t.Fatal("chat hold retained reservation or scheduled a retry")
+	cancel()
+	if workerErr := <-done; err != nil || workerErr != nil || result.State != "queued" || result.Wait == nil || result.Wait.Paused {
+		t.Fatal("chat cooldown did not requeue on a timer", result, err, workerErr)
+	}
+	due, err := time.Parse(time.RFC3339Nano, result.Wait.RetryNotBefore)
+	if wait := time.Until(due); err != nil || wait < 51*time.Minute || wait > 53*time.Minute {
+		t.Fatal("retry not on the stated chat deadline", result.Wait.RetryNotBefore, err)
+	}
+	if f.provider.queries != 1 || f.provider.reviews != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 0 {
+		t.Fatal("chat wait posted again or kept a reservation")
 	}
 	if err = f.engine.RecoverInterrupted(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	replay, err := f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), receipt.ID)
-	if err != nil || !reflect.DeepEqual(result, replay) {
-		t.Fatal("restart reopened or changed chat hold", err)
+	if err != nil || replay.State != "queued" || replay.Wait == nil || replay.Wait.RetryNotBefore != result.Wait.RetryNotBefore {
+		t.Fatal("restart changed the chat wait", replay, err)
 	}
 }
 
@@ -205,7 +217,8 @@ func TestHostedChatCooldownFinalDispatchSupervisorPreservesReason(t *testing.T) 
 	if err != nil || workerErr != nil || !terminal || result.State != "failed" || result.Reason != "hosted_chat_cooldown" || result.Wait != nil {
 		t.Fatal("final chat refusal lost through dispatch/supervisor", result, terminal, err, workerErr)
 	}
-	if f.provider.queries != 1 || provider.queries != 1 || f.provider.reviews != 0 || provider.reviews != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_execution_evidence`) != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_operation_waits`) != 0 {
-		t.Fatal("shared final chat gate posted, retained reservations or created review/retry credit")
+	if f.provider.queries != 1 || provider.queries != 1 || f.provider.reviews != 0 || provider.reviews != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_execution_evidence`) != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_operation_waits WHERE operation_id='`+receipts[1].ID+`'`) != 1 || cliCount(t, f.store, `SELECT count(*) FROM review_operation_waits`) != 1 {
+		// Only the sibling that met the chat limit itself waits on its timer.
+		t.Fatal("shared final chat gate posted, retained reservations or created review credit")
 	}
 }

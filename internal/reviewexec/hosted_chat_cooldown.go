@@ -2,6 +2,7 @@ package reviewexec
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
@@ -66,4 +67,25 @@ func checkHostedChatCooldown(ctx context.Context, q EvidenceQuery, provider, acc
 		return sourceHold("hosted_chat_cooldown")
 	}
 	return nil
+}
+
+// hostedChatCooldownUntil returns the latest live CodeRabbit chat cooldown
+// deadline proven for this provider account, or the zero time. The chat limit
+// counts every comment the account posts in CodeRabbit threads across all of
+// its repositories, so it holds every project's Hosted lane on that account,
+// not only the PR whose query met it (12 Dec 2026, FireMUD #3461).
+func hostedChatCooldownUntil(ctx context.Context, q EvidenceQuery, provider, account string, now time.Time) (time.Time, error) {
+	var latest sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT max(json_extract(p.body_json,'$.input.observation.RetryNotBefore')) FROM review_execution_attempts a JOIN review_hosted_preflight p ON p.attempt_id=a.id WHERE a.provider=? AND a.account=? AND json_valid(p.body_json) AND json_extract(p.body_json,'$.input.observation.Reason')=? AND julianday(json_extract(p.body_json,'$.input.observation.RetryNotBefore'))>julianday(?,'-1 second')`, provider, account, reviewprovider.HostedChatCooldownReason, now.Format(time.RFC3339Nano)).Scan(&latest)
+	if err != nil || !latest.Valid {
+		return time.Time{}, err
+	}
+	until, err := time.Parse(time.RFC3339Nano, latest.String)
+	if err != nil {
+		return time.Time{}, hostedAllowanceUnavailable()
+	}
+	if !until.After(now) {
+		return time.Time{}, nil
+	}
+	return until, nil
 }

@@ -138,6 +138,10 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 				foundGate = true
 				continue
 			}
+			if o.Channel == "hosted" && original.Reason == hostedChatGateHold {
+				// Each chat-limit retry waited out a real CodeRabbit cooldown.
+				continue
+			}
 			if retryableUnusedPreparationReason(o.Channel, original.Reason) {
 				// A transient hold retries on unusedPreparationRetrySchedule.
 				unusedRetries++

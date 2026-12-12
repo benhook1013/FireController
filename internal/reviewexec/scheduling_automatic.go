@@ -779,6 +779,14 @@ func (e *Engine) planAutomaticProject(ctx context.Context, tx *sql.Tx, project, 
 			traceReason(ctx, "hosted_cooldown_wait")
 			return nil, nil
 		}
+		// Every request would only meet CodeRabbit's chat limit again, and an
+		// automatic attempt that meets it counts its commit as tried.
+		if until, err := hostedChatCooldownUntil(ctx, tx, capability.Provider, capability.Account, e.sampleExecutionTime().UTC()); err != nil {
+			return nil, err
+		} else if !until.IsZero() {
+			traceReason(ctx, "hosted_chat_cooldown_wait")
+			return nil, nil
+		}
 	}
 	c.Queue, err = orderedConfiguredQueue(ctx, tx, project, c)
 	if err != nil {

@@ -391,7 +391,10 @@ func TestFaultStopAlertsOnlyForRealFaults(t *testing.T) {
 		}
 	}
 	insert("op-fault", 1, "held", "hosted_allowance_unproven", at(20*time.Minute))
-	insert("op-normal", 2, "held", "hosted_allowance_cooldown", at(20*time.Minute))
+	insert("op-normal", 2, "held", "hosted_chat_cooldown", at(20*time.Minute)) // retries once the chat cooldown passes.
+	// A cooldown still held past any timer stalled #3461 with no notice.
+	insert("op-chat-stuck", 9, "held", "hosted_chat_cooldown", at(80*time.Minute))
+	insert("op-untimed", 10, "held", "hosted_allowance_cooldown", at(20*time.Minute))
 	insert("op-fixes", 7, "held", "review_evidence_pending", at(20*time.Minute)) // accepted findings await the owner's fixes.
 	insert("op-closed", 8, "held", "review_round_closed", at(20*time.Minute))    // lane closed on purpose (non-front slice).
 	insert("op-fresh", 3, "held", "workspace_unavailable", at(5*time.Minute))
@@ -416,10 +419,12 @@ func TestFaultStopAlertsOnlyForRealFaults(t *testing.T) {
 		}
 		return open
 	}
-	if open := check(); len(open) != 1 || !open["op-fault"] {
-		t.Fatal("only the fault stop should alert", open)
+	if open := check(); len(open) != 3 || !open["op-fault"] || !open["op-chat-stuck"] || !open["op-untimed"] {
+		t.Fatal("only the fault stops should alert", open)
 	}
 	insert("op-retry", 1, "active", "", now.Format(time.RFC3339Nano))
+	insert("op-retry-9", 9, "active", "", now.Format(time.RFC3339Nano))
+	insert("op-retry-10", 10, "active", "", now.Format(time.RFC3339Nano))
 	if open := check(); len(open) != 0 {
 		t.Fatal("a newer review did not clear the fault", open)
 	}
