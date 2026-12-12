@@ -7,6 +7,17 @@ import { classifyBrowserFailure, retainBrowserFailure } from './browser-diagnost
 // Playwright diagnostics nor request/credential bytes are printed on failure.
 let server, browser;
 let phase = 'configuration';
+let phaseStarted = performance.now();
+const timings = {};
+function recordTiming(step, started) {
+  timings[step] = Math.round(performance.now() - started);
+}
+function beginPhase(next) {
+  if (phase === next) return;
+  recordTiming(phase, phaseStarted);
+  phase = next;
+  phaseStarted = performance.now();
+}
 let checkpoint = '';
 let operation = 'workload';
 let publishProgress = () => {};
@@ -32,7 +43,7 @@ try {
   need(typeof config.progress_file === 'string' && config.progress_file.startsWith('/'));
   let previousProgress = '';
   publishProgress = () => {
-    const observed = {phase, checkpoint, operation, counters:{...counters(), ...diagnostics(), http_status:lastHTTPStatus, allow_writes:lastAllowWrites, can_edit_presentation:lastCanEditPresentation}};
+    const observed = {phase, checkpoint, operation, timings_ms:timings, counters:{...counters(), ...diagnostics(), http_status:lastHTTPStatus, allow_writes:lastAllowWrites, can_edit_presentation:lastCanEditPresentation}};
     const fingerprint = JSON.stringify(observed);
     if (fingerprint === previousProgress) return;
     try {
@@ -46,7 +57,7 @@ try {
   progressTimer.unref();
   stopProgress = () => clearInterval(progressTimer);
   const [admin, token] = await Promise.all([config.admin_file, config.credential_file].map(async path => (await fs.readFile(path, 'utf8')).trim()));
-  phase = 'launch';
+  beginPhase('launch');
   server = await chromium.launchServer({ headless: true, ...(config.executable ? { executablePath: config.executable } : {}), timeout: 5000, proxy: { server: config.proxy, bypass: '127.0.0.1,localhost' }, args: ['--disable-background-networking', '--no-first-run'] });
   console.log(JSON.stringify({event: 'browser_started', pid: server.process().pid}));
   browser = await chromium.connect(server.wsEndpoint(), {timeout: 5000});
@@ -378,7 +389,7 @@ try {
     const value = await appearance();
     need(value.brand === 'FireController' && value.background === 'rgb(232, 231, 228)' && value.overrides.length === 0);
   };
-  phase = 'connect';
+  beginPhase('connect');
   checkpoint = 'root';
   await page.goto(config.origin);
   checkpoint = 'credential-only';
@@ -409,7 +420,7 @@ try {
   need(await page.locator('.connection-note').count() === 1);
   need(await page.locator('.connection-card .connection-note').count() === 0);
   await expect(page.locator('.page-skeleton')).toHaveCount(0);
-  phase = 'delivery-overview'; checkpoint = 'initial-snapshot';
+  beginPhase('delivery-overview'); checkpoint = 'initial-snapshot';
   await page.getByRole('heading', {name:'Delivery', exact:true}).waitFor();
   checkpoint = 'delivery-heading';
   const builderLane = page.locator('.delivery-lane[aria-label="Builder jobs"]');
@@ -552,13 +563,16 @@ try {
       signal:AbortSignal.timeout(5000),
     });
     need(contact.status===200 && (await contact.json()).id===config.worker);
-    // Timer callbacks need not fire at their exact requested delay. Prove the
-    // full interval with monotonic elapsed time, including early wakeups.
-    const hiddenUntil=hiddenAt+15500;
-    while (performance.now()<hiddenUntil) await new Promise(resolve=>setTimeout(resolve,Math.max(1,Math.ceil(hiddenUntil-performance.now()))));
-    need(performance.now()-hiddenAt>=15500 && presenceReads===1 && presenceFinished===1 && presenceHeaderErrors===0 && sameContactReadBoundary());
+    const browserHiddenAt = await page.evaluate(() => performance.now());
+    // Run the mounted browser's full polling interval on its Playwright clock.
+    // Keep the daemon and the native contact request on their real clocks.
+    await page.clock.runFor(15500);
+    need(await page.evaluate(() => performance.now()) - browserHiddenAt >= 15500);
     await expect(builderSummary).toHaveText('Unknown');
     await expect(pauseSummary).toHaveText('Paused');
+    need(presenceReads===1 && presenceFinished===1 && presenceHeaderErrors===0 && sameContactReadBoundary());
+    recordTiming('presence-hidden', hiddenAt);
+    const visibleAt = performance.now();
     checkpoint = 'presence-visible';
     await restoreContactVisibility();
     need(await page.evaluate(()=>document.visibilityState==='visible'));
@@ -576,6 +590,7 @@ try {
     await page.mouse.move(0,0);
     await expect(builderPresence.locator('.worker-presence-details')).not.toBeVisible();
     need(presenceReads===2 && presenceHeaderErrors===0 && sameContactReadBoundary());
+    recordTiming('presence-visible', visibleAt);
     await expect(pauseSummary).toHaveText('Paused');
   } finally {
     // Restore the original property even when a contact/timing assertion fails.
@@ -654,7 +669,7 @@ try {
   const defaultIndicators = await indicatorColors();
   checkpoint = 'default-indicator-contrast';
   need(defaultIndicators.connection === 'rgba(0, 0, 0, 0)' && defaultIndicators.connectionBorder === defaultIndicators.connectionText && defaultIndicators.connectionText !== defaultIndicators.connectionSurface && defaultIndicators.status === (defaultIndicators.online ? 'rgb(103, 128, 93)' : 'rgb(169, 164, 160)'));
-  phase = 'metadata-failure';
+  beginPhase('metadata-failure');
   checkpoint = 'metadata-notice';
   const reconnect = page.getByRole('button', {name:'Reconnect project updates', exact:true});
   await reconnect.waitFor();
@@ -675,7 +690,7 @@ try {
 
   // A DOM-only text fixture measures the normal single-word title without
   // changing project presentation or reducing the long-brand fixture below.
-  phase = 'normal-title-mobile-layout';
+  beginPhase('normal-title-mobile-layout');
   for (const width of [320, 390]) {
     await page.setViewportSize({width, height:900});
     need(await page.locator('.hero-project h1').evaluate(element => {
@@ -692,7 +707,7 @@ try {
   }
   await page.setViewportSize({width:390, height:900});
 
-  phase = 'fixture-update';
+  beginPhase('fixture-update');
   const title = 'UnbrokenProjectTitle'.repeat(8) + '<literal>';
   need(Buffer.byteLength(title) <= 200);
   // This writer is separate from page execution and uses the authenticated
@@ -710,7 +725,7 @@ try {
   need(receipt.revision === 1 && receipt.outcome === 'updated');
   await page.getByRole('heading', {name:'Packaged smoke', exact:true}).waitFor();
   need(metadataStreams === 1 && presentationReads === 1);
-  phase = 'metadata-reconnect';
+  beginPhase('metadata-reconnect');
   await reconnect.click();
   const heading = page.getByRole('heading', {name:title, exact:true});
   await heading.waitFor();
@@ -754,7 +769,7 @@ try {
   need(metadataStreams === 2 && presentationReads === 2 && inboxStreams === 1 && sessionPosts === 1);
   need(await page.evaluate(key => sessionStorage.getItem(key), bindingKey) === binding);
   await expect(page.getByRole('button', {name:'Select worker Builder', exact:true})).toHaveAttribute('aria-pressed', 'true');
-  phase = 'metadata-live-update';
+  beginPhase('metadata-live-update');
   const liveReceipt = await write('PUT', '/presentation', {expected_revision:1, presentation:{name:title, brand_name:'Smoke live <literal>', theme, review_groups:[{title:'Smoke release',pull_numbers:[31,32]}]}});
   need(liveReceipt.revision === 2 && liveReceipt.outcome === 'updated');
   await expect.poll(async () => (await appearance()).brand, {timeout:5000}).toBe('Smoke live <literal>');
@@ -763,7 +778,7 @@ try {
   // Mutate through a separate fixture client only after the relevant browser
   // view has rendered its preceding state. No Refresh click or browser reload
   // may be used to observe these changes; the project stream owns delivery.
-  phase = 'live-jobs';
+  beginPhase('live-jobs');
   const selectedWorker = async () => JSON.parse(await page.evaluate(key => sessionStorage.getItem(key), bindingKey)).selectedworkerID;
   const selectedBinding = await page.evaluate(key => sessionStorage.getItem(key), bindingKey);
   need(JSON.parse(selectedBinding).selectedworkerID === config.worker);
@@ -802,7 +817,7 @@ try {
   await page.getByRole('heading', {name:'Live job detail updated', exact:true}).waitFor();
   await page.getByText('Live brief <literal> updated', {exact:true}).waitFor();
 
-  phase = 'live-workers';
+  beginPhase('live-workers');
   checkpoint = 'selected-builder-before-workers';
   need(await selectedWorker() === config.worker);
   checkpoint = 'workers-nav';
@@ -832,7 +847,7 @@ try {
   checkpoint = 'selected-builder-after-update';
   need(await selectedWorker() === config.worker);
 
-  phase = 'live-notes';
+  beginPhase('live-notes');
   checkpoint = 'worker-history-link';
   const emptyWorkerHistory = page.getByRole('link', {name:'Notes history', exact:true});
   await emptyWorkerHistory.waitFor();
@@ -866,7 +881,7 @@ try {
   await write('PATCH', '/notes/' + note.id, {expected_revision:2, body:'Live note detail <literal> updated'});
   await page.getByText('Live note detail <literal> updated', {exact:true}).waitFor();
 
-  phase = 'contextual-notes';
+  beginPhase('contextual-notes');
   const pendingPanel = page.getByRole('region', {name:'Pending notes', exact:true});
   const archiveReadsBeforeEmptyJob = noteArchiveReads;
   await page.getByRole('navigation', {name:'Project navigation'}).getByRole('link', {name:'Jobs', exact:true}).click();
@@ -941,7 +956,7 @@ try {
   await page.getByRole('heading', {name:'Captured note revision 1', exact:true}).waitFor();
   await page.getByText('source · pending', {exact:true}).waitFor();
 
-  phase = 'live-reviews';
+  beginPhase('live-reviews');
   checkpoint = 'reviews-open';
   await page.getByRole('navigation', {name:'Project navigation'}).getByRole('link', {name:'Review queue', exact:true}).click();
   checkpoint = 'unconfigured';
@@ -1308,10 +1323,12 @@ try {
   await expect.poll(headJumpPosition).toEqual(expectedHeadPosition);
   checkpoint = 'queue-jump-desktop-context';
   for (const viewport of [{width:1440,height:900},{width:1920,height:1080},{width:320,height:900},{width:390,height:900}]) {
+    const jumpStarted = performance.now();
     await page.setViewportSize(viewport);
     await page.evaluate(() => scrollTo(0,0));
     await jump.click();
     await expect.poll(headJumpPosition).toEqual({...expectedHeadPosition, margin:viewport.width > 650 ? 'merged-card' : '160px'});
+    recordTiming(`queue-jump-${viewport.width}`, jumpStarted);
     if (config.diagnostic_directory) {
       await fs.mkdir(config.diagnostic_directory, {recursive:true, mode:0o700});
       await page.screenshot({path:config.diagnostic_directory + `/delivery-head-jump-${viewport.width}.png`, timeout:2000});
@@ -1451,7 +1468,7 @@ try {
   await expect.poll(() => new URL(page.url()).hash).toBe('#review-queue-head');
   await expect.poll(headJumpPosition).toEqual(expectedHeadPosition);
 
-  phase = 'reload';
+  beginPhase('reload');
   checkpoint = 'reload-before';
   const renewalResponsePromise = page.waitForResponse(value => value.request().method() === 'POST' && new URL(value.url()).pathname === prefix + '/browser-session/renew');
   // Hold only the existing reload queue request: the hash must survive before
@@ -1578,7 +1595,7 @@ try {
   // this reader phase before clock advancement and later writer sessions.
   const metadataCounts = {presentation_reads:presentationReads, metadata_streams:metadataStreams, inbox_streams:inboxStreams};
 
-  phase = 'renewal-activity';
+  beginPhase('renewal-activity');
   // Advance only Chromium's clock across client throttle admission. The real
   // daemon still issues and checks its ordinary24-hour cookies.
   await page.clock.fastForward(300001);
@@ -1600,7 +1617,7 @@ try {
   const privateStorage = await page.evaluate(() => JSON.stringify({session:{...sessionStorage}, local:{...localStorage}}));
   need(!privateStorage.includes(token) && !privateStorage.includes(admin) && !privateStorage.includes('allow_writes') && !privateStorage.includes('can_edit_presentation'));
 
-  phase = 'disconnect';
+  beginPhase('disconnect');
   await page.locator('.header-menu > summary').click();await page.getByRole('button',{name:'Sign out',exact:true}).click();
   await page.getByRole('button', {name:'Connect to project', exact:true}).waitFor();
   await expect.poll(async () => (await context.cookies()).some(value => value.name === cookieName), {timeout:5000}).toBe(false);
@@ -1610,7 +1627,7 @@ try {
   need(new URL(page.url()).pathname === home);
   need(sessionPosts === 1 && sessionDeletes === 1 && forbiddenWrites === 0 && errors === 0 && external === 0);
 
-  phase = 'explicit-actions-connect';
+  beginPhase('explicit-actions-connect');
  checkpoint='root-url';
  await page.goto(config.origin + '/?signin=1');
  const actionRootHistoryIndex=await page.evaluate(()=>history.state.idx);
@@ -1669,7 +1686,7 @@ try {
   checkpoint = 'incoming-ack';
   await row.getByText('Acknowledged',{exact:true}).waitFor();
 
-  phase = 'explicit-actions-send'; checkpoint = 'composer-open';
+  beginPhase('explicit-actions-send'); checkpoint = 'composer-open';
   await page.getByRole('button',{name:'New message',exact:true}).click();
   checkpoint = 'recipient';
   await page.getByLabel('Recipient worker ID',{exact:true}).fill(config.other_worker);
@@ -1727,7 +1744,7 @@ try {
     matchingReplies[0].conversation_id===incoming.conversation_id);
   conversationMatch = true;
 
-  phase = 'explicit-actions-settings';
+  beginPhase('explicit-actions-settings');
   await page.getByRole('navigation',{name:'Project navigation'}).getByRole('link',{name:'Settings',exact:true}).click();
   await expect(page.getByText('Queue sorting is unavailable until review execution is configured.',{exact:true})).toBeVisible();
   await expect(page.getByRole('button',{name:'Save queue sorting',exact:true})).toHaveCount(0);
@@ -1765,7 +1782,7 @@ try {
   need(!(await page.evaluate(()=>JSON.stringify(sessionStorage))).includes(admin));
   need(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
 
-  phase = 'explicit-actions-uncertain'; checkpoint = 'compose';
+  beginPhase('explicit-actions-uncertain'); checkpoint = 'compose';
   await page.getByRole('navigation',{name:'Project navigation'}).getByRole('link',{name:'Inbox',exact:true}).click();
   await page.getByRole('button',{name:'New message',exact:true}).click();
   await page.getByLabel('Recipient worker ID',{exact:true}).fill(config.other_worker);
@@ -1825,7 +1842,7 @@ try {
   await expect.poll(() => sessionDeletes, {timeout:5000}).toBe(2);
   need(sessionPosts===2 && sessionDeletes===2 && sessionRenewals===3 && actionWrites===7 && forbiddenWrites===0 && errors===0 && external===0);
 
-  phase = 'renewal-missing-cookie'; checkpoint = 'root-form';
+  beginPhase('renewal-missing-cookie'); checkpoint = 'root-form';
   // Signout stays on the same friendly project, already selected for login.
   await page.waitForURL(config.origin + home);
   await expect(page.getByLabel('Project', {exact:true})).toHaveCount(0);
@@ -1884,7 +1901,7 @@ try {
   need(terminalResponses > 0 && sessionRenewals === 3 && actionWrites === 7 && forbiddenWrites === 0 && errors === 0 && external === 0);
   await authSnapshot('cleanup-complete');
 
-  phase = 'progress-access-ended'; checkpoint = 'isolated-progress-refusal';
+  beginPhase('progress-access-ended'); checkpoint = 'isolated-progress-refusal';
   controlledAccessFailure = false;
   controlledProgressAccessFailure = true;
   await page.route(config.origin + prefix + '/reviews/rounds/progress?*', async route => {
@@ -1904,12 +1921,14 @@ try {
   need(await page.evaluate(key => sessionStorage.getItem(key), bindingKey) === null);
   need(sessionPosts === 4 && sessionRenewals === 3 && actionWrites === 7 && forbiddenWrites === 0 && errors === 0 && external === 0 && reviewOperationReads === 0);
 
-  phase = 'cleanup'; operation = 'cleanup'; checkpoint = 'context-close'; publishProgress();
+  beginPhase('cleanup'); operation = 'cleanup'; checkpoint = 'context-close'; publishProgress();
   await context.close();
   checkpoint = 'browser-close'; publishProgress();
   await browser.close(); browser = undefined;
   checkpoint = 'server-close'; publishProgress();
   await server.close(); server = undefined;
+  recordTiming('cleanup', phaseStarted);
+  publishProgress();
   need(!progressFailed);
   console.log(JSON.stringify({state:'PASS', repeated_fallback_hash:repeatedFallbackHash, fixture_writes:fixtureWrites, session_posts:sessionPosts, session_deletes:sessionDeletes, session_renewals:sessionRenewals, missing_session_refusals:terminalResponses, progress_access_refusals:progressAccessFailures, action_writes:actionWrites, metadata_reconnect:true, injected_metadata_failures:injectedResponses, injected_console_errors:injectedConsoleErrors, ...metadataCounts}));
 } catch (error) {
@@ -1921,7 +1940,7 @@ try {
   console.log(JSON.stringify({state:'FAIL', phase, checkpoint, failure_class:failureClass, failure_cause:failureCause, failure_name:failureName, http_status:lastHTTPStatus, allow_writes:lastAllowWrites, can_edit_presentation:lastCanEditPresentation, send_status:sendStatus, reply_status:replyStatus, conversation_match:conversationMatch, ...counters(), ...diagnostics(), ...snapshot}));
   process.exitCode = 1;
 } finally {
-  phase = 'cleanup'; operation = 'cleanup';
+  beginPhase('cleanup'); operation = 'cleanup';
   if (browser) { checkpoint = 'browser-close'; publishProgress(); await browser.close().catch(() => {}); }
   if (server) { checkpoint = 'server-close'; publishProgress(); await server.close().catch(() => {}); }
   stopProgress();

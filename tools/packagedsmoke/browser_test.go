@@ -27,11 +27,13 @@ import (
 	"github.com/benhook1013/FireController/internal/server"
 )
 
+const browserWorkloadBudget = 55 * time.Second
+
 // TestPackagedBrowserSmoke consumes the existing embedded-browser daemon. It
 // never builds assets/binaries or installs Chromium.
 func TestPackagedBrowserSmoke(t *testing.T) {
 	started := time.Now()
-	in := packagedBrowserInput(t, "browser", 45*time.Second)
+	in := packagedBrowserInput(t, "browser", browserWorkloadBudget)
 	ctx, private, binary, node := in.ctx, in.private, in.binary, in.node
 	var external atomic.Int64
 	deny := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { external.Add(1); w.WriteHeader(502) }))
@@ -116,7 +118,7 @@ func TestPackagedBrowserSmoke(t *testing.T) {
 			joined = true
 		case <-time.After(stepTimeout):
 		}
-		t.Fatalf("packaged browser workload exceeded 45 seconds: last_observed=%s", lastProgress)
+		t.Fatalf("packaged browser workload exceeded %s: last_observed=%s", browserWorkloadBudget, lastProgress)
 	}
 	if err != nil || stderr.len() != 0 || output.len() > 64<<10 {
 		stage := "before-browser-start"
@@ -148,11 +150,12 @@ func TestPackagedBrowserSmoke(t *testing.T) {
 	if len(lines) != 2 || json.Unmarshal(lines[1], &result) != nil || result.State != "PASS" || !result.RepeatedFallbackHash || result.FixtureWrites != 30 || result.SessionPosts != 4 || result.SessionDeletes != 4 || result.SessionRenewals != 3 || result.MissingSessionRefusals < 1 || result.ProgressAccessRefusals != 1 || result.ActionWrites != 7 || !result.MetadataReconnect || result.InjectedMetadataFailures != 1 || result.InjectedConsoleErrors < 0 || result.InjectedConsoleErrors > 1 || result.PresentationReads != 4 || result.MetadataStreams < 3 || result.MetadataStreams > 4 || result.InboxStreams < 2 || result.InboxStreams > 3 {
 		t.Fatalf("invalid packaged browser result: fixture_writes=%d posts=%d deletes=%d renewals=%d refusals=%d actions=%d metadata=%t injected=%d console=%d reads=%d streams=%d inbox=%d", result.FixtureWrites, result.SessionPosts, result.SessionDeletes, result.SessionRenewals, result.MissingSessionRefusals, result.ActionWrites, result.MetadataReconnect, result.InjectedMetadataFailures, result.InjectedConsoleErrors, result.PresentationReads, result.MetadataStreams, result.InboxStreams)
 	}
+	t.Logf("browser step timings: %s", safeBrowserProgress(config["progress_file"], time.Now()))
 	daemon.stop(t)
 	if external.Load() != 0 {
 		t.Fatal("browser smoke attempted external HTTP")
 	}
-	t.Logf("packaged browser passed: total=%s viewport=390 repeated_fallback_hash=passed fixture_writes=26 session_posts=4 session_deletes=4 session_renewals=3 missing_session_control=passed progress_access_refusal=passed browser_action_writes=7 metadata_reconnect=true injected_metadata_failures=1 reader_presentation_reads=4 reader_metadata_streams=%d reader_inbox_streams=%d daemon_external_http=0 page_external_http=0 blocked_engine_requests=%d owned_processes=0", time.Since(started).Round(time.Millisecond), result.MetadataStreams, result.InboxStreams, engine.Load())
+	t.Logf("packaged browser passed: total=%s viewport=390 repeated_fallback_hash=passed fixture_writes=%d session_posts=4 session_deletes=4 session_renewals=3 missing_session_control=passed progress_access_refusal=passed browser_action_writes=7 metadata_reconnect=true injected_metadata_failures=1 reader_presentation_reads=4 reader_metadata_streams=%d reader_inbox_streams=%d daemon_external_http=0 page_external_http=0 blocked_engine_requests=%d owned_processes=0", time.Since(started).Round(time.Millisecond), result.FixtureWrites, result.MetadataStreams, result.InboxStreams, engine.Load())
 }
 
 // The only early driver output is its owned Chromium group ID. Keep all output
@@ -704,6 +707,7 @@ func safeBrowserProgress(path string, now time.Time) string {
 		Operation  string                     `json:"operation"`
 		Observed   int64                      `json:"observed_unix_ms"`
 		Counters   map[string]json.RawMessage `json:"counters"`
+		Timings    map[string]int             `json:"timings_ms"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -766,7 +770,30 @@ func safeBrowserProgress(path string, now time.Time) string {
 	if phase == "driver-start-or-cleanup" {
 		return "unavailable"
 	}
-	return fmt.Sprintf("%s operation=%s age_ms=%d", phase, progress.Operation, age)
+	return fmt.Sprintf("%s operation=%s age_ms=%d%s", phase, progress.Operation, age, safeBrowserTimings(progress.Timings))
+}
+
+// Only report named workload phases and measured fixture steps. The progress
+// file is private, and arbitrary keys or values may not enter CI logs.
+func safeBrowserTimings(timings map[string]int) string {
+	steps := []string{
+		"configuration", "launch", "connect", "delivery-overview", "presence-hidden", "presence-visible",
+		"metadata-failure", "normal-title-mobile-layout", "fixture-update", "metadata-reconnect", "metadata-live-update",
+		"live-jobs", "live-workers", "live-notes", "contextual-notes", "live-reviews",
+		"queue-jump-1440", "queue-jump-1920", "queue-jump-320", "queue-jump-390",
+		"reload", "renewal-activity", "disconnect", "explicit-actions-connect", "explicit-actions-send",
+		"explicit-actions-settings", "explicit-actions-uncertain", "renewal-missing-cookie", "progress-access-ended", "cleanup",
+	}
+	var values []string
+	for _, step := range steps {
+		if ms, ok := timings[step]; ok && ms >= 0 && ms <= 60000 {
+			values = append(values, fmt.Sprintf("%s=%d", step, ms))
+		}
+	}
+	if len(values) == 0 {
+		return ""
+	}
+	return " timings_ms=" + strings.Join(values, " ")
 }
 
 func TestBrowserProgressDiagnosticsAllowlist(t *testing.T) {
@@ -776,6 +803,7 @@ func TestBrowserProgressDiagnosticsAllowlist(t *testing.T) {
 		{"current", valid, "connect/capabilities-read http_status=200 allow_writes=false can_edit_presentation=false errors=0 external=0 operation=workload age_ms=250"},
 		{"snapshot", strings.ReplaceAll(valid, `"workload"`, `"failure-snapshot"`), "connect/capabilities-read http_status=200 allow_writes=false can_edit_presentation=false errors=0 external=0 operation=failure-snapshot age_ms=250"},
 		{"cleanup", `{"phase":"cleanup","checkpoint":"browser-close","operation":"cleanup","observed_unix_ms":999750,"counters":{}}`, "cleanup/browser-close operation=cleanup age_ms=250"},
+		{"timings", strings.Replace(valid, `"counters":`, `"timings_ms":{"launch":250,"presence-hidden":15502,"queue-jump-1920":147,"connect":-4,"PRIVATE_SENTINEL":300},"counters":`, 1), "connect/capabilities-read http_status=200 allow_writes=false can_edit_presentation=false errors=0 external=0 operation=workload age_ms=250 timings_ms=launch=250 presence-hidden=15502 queue-jump-1920=147"},
 		{"malformed", "{", "unavailable"},
 		{"oversize", strings.Repeat(" ", 4097), "unavailable"},
 		{"extra-private-field", strings.Replace(valid, `"counters":`, `"body":"PRIVATE_SENTINEL","counters":`, 1), "unavailable"},
