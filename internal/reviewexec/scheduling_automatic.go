@@ -699,6 +699,9 @@ func (e *Engine) planAutomaticProject(ctx context.Context, tx *sql.Tx, project, 
 	}
 	c, _, err := readConfiguration(ctx, tx, project)
 	if err != nil {
+		if isStoredUnavailable(err, storedConfigurationHistory) {
+			return nil, &automaticProjectStateError{err}
+		}
 		var failure *core.Error
 		if errors.As(err, &failure) && failure.Code == "reviews_unconfigured" {
 			traceReason(ctx, "reviews_unconfigured")

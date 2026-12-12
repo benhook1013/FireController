@@ -1195,6 +1195,14 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, schemaInventoryError(ctx)
 		}
 	}
+	if versions["review_intent_rebindings"] == 0 {
+		// Startup installs these exact schema objects for authentic predecessors.
+		var occupied bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name) IN (
+			'review_intent_rebindings','review_intent_root'))`).Scan(&occupied); err != nil || occupied {
+			return nil, schemaInventoryError(ctx)
+		}
+	}
 	for _, item := range []struct {
 		domain      string
 		definitions []string
