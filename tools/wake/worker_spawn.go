@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,10 +22,28 @@ type workerLaunchService interface {
 }
 
 func followWorkerLaunches(ctx context.Context, host string, roots []string, service workerLaunchService) {
+	missingRoute := false
 	for ctx.Err() == nil {
 		id, err := service.NextWorkerLaunch(ctx, host)
-		if err == nil && id != "" {
-			err = deliverWorkerLaunch(ctx, service, host, id, roots, startWorkerChat)
+		if ctx.Err() != nil {
+			return
+		}
+		var failure *client.Error
+		if errors.As(err, &failure) && failure.Status == http.StatusNotFound && failure.Code == "unsupported_operation" {
+			if !missingRoute {
+				log.Print("WARNING: FireController worker launch route unavailable; retrying every 5 minutes")
+				missingRoute = true
+			}
+			if !hostWakeWait(ctx, 5*time.Minute) {
+				return
+			}
+			continue
+		}
+		if err == nil {
+			missingRoute = false
+			if id != "" {
+				err = deliverWorkerLaunch(ctx, service, host, id, roots, startWorkerChat)
+			}
 		}
 		if err != nil && ctx.Err() == nil {
 			log.Printf("worker launch %s: %s", id, describe(err))

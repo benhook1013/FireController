@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -130,13 +131,54 @@ func loadConfig(path string) (*Config, error) {
 	case err != nil:
 		return nil, err
 	default:
-		decoder := json.NewDecoder(bytes.NewReader(data))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(c); err != nil {
+		var unknown []string
+		c, unknown, err = decodeConfig(data)
+		for _, name := range unknown {
+			log.Printf("WARNING: unknown field %q ignored; upgrade fc-wake", name)
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
 	return c, c.validate()
+}
+
+// Ignore future top-level settings while still strictly decoding the known
+// values and any nested settings understood by this binary.
+func decodeConfig(data []byte) (*Config, []string, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, nil, err
+	}
+	known := map[string]bool{}
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[Config]()) {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			known[name] = true
+		}
+	}
+	var unknown []string
+	for name := range fields {
+		if !known[strings.ToLower(name)] {
+			unknown = append(unknown, name)
+			delete(fields, name)
+		}
+	}
+	sort.Strings(unknown)
+	if len(unknown) > 0 {
+		var err error
+		data, err = json.Marshal(fields)
+		if err != nil {
+			return nil, unknown, err
+		}
+	}
+	c := &Config{}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(c); err != nil {
+		return nil, unknown, err
+	}
+	return c, unknown, nil
 }
 
 func (c *Config) validate() error {

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -43,5 +46,41 @@ func TestDiscoverKeepsDuplicateProfilesAsCandidates(t *testing.T) {
 	}
 	if _, _, moved := c.Workers[1].rotate(); moved {
 		t.Fatal("single-profile worker rotated")
+	}
+}
+
+func TestLoadConfigWarnsOnUnknownTopLevelFields(t *testing.T) {
+	var warnings bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&warnings)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"host":"configured","future_setting":{"private":"fixture-value"},"settle_seconds":7}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := loadConfig(path)
+	if err != nil || config.Host != "configured" || config.SettleSeconds != 7 {
+		t.Fatalf("expected valid known settings to survive: %+v, %v", config, err)
+	}
+	got := warnings.String()
+	if strings.Count(got, `WARNING: unknown field "future_setting" ignored; upgrade fc-wake`) != 1 || strings.Contains(got, "fixture-value") {
+		t.Fatalf("unexpected config warning: %s", got)
+	}
+}
+
+func TestLoadConfigRejectsInvalidKnownFields(t *testing.T) {
+	for _, data := range []string{
+		`{"settle_seconds":"fast"}`,
+		`{"settle_seconds":-1}`,
+		`{"quiet_hours":{"start":"09:00","end":"18:00","invalid_nested":1}}`,
+		`{"spawn_roots":{"invalid":[]},"host_wake_profiles":["manager"]}`,
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadConfig(path); err == nil {
+			t.Errorf("invalid known setting accepted: %s", data)
+		}
 	}
 }

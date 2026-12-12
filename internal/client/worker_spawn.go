@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -61,7 +62,7 @@ func (c *Client) NextWorkerLaunch(ctx context.Context, host string) (string, err
 		return "", validation()
 	}
 	err := c.requestBoundedOptions(ctx, http.MethodGet, c.projectPath("wake", "launches", "next"),
-		url.Values{"host": {host}}, true, "", nil, 200, false, &result, 4096, decodeResponse, &sourceWaitOptions{seconds: workerspawn.HostWaitSeconds})
+		url.Values{"host": {host}}, true, "", nil, 200, false, &result, 4096, decodeResponse, &sourceWaitOptions{seconds: workerspawn.HostWaitSeconds, workerLaunch: true})
 	if err != nil {
 		return "", err
 	}
@@ -69,6 +70,24 @@ func (c *Client) NextWorkerLaunch(ctx context.Context, host string) (string, err
 		return "", invalidResponse()
 	}
 	return result.LaunchID, nil
+}
+
+// workerLaunchRouterRefusal identifies the two native router fallbacks after
+// the response envelope and not_found code have already been validated.
+func workerLaunchRouterRefusal(data []byte) bool {
+	var response serviceFailure
+	if json.Unmarshal(data, &response) != nil {
+		return false
+	}
+	switch response.Error.Message {
+	case "This browser resource is unavailable.", "This API capability is unavailable.":
+		return true
+	}
+	return false
+}
+
+func workerLaunchRouteUnavailable() error {
+	return fail("unsupported_operation", "The service does not expose the worker launch queue.", "Upgrade the FireController server to a release with worker spawning.", http.StatusNotFound)
 }
 
 func (c *Client) ClaimWorkerLaunch(ctx context.Context, id, host, key string) (workerspawn.Claim, error) {

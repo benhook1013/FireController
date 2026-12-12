@@ -1,11 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/workerspawn"
@@ -78,4 +85,49 @@ func TestWorkerLaunchHostDelivery(t *testing.T) {
 			}
 		})
 	}
+}
+
+type workerLaunchQueueFixture struct {
+	workerLaunchFixture
+	next func() (string, error)
+}
+
+func (f *workerLaunchQueueFixture) NextWorkerLaunch(context.Context, string) (string, error) {
+	return f.next()
+}
+
+func TestWorkerLaunchUnavailableRouteBackoffAndRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		missing := &client.Error{Status: http.StatusNotFound, Code: "unsupported_operation"}
+		projectMissing := &client.Error{Status: http.StatusNotFound, Code: "not_found"}
+		responses := []error{missing, missing, projectMissing, missing, nil, missing}
+		want := []time.Duration{0, 5 * time.Minute, 10 * time.Minute, 10*time.Minute + 5*time.Second, 15*time.Minute + 5*time.Second, 15*time.Minute + 5*time.Second}
+		var logOutput bytes.Buffer
+		previous := log.Writer()
+		log.SetOutput(&logOutput)
+		defer log.SetOutput(previous)
+
+		start := time.Now()
+		var times []time.Duration
+		f := &workerLaunchQueueFixture{
+			next: func() (string, error) {
+				i := len(times)
+				if i == len(responses) {
+					cancel()
+					return "", nil
+				}
+				times = append(times, time.Since(start))
+				return "", responses[i]
+			},
+		}
+		followWorkerLaunches(ctx, "workstation", nil, f)
+		if !slices.Equal(times, want) {
+			t.Fatalf("polls at %v, want %v", times, want)
+		}
+		if got := strings.Count(logOutput.String(), "worker launch route unavailable"); got != 2 {
+			t.Fatalf("expected one warning per unsupported interval, got %d: %s", got, logOutput.String())
+		}
+	})
 }

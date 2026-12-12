@@ -47,7 +47,7 @@ A routine bound to a claude.ai project chat is not listed at claude.ai/code/rout
 
 ## Start a chat for a new worker
 
-Enable the project on the machine that will run the chats. Merge `spawn_roots` and the existing manager login into the user service's wake configuration (default `~/.config/firecontroller/wake/config.json`), then restart `fc-wake`. Use the instance and project IDs from the manager's verified `doctor` result.
+Install or upgrade `fc-wake` before adding a new config field. A managed deploy with `deploy.py` refreshes the installed helper. Then merge `spawn_roots` and the existing manager login into the wake configuration on the launch machine (default `~/.config/firecontroller/wake/config.json`). Run the installed `fc-wake -check` against that config before restarting the user service. The check rejects invalid known values and warns about unknown top-level fields, which the helper ignores. Use the instance and project IDs from the manager's verified `doctor` result.
 
 ```json
 {

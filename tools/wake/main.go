@@ -31,7 +31,7 @@ func main() {
 	home, _ := os.UserHomeDir()
 	configPath := flag.String("config", filepath.Join(home, ".config", "firecontroller", "wake", "config.json"), "local settings (optional)")
 	profilesDir := flag.String("profiles", filepath.Join(profile.ConfigDirectory(environ()), "firecontroller"), "directory holding worker profiles")
-	check := flag.Bool("check", false, "list the workers found and where each lives, then exit")
+	check := flag.Bool("check", false, "validate local configuration, list the workers found and where each lives, then exit")
 	testWake := flag.String("test-wake", "", "deliver one wake to the named worker's chat now, then exit")
 	launch := flag.Bool("launch", false, "start a new chat (-kind codex|claude, -cwd, -name, -message-file, optional -model, -effort; claude also -permission-mode), print its ID, then exit")
 	launchKind := flag.String("kind", "codex", "with -launch: codex (shared Codex app-server) or claude (background Claude Code session with Remote Control)")

@@ -404,6 +404,7 @@ func (c *Client) requestBounded(ctx context.Context, method string, segments []s
 // transport state remain unchanged.
 type sourceWaitOptions struct {
 	reviewWatch        bool // Recognize only the old router's exact plain 404 for this read.
+	workerLaunch       bool // Recognize old router 404s on the host launch queue.
 	deploymentDraining *bool
 	queuedCause        *string
 	queuedReservation  **queuedReservation
@@ -598,9 +599,12 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		return fail("redirect_rejected", "The service attempted an unsupported redirect.", "Configure the final service address; credentials are not forwarded through redirects.", response.StatusCode)
 	}
 	media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if wait != nil && wait.reviewWatch && response.StatusCode == http.StatusNotFound && err == nil && media == "text/plain" && response.Header.Get("Content-Encoding") == "" {
+	if wait != nil && (wait.reviewWatch || wait.workerLaunch) && response.StatusCode == http.StatusNotFound && err == nil && media == "text/plain" && response.Header.Get("Content-Encoding") == "" {
 		body, readErr := io.ReadAll(io.LimitReader(response.Body, 64))
 		if readErr == nil && string(body) == "404 page not found\n" {
+			if wait.workerLaunch {
+				return workerLaunchRouteUnavailable()
+			}
 			return fail("unsupported_operation", "Review watch is unavailable at this service route.", "Use matching deployed server and client releases; reconnect an older MCP session after installation. No review watch is active. Existing reviews operations and reviews operation reads remain available.", http.StatusNotFound)
 		}
 		return invalidResponse()
@@ -659,10 +663,14 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		if mutation {
 			return unknownRequest("unexpected_status", operation, "returned an unexpected status", response.StatusCode)
 		}
-		failure, _ := c.serviceError(data, response.StatusCode)
+		failure, valid := c.serviceError(data, response.StatusCode)
+		if valid && wait != nil && wait.workerLaunch && response.StatusCode == http.StatusNotFound &&
+			failure.Code == "not_found" && workerLaunchRouterRefusal(data) {
+			return workerLaunchRouteUnavailable()
+		}
 		return failure
 	}
-	if wait != nil {
+	if wait != nil && wait.status != nil {
 		*wait.status = response.StatusCode
 	}
 	if wait != nil && wait.ciWatchChange && (len(response.Header.Values("X-FC-CI-Watch")) != 1 || response.Header.Get("X-FC-CI-Watch") != "change-v3") {
