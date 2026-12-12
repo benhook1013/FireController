@@ -1,10 +1,10 @@
 # Worker wake-ups
 
-**In short:** when one of your agents gets a new message, or one of its jobs becomes ready to start, FireController can wake that agent's chat so it picks the work up without you typing anything. It works with Codex chats, Claude Code sessions and claude.ai routines; a ChatGPT dot is woken by the server itself through [remote MCP events](remote-mcp.md#events). To use it, run the [wake helper](https://github.com/benhook1013/FireController/blob/de6ea701dea7666c2af2e8d7100c62da87d2e15a/tools/wake/README.md) on the machine where the chats run, and have each chat claim its wake-ups once when it starts. The rest of this page is the detailed reference.
+**In short:** when one of your agents gets a new message, or one of its jobs becomes ready to start, FireController can wake that agent's chat so it picks the work up without you typing anything. It works with Codex chats, Claude Code sessions and claude.ai routines; a ChatGPT dot is woken by the server itself through [remote MCP events](remote-mcp.md#events). To use it, run the [wake helper](https://github.com/benhook1013/FireController/blob/5f2cd64a43091de81c780c95e43a547c1561e0c9/tools/wake/README.md) on the machine where the chats run, and have each chat claim its wake-ups once when it starts. The rest of this page is the detailed reference.
 
 ## Implementation status
 
-The wake location store, its API, typed client and MCP tools are implemented. The local helper `fc-wake` in [tools/wake](https://github.com/benhook1013/FireController/blob/de6ea701dea7666c2af2e8d7100c62da87d2e15a/tools/wake/README.md) wakes Codex chats, Claude Code sessions and claude.ai sessions. Codex workers without a local profile are woken by a host helper that holds one project-manager login.
+The wake location store, its API, typed client and MCP tools are implemented. The local helper `fc-wake` in [tools/wake](https://github.com/benhook1013/FireController/blob/5f2cd64a43091de81c780c95e43a547c1561e0c9/tools/wake/README.md) wakes Codex chats, Claude Code sessions and claude.ai sessions. Codex workers without a local profile are woken by a host helper that holds one project-manager login.
 
 ## Wake location
 
