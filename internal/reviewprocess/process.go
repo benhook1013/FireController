@@ -767,10 +767,10 @@ func (r *Runner) runWithCompletion(ctx context.Context, directory string, args [
 	}
 	waited = true
 	groupAbsent, cleanupErr := cleanup()
-	// An internal deadline must cover group-exit proof, but never the
-	// deferred HOME release that follows a completed command.
-	if collectedErr == nil && errors.Is(commandCtx.Err(), context.DeadlineExceeded) {
-		collectedErr = context.DeadlineExceeded
+	// Cancellation and the internal deadline cover group-exit proof, but
+	// never the deferred HOME release after the completion boundary.
+	if collectedErr == nil {
+		collectedErr = commandCtx.Err()
 	}
 	code := 0
 	if err != nil {

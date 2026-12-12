@@ -345,7 +345,11 @@ func TestPruneContinuationBudgetsIndependentDestinationCollisions(t *testing.T) 
 	defer c.close()
 	seen := make(map[string]int)
 	allow := func(_ context.Context, id string) (bool, error) { seen[id]++; return true, nil }
-	if n, err := pruneCheckouts(t.Context(), root, &c, allow); n != 0 || !errors.Is(err, errConflict) || len(seen) != 16 {
+	// Both traversals count names against the shared scan budget. The retired
+	// traversal sees all 34 names; of the first 30 names in the ordinary
+	// traversal, at least 13 are candidates, in filesystem-dependent order.
+	// The 16-attempt limit still caps the batch regardless of that order.
+	if n, err := pruneCheckouts(t.Context(), root, &c, allow); n != 0 || !errors.Is(err, errConflict) || len(seen) < 13 || len(seen) > 16 {
 		t.Fatalf("first collision batch: %d %v, consulted %d", n, err, len(seen))
 	}
 	if n, err := pruneCheckouts(t.Context(), root, &c, allow); n != 0 || !errors.Is(err, errConflict) || len(seen) != 17 {

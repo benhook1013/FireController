@@ -53,16 +53,24 @@ describe('live private project views', () => {
     } finally { f.close(); }
   });
 
-  it('refreshes only the scoped Jobs list after a coordination import', async () => {
+  it('refreshes scoped Jobs and open threads after a coordination import', async () => {
     const f = fixture();
     const jobs = f.add(['jobs', '', false, '']);
+    const thread = f.add(['thread', 'conversation_open', '']);
+    const inactive = f.add(['thread', 'conversation_closed', ''], false);
     const inbox = f.add(['inbox', '']);
-    const other = f.add(['jobs', '', false, ''], true, ['fc', 'session', 'instance', 'other', 'worker']);
+    const other = f.add(['thread', 'conversation_open', ''], true, ['fc', 'session', 'instance', 'other', 'worker']);
     try {
       await refreshProjectMetadata(f.client, key, page([{ event_type: 'coordination.imported', resource_id: 'project' }]), new AbortController().signal);
       expect(jobs.reads()).toBe(1);
-      expect(inbox.reads()).toBe(0);
-      expect(other.reads()).toBe(0);
+      expect(thread.reads()).toBe(1);
+      expect(thread.state()?.data).toBe('committed');
+      expect(inactive.reads()).toBe(0);
+      expect(inactive.state()?.isInvalidated).toBe(true);
+      for (const query of [inbox, other]) {
+        expect(query.reads()).toBe(0);
+        expect(query.state()?.isInvalidated).toBe(false);
+      }
     } finally { f.close(); }
   });
 
@@ -96,17 +104,26 @@ describe('live private project views', () => {
     const f = fixture();
     const active = ['jobs', 'workers', 'notes', 'map'].map(domain => f.add([domain, '']));
     const reviews = f.add(['reviews', 'current', 'queue', '']);
+    const thread = f.add(['thread', 'conversation_open', '']);
+    const inactiveThread = f.add(['thread', 'conversation_closed', ''], false);
+    const otherProjectThread = f.add(['thread', 'conversation_open', ''], true, ['fc', 'session', 'instance', 'other', 'worker']);
     const inactiveBody = f.add(['note', 'not_open'], false);
     const immutable = f.add(['map-revision', 'entry_one', 1]);
     const inbox = f.add(['inbox', '']);
     try {
       await refreshProjectMetadata(f.client, key, undefined, new AbortController().signal);
-      for (const query of [...active, reviews]) expect(query.reads()).toBe(1);
+      for (const query of [...active, reviews, thread]) expect(query.reads()).toBe(1);
       expect(inactiveBody.reads()).toBe(0); expect(inactiveBody.state()?.isInvalidated).toBe(true);
-      for (const query of [immutable, inbox]) expect(query.reads()).toBe(0);
+      expect(thread.state()?.data).toBe('committed');
+      expect(inactiveThread.reads()).toBe(0);
+      expect(inactiveThread.state()?.isInvalidated).toBe(true);
+      for (const query of [immutable, inbox, otherProjectThread]) {
+        expect(query.reads()).toBe(0);
+        expect(query.state()?.isInvalidated).toBe(false);
+      }
       const canceled = new AbortController(); canceled.abort();
       await refreshProjectMetadata(f.client, key, undefined, canceled.signal);
-      for (const query of [...active, reviews]) expect(query.reads()).toBe(1);
+      for (const query of [...active, reviews, thread]) expect(query.reads()).toBe(1);
     } finally { f.close(); }
   });
 

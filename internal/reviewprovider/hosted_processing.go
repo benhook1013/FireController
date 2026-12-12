@@ -91,7 +91,10 @@ func parseHostedProcessing(body string) (run, head string, ok bool) {
 			return "", "", false
 		}
 		value := strings.TrimPrefix(lines[p.at], prefix)
-		if !validPlainText(value, 1000) || strings.TrimSpace(value) == "" {
+		// Configuration values cannot change the visibility of the run
+		// identity or comparison that follows this block.
+		if !validPlainText(value, 1000) || strings.TrimSpace(value) == "" ||
+			strings.Contains(value, "<!--") || strings.Contains(value, "-->") {
 			return "", "", false
 		}
 		switch prefix {

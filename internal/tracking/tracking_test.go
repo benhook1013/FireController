@@ -526,6 +526,40 @@ func TestTrackingSnapshotDepthAndEmbeddedRevision(t *testing.T) {
 	}
 }
 
+func TestItemContinuationSeeksAcrossEqualPositions(t *testing.T) {
+	f := setup(t)
+	for _, item := range []struct {
+		key      string
+		position int
+		status   string
+	}{
+		{"tail", 20, "active"},
+		{"beta", 10, "active"},
+		{"omitted", 10, "done"},
+		{"alpha", 10, "active"},
+	} {
+		f.receipt(f.call("PUT", f.base()+"/items/"+item.key, f.writer, map[string]any{
+			"item": map[string]any{"title": item.key, "position": item.position, "status": item.status},
+		}), 1, "created")
+	}
+	path := f.base() + "/items?limit=1&status=active"
+	cursor := ""
+	expected := []string{"alpha", "beta", "tail"}
+	for i, key := range expected {
+		var page tracking.Page[tracking.ItemSummary]
+		query := path
+		if cursor != "" {
+			query += "&cursor=" + url.QueryEscape(cursor)
+		}
+		f.decode(f.call("GET", query, f.reader, nil), 200, &page)
+		if len(page.Items) != 1 || page.Items[0].Key != key ||
+			page.HasMore != (i < len(expected)-1) || (page.Cursor != "") != page.HasMore {
+			t.Fatalf("page %d for %s: %+v", i+1, key, page)
+		}
+		cursor = page.Cursor
+	}
+}
+
 func TestLongLinkFilterContinuation(t *testing.T) {
 	f := setup(t)
 	target := "https://example.test/?x=" + strings.Repeat("&", 800)

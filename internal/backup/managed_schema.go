@@ -7,6 +7,10 @@ import (
 )
 
 const managedRetentionDomain = "managed_backup_retention"
+const managedUnusableDomain = "managed_backup_unusable"
+
+// Keep this definition identical to the additive develop ledger format.
+const managedUnusableSchemaSQL = `CREATE TABLE managed_backup_unusable(bundle_id TEXT PRIMARY KEY,destination TEXT NOT NULL,source_instance_id TEXT NOT NULL,manifest_sha256 TEXT NOT NULL,reason TEXT NOT NULL CHECK(reason IN ('missing','corrupt')),recorded_at TEXT NOT NULL)`
 
 const managedRetentionSchemaSQL = `CREATE TABLE managed_backup_retention_scopes (source_instance_id TEXT NOT NULL,destination TEXT NOT NULL,pending INTEGER NOT NULL CHECK(pending IN (0,1)),PRIMARY KEY(source_instance_id,destination)) WITHOUT ROWID`
 
@@ -29,5 +33,8 @@ func EnsureManagedSchema(ctx context.Context, store *core.Store) error {
 	}); err != nil {
 		return err
 	}
-	return store.EnsureSchema(ctx, managedRetentionDomain, []string{managedRetentionSchemaSQL})
+	if err := store.EnsureSchema(ctx, managedRetentionDomain, []string{managedRetentionSchemaSQL}); err != nil {
+		return err
+	}
+	return store.EnsureSchema(ctx, managedUnusableDomain, []string{managedUnusableSchemaSQL})
 }

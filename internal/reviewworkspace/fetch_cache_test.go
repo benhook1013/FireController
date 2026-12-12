@@ -552,9 +552,8 @@ func TestFetchCanceledDuringCachedClosureDoesNotAllocateScratch(t *testing.T) {
 	if err := <-result; entered != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("did not cancel in cached object closure: %v, %v", entered, err)
 	}
-	dirs, err := fetchScratchDirs(filepath.Join(f.manager.root, "fetch-scratch"))
-	if err != nil || len(dirs) != 0 {
-		t.Fatalf("cancellation before a writer allocated a quarantine slot: %v %v", dirs, err)
+	if _, err := os.Lstat(filepath.Join(f.manager.root, "fetch-scratch")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancellation before a writer created scratch: %v", err)
 	}
 }
 
