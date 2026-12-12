@@ -119,6 +119,28 @@ func TestRestackOnlyAConflictBlocksTheOwner(t *testing.T) {
 	}
 	walk("i", 2)
 	tried = tried[:2]
+	// A front waiting on a stale ancestor gets that ancestor restacked, even
+	// one further up the walk (#167 behind #140, 12 Dec 2026); a front
+	// waiting on anything else restacks nothing.
+	ancestor := func(fingerprint, reason string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"sequence":0,"phase":"selection","outcome":"held","reason":"predecessor_unfinished","candidates":[{"pull_number":2,"head_sha":"%s","outcome":"held","reason":"predecessor_unfinished","blocking_pull_number":5},{"pull_number":5,"head_sha":"%s","outcome":"held","reason":"%s"}],"first_seen_at":"","last_seen_at":"","occurrences":0}`, head, other, reason)
+		admissionSQL(t, f, `INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,'hosted','selection',?,?,?,?,1)`, attemptProject, fingerprint, body, stamp(), stamp())
+	}
+	clear(restacks.last)
+	ancestor("j", "pull_draft")
+	f.e.restackPass(t.Context(), io.Discard)
+	if len(tried) != 2 {
+		t.Fatal("restacked behind a front that no restack can free", tried[2:])
+	}
+	clear(restacks.last)
+	ancestor("k", "parent_moved")
+	f.e.restackPass(t.Context(), io.Discard)
+	if len(tried) != 3 || tried[2].PullNumber != 5 || tried[2].Head != other || tried[2].Reason != "parent_moved" {
+		t.Fatal("the stale ancestor holding the front was not restacked", tried[2:])
+	}
+	walk("l", 2)
+	tried = tried[:2]
 	// An agent's running review leaves the PR alone.
 	clear(restacks.last)
 	f.start(t, attemptProject, f.enqueue(t, attemptProject, "restack-busy", "hosted", 2, 1))

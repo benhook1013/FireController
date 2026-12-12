@@ -65,7 +65,9 @@ func BlockedPulls(ctx context.Context, tx *sql.Tx, since time.Time) ([]BlockedPu
 // the first PR in the lane's walk that still owes a review and is not the one
 // under review. PRs further up a stack wait, unrestacked and silent, until
 // they reach the front, so one parent fix does not rebase and re-run CI on
-// the whole stack.
+// the whole stack. When the front itself waits on a stale ancestor
+// (predecessor_unfinished), that ancestor counts instead, even if it owes no
+// review of its own: otherwise nothing ever restacks it and the lane stalls.
 func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []string, frontOnly bool) ([]BlockedPull, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT h.project_id,p.name,p.github_repository_id,h.channel,h.body FROM review_selection_decision_history h JOIN projects p ON p.id=h.project_id
  WHERE h.sequence IN (SELECT max(sequence) FROM review_selection_decision_history WHERE phase='selection' GROUP BY project_id,channel)
@@ -78,8 +80,16 @@ func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []s
 		repository             int64
 		candidate              SelectionCandidateDecision
 		walk                   []SelectionCandidateDecision
+		// blocksFront marks a stale ancestor holding the lane's front.
+		blocksFront bool
 	}
 	var found []held
+	type lane struct {
+		project, name, channel string
+		repository             int64
+		walk                   []SelectionCandidateDecision
+	}
+	var lanes []lane
 	for rows.Next() {
 		var project, name, channel, body string
 		var repository sql.NullInt64
@@ -93,39 +103,68 @@ func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []s
 		}
 		for _, c := range decision.Candidates {
 			if c.Outcome == "held" && slices.Contains(holds, c.Reason) && sha.MatchString(c.HeadSHA) {
-				found = append(found, held{project, name, channel, repository.Int64, c, decision.Candidates})
+				found = append(found, held{project: project, name: name, channel: channel, repository: repository.Int64, candidate: c, walk: decision.Candidates})
 			}
 		}
+		lanes = append(lanes, lane{project, name, channel, repository.Int64, decision.Candidates})
 	}
 	if err = rows.Close(); err != nil {
 		return nil, err
 	}
-	var out []BlockedPull
-	for _, h := range found {
-		// No review owed on this lane: the merge gate still enforces the
-		// stack, so an idle PR's stale base troubles nobody yet.
-		state, err := channelProgress(ctx, tx, h.project, h.repository, h.candidate.PullNumber, h.channel)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			continue // Unreadable progress proves nothing owed; next check retries.
+	fronts := map[string]int64{}
+	front := func(project string, repository int64, channel string, walk []SelectionCandidateDecision) (int64, error) {
+		key := project + "/" + channel
+		if number, ok := fronts[key]; ok {
+			return number, nil
 		}
-		if state.RoundsConfigured && state.RoundsComplete || !state.RoundsConfigured && state.Covered {
-			continue
-		}
-		if frontOnly && slices.Contains(restackHolds, h.candidate.Reason) {
-			front, err := laneFront(ctx, tx, h.project, h.repository, h.channel, h.walk)
+		number, err := laneFront(ctx, tx, project, repository, channel, walk)
+		fronts[key] = number
+		return number, err
+	}
+	if frontOnly {
+		for _, l := range lanes {
+			number, err := front(l.project, l.repository, l.channel, l.walk)
 			if err != nil {
 				return nil, err
 			}
-			if front != h.candidate.PullNumber {
+			if blocker, ok := staleAncestorOfFront(l.walk, number, holds); ok {
+				found = append(found, held{project: l.project, name: l.name, channel: l.channel, repository: l.repository, candidate: blocker, walk: l.walk, blocksFront: true})
+			}
+		}
+	}
+	var out []BlockedPull
+	for _, h := range found {
+		// No review owed on this lane: the merge gate still enforces the
+		// stack, so an idle PR's stale base troubles nobody yet. A stale
+		// ancestor holding the lane's front troubles that front, so it
+		// counts whatever it owes itself.
+		if !h.blocksFront {
+			state, err := channelProgress(ctx, tx, h.project, h.repository, h.candidate.PullNumber, h.channel)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue // Unreadable progress proves nothing owed; next check retries.
+			}
+			if state.RoundsConfigured && state.RoundsComplete || !state.RoundsConfigured && state.Covered {
+				continue
+			}
+		}
+		if !h.blocksFront && frontOnly && slices.Contains(restackHolds, h.candidate.Reason) {
+			number, err := front(h.project, h.repository, h.channel, h.walk)
+			if err != nil {
+				return nil, err
+			}
+			if number != h.candidate.PullNumber {
 				continue
 			}
 		}
 		i := slices.IndexFunc(out, func(b BlockedPull) bool {
 			return b.ProjectID == h.project && b.PullNumber == h.candidate.PullNumber && b.Head == h.candidate.HeadSHA && b.Reason == h.candidate.Reason
 		})
+		if i >= 0 && slices.Contains(out[i].Lanes, h.channel) {
+			continue
+		}
 		if i < 0 {
 			out = append(out, BlockedPull{ProjectID: h.project, ProjectName: h.name, PullNumber: h.candidate.PullNumber, Head: h.candidate.HeadSHA, Reason: h.candidate.Reason})
 			i = len(out) - 1
@@ -245,4 +284,23 @@ func laneFront(ctx context.Context, tx *sql.Tx, project string, repository int64
 		return c.PullNumber, nil
 	}
 	return 0, nil
+}
+
+// staleAncestorOfFront returns the walk candidate a lane's front waits on when
+// the front is held predecessor_unfinished behind a PR that is itself held for
+// one of holds (its own base is stale). Restacking that ancestor is the only
+// way the front can move; nothing else in the stack is touched.
+func staleAncestorOfFront(walk []SelectionCandidateDecision, front int64, holds []string) (SelectionCandidateDecision, bool) {
+	if front == 0 {
+		return SelectionCandidateDecision{}, false
+	}
+	i := slices.IndexFunc(walk, func(c SelectionCandidateDecision) bool { return c.PullNumber == front })
+	if i < 0 || walk[i].Outcome != "held" || walk[i].Reason != "predecessor_unfinished" || walk[i].BlockingPullNumber <= 0 {
+		return SelectionCandidateDecision{}, false
+	}
+	j := slices.IndexFunc(walk, func(c SelectionCandidateDecision) bool { return c.PullNumber == walk[i].BlockingPullNumber })
+	if j < 0 || walk[j].Outcome != "held" || !slices.Contains(holds, walk[j].Reason) || !sha.MatchString(walk[j].HeadSHA) {
+		return SelectionCandidateDecision{}, false
+	}
+	return walk[j], true
 }
