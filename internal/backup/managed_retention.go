@@ -115,24 +115,16 @@ func (m *Manager) managedDestinationWitness(ctx context.Context, missingID strin
 	}
 	rows, err := m.store.DB().QueryContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state
 		FROM managed_backup_bundles WHERE id<>? AND destination=? AND source_instance_id=? AND state='retained'`+eligibleManagedKeeperSQL+`
-		ORDER BY sequence DESC LIMIT 8`, missingID, root, m.store.InstanceID())
+		ORDER BY sequence DESC`, missingID, root, m.store.InstanceID())
 	if err != nil {
 		return nil, unavailable()
 	}
 	defer rows.Close()
-	var candidates []ownedBundle
+	// Stream until the first genuine witness under the phase deadline;
+	// absent roots do not use up the opportunities for verification.
 	for rows.Next() {
 		var b ownedBundle
-		if err := rows.Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state); err != nil {
-			return nil, unavailable()
-		}
-		candidates = append(candidates, b)
-	}
-	if rows.Err() != nil || rows.Close() != nil {
-		return nil, unavailable()
-	}
-	for _, b := range candidates {
-		if ctx.Err() != nil {
+		if err := rows.Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state); err != nil || ctx.Err() != nil {
 			return nil, unavailable()
 		}
 		if _, _, err := m.verifyOwnedBundle(ctx, b); err != nil {

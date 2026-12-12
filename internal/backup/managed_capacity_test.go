@@ -154,6 +154,13 @@ func TestManagedUnavailableDestinationDoesNotRecordMissingCopies(t *testing.T) {
 	if err := m.retain(t.Context()); err == nil {
 		t.Fatal("unavailable destination was treated as a verified inventory")
 	}
+	// A directory for the newest receipt is not an intact witness when
+	// an older retained root is missing.
+	newest := retainedIntegrityBundles(t, m)[0]
+	empty := filepath.Join(root, newest.id)
+	if err := os.Mkdir(empty, 0700); err != nil {
+		t.Fatal(err)
+	}
 	create := m.create
 	m.create = func(context.Context, *core.Store, string, string) (createdBundle, error) {
 		t.Fatal("unavailable destination admitted backup creation")
@@ -165,6 +172,9 @@ func TestManagedUnavailableDestinationDoesNotRecordMissingCopies(t *testing.T) {
 	var count int
 	if err := f.store.DB().QueryRow("SELECT count(*) FROM managed_backup_unusable").Scan(&count); err != nil || count != 0 {
 		t.Fatal("unavailable destination changed keeper custody", count, err)
+	}
+	if err := os.Remove(empty); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Remove(root); err != nil {
 		t.Fatal(err)
