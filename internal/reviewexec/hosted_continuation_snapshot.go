@@ -34,12 +34,25 @@ func HostedContinuationSchemaStatements() []string {
 }
 func scanContinuation(row interface{ Scan(...any) error }) (*hostedContinuation, error) {
 	c := new(hostedContinuation)
-	err := row.Scan(&c.Root, &c.Project, &c.Operation, &c.Revision, &c.Capture, &c.AnchorJSON, &c.Scheduling, &c.Configuration, &c.Policy, &c.Event, &c.Due, &c.Selection, &c.Child)
+	var revision, scheduling, configuration, policy, event any
+	err := row.Scan(&c.Root, &c.Project, &c.Operation, &revision, &c.Capture, &c.AnchorJSON, &scheduling, &configuration, &policy, &event, &c.Due, &c.Selection, &c.Child)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	// Preserve the SQLite storage type without converting malformed retained
+	// numbers through Scan. Actual read errors still take the path above.
+	for field, raw := range []struct {
+		value *int64
+		raw   any
+	}{{&c.Revision, revision}, {&c.Scheduling, scheduling}, {&c.Configuration, configuration}, {&c.Policy, policy}, {&c.Event, event}} {
+		n, ok := raw.raw.(int64)
+		if !ok || n < 1 || field == 0 && n <= 2 {
+			return nil, waitUnavailable()
+		}
+		*raw.value = n
 	}
 	if !hash.MatchString(c.Capture) || json.Unmarshal([]byte(c.AnchorJSON), &c.Anchor) != nil || !validEvidenceAnchor(c.Anchor) || encoded(c.Anchor) != c.AnchorJSON {
 		return nil, waitUnavailable()
@@ -87,8 +100,8 @@ func ValidateHostedContinuationsSnapshot(ctx context.Context, tx *sql.Tx) error 
 		if a.OperationID != o.ID || a.Anchor == nil || encoded(*a.Anchor) != c.AnchorJSON || o.Channel != "hosted" || a.Revision < c.Revision || o.ConfigurationRevision != c.Configuration || o.PolicyRevision != c.Policy {
 			return waitUnavailable()
 		}
-		var capture string
-		if err := tx.QueryRowContext(ctx, `SELECT capture_sha256 FROM review_hosted_observations WHERE attempt_id=? ORDER BY position DESC LIMIT 1`, c.Root).Scan(&capture); err != nil {
+		capture, err := latestHostedContinuationCapture(ctx, tx, c.Root)
+		if err != nil {
 			return waitDependencyError(err)
 		}
 		if capture != c.Capture {
@@ -97,13 +110,20 @@ func ValidateHostedContinuationsSnapshot(ctx context.Context, tx *sql.Tx) error 
 		if err := validateContinuationAudit(ctx, tx, c); err != nil {
 			return err
 		}
-		var state, reason, external string
+		var state, reason, external, releasedAt string
 		var n int
-		if err = tx.QueryRowContext(ctx, `SELECT state,reason,external_id FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, c.Root, c.Revision).Scan(&state, &reason, &external); err != nil {
-			return err
+		if err = tx.QueryRowContext(ctx, `SELECT state,reason,external_id,created_at FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, c.Root, c.Revision).Scan(&state, &reason, &external, &releasedAt); err != nil {
+			return waitDependencyError(err)
 		}
 		if state != "failed" || reason != HostedFinishedIncompleteReason || external != a.ExternalID {
 			return waitUnavailable()
+		}
+		if err = validateHostedContinuationTrigger(ctx, tx, a, o, c.Revision, releasedAt); err != nil {
+			var failure *core.Error
+			if errors.As(err, &failure) && failure.Code == "review_settlement_unavailable" {
+				return waitUnavailable()
+			}
+			return err
 		}
 		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_hosted_continuations WHERE child_operation=?`, c.Operation).Scan(&n); err != nil {
 			return err

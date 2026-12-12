@@ -18,9 +18,9 @@ type RunState struct {
 	Operation *Operation `json:"operation,omitempty"`
 }
 
-func runStateForResponse(state RunState, version string) RunState {
+func runStateForResponse(state RunState, version string, sourceRetry bool) RunState {
 	if state.Operation != nil {
-		operation := operationForResponse(*state.Operation, version)
+		operation := operationForResponse(*state.Operation, version, sourceRetry)
 		state.Operation = &operation
 	}
 	return state
@@ -96,6 +96,7 @@ func waitCapacityError(err error) bool {
 func (e *Engine) enqueueRunHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", "Prefer")
 	w.Header().Add("Vary", operationWaitHeader)
+	w.Header().Add("Vary", operationSourceRetryHeader)
 	scope, err := e.store.Scope(r, "write")
 	if err != nil {
 		core.WriteError(w, err)
@@ -168,7 +169,7 @@ func (e *Engine) enqueueRunHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if terminal {
-			core.WriteJSON(w, http.StatusOK, runStateForResponse(state, r.Header.Get(operationWaitHeader)))
+			core.WriteJSON(w, http.StatusOK, runStateForResponse(state, r.Header.Get(operationWaitHeader), operationSourceRetryRequested(r)))
 			return
 		}
 	}
@@ -178,6 +179,7 @@ func (e *Engine) enqueueRunHTTP(w http.ResponseWriter, r *http.Request) {
 func (e *Engine) readRunHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", "Prefer")
 	w.Header().Add("Vary", operationWaitHeader)
+	w.Header().Add("Vary", operationSourceRetryHeader)
 	scope, err := e.store.Scope(r, "read")
 	if err != nil {
 		core.WriteError(w, err)
@@ -207,5 +209,5 @@ func (e *Engine) readRunHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e.queuedRunResponseHeader(w, r, scope, state)
-	core.WriteJSON(w, http.StatusOK, runStateForResponse(state, r.Header.Get(operationWaitHeader)))
+	core.WriteJSON(w, http.StatusOK, runStateForResponse(state, r.Header.Get(operationWaitHeader), operationSourceRetryRequested(r)))
 }

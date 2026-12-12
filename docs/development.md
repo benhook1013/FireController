@@ -21,7 +21,7 @@ make smoke
 
 The exact names listed by `ORDINARY_BUDGET_TESTS` in the [Makefile](../Makefile) run as full ordinary-runtime or scale proofs. `make test-budgets` requires exact discovery and fresh execution whenever an owning package is selected, and also runs the existing ordinary maximum HTTP review-transfer test. The complete mixed import, review summary and publication limits, retained round occupancy and Hosted polling checks use their real database fixtures. Smaller behavior and corruption checks still run with race instrumentation.
 
-CI supersedes older runs for the same PR or push branch and uses twenty shared job slots. The [CI scheduling contract](../tools/ci/scheduling.md) owns the workflow policy, queue limits and rollout verification.
+CI supersedes older runs for the same PR or push branch; runs for different PRs and branches can run concurrently. The [CI scheduling contract](../tools/ci/scheduling.md) owns the workflow policy.
 
 On Linux, install the Chromium revision for the pinned Playwright dependency and run `make browser-smoke` for the separate actual embedded-browser lifecycle check. The [packaged smoke guide](../tools/packagedsmoke/README.md#embedded-browser-lifecycle) owns setup, budgets and limitations. CI runs both executable smoke targets after the build.
 

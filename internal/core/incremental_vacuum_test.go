@@ -37,6 +37,15 @@ func TestEnsureIncrementalVacuumConvertsNoneAndFull(t *testing.T) {
 			if err := s.writer.QueryRow("PRAGMA auto_vacuum").Scan(&mode); err != nil || mode != expect {
 				t.Fatalf("original mode = %d; want %d: %v", mode, expect, err)
 			}
+			if original == "NONE" {
+				ready, err := s.PrepareIncrementalVacuum(t.Context(), false)
+				if err != nil || ready {
+					t.Fatalf("reuse without rebuild = %v, %v", ready, err)
+				}
+				if err := s.DB().QueryRow("PRAGMA auto_vacuum").Scan(&mode); err != nil || mode != 0 {
+					t.Fatalf("unconverted mode = %d; want 0: %v", mode, err)
+				}
+			}
 			if err := s.EnsureIncrementalVacuum(t.Context()); err != nil {
 				t.Fatal(err)
 			}

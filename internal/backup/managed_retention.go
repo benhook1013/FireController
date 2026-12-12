@@ -108,15 +108,15 @@ func (m *Manager) retainObserved(ctx context.Context, outcome *managedRetentionO
 // A missing child is not proof of loss if the configured destination
 // is unavailable. Use an intact, independently registered sibling as a
 // bounded witness that the selected destination still holds owned backups.
-func (m *Manager) managedDestinationWitness(ctx context.Context, missingID string) (os.FileInfo, error) {
+func (m *Manager) managedDestinationWitness(ctx context.Context, missingID, destinations string) (os.FileInfo, error) {
 	root := m.config.Destination
 	before, err := os.Lstat(root)
 	if err != nil || !before.IsDir() || privateDirectory(root, false) != nil {
 		return nil, unavailable()
 	}
 	rows, err := m.store.DB().QueryContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state
-		FROM managed_backup_bundles WHERE id<>? AND destination=? AND source_instance_id=? AND state='retained'`+eligibleManagedKeeperSQL+`
-		ORDER BY sequence DESC`, missingID, root, m.store.InstanceID())
+		FROM managed_backup_bundles WHERE id<>? AND destination IN (SELECT value FROM json_each(?)) AND source_instance_id=? AND state='retained'`+eligibleManagedKeeperSQL+`
+		ORDER BY sequence DESC`, missingID, destinations, m.store.InstanceID())
 	if err != nil {
 		return nil, unavailable()
 	}
@@ -128,11 +128,13 @@ func (m *Manager) managedDestinationWitness(ctx context.Context, missingID strin
 		if err := rows.Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state); err != nil || ctx.Err() != nil {
 			return nil, unavailable()
 		}
-		if _, _, err := m.verifyOwnedBundle(ctx, b); err != nil {
+		if !m.sameCapacityDestination(ctx, b.destination, before) {
+			return nil, unavailable()
+		}
+		if _, _, err := m.verifyOwnedBundleAtDestination(ctx, b, false); err != nil {
 			continue
 		}
-		after, err := os.Lstat(root)
-		if err == nil && os.SameFile(before, after) && ctx.Err() == nil {
+		if m.sameCapacityDestination(ctx, b.destination, before) && m.sameCapacityDestination(ctx, root, before) {
 			return before, nil
 		}
 		return nil, unavailable()
@@ -152,8 +154,11 @@ func (m *Manager) setAsideKeeper(ctx context.Context, bad *unusableManagedKeeper
 	}
 	var destination os.FileInfo
 	if bad.reason == "missing" {
-		var err error
-		destination, err = m.managedDestinationWitness(ctx, b.id)
+		destinations, err := m.capacityDestinationKeys(ctx)
+		if err != nil {
+			return err
+		}
+		destination, err = m.managedDestinationWitness(ctx, b.id, destinations)
 		if err != nil {
 			return err
 		}
@@ -437,8 +442,18 @@ func (m *Manager) verifyOwnedBundle(ctx context.Context, b ownedBundle) (Manifes
 }
 
 func (m *Manager) verifyOwnedBundleForRetention(ctx context.Context, b ownedBundle, validateRestore bool) (Manifest, os.FileInfo, error) {
+	if b.destination != m.config.Destination {
+		return Manifest{}, nil, invalid()
+	}
+	return m.verifyOwnedBundleAtDestination(ctx, b, validateRestore)
+}
+
+// verifyOwnedBundleAtDestination verifies an exact registered receipt without
+// granting authority to set it aside or remove it. An alias witness must
+// independently verify directory identity before and after this read.
+func (m *Manager) verifyOwnedBundleAtDestination(ctx context.Context, b ownedBundle, validateRestore bool) (Manifest, os.FileInfo, error) {
 	var zero Manifest
-	if !backupID.MatchString(b.id) || !digest.MatchString(b.hash) || b.destination != m.config.Destination || b.instance != m.store.InstanceID() || b.state != "retained" {
+	if !backupID.MatchString(b.id) || !digest.MatchString(b.hash) || b.instance != m.store.InstanceID() || b.state != "retained" {
 		return zero, nil, invalid()
 	}
 	path := filepath.Join(b.destination, b.id)

@@ -44,7 +44,17 @@ func ValidateRoundSnapshot(ctx context.Context, q EvidenceQuery) error {
  JOIN projects p ON p.id=c.project_id
  LEFT JOIN review_external_hosted_identities x ON x.project_id=m.project_id AND x.run_id=m.run_id
   AND x.repository_id=p.github_repository_id AND x.pull_number=c.pull_number
- WHERE x.run_id IS NULL)`)
+ WHERE x.run_id IS NULL)`,
+				// Only credited members participate. Use the same project,
+				// repository and pull scope over all epochs as live counting.
+				`SELECT EXISTS(
+ SELECT 1 FROM review_round_external_members m
+ JOIN review_round_external_credits c ON c.batch_id=m.batch_id
+ JOIN review_external_hosted_identities x ON x.project_id=m.project_id AND x.run_id=m.run_id
+ CROSS JOIN json_each(CASE WHEN typeof(x.review_ids_json)='text' AND octet_length(x.review_ids_json)<=8192
+                          AND json_valid(x.review_ids_json) THEN x.review_ids_json ELSE '[null]' END) r
+ GROUP BY c.project_id,x.repository_id,c.pull_number,r.value
+ HAVING min(r.type='integer')=0 OR count(*)>1)`)
 		}
 		queries = append(queries,
 			`SELECT EXISTS(SELECT 1 FROM review_round_external_credits x LEFT JOIN review_round_controls c USING(project_id,pull_number,channel) LEFT JOIN review_round_changes h ON h.project_id=x.project_id AND h.pull_number=x.pull_number AND h.channel=x.channel AND h.revision=x.revision AND h.epoch=x.epoch WHERE c.project_id IS NULL OR c.epoch<x.epoch OR h.project_id IS NULL OR h.action='close')`,

@@ -47,7 +47,7 @@ func (o *output) String() string { o.Lock(); defer o.Unlock(); return o.data.Str
 
 // This watchdog preserves the predecessor's cold startup bound. HTTP
 // readiness and shutdown keep their independent, tighter checks.
-func awaitDaemonListening(t *testing.T, cancel context.CancelFunc, stdout, stderr *output, done <-chan int) map[string]string {
+func awaitDaemonListening(t *testing.T, cancel context.CancelFunc, stdout, stderr *output, done <-chan int, joined *bool) map[string]string {
 	t.Helper()
 	start := time.Now()
 	watchdog := time.NewTimer(15 * time.Second)
@@ -55,6 +55,7 @@ func awaitDaemonListening(t *testing.T, cancel context.CancelFunc, stdout, stder
 	select {
 	case <-stdout.ready:
 	case code := <-done:
+		*joined = true
 		cancel()
 		t.Fatalf("daemon stopped before listening: code=%d diagnostics=%s", code, stderr.String())
 	case <-watchdog.C:
