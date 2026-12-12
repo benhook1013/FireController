@@ -160,7 +160,9 @@ func validateFirstCooldown(ctx context.Context, q EvidenceQuery, o Operation, ba
 			sourceRetries = append(sourceRetries, id)
 			continue
 		}
-		if retainedReason.String == sourceGateReason || o.Channel == "cli" && transientCLISourceReason(retainedReason.String) {
+		if retainedReason.String == sourceGateReason || retainedReason.String == "pull_scheduling_paused" ||
+			retainedReason.String == "automation_authorization_changed" ||
+			o.Channel == "cli" && transientCLISourceReason(retainedReason.String) {
 			unusedPreparations = append(unusedPreparations, id)
 			continue
 		}

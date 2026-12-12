@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Preparation is the adapter's verified exact target and action body. Preparing
@@ -142,7 +143,7 @@ func (e *Engine) pending(ctx context.Context) ([]Operation, error) {
 type pendingScanPosition struct{ createdAt, id string }
 
 type pendingExhaustion struct {
-	beforeTimedOut, timedOut pendingScanPosition
+	beforeTimedOut, timedOut, afterFullBatch pendingScanPosition
 }
 
 // Record the slow row only after retaining the prefix replay cursor. A Draft
@@ -153,7 +154,7 @@ func retainPendingExhaustion(advance func(pendingScanPosition), cursor pendingSc
 	}
 	advance(cursor)
 	if receipt != nil {
-		*receipt = pendingExhaustion{before, timedOut}
+		*receipt = pendingExhaustion{beforeTimedOut: before, timedOut: timedOut}
 	}
 }
 
@@ -167,8 +168,17 @@ func pendingCandidateReadError(ctx context.Context, o Operation, err error, char
 }
 
 func (e *Engine) finishPendingBatch(worker int, receipt pendingExhaustion, examined, overloaded bool) {
-	if examined && !overloaded && receipt.timedOut != (pendingScanPosition{}) {
+	if !examined || overloaded {
+		return
+	}
+	if receipt.timedOut != (pendingScanPosition{}) {
 		e.rewindTimedOutPendingCandidate(worker, receipt.beforeTimedOut, receipt.timedOut)
+		return
+	}
+	if receipt.afterFullBatch != (pendingScanPosition{}) {
+		e.pendingScanMu.Lock()
+		e.pendingScanCursor[worker] = receipt.afterFullBatch
+		e.pendingScanMu.Unlock()
 	}
 }
 
@@ -245,8 +255,12 @@ func pendingCLIQuotaCheck(scan, budget context.Context, check func(context.Conte
 	account, cancel := context.WithTimeout(budget, pendingCLIQuotaPerAccount)
 	defer cancel()
 	held, err := check(account)
-	if scan.Err() == nil && account.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
-		return false, nil
+	if scan.Err() == nil && account.Err() == context.DeadlineExceeded {
+		var coded interface{ Code() int }
+		if errors.Is(err, context.DeadlineExceeded) ||
+			(errors.As(err, &coded) && coded.Code()&0xff == sqlite3.SQLITE_INTERRUPT) {
+			return false, nil
+		}
 	}
 	return held, err
 }
@@ -547,9 +561,12 @@ func (e *Engine) scanPendingWithQuotaBudget(ctx context.Context, probeDrafts boo
 		e.pendingScanTimeout[worker] = pendingScanPosition{}
 		e.pendingScanMu.Unlock()
 	} else {
-		// Selection processes at most one returned candidate. Do not rotate past
-		// the unprocessed remainder merely because the scan filled its batch.
+		// Keep the replay position until admission confirms the full batch
+		// was examined without a claim, timeout or writer overload.
 		resumeReturned()
+		if receipt != nil {
+			receipt.afterFullBatch = position
+		}
 	} // End of snapshot: wrap to oldest next pass.
 	return out, nil
 }

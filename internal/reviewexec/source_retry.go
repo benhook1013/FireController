@@ -472,6 +472,18 @@ func (e *Engine) scheduleSourceRetryWithWrite(ctx context.Context, project, atte
 		previous := projectedSourceRetry(o)
 		sequence := 1
 		if previous != nil {
+			// readOperationBase validated the full retained chain in this
+			// transaction. Preserve its credential group on later retries.
+			var previousGroup string
+			if err := tx.QueryRowContext(ctx, `SELECT source_group FROM review_source_retries WHERE operation_id=? AND attempt_id=? AND sequence=?`,
+				o.ID, previous.AttemptID, previous.Sequence).Scan(&previousGroup); err != nil {
+				return err
+			}
+			if previousGroup != group {
+				// The supervisor settles this as an ordinary preparation
+				// hold, without extending or rebinding the retained history.
+				return nil
+			}
 			sequence = previous.Sequence + 1
 		}
 		lineage, err := readIntentLineage(ctx, tx, o.ProjectID, o.ID)
