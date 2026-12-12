@@ -436,64 +436,82 @@ func automaticHostedPendingPullChannel(ctx context.Context, tx *sql.Tx, project 
 	return pending, err
 }
 
-func (e *Engine) automaticPullSuppressed(ctx context.Context, tx *sql.Tx, r Run, plan *SourcePlan) (bool, error) {
+func (e *Engine) automaticPullSuppressionReason(ctx context.Context, tx *sql.Tx, r Run, plan *SourcePlan) (string, error) {
 	pull := plan.Pull.Number
 	var automatic bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE selection_id=? AND project_id=?)`, r.ID, r.ProjectID).Scan(&automatic); err != nil {
-		return false, err
+		return "", err
 	}
 	if !automatic {
-		return false, nil
+		return "", nil
 	}
 	if r.Channel == "cli" {
 		exists, err := partialCLIComparisonExists(ctx, tx, r.ProjectID, plan.Repository.ID, pull,
 			plan.Pull.HeadSHA, plan.Pull.BaseSHA, plan.Pull.BaseRef, plan.ParentSHA, plan.ParentPullNumber)
 		if err != nil || exists {
-			return exists, err
+			if err != nil {
+				return "", err
+			}
+			return "automatic_intent_already_served", nil
 		}
 	}
 	pending, err := automaticHostedPendingPullChannel(ctx, tx, r.ProjectID, pull, r.Channel)
 	if err != nil || pending {
-		return pending, err
+		if err != nil {
+			return "", err
+		}
+		return "automatic_intent_already_served", nil
 	}
 	c, _, err := readConfiguration(ctx, tx, r.ProjectID)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	c.Queue, err = orderedConfiguredQueue(ctx, tx, r.ProjectID, c)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	limit, err := automaticHostedQueuedPrefixChannel(ctx, tx, r.ProjectID, c, r.Channel)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if position := slices.Index(c.Queue, pull); position < 0 || position >= limit {
-		return true, nil
+		return "automatic_intent_already_served", nil
 	}
 	basis, err := automaticPullBasisChannel(ctx, tx, r.ProjectID, pull, r.Channel)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	cRetry, retryErr := continuationForSelection(ctx, tx, r.ProjectID, r.ID)
 	if retryErr != nil {
-		return false, retryErr
+		return "", retryErr
 	}
 	if cRetry != nil && plan.Pull.Number == cRetry.Anchor.PullNumber {
 		if err := e.validateHostedContinuation(ctx, tx, cRetry); err != nil {
-			return false, err
+			return "", err
 		}
-		return !continuationMatches(cRetry, plan), nil
+		if !continuationMatches(cRetry, plan) {
+			return "hosted_continuation_changed", nil
+		}
+		return "", nil
 	}
 	if r.Channel == "hosted" && cRetry == nil {
 		reserved, err := e.continuationOwnsPull(ctx, tx, r.ProjectID, pull)
 		if err != nil || reserved {
-			return reserved, err
+			if err != nil {
+				return "", err
+			}
+			return "automatic_intent_already_served", nil
 		}
 	}
 	var seen bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE project_id=? AND selection_id<>? AND pull_number=? AND pull_basis_sha256=?)`, r.ProjectID, r.ID, pull, basis).Scan(&seen)
-	return seen, err
+	if err != nil {
+		return "", err
+	}
+	if seen {
+		return "automatic_intent_already_served", nil
+	}
+	return "", nil
 }
 
 // The write-side plan may publish a genuinely new comparison; compare
