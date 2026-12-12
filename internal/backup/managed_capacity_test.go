@@ -234,7 +234,8 @@ func TestManagedUnresolvedRetentionStopsGrowthOnlyAtBudget(t *testing.T) {
 			if _, err := f.store.DB().Exec(`UPDATE managed_backup_bundles SET state=? WHERE sequence=(SELECT min(sequence) FROM managed_backup_bundles)`, state); err != nil {
 				t.Fatal(err)
 			}
-			backupCode(t, m.admitSnapshotGrowth(t.Context()), "backup_retention_failed")
+			_, err := m.admitSnapshotGrowth(t.Context(), false)
+			backupCode(t, err, "backup_retention_failed")
 			before, err := ReadStatus(t.Context(), f.dir)
 			if err != nil {
 				t.Fatal(err)
@@ -341,7 +342,7 @@ func TestManagedExactlyFullRetentionKeepsExistingAndRefusesGrowthDuringHold(t *t
 	if keep, oversized, err := m.retentionCount(t.Context()); err != nil || keep != 1 || oversized {
 		t.Fatalf("exactly fitting keeper rejected: keep=%d oversized=%v err=%v", keep, oversized, err)
 	}
-	if err := m.admitSnapshotGrowth(t.Context()); err == nil {
+	if _, err := m.admitSnapshotGrowth(t.Context(), false); err == nil {
 		t.Fatal("exactly exhausted byte budget admitted growth with outstanding custody")
 	}
 	cfg.MaxBytes++
@@ -349,7 +350,8 @@ func TestManagedExactlyFullRetentionKeepsExistingAndRefusesGrowthDuringHold(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	backupCode(t, m.admitSnapshotGrowth(t.Context()), "backup_retention_failed")
+	_, err = m.admitSnapshotGrowth(t.Context(), false)
+	backupCode(t, err, "backup_retention_failed")
 }
 
 func TestManagedHeldGrowthCountsAllRetainedBytesNotKeep(t *testing.T) {
@@ -389,7 +391,8 @@ func TestManagedHeldGrowthCountsAllRetainedBytesNotKeep(t *testing.T) {
 	if reached, err := m.retainedByteBudgetReached(t.Context()); err != nil || !reached {
 		t.Fatalf("exact byte budget across all retained copies: reached=%v err=%v", reached, err)
 	}
-	backupCode(t, m.admitSnapshotGrowth(t.Context()), "backup_retention_failed")
+	_, err = m.admitSnapshotGrowth(t.Context(), false)
+	backupCode(t, err, "backup_retention_failed")
 }
 
 func TestManagedBundleCapacityCountsAcrossDirectoryBatches(t *testing.T) {
