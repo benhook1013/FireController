@@ -193,11 +193,14 @@ func TestInstanceHealthLifecycle(t *testing.T) {
 	}
 
 	// A boot that never shut down cleanly is reported by its successor.
-	first := monitor()
-	if err := first.Boot(t.Context()); err != nil {
+	if _, err := instancehealth.RecordBoot(t.Context(), f.store, now, instancehealth.BootServing); err != nil {
 		t.Fatal(err)
 	}
-	if err := monitor().Boot(t.Context()); err != nil {
+	restarted, err := instancehealth.RecordBoot(t.Context(), f.store, now, instancehealth.BootService)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.ReportPrevious(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := issues(t, f.store)["unclean_restart/open"]; got.Severity != "warning" || got.NotifiedAt == "" {

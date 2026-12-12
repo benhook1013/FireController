@@ -20,13 +20,10 @@ import (
 )
 
 const (
-	Tick                = 5 * time.Minute
-	unknownGrace        = time.Hour
-	backupEscalate      = 24 * time.Hour
-	uncleanResolveAfter = 24 * time.Hour
-	crashLoopWindow     = time.Hour
-	crashLoopCount      = 3
-	stuckAfter          = 2 * time.Hour
+	Tick           = 5 * time.Minute
+	unknownGrace   = time.Hour
+	backupEscalate = 24 * time.Hour
+	stuckAfter     = 2 * time.Hour
 	// A triggered Hosted review normally publishes in minutes. Its observer
 	// keeps checking, so an unpublished one would otherwise wait the full
 	// stuckAfter unnoticed (FireMUD #3544, 11 Dec).
@@ -47,7 +44,6 @@ const (
 	memoryWarnPercent   = 85
 	memoryWarnTicks     = 3
 	restoreProofMaxAge  = 8 * 24 * time.Hour
-	keepBoots           = 50
 	reportEscalate      = 24 * time.Hour
 	// A lane decision older than this means the lane stopped scanning.
 	blockedLaneFresh = 30 * time.Minute
@@ -69,11 +65,10 @@ type Config struct {
 	Now      func() time.Time
 }
 
-// Monitor runs the detectors on one goroutine and owns this process's boot record.
+// Monitor runs the periodic health detectors on one goroutine.
 type Monitor struct {
 	store  *core.Store
 	config Config
-	boot   string
 
 	mu                   sync.Mutex
 	unknownSince         map[string]time.Time
@@ -97,66 +92,6 @@ func New(store *core.Store, config Config) *Monitor {
 		config.Report = func(error) {}
 	}
 	return &Monitor{store: store, config: config, unknownSince: map[string]time.Time{}}
-}
-
-// Boot records this start. A previous boot of this instance that did not
-// shut down cleanly opens or bumps the unclean_restart issue.
-func (m *Monitor) Boot(ctx context.Context) error {
-	id, err := newIssueID()
-	if err != nil {
-		return err
-	}
-	id = "boot_" + strings.TrimPrefix(id, "health_issue_")
-	now := m.config.Now().UTC()
-	instance := m.store.InstanceID()
-	err = m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var previous string
-		var clean bool
-		err := tx.QueryRowContext(ctx, `SELECT started_at,clean_shutdown FROM instance_boots WHERE instance_id=? ORDER BY started_at DESC LIMIT 1`, instance).Scan(&previous, &clean)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO instance_boots(id,instance_id,started_at,clean_shutdown,stopped_at) VALUES(?,?,?,0,'')`, id, instance, stamp(now)); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `DELETE FROM instance_boots WHERE id IN (SELECT id FROM instance_boots ORDER BY started_at DESC LIMIT -1 OFFSET ?)`, keepBoots); err != nil {
-			return err
-		}
-		if previous == "" || clean {
-			return nil
-		}
-		// Each unclean boot is known only when its successor starts.
-		var recent int
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT clean_shutdown FROM instance_boots WHERE instance_id=? AND id<>? AND started_at>=? ORDER BY started_at DESC LIMIT 20) WHERE clean_shutdown=0`, instance, id, stamp(now.Add(-crashLoopWindow))).Scan(&recent); err != nil {
-			return err
-		}
-		severity := "warning"
-		if recent >= crashLoopCount {
-			severity = "critical"
-		}
-		detail := fmt.Sprintf("The controller restarted without a clean shutdown; the previous start at %s did not stop cleanly (crash, OOM kill or forced stop).", previous)
-		if recent > 1 {
-			detail += fmt.Sprintf(" %d unclean starts in the last hour.", recent)
-		}
-		return reconcile(ctx, tx, now, []finding{{kind: "unclean_restart", ok: true, problems: []observation{{kind: "unclean_restart", severity: severity, detail: detail, repeat: true}}, resolveAfter: uncleanResolveAfter}})
-	})
-	if err == nil {
-		m.boot = id
-	}
-	return err
-}
-
-// CleanShutdown marks this boot clean after every worker has stopped.
-func (m *Monitor) CleanShutdown(ctx context.Context) error {
-	if m.boot == "" {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	return m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE instance_boots SET clean_shutdown=1,stopped_at=? WHERE id=?`, stamp(m.config.Now()), m.boot)
-		return err
-	})
 }
 
 // Run checks once at start and then every Tick until ctx ends.

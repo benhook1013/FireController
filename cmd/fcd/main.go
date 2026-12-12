@@ -163,16 +163,32 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	// Existing restores must be fenced before reading any operator credential.
 	// New installations still validate optional credentials before creating state.
 	var store *core.Store
+	var boot *instancehealth.Boot
+	orderlyShutdown := false
+	openAndRecordBoot := func(stage instancehealth.BootStage) error {
+		var openErr error
+		store, openErr = openGuardedDaemonStore(ctx, *dataDir, storeOption)
+		if openErr != nil {
+			return openErr
+		}
+		boot, openErr = instancehealth.RecordBoot(ctx, store, time.Now(), stage)
+		return openErr
+	}
+	// Registered before the worker joins below, so it runs after all of them.
 	defer func() {
-		if store != nil {
-			_ = store.Close()
+		if store == nil {
+			return
+		}
+		defer store.Close()
+		if orderlyShutdown && exitCode == 0 {
+			if err := boot.CleanShutdown(ctx, time.Now()); err != nil {
+				diagnosticError(stderr, err)
+			}
 		}
 	}()
 	_, existingErr := os.Lstat(filepath.Join(*dataDir, "firecontroller.sqlite"))
 	if existingErr == nil {
-		var err error
-		store, err = openGuardedDaemonStore(ctx, *dataDir, storeOption)
-		if err != nil {
+		if err = openAndRecordBoot(instancehealth.BootConfiguration); err != nil {
 			diagnosticError(stderr, err)
 			return 3
 		}
@@ -228,18 +244,28 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		address = net.JoinHostPort("127.0.0.1", port)
 	}
 	if store == nil {
-		store, err = openGuardedDaemonStore(ctx, *dataDir, storeOption)
-		if err != nil {
-			diagnosticError(stderr, err)
-			return 3
-		}
+		err = openAndRecordBoot(instancehealth.BootSchemas)
+	} else {
+		err = boot.SetStage(ctx, instancehealth.BootSchemas)
+	}
+	if err != nil {
+		diagnosticError(stderr, err)
+		return 3
 	}
 	if err = ensureDaemonSchemas(ctx, store); err != nil {
 		diagnosticError(stderr, err)
 		return 3
 	}
+	if err = boot.SetStage(ctx, instancehealth.BootBackups); err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
 	backupManager, err := backup.NewManager(store, *dataDir, schedule)
 	if err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
+	if err = boot.SetStage(ctx, instancehealth.BootService); err != nil {
 		diagnosticError(stderr, err)
 		return 3
 	}
@@ -281,16 +307,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		return 2
 	}
 	monitor := instancehealth.New(store, instancehealth.Config{DataDir: *dataDir, OffsiteFiles: backupHealthFiles, RestoreProofFile: *restoreProofFile, LocalBackup: backup.ReadHealthRecord, Pusher: pusher, BranchCI: branchCIReaders(execution, drivers), Report: func(err error) { diagnosticError(stderr, err) }})
-	if err = monitor.Boot(ctx); err != nil {
+	if err = boot.ReportPrevious(ctx); err != nil {
 		diagnosticError(stderr, err)
 		return 3
 	}
-	// Registered before the worker joins below, so it runs after all of them.
-	defer func() {
-		if err := monitor.CleanShutdown(ctx); err != nil {
-			diagnosticError(stderr, err)
-		}
-	}()
 	mux := newDaemonRoutes(ctx, store, execution, collection, hook, monitor, server.WithRepositoryResolver(resolver), server.WithBrowser(webui.Handler()), server.WithBackupHealthFiles(backupHealthFiles), server.WithBackupHealthReader(backup.ReadHealthRecord))
 	var listenConfig net.ListenConfig
 	listener, err := listenConfig.Listen(ctx, "tcp", address)
@@ -449,6 +469,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	// Ensure result collectors detach before the worker and HTTP shutdown waits
 	// on every exit path, while ordinary in-flight mutations keep draining.
 	defer cancelOperationWaits()
+	if err = boot.SetStage(ctx, instancehealth.BootServing); err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
 	srv := newHTTPServer(ctx, core.CompressJSON(mux))
 	_ = json.NewEncoder(stdout).Encode(map[string]string{"event": "listening", "address": listener.Addr().String(), "instance_id": store.InstanceID()})
 	done := make(chan error, 1)
@@ -507,6 +531,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 			return 3
 		}
 	}
+	orderlyShutdown = true
 	return 0
 }
 
