@@ -277,3 +277,21 @@ func TestManagedRetentionNewDestinationPreservesOldCleanupHold(t *testing.T) {
 		t.Fatal("old cleanup hold was cleared", err)
 	}
 }
+
+func TestManagedRetentionPreservesWitnessedMissingCandidateAfterReturn(t *testing.T) {
+	m, b, _ := retentionCancellationFixture(t)
+	path := filepath.Join(b.destination, b.id)
+	parked := filepath.Join(b.destination, "parked-candidate")
+	if err := os.Rename(path, parked); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.retain(t.Context()); !errors.Is(err, errManagedRetentionKeeperSetAside) || retentionBundleState(t, m, b) != "retained" {
+		t.Fatal("witnessed missing candidate did not settle without deletion", err)
+	}
+	if err := os.Rename(parked, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.retain(t.Context()); err != nil || retentionBundleState(t, m, b) != "retained" {
+		t.Fatal("returned set-aside candidate lost retained custody", err)
+	}
+}

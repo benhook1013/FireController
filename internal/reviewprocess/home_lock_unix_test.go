@@ -11,8 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -207,11 +209,16 @@ func TestSharedLoginLeaseCancellationDoesNotLeaveLocalWaiters(t *testing.T) {
 		default:
 			t.Fatal("contended admission did not end after cancellation")
 		}
-		if n := len(finished); n != waiters {
-			t.Fatalf("only %d release waits ended with caller cancellation; want %d", n, waiters)
+		if n := len(finished); n != 0 || !time.Now().Equal(startedAt) {
+			t.Fatalf("caller cancellation advanced clean writeback or its clock: %d done", n)
 		}
-		if !time.Now().Equal(startedAt) {
-			t.Fatal("lease expiry, rather than cancellation, advanced the fake clock")
+		// Clean writeback owns the lease's normal bound, not the completed
+		// command's context. Keep the real lease held until all waits end.
+		for range waiters {
+			<-finished
+		}
+		if elapsed := time.Since(startedAt); elapsed != 400*time.Millisecond {
+			t.Fatalf("writeback lease wait = %s, want 400ms", elapsed)
 		}
 		if data, err := os.ReadFile(filepath.Join(shared, name)); err != nil || string(data) != "original" {
 			t.Fatal("cancelled release changed retained state", err)
@@ -348,5 +355,266 @@ func TestLinkedOnlyHomeSnapshotsWithoutALeaseFile(t *testing.T) {
 				t.Fatal("read-only input snapshot created a lease file", err)
 			}
 		})
+	}
+}
+
+func TestSharedLoginLeaseReusableUnderRestrictiveUmask(t *testing.T) {
+	const homeEnv = "TEST_SHARED_LOGIN_RESTRICTIVE_UMASK_HOME"
+	if home := os.Getenv(homeEnv); home != "" {
+		for _, mask := range []int{0200, 0400} {
+			t.Run(fmt.Sprintf("%04o", mask), func(t *testing.T) {
+				home := t.TempDir()
+				if err := writeAtomic(filepath.Join(home, ".coderabbit", "auth.json"), []byte("ordinary managed login fixture")); err != nil {
+					t.Fatal(err)
+				}
+				root := t.TempDir()
+				shared := filepath.Join(root, "nested", "shared")
+				isolated := filepath.Join(root, "nested", "isolated")
+				r := &Runner{home: home}
+				old := unix.Umask(mask)
+				defer unix.Umask(old)
+				if err := WithIsolatedHomes(isolated)(r); err != nil {
+					t.Fatal(err)
+				}
+				fresh, err := acquireSharedLoginLease(t.Context(), shared)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fresh()
+				sharedFile := filepath.Join(shared, ".coderabbit", "machine-id")
+				if err := writeHomeFile(sharedFile, []byte("new private fixture"), false); err != nil {
+					t.Fatal(err)
+				}
+				for _, dir := range []string{filepath.Dir(shared), shared, filepath.Dir(sharedFile), isolated} {
+					info, err := os.Stat(dir)
+					if err != nil || info.Mode().Perm() != 0700 {
+						t.Fatal("wrong directory mode", info, err)
+					}
+				}
+				path := filepath.Join(home, sharedLoginLeaseName)
+				unfinished, err := os.CreateTemp(home, sharedLoginLeaseName+".pending-")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unfinished.Close()
+				defer os.Remove(unfinished.Name())
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("unfinished inode unexpectedly visible as the live lease", err)
+				}
+
+				first, err := acquireSharedLoginLease(t.Context(), home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				first()
+				if err := publishSharedLoginLease(unfinished, path); !errors.Is(err, os.ErrExist) {
+					t.Fatal("racing initialization replaced a published lease", err)
+				}
+				before, err := os.Stat(path)
+				if err != nil || before.Mode().Perm() != 0600 {
+					t.Fatalf("new lease mode: %v, %v", before, err)
+				}
+				next, err := acquireSharedLoginLease(t.Context(), home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				next = sync.OnceFunc(next)
+				defer next()
+				after, err := os.Stat(path)
+				if err != nil || !os.SameFile(before, after) {
+					t.Fatal("lease did not reuse its original inode", err)
+				}
+				next()
+				env, release, err := r.prepareHome(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release(false, true)
+				private := loginContractHome(t, env)
+				for _, dir := range []string{private, filepath.Join(private, ".coderabbit")} {
+					mode, err := os.Stat(dir)
+					if err != nil || mode.Mode().Perm() != 0700 {
+						t.Fatal("unsafe/unusable private directory mode", mode, err)
+					}
+				}
+				body, err := os.ReadFile(filepath.Join(private, ".coderabbit", "auth.json"))
+				if err != nil || string(body) != "ordinary managed login fixture" {
+					t.Fatal("managed login was not copied", err)
+				}
+			})
+		}
+		return
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSharedLoginLeaseReusableUnderRestrictiveUmask$")
+	cmd.Env = append(os.Environ(), homeEnv+"="+t.TempDir())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("isolated umask check: %v\n%s", err, out)
+	}
+}
+
+type runHomeOwnershipFixture struct {
+	os.FileInfo
+	uid uint32
+}
+
+func (f runHomeOwnershipFixture) Sys() any { return &syscall.Stat_t{Uid: f.uid} }
+
+func TestRunHomeRootRequiresEffectiveOwner(t *testing.T) {
+	info, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ownedRunHomeRoot(info) || ownedRunHomeRoot(runHomeOwnershipFixture{
+		FileInfo: info, uid: uint32(os.Geteuid()) + 1,
+	}) {
+		t.Fatal("run-home ownership was not scoped to the effective user")
+	}
+}
+
+func TestPrivateRunHomeRemovesReadOnlyLoginDirectory(t *testing.T) {
+	modes := []os.FileMode{0o500}
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
+		modes = append(modes, 0o300)
+	}
+	for _, mode := range modes {
+		t.Run(fmt.Sprintf("%o", mode), func(t *testing.T) {
+			run := filepath.Join(t.TempDir(), "run")
+			if err := makePrivateRunDirectory(run); err != nil {
+				t.Fatal(err)
+			}
+			identity, err := os.Lstat(run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(run, ".coderabbit")
+			if err := makePrivateRunDirectory(dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte("synthetic login"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			if err := os.Chmod(dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			if mode == 0o300 {
+				if _, readErr := os.ReadDir(dir); !errors.Is(readErr, os.ErrPermission) {
+					t.Fatalf("test directory did not deny listing: %v", readErr)
+				}
+			}
+			if err := removePrivateRunHome(run, identity); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("run home with private login remained", err)
+			}
+		})
+	}
+}
+
+func TestPrivateRunHomeRepairsWritableCustodyForNestedXDGDirectories(t *testing.T) {
+	run := filepath.Join(t.TempDir(), "run")
+	if err := makePrivateRunDirectory(run); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := os.Lstat(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	external := t.TempDir()
+	if err := os.Chmod(external, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(external, 0o700)
+	externalBefore, err := os.Stat(external)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, filepath.Join(run, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	for _, relative := range []string{".cache", ".config", ".local/share/data"} {
+		target := filepath.Join(run, relative)
+		if err := os.MkdirAll(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(target, "fixture"), []byte("synthetic"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(target, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(target, 0700) })
+	}
+	if err := removePrivateRunHome(run, identity); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("owned run home remained", err)
+	}
+	if info, err := os.Stat(external); err != nil || !os.SameFile(externalBefore, info) || info.Mode() != externalBefore.Mode() {
+		t.Fatal("external target changed", err)
+	}
+}
+
+func TestPrivateRunHomeRepairsUnreadableRootWithoutFollowingNames(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
+		t.Skip("requires unprivileged Linux")
+	}
+	for _, mode := range []os.FileMode{0o300, 0o600} {
+		t.Run(fmt.Sprintf("%o", mode), func(t *testing.T) {
+			run := filepath.Join(t.TempDir(), "run")
+			if err := makePrivateRunDirectory(run); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(run, 0700) })
+			identity, err := os.Lstat(run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(run, "fixture"), []byte("synthetic"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(run, mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := removePrivateRunHome(run, identity); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("unreadable owned directory remained", err)
+			}
+		})
+	}
+}
+
+func TestPrivateRunHomeRetriesRemovalAtRepairDepthLimit(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
+		t.Skip("requires unprivileged Linux")
+	}
+	run := filepath.Join(t.TempDir(), "run")
+	deep := run
+	for range 32 {
+		deep = filepath.Join(deep, "nested")
+	}
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := os.Lstat(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deep, "legitimate-fixture"), []byte("synthetic"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(deep, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(deep, 0o700)
+	if err := removePrivateRunHome(run, identity); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(run); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("partially repaired tree was not removed", err)
 	}
 }

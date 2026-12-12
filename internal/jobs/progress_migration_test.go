@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -15,11 +16,40 @@ import (
 
 func oldProgressStore(t *testing.T) *core.Store {
 	t.Helper()
-	s, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "old-jobs"))
+	return oldProgressStoreWithEncoding(t, "")
+}
+
+func oldProgressStoreWithEncoding(t *testing.T, encoding string) *core.Store {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "old-jobs")
+	if encoding != "" {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "firecontroller.sqlite")
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, initErr := db.ExecContext(t.Context(), "PRAGMA encoding='"+encoding+"'; CREATE TABLE fixture_encoding(x); DROP TABLE fixture_encoding")
+		if err := db.Close(); initErr != nil || err != nil {
+			t.Fatal(initErr, err)
+		}
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := core.Open(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
+	if encoding != "" {
+		var got string
+		if err := s.DB().QueryRowContext(t.Context(), "PRAGMA encoding").Scan(&got); err != nil || got != encoding {
+			t.Fatalf("created SQLite fixture encoding %q; want %q: %v", got, encoding, err)
+		}
+	}
 	if err = s.EnsureSchema(t.Context(), "jobs", schemaMigrations()[:7]...); err != nil {
 		t.Fatal(err)
 	}
@@ -40,10 +70,10 @@ func seedLegacyUpdate(t *testing.T, s *core.Store, id, body, refs, at string) {
 		t.Fatal(err)
 	}
 }
-func progressSourceRows(t *testing.T, s *core.Store) map[string]string {
+func progressSourceRows(t *testing.T, s *core.Store, additionalTables ...string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
-	for _, table := range []string{"jobs", "job_history", "job_checkpoints", "job_updates"} {
+	for _, table := range append([]string{"jobs", "job_history", "job_checkpoints", "job_updates"}, additionalTables...) {
 		rows, err := s.DB().Query(`SELECT * FROM ` + table + ` ORDER BY rowid`)
 		if err != nil {
 			t.Fatal(err)
@@ -86,6 +116,11 @@ func TestUnifiedProgressMigrationReplaysActualTimesAndPreservesArchives(t *testi
 	seedLegacyCheckpoint(t, s, "checkpoint-new", "checkpoint summary", "next unchanged", "blocker unchanged", "2026-01-01T00:00:02Z")
 	seedLegacyCheckpoint(t, s, "checkpoint-old", "earlier", "earlier next", "earlier blocker", "2026-01-01T01:00:01+01:00")
 	seedLegacyUpdate(t, s, "update-final", "new narrative", "[\"original-ref\"]", "2026-01-01T00:00:03Z")
+	// The predecessor wrote authenticated worker identities unchanged.
+	if _, err := s.DB().Exec(`UPDATE job_checkpoints SET worker_id='legacy/worker';
+		UPDATE job_updates SET worker_id='retained worker'`); err != nil {
+		t.Fatal(err)
+	}
 	before := progressSourceRows(t, s)
 	if err := EnsureSchema(t.Context(), s); err != nil {
 		t.Fatal(err)
@@ -111,6 +146,13 @@ func TestUnifiedProgressMigrationReplaysActualTimesAndPreservesArchives(t *testi
 	var firstSummary string
 	if err := s.DB().QueryRow(`SELECT summary FROM job_progress_history ORDER BY sequence LIMIT 1`).Scan(&firstSummary); err != nil || firstSummary != "earlier" {
 		t.Fatal("timezone/input sequence selected wrong chronological source", firstSummary, err)
+	}
+	var checkpointWorker, updateWorker string
+	if err := s.DB().QueryRow(`SELECT
+		(SELECT worker_id FROM job_progress_history WHERE summary='checkpoint summary'),
+		(SELECT worker_id FROM job_progress_history WHERE summary='new narrative')`).Scan(&checkpointWorker, &updateWorker); err != nil ||
+		checkpointWorker != "legacy/worker" || updateWorker != "retained worker" {
+		t.Fatal("conversion lost exact predecessor worker attribution", checkpointWorker, updateWorker, err)
 	}
 	validateProgressStore(t, s)
 	if err := EnsureSchema(t.Context(), s); err != nil {
@@ -155,9 +197,13 @@ func TestUnifiedProgressMigrationMalformedSourceRollsBackSchemaAndRetries(t *tes
 		t.Fatal("malformed original accepted")
 	}
 	var version string
-	s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version)
+	if err := s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
 	var tables int
-	s.DB().QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name IN ('job_progress','job_progress_history')`).Scan(&tables)
+	if err := s.DB().QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name IN ('job_progress','job_progress_history')`).Scan(&tables); err != nil {
+		t.Fatal(err)
+	}
 	if version != "7" || tables != 0 || !reflect.DeepEqual(before, progressSourceRows(t, s)) {
 		t.Fatal("failed migration partially upgraded or rewrote source", version, tables)
 	}
@@ -410,7 +456,7 @@ func TestJobsV9UpgradeAddsIndexesWithoutRewritingProgress(t *testing.T) {
 	if err := s.EnsureSchemaWithBackfill(t.Context(), "jobs", schemaMigrations()[:9], migrateProgress); err != nil {
 		t.Fatal(err)
 	}
-	before := progressSourceRows(t, s)
+	before := progressSourceRows(t, s, "job_progress", "job_progress_history")
 	original, found, err := readProgress(t.Context(), s.DB(), "project_old", "job_old", 4)
 	if err != nil || found <= 0 {
 		t.Fatal("missing progress in canonical v9 predecessor", err)
@@ -420,7 +466,7 @@ func TestJobsV9UpgradeAddsIndexesWithoutRewritingProgress(t *testing.T) {
 			t.Fatal("v9 upgrade/restart", err)
 		}
 		actual, found, err := readProgress(t.Context(), s.DB(), "project_old", "job_old", 4)
-		if err != nil || found <= 0 || !reflect.DeepEqual(original, actual) || !reflect.DeepEqual(before, progressSourceRows(t, s)) {
+		if err != nil || found <= 0 || !reflect.DeepEqual(original, actual) || !reflect.DeepEqual(before, progressSourceRows(t, s, "job_progress", "job_progress_history")) {
 			t.Fatal("index-only migration rewrote predecessor job or progress", err)
 		}
 	}
@@ -441,19 +487,15 @@ func TestCombinedJobListSeeksWorkerStatusAndContinuation(t *testing.T) {
 	if err := EnsureSchema(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
-	source := jobsListSource("worker", "blocked")
 	if jobsListSource("", "blocked") != "jobs" || jobsListSource("worker", "") != "jobs" {
 		t.Fatal("single-filter lists unexpectedly require the combined index")
 	}
-	for _, continuation := range []bool{false, true} {
-		query := `EXPLAIN QUERY PLAN SELECT id,title FROM ` + source + ` WHERE project_id=? AND status=? AND worker_id=?`
-		args := []any{"project", "blocked", "worker"}
-		if continuation {
-			query += ` AND id>?`
-			args = append(args, "job_cursor")
+	for _, after := range []string{"", "job_cursor"} {
+		query, args, err := jobsListQuery("project", "worker", "blocked", after, 3)
+		if err != nil {
+			t.Fatal(err)
 		}
-		query += ` ORDER BY id LIMIT 3`
-		rows, err := s.DB().Query(query, args...)
+		rows, err := s.DB().Query("EXPLAIN QUERY PLAN "+query, args...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -469,12 +511,17 @@ func TestCombinedJobListSeeksWorkerStatusAndContinuation(t *testing.T) {
 		}
 		err = rows.Err()
 		rows.Close()
-		want := "SEARCH jobs USING INDEX " + workerStatusIndexName + " (project_id=? AND worker_id=? AND status=?"
-		if continuation {
-			want += " AND id>?"
+		want := "SEARCH jobs USING INDEX " + workerStatusIndexName + " (project_id=? AND worker_id=? AND status=? AND id>?)"
+		var jobSeeks []string
+		for _, step := range plan {
+			if strings.HasPrefix(step, "SCAN jobs") {
+				t.Fatalf("exact status list scans jobs: %v", plan)
+			}
+			if strings.HasPrefix(step, "SEARCH jobs ") {
+				jobSeeks = append(jobSeeks, step)
+			}
 		}
-		want += ")"
-		if err != nil || len(plan) != 1 || plan[0] != want {
+		if err != nil || len(jobSeeks) != 1 || jobSeeks[0] != want {
 			t.Fatalf("combined filters did not use one ordered index seek: %v (want %q): %v", plan, want, err)
 		}
 	}
@@ -541,4 +588,77 @@ func TestOpenJobListSeeksExactContinuation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProgressConversionPreservesValidTextAcrossSQLiteEncodings(t *testing.T) {
+	for _, encoding := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(encoding, func(t *testing.T) {
+			s := oldProgressStoreWithEncoding(t, encoding)
+			ctx := t.Context()
+			const at = "2026-01-01T00:00:02Z"
+			done, next, blocker := strings.Repeat("d", 8192), strings.Repeat("n", maxCheckpointAggregate-8192-2500), strings.Repeat("b", 2500)
+			update := strings.Repeat("u", 8192)
+			seedLegacyCheckpoint(t, s, "legacy-encoded-checkpoint", done, next, blocker, at)
+			seedLegacyUpdate(t, s, "legacy-encoded-update", update, "[]", "2026-01-01T00:00:03Z")
+			if err := EnsureSchema(ctx, s); err != nil {
+				t.Fatal("convert legacy archive", err)
+			}
+			converted, _, err := readProgress(ctx, s.DB(), "project_old", "job_old", 4)
+			if err != nil || converted.Summary != update || converted.Next != next || converted.Blocker != blocker {
+				t.Fatal("converted progress did not preserve exact text", err)
+			}
+			var checkpointSummary string
+			if err := s.DB().QueryRowContext(ctx, `SELECT summary FROM job_progress_history WHERE job_id='job_old' AND job_revision=2`).Scan(&checkpointSummary); err != nil || checkpointSummary != done {
+				t.Fatal("checkpoint history did not preserve exact text", err)
+			}
+			tx, err := s.DB().BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			item := PreparedJob{SourceKey: "encoded-job", SourceRevision: 1, Title: "Prepared job", Brief: strings.Repeat("b", maxBrief), Status: "active", CreatedAt: at, UpdatedAt: at,
+				Checkpoints: []PreparedCheckpoint{{SourceKey: "encoded-checkpoint", ActorID: "original-actor", Done: done, Next: next, Blocker: blocker, CreatedAt: at}}}
+			if err := InsertPreparedJob(ctx, tx, "project_old", "job_prepared", item, []string{"prepared-encoded-checkpoint"}); err != nil {
+				t.Fatal("import valid prepared checkpoint", err)
+			}
+			imported, _, err := readProgress(ctx, tx, "project_old", "job_prepared", 1)
+			if err != nil || imported.Summary != done || imported.Next != next || imported.Blocker != blocker {
+				t.Fatal("prepared progress did not preserve exact text", err)
+			}
+			if err := ValidatePreparedSnapshot(ctx, tx, "project_old", "job_prepared", item, []string{"prepared-encoded-checkpoint"}); err != nil {
+				t.Fatal("maximum admitted ASCII brief and aggregate checkpoint did not validate", err)
+			}
+
+		})
+	}
+}
+
+// The retained project identity is not an API path selector. UUID-shaped IDs
+// are common, but an older store may have a different opaque identity.
+func TestProgressMigrationPreservesOpaqueProjectAndEncodedPrimaryID(t *testing.T) {
+	s := oldProgressStoreWithEncoding(t, "UTF-16le")
+	const at = "2026-01-01T00:00:02Z"
+	project := "retained imported project " + strings.Repeat("p", 120)
+	id := "job_" + strings.Repeat("j", 70)
+	if _, err := s.DB().Exec(`INSERT INTO projects VALUES(?,'Retained imported project',992,'synthetic/imported')`, project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec(`INSERT INTO jobs VALUES(?,?,'Prior job','Original brief',NULL,'active',1,?,?)`, project, id, at, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec(`INSERT INTO job_checkpoints(id,project_id,job_id,job_revision,actor_id,worker_id,done,next,blocker,evidence_json,created_at) VALUES('retained-cp',?,?,1,'original-actor','','Original result','Continue carefully','','[]',?)`, project, id, at); err != nil {
+		t.Fatal(err)
+	}
+	before := progressSourceRows(t, s)
+	if err := EnsureSchema(t.Context(), s); err != nil {
+		t.Fatal("upgrade must retain existing opaque and UTF-16 job identities", err)
+	}
+	if !reflect.DeepEqual(before, progressSourceRows(t, s)) {
+		t.Fatal("upgrade changed original jobs or checkpoints")
+	}
+	got, rev, err := readProgress(t.Context(), s.DB(), project, id, 1)
+	if err != nil || rev != 1 || got.Summary != "Original result" || got.Next != "Continue carefully" {
+		t.Fatalf("progress did not attach to exact retained keys: %+v %d %v", got, rev, err)
+	}
+	validateProgressStore(t, s)
 }

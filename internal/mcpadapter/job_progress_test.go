@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/cli"
 	"github.com/benhook1013/FireController/internal/client"
+	"github.com/benhook1013/FireController/internal/mcpadapter"
 	"github.com/benhook1013/FireController/internal/profile"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -232,5 +234,96 @@ func TestUnifiedJobToolsPreserveIndependentChecklistAndHistory(t *testing.T) {
 	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": job.ID}), &current)
 	if current.Revision != 1 || current.Brief != "Standing instructions" || f.providers.Load() != 1 {
 		t.Fatal("progress changed brief/revision or performed provider calls")
+	}
+	progress := map[string]any{"job_id": job.ID, "idempotency_key": "write-current-progress", "expected_revision": 1, "progress": map[string]any{"summary": "Completed", "next": "continue", "blocker": "review", "evidence": []string{"proof:kept"}}}
+	var edited client.JobReceipt
+	decodeResult(t, call(t, session, "job_update", progress), &edited)
+	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": job.ID}), &current)
+	if edited.Revision != 2 || current.Progress.Summary != "Completed" || current.Progress.Next != "continue" || current.Progress.Blocker != "review" || len(current.Progress.Evidence) != 1 {
+		t.Fatal("MCP normal edit did not write current progress")
+	}
+	progress["expected_revision"] = 2
+	progress["idempotency_key"] = "clear-selected-progress"
+	progress["progress"] = map[string]any{"next": "", "evidence": []string{}}
+	decodeResult(t, call(t, session, "job_update", progress), &edited)
+	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": job.ID}), &current)
+	if edited.Revision != 3 || current.Revision != 3 ||
+		current.Progress.Next != "" || current.Progress.Evidence == nil || len(current.Progress.Evidence) != 0 ||
+		current.Progress.Summary != "Completed" || current.Progress.Blocker != "review" {
+		t.Fatal("MCP normal edit lost explicit clears or overwrote omitted fields")
+	}
+	progress["expected_revision"] = 3
+	progress["idempotency_key"] = "bad-current-progress"
+	progress["progress"] = map[string]any{"summary": "Must not write", "evidence": nil}
+	diagnosticResult(t, call(t, session, "job_update", progress), "invalid_arguments", false)
+
+}
+
+func TestJobEditMaximumEscapedProgressOverStdio(t *testing.T) {
+	f := mutationFixture(t)
+	service := httptest.NewServer(f.handler)
+	defer service.Close()
+	binding := profile.Context{Profile: "chosen", ServerURL: service.URL, InstanceID: f.store.InstanceID(), ProjectID: f.project, WorkerID: f.sender}
+	path := profiles(t, map[string]profile.Context{"chosen": binding}, f.credential)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	defer inW.Close()
+	defer outR.Close()
+	var stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan int, 1)
+	go func() {
+		defer outW.Close()
+		done <- mcpadapter.Run(ctx, []string{"--profile", "chosen", "--profiles-file", path}, nil, inR, outW, &stderr)
+	}()
+	sdk := mcp.NewClient(&mcp.Implementation{Name: "stdio-job-edit", Version: "1"}, nil)
+	session, err := sdk.Connect(ctx, &mcp.IOTransport{Reader: outR, Writer: inW, MaxLineLength: 1 << 20}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	var created, updated, replay client.JobReceipt
+	decodeResult(t, call(t, session, "jobs_create", map[string]any{"title": "Maximum edit", "idempotency_key": "create"}), &created)
+	brief, progress := strings.Repeat("<", 32<<10), strings.Repeat("<", 8<<10)
+	edit := map[string]any{
+		"job_id": created.ID, "expected_revision": 1, "idempotency_key": "max-edit",
+		"brief": brief, "progress": map[string]string{"summary": progress, "next": progress},
+	}
+	encoded, err := json.Marshal(edit)
+	if err != nil || len(encoded) <= 256<<10 {
+		t.Fatalf("fixture did not exceed former transport limit: bytes=%d err=%v", len(encoded), err)
+	}
+	decodeResult(t, call(t, session, "job_update", json.RawMessage(encoded)), &updated)
+	decodeResult(t, call(t, session, "job_update", json.RawMessage(encoded)), &replay)
+	if updated.ID != created.ID || updated.Revision != 2 || updated.Outcome != "updated" || updated != replay {
+		t.Fatalf("combined edit did not apply or replay: %+v %+v", updated, replay)
+	}
+	var current client.Job
+	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": created.ID}), &current)
+	if current.Brief != brief || current.Progress.Summary != progress || current.Progress.Next != progress {
+		t.Fatal("large combined edit lost data")
+	}
+	edit["expected_revision"], edit["idempotency_key"] = 2, "too-large"
+	edit["brief"] = strings.Repeat("<", (32<<10)+1536)
+	diagnosticResult(t, call(t, session, "job_update", edit), "invalid_arguments", false)
+	edit["brief"] = "must not write"
+	edit["progress"] = map[string]string{"unexpected": "field"}
+	diagnosticResult(t, call(t, session, "job_update", edit), "invalid_arguments", false)
+	decodeResult(t, call(t, session, "job_read", map[string]any{"job_id": created.ID}), &current)
+	if current.Revision != 2 {
+		t.Fatal("invalid edit reached storage")
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-done:
+		if code != 0 || stderr.Len() != 0 {
+			t.Fatalf("stdio shutdown code=%d stderr=%s", code, stderr.String())
+		}
+	case <-ctx.Done():
+		t.Fatal("stdio did not stop")
 	}
 }

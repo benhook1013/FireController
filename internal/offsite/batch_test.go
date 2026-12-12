@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -32,9 +31,14 @@ func TestBatchSharedArchiveKeepsIndependentVerification(t *testing.T) {
 	if err == nil || len(got.Destinations) != 3 || got.Destinations[0].Reason != "" || got.Destinations[1].Reason == "" || got.Destinations[2].Reason != "" {
 		t.Fatalf("%+v %v", got, err)
 	}
-	a, _ := readState(cs[0])
-	z, _ := readState(cs[2])
-	pending, _ := readState(cs[1])
+	load := func(c Config) Status {
+		st, err := readState(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	a, z, pending := load(cs[0]), load(cs[2]), load(cs[1])
 	if a.LastSuccess == nil || z.LastSuccess == nil || *a.LastSuccess != *z.LastSuccess || pending.Pending == nil || pending.LastSuccess != nil {
 		t.Fatal("destination independence lost")
 	}
@@ -76,8 +80,12 @@ func TestBatchHardlinkReferenceIsolation(t *testing.T) {
 	if !os.SameFile(ai, bi) {
 		t.Fatal("archive copied instead of linked")
 	}
-	os.Remove(a)
-	os.RemoveAll(work)
+	if err := os.Remove(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(work); err != nil {
+		t.Fatal(err)
+	}
 	h, n, err := fileHash(t.Context(), b, f.c.MaxBundleBytes)
 	if err != nil || h != r.ArchiveSHA256 || n != r.ArchiveBytes {
 		t.Fatal("reference cleanup removed pending", err)
@@ -109,15 +117,51 @@ func TestBatchRejectsOverlapsAndDuplicateDestinations(t *testing.T) {
 	}
 }
 
+type batchHeadroomTransportSpy struct {
+	calls []string
+}
+
+func (s *batchHeadroomTransportSpy) read(context.Context, string) ([]byte, error) {
+	s.calls = append(s.calls, "read")
+	return nil, notFound
+}
+
+func (s *batchHeadroomTransportSpy) put(context.Context, string, string) error {
+	s.calls = append(s.calls, "put")
+	return nil
+}
+
+func (s *batchHeadroomTransportSpy) get(context.Context, string, string, ...int64) error {
+	s.calls = append(s.calls, "get")
+	return notFound
+}
+
+func (s *batchHeadroomTransportSpy) remove(context.Context, string) error {
+	s.calls = append(s.calls, "remove")
+	return nil
+}
+
+func (s *batchHeadroomTransportSpy) archiveAbsent(context.Context, string) (bool, error) {
+	s.calls = append(s.calls, "archiveAbsent")
+	return true, nil
+}
+
+func (s *batchHeadroomTransportSpy) receiptAbsent(context.Context, string) (bool, error) {
+	s.calls = append(s.calls, "receiptAbsent")
+	return true, nil
+}
+
 func TestBatchHeadroomRefusesBeforeRemoteEffects(t *testing.T) {
 	_, b, cs, ts := batchFixture(t)
+	spy := &batchHeadroomTransportSpy{}
+	for i := range ts {
+		ts[i] = spy
+	}
 	b.MinFreeBytes = 100
 	_, err := pushBatchWithSpace(t.Context(), b, cs, ts, func(string) (uint64, error) { return 99, nil })
 	wantCode(t, err, "offsite_storage_headroom")
-	for _, tr := range ts {
-		if len(tr.(*memoryTransport).puts) != 0 {
-			t.Fatal("headroom refusal uploaded")
-		}
+	if len(spy.calls) != 0 {
+		t.Fatalf("headroom refusal consulted a provider: %v", spy.calls)
 	}
 }
 func TestBatchBusyDoesNotReclaimActiveWorkspace(t *testing.T) {
@@ -133,7 +177,7 @@ func TestBatchBusyDoesNotReclaimActiveWorkspace(t *testing.T) {
 	if err := lock(f); err != nil {
 		t.Fatal(err)
 	}
-	work, err := prepareWork(batchWorkspaceOwner(b, cs[0]))
+	work, err := prepareWork(canonicalBatchWorkspaceOwner(b, cs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,6 +289,37 @@ func TestBatchPathContainmentAndLeaseInputs(t *testing.T) {
 	}
 }
 
+func TestBatchUncreatedPathsCannotClaimCaseAliases(t *testing.T) {
+	root := t.TempDir()
+	for _, check := range []struct {
+		first, second string
+		overlap       bool
+	}{
+		{"Provider", "provider", true},
+		{"Provider", filepath.Join("provider", "child"), true},
+		{"Provider", "provider-old", false},
+		{"Other", "provider", false},
+		{"Keeper", "keeper", true},
+	} {
+		a, b := filepath.Join(root, check.first), filepath.Join(root, check.second)
+		if pathsOverlap(a, b) != check.overlap || pathsOverlap(b, a) != check.overlap {
+			t.Fatalf("uncreated paths %q/%q: want overlap=%v", check.first, check.second, check.overlap)
+		}
+	}
+	a, b := filepath.Join(root, "Provisioned"), filepath.Join(root, "provisioned")
+	if err := os.Mkdir(a, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(b, 0o700); os.IsExist(err) {
+		return
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if pathsOverlap(filepath.Join(a, "Outer"), filepath.Join(b, "outer")) {
+		t.Fatal("distinct provisioned parents incorrectly collided")
+	}
+}
+
 // An earlier local preparation failure can leave an archive name inaccessible
 // to cleanup. An independent retry must not reuse that name.
 func TestBatchArchivePreparationIgnoresAbandonedName(t *testing.T) {
@@ -270,14 +345,6 @@ func TestBatchArchivePreparationIgnoresAbandonedName(t *testing.T) {
 	}
 }
 
-func batchWorkspaceOwner(b BatchConfig, c Config) Config {
-	c.StateDir = b.StateDir
-	data, _ := json.Marshal(b.Configs)
-	sum := sha256.Sum256(data)
-	c.Remote = "batch:" + hex.EncodeToString(sum[:])
-	return c
-}
-
 func TestBatchReclaimsInterruptedWorkspaceBeforeHeadroom(t *testing.T) {
 	for _, share := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shared_volume=%v", share), func(t *testing.T) {
@@ -289,7 +356,7 @@ func TestBatchReclaimsInterruptedWorkspaceBeforeHeadroom(t *testing.T) {
 func testBatchReclaimsInterruptedWorkspace(t *testing.T, share bool) {
 	_, b, cs, ts := batchFixture(t)
 	b.MinFreeBytes = 100
-	for _, c := range []Config{batchWorkspaceOwner(b, cs[0]), cs[1]} {
+	for _, c := range []Config{canonicalBatchWorkspaceOwner(b, cs), cs[1]} {
 		if err := privateDir(c.StateDir, true); err != nil {
 			t.Fatal(err)
 		}
@@ -357,7 +424,7 @@ func TestBatchHeadroomPreservesPreparationCustody(t *testing.T) {
 			f, b, cs, ts := batchFixture(t)
 			c := cs[0]
 			b.MinFreeBytes = 100
-			owner := batchWorkspaceOwner(b, c)
+			owner := canonicalBatchWorkspaceOwner(b, cs)
 			for _, dir := range []string{b.StateDir, c.StateDir} {
 				if err := privateDir(dir, true); err != nil {
 					t.Fatal(err)
@@ -540,10 +607,9 @@ func TestBatchPressureReclaimsOnlyVerifiedCompletedSpool(t *testing.T) {
 	}
 }
 
-// Recovery checks the original complete marker after a reorder, even when
-// the first two destinations use different credential paths.
+// Only the complete canonical marker proves ownership after provider reorder.
 func TestBatchWorkspaceOwnerSurvivesProviderReorder(t *testing.T) {
-	for _, old := range []string{"stable", "legacy", "foreign"} {
+	for _, old := range []string{"stable", "legacy", "legacy_changed_destination", "foreign"} {
 		t.Run(old, func(t *testing.T) {
 			_, b, cs, ts := batchFixture(t)
 			cs[1].RcloneConfig = filepath.Join(filepath.Dir(b.StateDir), "other.conf")
@@ -551,8 +617,21 @@ func TestBatchWorkspaceOwnerSurvivesProviderReorder(t *testing.T) {
 				t.Fatal(err)
 			}
 			marker := binding(canonicalBatchWorkspaceOwner(b, cs))
-			if old == "legacy" {
-				marker = legacyBatchWorkspaceOwner(b.Configs, cs[0])
+			if old == "legacy" || old == "legacy_changed_destination" {
+				// Historical v1 wire encoding, independent of the current writer.
+				paths, err := json.Marshal(b.Configs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pathHash := sha256.Sum256(paths)
+				wire, err := json.Marshal([]string{
+					cs[0].InstanceID, cs[0].SourceRoot,
+					fmt.Sprintf("batch:%x", pathHash), cs[0].RcloneConfig,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				marker = fmt.Sprintf("%x", sha256.Sum256(wire))
 			}
 			if old == "foreign" {
 				marker = binding(cs[0])
@@ -564,13 +643,18 @@ func TestBatchWorkspaceOwnerSurvivesProviderReorder(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(work, ".owner"), []byte(marker), 0600); err != nil {
 				t.Fatal(err)
 			}
-			b.Configs[0], b.Configs[1] = b.Configs[1], b.Configs[0]
-			cs[0], cs[1] = cs[1], cs[0]
-			ts[0], ts[1] = ts[1], ts[0]
+			if old == "legacy_changed_destination" {
+				cs[1].Remote = "cloud:replacement"
+			} else {
+				b.Configs[0], b.Configs[1] = b.Configs[1], b.Configs[0]
+				cs[0], cs[1] = cs[1], cs[0]
+				ts[0], ts[1] = ts[1], ts[0]
+			}
 			out, err := pushBatch(t.Context(), b, cs, ts)
-			if old == "foreign" {
-				if err == nil || len(out.Destinations) != 0 {
-					t.Fatalf("foreign workspace accepted: %+v %v", out, err)
+			if old != "stable" {
+				wantCode(t, err, "offsite_state_invalid")
+				if len(out.Destinations) != 0 {
+					t.Fatalf("unproven workspace accepted: %+v", out)
 				}
 				if body, err := os.ReadFile(filepath.Join(work, ".owner")); err != nil || string(body) != marker {
 					t.Fatal("foreign marker not preserved", err)
@@ -600,5 +684,51 @@ func TestWindowsLiteralPath(t *testing.T) {
 		if windowsLiteralPath(path) {
 			t.Fatalf("nonliteral Windows spelling accepted: %q", path)
 		}
+	}
+}
+
+func TestBatchDanglingSourceWithTrailingSeparator(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(root, "removed-volume")
+	workspace := filepath.Join(root, "workspace")
+	link := filepath.Join(root, "source")
+	sep := string(filepath.Separator)
+	if err := os.Symlink(missing+sep, link); err != nil {
+		t.Skipf("cannot create source symlink: %v", err)
+	}
+	if sourcePathOverlaps(link, workspace) {
+		t.Fatal("a dangling directory source with a trailing separator is disjoint")
+	}
+	if !sourcePathOverlaps(link, filepath.Join(missing, "workspace")) {
+		t.Fatal("a workspace inside the dangling directory source was admitted")
+	}
+
+	aliased := filepath.Join(root, "ambiguous")
+	if err := os.Symlink(missing+sep+".."+sep+"elsewhere"+sep, aliased); err != nil {
+		t.Fatal(err)
+	}
+	if !sourcePathOverlaps(aliased, workspace) {
+		t.Fatal("unresolved traversal did not fail closed")
+	}
+}
+
+func TestBatchDanglingSourceWithLeadingCurrentDirectory(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "source")
+	sep := string(filepath.Separator)
+	if err := os.Symlink("."+sep+"."+sep+"removed-volume"+sep, link); err != nil {
+		t.Skipf("cannot create source symlink: %v", err)
+	}
+	if sourcePathOverlaps(link, filepath.Join(root, "workspace")) {
+		t.Fatal("a disjoint dangling relative source was refused")
+	}
+	if !sourcePathOverlaps(link, filepath.Join(root, "removed-volume", "workspace")) {
+		t.Fatal("a workspace inside the dangling relative source was admitted")
 	}
 }

@@ -68,6 +68,11 @@ func ensureActiveQueueProjectionSchema(ctx context.Context, store *core.Store, i
 			if err := ValidateActiveQueueProjectionLayout(ctx, conn, version != 0); err != nil {
 				return err
 			}
+			if version >= 3 {
+				if err := validateActiveQueueProjectionObjects(ctx, conn, version); err != nil {
+					return err
+				}
+			}
 			if version > 0 && version < 3 {
 				// Validate projection-owned artifacts before any migration can
 				// rewrite legacy position rows or backfill snapshot revisions.
@@ -99,6 +104,23 @@ func ensureActiveQueueProjectionSchema(ctx context.Context, store *core.Store, i
 }
 
 func validateActiveQueueProjectionPredecessor(ctx context.Context, q HistoryQuery, version int) error {
+	if err := validateActiveQueueProjectionObjects(ctx, q, version); err != nil {
+		return err
+	}
+	var damaged bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check('review_active_queue_versions'))
+   OR EXISTS(SELECT 1 FROM pragma_foreign_key_check('review_active_queue_positions'))
+   OR EXISTS(SELECT 1 FROM pragma_foreign_key_check('review_active_queue_snapshots'))`).Scan(&damaged)
+	if err != nil {
+		return err
+	}
+	if damaged {
+		return historyInconsistent()
+	}
+	return nil
+}
+
+func validateActiveQueueProjectionObjects(ctx context.Context, q HistoryQuery, version int) error {
 	var malformed bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM sqlite_schema
@@ -106,9 +128,7 @@ func validateActiveQueueProjectionPredecessor(ctx context.Context, q HistoryQuer
    AND sql IS NOT NULL AND name NOT IN ('review_active_queue_versions','review_active_queue_positions',
        'review_active_queue_snapshots','review_active_queue_snapshot_versions','review_active_queue_gc_versions')
    AND (?1<2 OR name<>'review_active_queue_snapshot_revision')
- ) OR EXISTS(SELECT 1 FROM pragma_foreign_key_check('review_active_queue_versions'))
-   OR EXISTS(SELECT 1 FROM pragma_foreign_key_check('review_active_queue_positions'))
-   OR EXISTS(SELECT 1 FROM pragma_foreign_key_check('review_active_queue_snapshots'))`, version).Scan(&malformed)
+ )`, version).Scan(&malformed)
 	if err != nil {
 		return err
 	}
@@ -978,17 +998,7 @@ func activeQueue(store *core.Store) http.HandlerFunc {
 				}
 			}
 
-			if len(out.Items) != 0 {
-				limits, limitsErr := readSizeLimits(ctx, tx, scope.ProjectID)
-				for i := range out.Items {
-					item := &out.Items[i]
-					if limitsErr != nil {
-						item.ReviewSize = reviewsize.Unavailable(item.Number)
-						continue
-					}
-					item.ReviewSize = reviewSizeWithLimits(ctx, tx, scope.ProjectID, meta.SnapshotID, item.Number, "", limits)
-				}
-			}
+			attachActiveQueueReviewSizes(ctx, tx, scope.ProjectID, meta.SnapshotID, out.Items)
 			if out.HasMore {
 				next := encodePosition(meta.SnapshotID, out.Items[len(out.Items)-1].Position)
 				if enabled {
@@ -1003,6 +1013,26 @@ func activeQueue(store *core.Store) http.HandlerFunc {
 			return
 		}
 		core.WriteJSON(w, 200, out)
+	}
+}
+
+func attachActiveQueueReviewSizes(ctx context.Context, tx *sql.Tx, project, snapshot string, items []ActiveQueueItem) {
+	if len(items) == 0 {
+		return
+	}
+	sizeCtx, cancel := optionalReviewSizeContext(ctx)
+	if sizeCtx == nil {
+		return
+	}
+	defer cancel()
+	limits, err := readSizeLimits(sizeCtx, tx, project)
+	for i := range items {
+		item := &items[i]
+		if err != nil {
+			item.ReviewSize = reviewsize.Unavailable(item.Number)
+			continue
+		}
+		item.ReviewSize = reviewSizeWithLimits(sizeCtx, tx, project, snapshot, item.Number, "", limits)
 	}
 }
 

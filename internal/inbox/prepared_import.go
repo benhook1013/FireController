@@ -36,7 +36,8 @@ func preparedMessageTime(value string) (time.Time, bool) {
 }
 
 // NormalizePreparedMessage validates without changing original text or times.
-// Missing authors must be explicitly mapped by the caller, never inferred here.
+// Retained ordering follows the historical nanosecond parser. New writes
+// additionally compare full wire precision. Missing authors are never inferred.
 func NormalizePreparedMessage(item PreparedMessage) (PreparedMessage, error) {
 	if !preparedMessageKey(item.SourceKey) || item.ReplyToSourceKey != "" && (!preparedMessageKey(item.ReplyToSourceKey) || item.ReplyToSourceKey == item.SourceKey) || !preparedMessageID.MatchString(item.SenderWorkerID) || !preparedMessageID.MatchString(item.RecipientWorkerID) || len(item.Body) > MaxBodyBytes || !utf8.ValidString(item.Body) || strings.TrimSpace(item.Body) == "" {
 		return PreparedMessage{}, preparedMessageInvalid()
@@ -48,13 +49,13 @@ func NormalizePreparedMessage(item PreparedMessage) (PreparedMessage, error) {
 	var seen time.Time
 	if item.SeenAt != "" {
 		seen, ok = preparedMessageTime(item.SeenAt)
-		if !ok || coordimportmodel.RetainedMessageBefore(seen, item.SeenAt, created, item.CreatedAt) {
+		if !ok || seen.Before(created) {
 			return PreparedMessage{}, preparedMessageInvalid()
 		}
 	}
 	if item.AcknowledgedAt != "" {
 		ack, valid := preparedMessageTime(item.AcknowledgedAt)
-		if item.SeenAt == "" || !valid || coordimportmodel.RetainedMessageBefore(ack, item.AcknowledgedAt, seen, item.SeenAt) {
+		if item.SeenAt == "" || !valid || ack.Before(seen) {
 			return PreparedMessage{}, preparedMessageInvalid()
 		}
 	}
@@ -68,6 +69,21 @@ func NormalizeNewPreparedMessage(item PreparedMessage) (PreparedMessage, error) 
 	item, err := NormalizePreparedMessage(item)
 	if err != nil {
 		return PreparedMessage{}, err
+	}
+	// NormalizePreparedMessage already established parseability and the
+	// retained ordering contract. New facts must also agree at wire precision.
+	created, _ := preparedMessageTime(item.CreatedAt)
+	if item.SeenAt != "" {
+		seen, _ := preparedMessageTime(item.SeenAt)
+		if coordimportmodel.RetainedMessageBefore(seen, item.SeenAt, created, item.CreatedAt) {
+			return PreparedMessage{}, preparedMessageInvalid()
+		}
+		if item.AcknowledgedAt != "" {
+			ack, _ := preparedMessageTime(item.AcknowledgedAt)
+			if coordimportmodel.RetainedMessageBefore(ack, item.AcknowledgedAt, seen, item.SeenAt) {
+				return PreparedMessage{}, preparedMessageInvalid()
+			}
+		}
 	}
 	if !browserInboxID.MatchString(item.SenderWorkerID) || !browserInboxID.MatchString(item.RecipientWorkerID) {
 		return PreparedMessage{}, core.Fail("validation_failed", "Prepared messages require browser-compatible worker IDs. Explicitly map any legacy sender or recipient before importing.", 400)

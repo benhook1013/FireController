@@ -202,7 +202,10 @@ func TestManagedRetentionLeavesUnexpectedAdditionAndCancelledInventory(t *testin
 	}
 }
 
-func TestManagedRetentionVerifiesAllKeepersBeforePruning(t *testing.T) {
+// Only the newest keeper (the safety floor) is verified before pruning. A
+// damaged older keeper is not rehashed and does not block pruning; a missing
+// one still fails the capacity inventory.
+func TestManagedRetentionVerifiesNewestKeeperBeforePruning(t *testing.T) {
 	for _, kind := range []string{"tampered keeper", "missing keeper", "foreign keeper", "all verified"} {
 		t.Run(kind, func(t *testing.T) {
 			f, m := newManagedFixture(t, 2)
@@ -253,6 +256,10 @@ func TestManagedRetentionVerifiesAllKeepersBeforePruning(t *testing.T) {
 					t.Fatal("foreign keeper must be independently valid", err)
 				}
 			}
+			var protected map[string]string
+			if kind != "missing keeper" {
+				protected = restoreTree(t, second.LastSuccess.Path)
+			}
 			reports := runManaged(t, m, 1)
 			current, err := ReadStatus(t.Context(), f.dir)
 			if err != nil || current.LastAttempt.State != "complete" || current.LastSuccess.ID == second.LastSuccess.ID {
@@ -262,14 +269,17 @@ func TestManagedRetentionVerifiesAllKeepersBeforePruning(t *testing.T) {
 			if _, err := Inspect(t.Context(), current.LastSuccess.Path); err != nil {
 				t.Fatal(err)
 			}
-			if kind == "all verified" {
+			if kind != "missing keeper" {
 				if len(reports) != 0 || current.Retention.State != "complete" {
 					t.Fatal(reports, current.Retention)
 				}
 				if _, err := os.Lstat(first.LastSuccess.Path); !os.IsNotExist(err) {
 					t.Fatal("oldest verified excess copy was not pruned")
 				}
-				if _, err := Inspect(t.Context(), second.LastSuccess.Path); err != nil {
+				if !reflect.DeepEqual(protected, restoreTree(t, second.LastSuccess.Path)) {
+					t.Fatal("protected older keeper was mutated or deleted")
+				}
+				if _, err := Inspect(t.Context(), second.LastSuccess.Path); kind == "all verified" && err != nil {
 					t.Fatal("keeper was changed", err)
 				}
 			} else {

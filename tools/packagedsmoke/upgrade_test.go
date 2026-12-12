@@ -139,11 +139,10 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 	})
 	checkpointReceipt := local("POST", job+"/checkpoints", worker, "upgrade-checkpoint", checkpoint, 201)
 	local("POST", prefix+"/messages", worker, "upgrade-message", []byte(`{"recipient_worker_id":"`+recipient+`","body":"Retained <literal> message"}`), 201)
-	// The synthetic jobs-four predecessor retains progress through checkpoints;
-	// the historical job audit snapshots did not embed unified progress. Shape
-	// those snapshots before capturing the exact post-upgrade read expectations.
-	if _, err := store.DB().ExecContext(ctx, `UPDATE job_history SET state_json=json_remove(state_json,'$.progress')`); err != nil {
-		t.Fatal("historical job audit fixture conversion failed", err)
+	// The current writer includes progress in full history snapshots; Jobs v4
+	// did not. Use the predecessor shape for both the wire and storage baselines.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE job_history SET state_json=json_remove(state_json,'$.progress') WHERE project_id=? AND job_id=?`, project, created.ID); err != nil {
+		t.Fatal("jobs4 fixture history reconstruction failed")
 	}
 	reads := []struct{ path, actor string }{{job, worker}, {job + "/history?limit=20", worker}, {job + "/checkpoints?limit=20", worker}, {prefix + "/inbox/" + recipient + "?limit=20", recipient}}
 	expected := make([][]byte, len(reads))

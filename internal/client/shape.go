@@ -27,7 +27,7 @@ func requiredShape(data []byte, t reflect.Type) bool {
 			raw, present := object[tag[0]]
 			// Existing job pages omit the terminal cursor; the typed result still
 			// emits the common cursor field and validates nonterminal cursors.
-			optional := field.Name == "Cursor" || len(tag) > 1 && tag[1] == "omitempty"
+			optional := field.Name == "Cursor" || len(tag) > 1 && (tag[1] == "omitempty" || tag[1] == "omitzero")
 			if !present {
 				if optional {
 					continue

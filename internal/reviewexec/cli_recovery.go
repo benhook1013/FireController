@@ -54,8 +54,8 @@ FROM review_operations o
 JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.operation_id=o.id AND a.project_id=o.project_id AND a.state=o.state
 JOIN review_execution_config c ON c.project_id=o.project_id AND c.revision=o.configuration_revision
 JOIN review_execution_evidence v ON v.attempt_id=a.id
-WHERE o.channel='cli' AND o.state='uncertain' AND json_valid(v.body_json) AND json_extract(v.body_json,'$.capture.review.Complete')=1 AND json_extract(v.body_json,'$.capture.review.Outcome')='completed' AND a.provider=? AND a.account=? AND o.capability_fingerprint=?
-AND json_valid(c.body_json) AND json_extract(c.body_json,'$.capability_id')=? ORDER BY a.id>? DESC,a.id LIMIT 1`, capability.Provider, capability.Account, capability.Fingerprint, capabilityID, after)
+WHERE o.channel='cli' AND o.state='uncertain' AND (CASE WHEN json_valid(v.body_json) THEN json_extract(v.body_json,'$.capture.review.Complete') END)=1 AND (CASE WHEN json_valid(v.body_json) THEN json_extract(v.body_json,'$.capture.review.Outcome') END)='completed' AND a.provider=? AND a.account=? AND o.capability_fingerprint=?
+AND (CASE WHEN json_valid(c.body_json) THEN json_extract(c.body_json,'$.capability_id') END)=? ORDER BY a.id>? DESC,a.id LIMIT 1`, capability.Provider, capability.Account, capability.Fingerprint, capabilityID, after)
 		if err != nil {
 			return err
 		}

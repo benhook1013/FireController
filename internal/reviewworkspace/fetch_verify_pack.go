@@ -25,7 +25,8 @@ func (m *Manager) verifySealedSHA1Pack(ctx context.Context, pack, index string, 
 }
 
 func verifySealedSHA1PackWithOutput(ctx context.Context, pack, index string, maxBytes int64, output func(context.Context, string, string, ...string) (string, error)) error {
-	if output == nil || ctx == nil || maxBytes <= 0 || !filepath.IsAbs(pack) || !filepath.IsAbs(index) || filepath.Dir(pack) != filepath.Dir(index) {
+	if output == nil || ctx == nil || maxBytes <= 0 || !filepath.IsAbs(pack) || !filepath.IsAbs(index) ||
+		filepath.Clean(pack) != pack || filepath.Clean(index) != index || filepath.Dir(pack) != filepath.Dir(index) {
 		return errInput
 	}
 	if _, ok := ctx.Deadline(); !ok {
@@ -116,8 +117,8 @@ func verifyPackEnvelope(ctx context.Context, pack, index string, digest []byte, 
 	if previous != binary.BigEndian.Uint32(phead[8:]) {
 		return errVerification
 	}
-	// Check the v2 index length and any large-offset table slots against
-	// actual bounded input before handing it to Git.
+	// Bound the v2 index size and large-offset table length. Git's structural
+	// verification checks the offset entries and their references.
 	extra := indexSize - indexFanoutEnd - indexTrailer - int64(previous)*indexRecord
 	if extra < 0 || extra%8 != 0 || extra/8 > int64(previous) {
 		return errVerification

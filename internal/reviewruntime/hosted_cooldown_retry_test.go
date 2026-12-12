@@ -380,9 +380,26 @@ func TestHostedCooldownRetentionRetriesOnlyStorageFailures(t *testing.T) {
 }
 
 func TestHostedCooldownRetentionOutageRecoversOriginalAttemptOffline(t *testing.T) {
-	for _, damage := range []string{"none", "clock-boundary", "missing-capture", "malformed-capture", "workspace", "operational-workspace", "operational-query", "project-pause", "project-pause-source-changed", "observation"} {
+	for _, damage := range []string{"none", "rename-boundary", "clock-boundary", "missing-capture", "malformed-capture", "workspace", "operational-workspace", "operational-query", "project-pause", "project-pause-source-changed", "observation"} {
 		t.Run(damage, func(t *testing.T) {
 			f, _ := newHostedCooldownRetryFixture(t)
+			if damage == "rename-boundary" {
+				source := filepath.Join(filepath.Dir(f.storeDir), "fixture-source")
+				gitTestRun(t, source, "switch", "-c", "cooldown-rename", f.baseSHA)
+				gitTestRun(t, source, "mv", "reviewed.txt", "renamed.txt")
+				gitTestRun(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "rename at file ceiling")
+				gitTestRun(t, source, "push", "cache", "cooldown-rename")
+				f.headSHA = gitTestOutput(t, source, "rev-parse", "HEAD")
+				pull := f.reader.pulls[2]
+				pull.HeadSHA, pull.ChangedFiles = f.headSHA, 1
+				f.reader.pulls[2] = pull
+				one := int64(1)
+				if _, err := f.engine.ConfigurePolicy(t.Context(), f.scope(t, f.admin, true), "cooldown-rename-policy", reviewexec.PolicyConfiguration{
+					ExpectedRevision: &one, RequiredChannels: []string{"cli", "hosted"}, PausedChannels: []string{}, MaxReviewFiles: 1,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			operation, attempt, config := f.startHosted(t)
 			if damage == "clock-boundary" {
 				f.hosted.provider.(*cooldownRetryProvider).postedAt = func() time.Time {
@@ -420,6 +437,16 @@ func TestHostedCooldownRetentionOutageRecoversOriginalAttemptOffline(t *testing.
 			query, err := f.engine.ReadHostedAllowanceQuery(t.Context(), f.project, attempt.ID)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if damage == "rename-boundary" {
+				a := query.Anchor
+				w, err := f.manager.Open(t.Context(), attempt.ID, a.CandidateSHA, a.BaseSHA, a.MergeBaseSHA, a.PatchSHA256, a.Repository)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if raw, err := f.manager.ChangedFiles(t.Context(), w); err != nil || len(raw) != 2 {
+					t.Fatal("rename fixture must yield both raw coverage paths", raw, err)
+				}
 			}
 			observations, err := f.engine.ReadHostedObservations(t.Context(), f.project, attempt.ID)
 			if err != nil || len(observations) == 0 {
@@ -530,7 +557,7 @@ func TestHostedCooldownRetentionOutageRecoversOriginalAttemptOffline(t *testing.
 				if err != nil || got.ID != operation.ID {
 					t.Fatal("request identity changed", got, err)
 				}
-				if damage == "none" || damage == "clock-boundary" || damage == "project-pause" {
+				if damage == "none" || damage == "rename-boundary" || damage == "clock-boundary" || damage == "project-pause" {
 					if got.State != "queued" || got.Wait == nil || got.Wait.BaselineAttemptID != attempt.ID || got.Wait.RetryNotBefore == "" {
 						t.Fatal("original cooldown not recovered", got)
 					}

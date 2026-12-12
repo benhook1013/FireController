@@ -3,15 +3,47 @@
 package reviewworkspace
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestFetchScratchLeaseExcludesOtherManagersAndRetainsIdentity(t *testing.T) {
+	const childDir = "FC_TEST_FETCH_LEASE_CHILD_DIR"
+	const childMode = "FC_TEST_FETCH_LEASE_CHILD_MODE"
+	if dir := os.Getenv(childDir); dir != "" {
+		mode := os.Getenv(childMode)
+		lease, err := lockFetchScratch(t.Context(), dir)
+		if lease != nil {
+			defer lease.Close()
+		}
+		if mode == "busy" && !errors.Is(err, errFetchScratchLeaseBusy) ||
+			mode == "open" && (err != nil || lease == nil) ||
+			mode != "busy" && mode != "open" {
+			t.Fatalf("child could not establish %s lease result: %v", mode, err)
+		}
+		return
+	}
 	dir := t.TempDir()
+	checkChild := func(mode string) {
+		t.Helper()
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, executable, "-test.run=^TestFetchScratchLeaseExcludesOtherManagersAndRetainsIdentity$")
+		cmd.Env = append(os.Environ(), childDir+"="+dir, childMode+"="+mode)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("independent lease process %s: %v %s", mode, err, output)
+		}
+	}
 	lease, err := lockFetchScratch(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
@@ -27,9 +59,11 @@ func TestFetchScratchLeaseExcludesOtherManagersAndRetainsIdentity(t *testing.T) 
 		}
 		t.Fatalf("independent opener acquired an owned quarantine: %v", err)
 	}
+	checkChild("busy")
 	if err := lease.Close(); err != nil {
 		t.Fatal(err)
 	}
+	checkChild("open")
 	next, err := lockFetchScratch(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +73,7 @@ func TestFetchScratchLeaseExcludesOtherManagersAndRetainsIdentity(t *testing.T) 
 	if err != nil || !os.SameFile(identity, current) {
 		t.Fatalf("reacquisition did not retain original file identity: %v", err)
 	}
-	scratch := filepath.Join(dir, "fetch-finished")
+	scratch := filepath.Join(dir, disposedFetchScratchPrefix+"fixture")
 	nested := filepath.Join(scratch, "scratch.git", "refs", "heads", "feature")
 	if err := os.MkdirAll(nested, 0o700); err != nil {
 		t.Fatal(err)

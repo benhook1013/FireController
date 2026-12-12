@@ -37,18 +37,24 @@ func (m *Manager) ChangedFiles(ctx context.Context, w Workspace) ([]string, erro
 	if err := m.verify(ctx, w); err != nil {
 		return nil, err
 	}
-	var output bytes.Buffer
-	if err := m.run(ctx, w.Directory, &output, changedFilesOutputLimit, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", w.MergeBaseSHA, w.CandidateSHA, "--"); err != nil {
-		return nil, err
-	}
-	paths, err := parseChangedPaths(output.Bytes())
+	paths, err := m.collectChangedPaths(ctx, w)
 	if err != nil {
 		return nil, err
 	}
-	if err = m.verify(ctx, w); err != nil {
+	if err := m.verify(ctx, w); err != nil {
 		return nil, err
 	}
 	return paths, nil
+}
+
+// collectChangedPaths reads only the pinned comparison. The caller must
+// verify the workspace before collecting and after its last comparison read.
+func (m *Manager) collectChangedPaths(ctx context.Context, w Workspace) ([]string, error) {
+	var output bytes.Buffer
+	if err := m.run(ctx, w.Directory, &output, changedFilesOutputLimit, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", w.MergeBaseSHA, w.CandidateSHA, "--"); err != nil {
+		return nil, err
+	}
+	return parseChangedPaths(output.Bytes())
 }
 
 // ReviewFileCount counts a Git-detected rename once for the review budget,
@@ -61,20 +67,32 @@ func (m *Manager) ReviewFileCount(ctx context.Context, w Workspace) (int64, erro
 	}
 	ctx, cancel := context.WithTimeout(ctx, materializationBudget)
 	defer cancel()
-	raw, err := m.ChangedFiles(ctx, w)
+	if err := m.verify(ctx, w); err != nil {
+		return 0, err
+	}
+	raw, err := m.collectChangedPaths(ctx, w)
 	if err != nil {
 		return 0, err
 	}
-	// A rename requires distinct old and new paths. ChangedFiles already
-	// verified the pinned workspace after collecting this raw set.
+	// With fewer than two distinct paths the raw read is the last one.
+	// Otherwise reviewPaths verifies after the rename-aware read.
 	if len(raw) < 2 {
+		if err := m.verify(ctx, w); err != nil {
+			return 0, err
+		}
 		if err := ctx.Err(); err != nil {
 			return 0, &operationalError{err}
 		}
 		return int64(len(raw)), nil
 	}
 	logical, err := m.reviewPaths(ctx, w, raw)
-	return int64(len(logical)), err
+	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, &operationalError{err}
+	}
+	return int64(len(logical)), nil
 }
 
 // CoversChangedFiles checks complete raw coverage, allowing only the old side
@@ -96,12 +114,21 @@ func (m *Manager) QualifyChangedFileCoverage(ctx context.Context, w Workspace, c
 	}
 	ctx, cancel := context.WithTimeout(ctx, materializationBudget)
 	defer cancel()
-	raw, err := m.ChangedFiles(ctx, w)
+	if err := m.verify(ctx, w); err != nil {
+		return ChangedFileCoverageUnavailable, err
+	}
+	afterRawRead := func(result ChangedFileCoverage) (ChangedFileCoverage, error) {
+		if err := m.verify(ctx, w); err != nil {
+			return ChangedFileCoverageUnavailable, err
+		}
+		return changedFileCoverageResult(ctx, result)
+	}
+	raw, err := m.collectChangedPaths(ctx, w)
 	if err != nil {
 		return ChangedFileCoverageUnavailable, err
 	}
 	if len(raw) == 0 || len(claims) == 0 || len(claims) > len(raw) {
-		return changedFileCoverageResult(ctx, ChangedFileCoverageInvalid)
+		return afterRawRead(ChangedFileCoverageInvalid)
 	}
 	allowed := make(map[string]struct{}, len(raw))
 	for _, path := range raw {
@@ -110,17 +137,17 @@ func (m *Manager) QualifyChangedFileCoverage(ctx context.Context, w Workspace, c
 	seen := make(map[string]struct{}, len(claims))
 	for _, path := range claims {
 		if _, ok := allowed[path]; !ok {
-			return changedFileCoverageResult(ctx, ChangedFileCoverageInvalid)
+			return afterRawRead(ChangedFileCoverageInvalid)
 		}
 		if _, ok := seen[path]; ok {
-			return changedFileCoverageResult(ctx, ChangedFileCoverageInvalid)
+			return afterRawRead(ChangedFileCoverageInvalid)
 		}
 		seen[path] = struct{}{}
 	}
-	// ChangedFiles has already verified the complete original path set and final
-	// workspace. An exact set needs no additional Git collection.
+	// Exact coverage needs no rename read. For a subset, reviewPaths verifies
+	// after its read, so there is no intermediate full workspace check.
 	if len(seen) == len(raw) {
-		return changedFileCoverageResult(ctx, ChangedFileCoverageComplete)
+		return afterRawRead(ChangedFileCoverageComplete)
 	}
 	logical, err := m.reviewPaths(ctx, w, raw)
 	if err != nil {
@@ -151,7 +178,7 @@ func (m *Manager) reviewPaths(ctx context.Context, w Workspace, raw []string) ([
 	// two bytes for a one-path status or five bytes for each two-path rename.
 	statusAllowance := int64(2*len(raw) + len(raw)/2)
 	// Explicitly bound exhaustive rename detection, independent of local Git config.
-	if err := m.run(ctx, w.Directory, &output, changedFilesOutputLimit+statusAllowance, "diff", "--no-ext-diff", "--no-textconv", "--find-renames=50%", "-l1000", "--name-status", "-z", w.MergeBaseSHA, w.CandidateSHA, "--"); err != nil {
+	if err := m.run(ctx, w.Directory, &output, changedFilesOutputLimit+statusAllowance, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--find-renames=50%", "-l1000", "--name-status", "-z", w.MergeBaseSHA, w.CandidateSHA, "--"); err != nil {
 		return nil, err
 	}
 	logical, err := reconcileRenamePaths(output.Bytes(), raw)

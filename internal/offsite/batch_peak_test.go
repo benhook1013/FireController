@@ -2,6 +2,7 @@ package offsite
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,13 +45,18 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	sample := func() error {
-		cmd := exec.Command("du", "-sk", root)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "du", "-sk", root)
 		cmd.Env = append(os.Environ(), "LC_ALL=C")
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		out, err := cmd.Output()
 		if err != nil {
-			if transientDUSample(err, stderr.String()) {
+			if ctx.Err() != nil {
+				return fmt.Errorf("du sample: %w", ctx.Err())
+			}
+			if transientDUSample(err, stderr.String(), root) {
 				return nil
 			}
 			return fmt.Errorf("du -sk: %w (%s)", err, stderr.String())
@@ -94,7 +101,7 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 			}
 		}
 	}()
-	defer func() {
+	join := sync.OnceFunc(func() {
 		close(stop)
 		<-done
 		select {
@@ -102,7 +109,8 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 			t.Error(err)
 		default:
 		}
-	}()
+	})
+	defer join()
 	p := &batchPreparation{work: work}
 	archive := filepath.Join(root, "pending.tar.gz")
 	r, e := p.linkArchive(t.Context(), summary, archive, f.c)
@@ -126,6 +134,7 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 	if err := sample(); err != nil {
 		t.Fatal(err)
 	}
+	join()
 	if samples.Load() == 0 {
 		t.Fatal("no successful staging sample")
 	}
@@ -134,13 +143,20 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 
 // GNU and BSD du can emit an ENOENT per vanished child while scanning a live
 // workspace. Never consume a partial total or overlook concurrent tool errors.
-func transientDUSample(err error, stderr string) bool {
+func transientDUSample(err error, stderr, root string) bool {
 	exit, ok := err.(*exec.ExitError)
 	if !ok || exit.ExitCode() != 1 || strings.TrimSpace(stderr) == "" {
 		return false
 	}
 	for _, line := range strings.Split(strings.TrimSpace(stderr), "\n") {
 		if !strings.HasPrefix(line, "du: ") || !strings.HasSuffix(line, ": No such file or directory") {
+			return false
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(line, "du: "), ": No such file or directory")
+		name = strings.TrimPrefix(name, "cannot access ")
+		name = strings.Trim(name, "'\"")
+		// Successful prior samples do not excuse losing the entire operand.
+		if filepath.Clean(name) == filepath.Clean(root) {
 			return false
 		}
 	}
@@ -155,15 +171,15 @@ func TestBatchPeakDropsOnlyVanishedEntrySamples(t *testing.T) {
 	exitTwo := exec.Command("sh", "-c", "exit 2").Run()
 	gnu := "du: cannot access 'fixture/inspect': No such file or directory\n"
 	bsd := "du: fixture/archive: No such file or directory\n"
-	if !transientDUSample(exitOne, gnu+bsd) {
+	if !transientDUSample(exitOne, gnu+bsd, "fixture") {
 		t.Fatal("normal cleanup interrupted the sample")
 	}
-	for _, stderr := range []string{"", "du: invalid option\n", gnu + "du: fixture: Permission denied\n"} {
-		if transientDUSample(exitOne, stderr) {
+	for _, stderr := range []string{"", "du: invalid option\n", "du: cannot access 'fixture': No such file or directory\n", "du: fixture: No such file or directory\n", gnu + "du: fixture: Permission denied\n"} {
+		if transientDUSample(exitOne, stderr, "fixture") {
 			t.Fatalf("unrelated tool failure discarded: %q", stderr)
 		}
 	}
-	if transientDUSample(exitTwo, gnu) || transientDUSample(os.ErrNotExist, gnu) {
+	if transientDUSample(exitTwo, gnu, "fixture") || transientDUSample(os.ErrNotExist, gnu, "fixture") {
 		t.Fatal("unrelated tool failure discarded")
 	}
 }

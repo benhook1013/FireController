@@ -10,6 +10,16 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewexec"
 )
 
+const removeRoundExternalLedger = `DROP TABLE review_round_external_members; DROP TABLE review_round_external_credits`
+
+// roundV5Predecessor removes the empty v6 ledger from a native-only fixture.
+func roundV5Predecessor(t *testing.T, f *restoreFixture) {
+	t.Helper()
+	if _, err := f.store.DB().Exec(removeRoundExternalLedger + `; UPDATE metadata SET value='5' WHERE key='schema:review_rounds'`); err != nil {
+		t.Fatal("reconstruct populated version five", err)
+	}
+}
+
 // Reconstruct the exact populated predecessor CHECK before exercising the real
 // migration. Native evidence and pending work stay intact.
 func roundTaperPredecessor(t *testing.T, f *restoreFixture) {
@@ -23,6 +33,9 @@ func roundTaperPredecessor(t *testing.T, f *restoreFixture) {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{
+		// The fixture starts on the current schema; these v6-only ledgers did
+		// not exist in v4 or v5. The populated native v4 rows stay untouched.
+		removeRoundExternalLedger,
 		`CREATE TEMP TABLE taper_predecessor_changes AS SELECT * FROM review_round_changes`,
 		`DROP TABLE review_round_changes`,
 		reviewexec.RoundSchemaV4SQL()[1],
@@ -92,9 +105,20 @@ func TestRoundTaperInventoryPopulatedUpgradeAndInactiveRestore(t *testing.T) {
 	roundTaperPredecessor(t, f)
 	// Inspection and inactive restore accept the original version-four bundle
 	// without upgrading its schema or rewriting its policy history.
-	for _, version := range []int{4, 5} {
-		if version == 5 {
+	for _, version := range []int{4, 6, 5} {
+		switch version {
+		case 6:
 			lowerRoundTaper(t, f)
+		case 5:
+			// The test has now exercised the actual current migration.
+			// Its native-only fixture has no external credits to discard.
+			for _, table := range []string{"review_round_external_members", "review_round_external_credits"} {
+				var rows int
+				if err := f.store.DB().QueryRow("SELECT count(*) FROM " + table).Scan(&rows); err != nil || rows != 0 {
+					t.Fatal("unexpected external credits in native fixture", rows, err)
+				}
+			}
+			roundV5Predecessor(t, f)
 		}
 		before := backupRows(t, f.store.DB())
 		bundle := restoreBundle(t, f)
@@ -126,7 +150,7 @@ func TestRoundTaperInventoryPopulatedUpgradeAndInactiveRestore(t *testing.T) {
 			t.Fatal("native completion changed", completions, err)
 		}
 		expectedChanges := 2
-		if version == 5 {
+		if version >= 5 {
 			expectedChanges++
 		}
 		if err = db.QueryRow(`SELECT count(*) FROM review_round_changes WHERE project_id=? AND pull_number=4 AND channel='cli'`, f.project).Scan(&changes); err != nil || changes != expectedChanges {

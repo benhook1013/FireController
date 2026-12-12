@@ -139,6 +139,46 @@ func TestMutationArgumentsFailBeforeProfileCredentialsOrNetwork(t *testing.T) {
 	}
 }
 
+func TestProgressFileCommitsOneCombinedEditAndRejectsInvalidInputLocally(t *testing.T) {
+	f := setupServiceFixture(t)
+	project := f.project(t, "progress-file")
+	worker := f.worker(t, project, "Builder")
+	service := httptest.NewServer(f.handler)
+	defer service.Close()
+	profiles := mutationProfiles(t, f, service.URL, map[string][2]string{"owner": {project, worker}})
+	created := mutationSuccess(t, profiles, "owner", "jobs", "create", "--key", "create", "--title", "Task")
+	job := created["id"].(string)
+	brief, summary, next := strings.Repeat("b", 24<<10), strings.Repeat("s", 6<<10), strings.Repeat("n", 6<<10)
+	progress := encode(t, map[string]any{"summary": summary, "next": next})
+	path := filepath.Join(t.TempDir(), "progress.json")
+	if err := os.WriteFile(path, progress, 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"jobs", "edit", job, "--key", "combined", "--expect-revision", "1", "--brief", brief, "--progress-file", path}
+	for range 2 {
+		if receipt := mutationSuccess(t, profiles, "owner", args...); receipt["revision"] != float64(2) || receipt["outcome"] != "updated" {
+			t.Fatal("combined edit did not retain one finished revision")
+		}
+	}
+	state := f.call(t, "GET", "/api/v1/projects/"+project+"/jobs/"+job, f.admin, "", nil)
+	got, ok := state["progress"].(map[string]any)
+	if !ok || got["summary"] != summary || got["next"] != next || state["brief"] != brief {
+		t.Fatal("combined edit changed the submitted brief or progress")
+	}
+
+	usage := func(args ...string) {
+		t.Helper()
+		failure(t, append([]string{"--profiles-file", "/missing/private-profile.json"}, args...), nil, cli.ExitUsage, "invalid_arguments")
+	}
+	usage(append(append([]string(nil), args...), "--progress", "{}")...)
+	for _, data := range [][]byte{[]byte(`{"summary":null}`), bytes.Repeat([]byte(" "), (128<<10)+1)} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		usage(args...)
+	}
+}
+
 type failedMutationOutput struct{}
 
 func (failedMutationOutput) Write([]byte) (int, error) {

@@ -143,7 +143,7 @@ func TestManagedRetentionChangedBytesCannotReplaceRegisteredBundle(t *testing.T)
 				copyManagedIntegrityFixtureAt(t, pristineSource, source)
 				copyManagedIntegrityFixtureAt(t, pristineDestination, cfg.Destination)
 				store := activationOpen(t, source)
-				selected := bundles[1]
+				selected := bundles[0] // the newest keeper, the safety floor
 				if position == "deletion candidate" {
 					selected = bundles[2]
 				}
@@ -212,7 +212,7 @@ func TestManagedRetentionChangedBytesCannotReplaceRegisteredBundle(t *testing.T)
 				if err := m.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_bundles WHERE state='deleted'`).Scan(&deleted); err != nil || deleted != 0 {
 					t.Fatal("damaged keeper or candidate permitted pruning", deleted, err)
 				}
-				if _, err := Inspect(t.Context(), filepath.Join(bundles[0].destination, bundles[0].id)); err != nil {
+				if _, err := Inspect(t.Context(), filepath.Join(bundles[0].destination, bundles[0].id)); position == "deletion candidate" && err != nil {
 					t.Fatal("newest verified backup was lost", err)
 				}
 			})
@@ -242,9 +242,19 @@ func TestManagedRetentionIntegrityBoundedWorkload(t *testing.T) {
 		}
 	}
 	fullElapsed := time.Since(fullStarted)
+	// A same-length mutation makes a rehash-all regression observable
+	// without asserting on local timing. The newest keeper is unchanged.
+	older := filepath.Join(bundles[1].destination, bundles[1].id, "firecontroller.sqlite")
+	body, err := os.ReadFile(older)
+	if err != nil || len(body) == 0 {
+		t.Fatalf("older keeper fixture: bytes=%d err=%v", len(body), err)
+	}
+	body[len(body)-1] ^= 1
+	if err := os.WriteFile(older, body, 0600); err != nil {
+		t.Fatal(err)
+	}
 	cfg := m.config
 	cfg.Keep = keep
-	var err error
 	m, err = NewManager(m.store, m.dataDir, cfg)
 	if err != nil {
 		t.Fatal(err)

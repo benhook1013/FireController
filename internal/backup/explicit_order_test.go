@@ -293,6 +293,27 @@ func restoreOrderPredecessorAttempts(t *testing.T, f *restoreFixture) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
+	// These domains were added after execution schema seven. Remove only
+	// empty fixture scaffolding; the predecessor's native graph stays intact.
+	for _, domain := range []string{"review_intent_rebindings", "review_selection_decision_history", "review_hosted_continuations", "review_source_retries"} {
+		var records bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+domain+")").Scan(&records); err != nil || records {
+			t.Fatal("predecessor fixture contains later records", domain, err)
+		}
+		if _, err := tx.ExecContext(ctx, "DROP TABLE "+domain); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM metadata WHERE key=?", "schema:"+domain); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var rebound bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM review_operations WHERE intent_predecessor_id IS NOT NULL)").Scan(&rebound); err != nil || rebound {
+		t.Fatal("predecessor fixture contains rebound intent", err)
+	}
+	if _, err := tx.ExecContext(ctx, "ALTER TABLE review_operations DROP COLUMN intent_predecessor_id"); err != nil {
+		t.Fatal(err)
+	}
 	const oldDDL = `CREATE TABLE review_execution_attempts(id TEXT PRIMARY KEY,operation_id TEXT NOT NULL UNIQUE REFERENCES review_operations(id),project_id TEXT NOT NULL REFERENCES projects(id),provider TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL,revision INTEGER NOT NULL,anchor_json TEXT NOT NULL,intent TEXT NOT NULL,external_id TEXT NOT NULL)`
 	statements := []string{
 		`CREATE TEMP TABLE predecessor_attempts AS SELECT id,operation_id,project_id,provider,account,state,revision,anchor_json,intent,external_id FROM review_execution_attempts`,

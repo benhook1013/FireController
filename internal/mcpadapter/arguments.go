@@ -61,6 +61,11 @@ func invalidArguments() *Diagnostic {
 	return diagnostic("invalid_arguments", "Use only the declared tool fields with valid bounded values and required keys or revisions.", "Check this tool's input schema; the startup binding cannot be overridden.")
 }
 
+// A JSON escape can take six bytes per decoded byte. A job edit permits
+// a 32 KiB brief and 16 KiB of progress text/references in the same request.
+// Reserve a fixed 8 KiB for the other bounded fields and JSON structure.
+const maxJobEditArguments = 6*((32<<10)+(16<<10)) + (8 << 10)
+
 func parseArguments(name string, data json.RawMessage) (arguments, error) {
 	if name == "wait_for_ci" {
 		return ciWatchArguments(data)

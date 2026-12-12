@@ -64,7 +64,7 @@ func stageActiveQueueTree(ctx context.Context, tx activeQueueProjectionWriter, p
 	}
 	switch inserted {
 	case 1:
-		root, err := reviewqueueprojection.BuildTree(s, prior, pairs)
+		root, err := reviewqueueprojection.BuildTree(ctx, s, prior, pairs)
 		if err != nil {
 			return err
 		}
@@ -211,7 +211,7 @@ func migrateActiveQueueTree(ctx context.Context, tx activeQueueProjectionWriter,
 				return historyInconsistent()
 			}
 			s := projectionNodeWriter(ctx, tx, k.project)
-			previous, err = reviewqueueprojection.BuildTree(s, previous, pairs)
+			previous, err = reviewqueueprojection.BuildTree(ctx, s, previous, pairs)
 			if err != nil {
 				return err
 			}
