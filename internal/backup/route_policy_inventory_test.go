@@ -233,10 +233,10 @@ func TestRoutePolicyInventoryCanonicalSchemaAndTriggersRequired(t *testing.T) {
 		}
 		tests = append(tests, struct{ name, sql string }{change.name, `DROP TABLE review_route_policy_facts; ` + changed + index + retain})
 	}
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, newRestoreFixture(t)))
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, false)
 		})

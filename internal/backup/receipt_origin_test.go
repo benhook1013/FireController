@@ -403,16 +403,18 @@ func TestReceiptOriginInventoryAllowsEquivalentIdentifierCase(t *testing.T) {
 }
 
 func TestReceiptOriginInventoryRejectsWrongVersionedSchema(t *testing.T) {
+	f, db := receiptOriginSource(t, 1)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := CreateFromDirectory(t.Context(), f.dir, filepath.Join(t.TempDir(), "bundles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyBundle := historyInventoryBundleCopies(sealed)
 	for _, kind := range []string{"v3_missing_timestamp", "v3_wrong_timestamp_default", "v2_missing_origin", "v1_unexpected_origin", "origin_not_in_pk", "origin_wrong_pk_order", "origin_nullable", "origin_wrong_type", "empty_origin"} {
 		t.Run(kind, func(t *testing.T) {
-			f, db := receiptOriginSource(t, 1)
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			bundle, err := CreateFromDirectory(t.Context(), f.dir, filepath.Join(t.TempDir(), "bundles"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			bundle := copyBundle(t)
 			if kind == "v2_missing_origin" {
 				mutateBundleSQL(t, bundle.Path, `PRAGMA user_version=2`)
 			} else {
@@ -442,18 +444,7 @@ func TestReceiptOriginInventoryRejectsWrongVersionedSchema(t *testing.T) {
 				}
 				mutateBundleSQL(t, bundle.Path, query)
 			}
-			before := restoreTree(t, bundle.Path)
-			_, err = Inspect(t.Context(), bundle.Path)
-			backupCode(t, err, "backup_invalid")
-			destination := filepath.Join(t.TempDir(), "invalid-copy")
-			_, err = Restore(t.Context(), bundle.Path, destination)
-			backupCode(t, err, "backup_invalid")
-			if _, err = os.Lstat(destination); !os.IsNotExist(err) {
-				t.Fatal("invalid receipt schema left a destination")
-			}
-			if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
-				t.Fatal("rejection modified original bundle")
-			}
+			assertResealedSchemaRefused(t, bundle.Path)
 		})
 	}
 }
@@ -503,4 +494,12 @@ func TestProjectHandleBackupRejectsUnstampedNameConflict(t *testing.T) {
 	}
 	_, err := validateSchema(ctx, db, false)
 	backupCode(t, err, "backup_invalid")
+}
+
+func assertResealedSchemaRefused(t *testing.T, path string) {
+	t.Helper()
+	if _, err := inspectBundleIntegrity(t.Context(), path); err != nil {
+		t.Fatalf("mutated bundle did not pass byte-integrity checks: %v", err)
+	}
+	assertSharedProjectBundleRefused(t, path)
 }

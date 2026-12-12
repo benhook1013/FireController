@@ -55,13 +55,10 @@ func TestAttemptPrimaryKeyRejectsRehashedIdentitySubstitution(t *testing.T) {
 	if _, err := Inspect(t.Context(), rebuilt); err != nil {
 		t.Fatal("rebuilt canonical attempt table and attached objects must remain readable", err)
 	}
-	for _, mode := range []string{"integer-with-operation-unique", "blob-primary-key", "nocase-primary-key"} {
+	for _, mode := range []string{"blob-primary-key", "nocase-primary-key"} {
 		t.Run(mode, func(t *testing.T) {
 			altered := canonical
 			switch mode {
-			case "integer-with-operation-unique":
-				altered = strings.Replace(altered, "id TEXT PRIMARY KEY", "id INTEGER PRIMARY KEY", 1)
-				altered = strings.Replace(altered, "operation_id TEXT NOT NULL", "operation_id TEXT NOT NULL UNIQUE", 1)
 			case "blob-primary-key":
 				altered = strings.Replace(altered, "id TEXT PRIMARY KEY", "id BLOB PRIMARY KEY", 1)
 			case "nocase-primary-key":

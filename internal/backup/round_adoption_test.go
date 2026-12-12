@@ -130,6 +130,9 @@ func TestRoundAdoptionInventoryRoundTrip(t *testing.T) {
 	}
 }
 func TestRoundAdoptionInventoryResealedCorruptionRefused(t *testing.T) {
+	f := roundAdoptionInventoryFixture(t, false)
+	before := backupRows(t, f.store.DB())
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, tc := range []struct{ name, sql string }{
 		{"missing-provenance", `DELETE FROM review_round_adoptions`},
 		{"wrong-prepared-seed", `UPDATE review_round_adoptions SET prepared_json=json_set(prepared_json,'$.initial_dry',1)`},
@@ -140,9 +143,7 @@ func TestRoundAdoptionInventoryResealedCorruptionRefused(t *testing.T) {
 		{"unexpected-index", `CREATE INDEX arbitrary_round_adoption ON review_round_adoptions(source)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := roundAdoptionInventoryFixture(t, false)
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, true)
 			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {

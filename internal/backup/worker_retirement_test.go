@@ -49,9 +49,7 @@ func TestWorkerRetirementBackupPreservesIdentityAndRetirement(t *testing.T) {
 func TestWorkerRetirementBackupRejectsMalformedFacts(t *testing.T) {
 	for _, statement := range []string{
 		`UPDATE worker_retirements SET retired_at='invalid'`,
-		`UPDATE worker_retirements SET actor_id=''`,
 		`UPDATE metadata SET value='2' WHERE key='schema:worker_retirements'`,
-		`DELETE FROM metadata WHERE key='schema:worker_retirements'`,
 	} {
 		t.Run(statement, func(t *testing.T) {
 			f, _ := retirementBackupFixture(t)

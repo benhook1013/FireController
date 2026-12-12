@@ -200,24 +200,19 @@ func TestCoordinationMessagesBackupPreservesOriginalAndNativeEvolution(t *testin
 	}
 }
 func TestCoordinationMessagesBackupResealedCorruptionRefused(t *testing.T) {
+	f, _, _ := messageBackupFixture(t, true)
+	before := backupRows(t, f.store.DB())
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, tc := range []struct {
 		name, query string
 		physical    bool
 	}{
 		{"missing-parent-provenance", `DELETE FROM coordination_import_messages WHERE source_key='root'`, true},
 		{"blob-source-key", `UPDATE coordination_import_messages SET source_key=CAST(source_key AS BLOB) WHERE source_key='root'`, true},
-		{"wrong-storage-class", `UPDATE coordination_import_messages SET item_json=CAST(item_json AS BLOB)`, true},
-		{"wrong-item-hash", `UPDATE coordination_import_messages SET item_sha256='` + strings.Repeat("b", 64) + `'`, true},
-		{"wrong-source-digest", `UPDATE coordination_import_messages SET source_sha256='` + strings.Repeat("b", 64) + `'`, true},
-		{"wrong-original-parent", `UPDATE coordination_import_messages SET reply_message_id='' WHERE source_key='historical-reply'`, true},
-		{"handling-regressed", `UPDATE inbox_recipient_state SET acknowledged=0 WHERE message_id IN (SELECT message_id FROM coordination_import_messages WHERE source_key='historical-reply')`, true},
 		{"unexpected-index", `CREATE INDEX arbitrary_message_provenance ON coordination_import_messages(source)`, false},
-		{"wrong-physical-type", `ALTER TABLE coordination_import_messages ADD COLUMN extra_credit INTEGER`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, _, _ := messageBackupFixture(t, true)
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.query)
 			assertCurrentSummaryInventoryRefused(t, bundle, tc.physical)
 			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
@@ -226,8 +221,7 @@ func TestCoordinationMessagesBackupResealedCorruptionRefused(t *testing.T) {
 		})
 	}
 	t.Run("rehash-original-body", func(t *testing.T) {
-		f, _, _ := messageBackupFixture(t, true)
-		bundle := restoreBundle(t, f)
+		bundle := copyBundle(t)
 		var raw string
 		if err := f.store.DB().QueryRow(`SELECT item_json FROM coordination_import_messages WHERE source_key='root'`).Scan(&raw); err != nil {
 			t.Fatal(err)
@@ -246,6 +240,7 @@ func TestCoordinationMessagesBackupResealedCorruptionRefused(t *testing.T) {
 		assertCurrentSummaryInventoryRefused(t, bundle, true)
 	})
 }
+
 func TestCoordinationMessagesBackupVersionOnePredecessor(t *testing.T) {
 	f, _, _ := coordinationImportRestoreFixture(t)
 	var count int

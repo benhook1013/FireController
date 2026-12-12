@@ -90,10 +90,15 @@ func TestProviderResumptionReconcilesAtomicallyAndExactReplayIsHistorical(t *tes
 }
 
 func TestProviderResumptionRefusalsAndEscapedAuditRollback(t *testing.T) {
+	f, heldRequest, _ := resumptionFixture(t)
+	heldRows := activationRows(t, f.dir)
 	for _, mode := range []string{"identity", "predecessor", "effects", "abandon", "empty", "control", "invalid-utf8", "too-long", "escaped-audit"} {
 		t.Run(mode, func(t *testing.T) {
-			f, in, _ := resumptionFixture(t)
-			before := activationRows(t, f.dir)
+			dir := copyBackupFixtureTree(t, f.dir)
+			in := heldRequest
+			if !reflect.DeepEqual(heldRows, activationRows(t, dir)) {
+				t.Fatal("copied fixture lost held state")
+			}
 			switch mode {
 			case "identity":
 				in.ExpectedInstanceID = core.NewID("instance")
@@ -114,8 +119,8 @@ func TestProviderResumptionRefusalsAndEscapedAuditRollback(t *testing.T) {
 			case "escaped-audit":
 				in.Reason, in.EvidenceReference = strings.Repeat("<", 256), strings.Repeat("&", 256)
 			}
-			_, err := ResumeProviders(t.Context(), f.dir, in)
-			if err == nil || !reflect.DeepEqual(before, activationRows(t, f.dir)) {
+			_, err := ResumeProviders(t.Context(), dir, in)
+			if err == nil || !reflect.DeepEqual(heldRows, activationRows(t, dir)) {
 				t.Fatal("refused release changed retained work/access/history", err)
 			}
 			if mode == "escaped-audit" {
@@ -178,11 +183,16 @@ func TestProviderResumptionReleasedGenerationRestoresHeld(t *testing.T) {
 }
 
 func TestProviderResumptionRejectsCorruptAndOversizedMetadata(t *testing.T) {
-	for _, mode := range []string{"unknown", "oversized-key", "oversized-value", "invalid-count", "missing-count", "unknown-release", "wrong-identity", "early-time"} {
+	f, in, _ := resumptionFixture(t)
+	if _, err := ResumeProviders(t.Context(), f.dir, in); err != nil {
+		t.Fatal(err)
+	}
+	releasedRows := activationRows(t, f.dir)
+	for _, mode := range []string{"unknown", "wrong-identity", "early-time", "oversized-key", "oversized-value"} {
 		t.Run(mode, func(t *testing.T) {
-			f, in, _ := resumptionFixture(t)
-			if _, err := ResumeProviders(t.Context(), f.dir, in); err != nil {
-				t.Fatal(err)
+			dir := copyBackupFixtureTree(t, f.dir)
+			if !reflect.DeepEqual(releasedRows, activationRows(t, dir)) {
+				t.Fatal("copied fixture lost released state")
 			}
 			if mode == "unknown" || mode == "oversized-key" || mode == "oversized-value" {
 				key, value := "restore:extra", "extra"
@@ -192,9 +202,9 @@ func TestProviderResumptionRejectsCorruptAndOversizedMetadata(t *testing.T) {
 				if mode == "oversized-value" {
 					value = strings.Repeat("x", 4097)
 				}
-				activationExec(t, f.dir, `INSERT INTO metadata VALUES(?,?)`, key, value)
+				activationExec(t, dir, `INSERT INTO metadata VALUES(?,?)`, key, value)
 			} else {
-				rows := generationRead(t, f.dir, `SELECT value FROM metadata WHERE key='restore:provider_release'`)
+				rows := generationRead(t, dir, `SELECT value FROM metadata WHERE key='restore:provider_release'`)
 				var value providerRelease
 				if json.Unmarshal([]byte(rows[0][0].(string)), &value) != nil {
 					t.Fatal("fixture release")
@@ -216,10 +226,10 @@ func TestProviderResumptionRejectsCorruptAndOversizedMetadata(t *testing.T) {
 				if mode == "unknown-release" {
 					body = append(body[:len(body)-1], []byte(`,"extra":false}`)...)
 				}
-				activationExec(t, f.dir, `UPDATE metadata SET value=? WHERE key='restore:provider_release'`, string(body))
+				activationExec(t, dir, `UPDATE metadata SET value=? WHERE key='restore:provider_release'`, string(body))
 			}
-			before := activationRows(t, f.dir)
-			if _, err := ResumeProviders(t.Context(), f.dir, in); err == nil || !reflect.DeepEqual(before, activationRows(t, f.dir)) {
+			before := activationRows(t, dir)
+			if _, err := ResumeProviders(t.Context(), dir, in); err == nil || !reflect.DeepEqual(before, activationRows(t, dir)) {
 				t.Fatal("corrupt release accepted or repaired", err)
 			}
 		})

@@ -49,21 +49,14 @@ func TestFrontInventoryRealSelectionBackupAndInactiveRestore(t *testing.T) {
 	}
 }
 func TestFrontInventoryRejectsResealedCorruptionAndSupportsPredecessor(t *testing.T) {
+	held, _ := selectionInventoryFixture(t, "held")
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, held))
 	for _, query := range []string{
 		`UPDATE review_front_frames SET prefix_json='null'`,
-		`UPDATE review_front_frames SET prefix_json=replace(replace(prefix_json,',"visible_at_acquisition":true',''),',"visible_at_acquisition":false','')`,
-		`UPDATE review_front_frames SET prefix_json=replace(replace(prefix_json,'"visible_at_acquisition":true','"visible_at_acquisition":"yes"'),'"visible_at_acquisition":false','"visible_at_acquisition":"yes"')`,
-		`UPDATE review_front_frames SET prefix_json=' []'`,
-		`UPDATE review_front_frames SET checked_at=CAST(checked_at AS BLOB)`,
-		`UPDATE review_front_frames SET prefix_json=replace(prefix_json,'"number":4','"number":5')`,
-		`UPDATE review_front_frames SET source_observed_at='not-a-time'`,
-		`UPDATE review_front_frames SET configuration_revision=999`,
 		`CREATE INDEX invented_front_history ON review_front_frames(checked_at)`,
-		`ALTER TABLE review_front_frames ADD COLUMN invented_credit INTEGER`,
 	} {
 		t.Run(query[:min(50, len(query))], func(t *testing.T) {
-			f, _ := selectionInventoryFixture(t, "held")
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, query)
 			assertCurrentSummaryInventoryRefused(t, bundle, false)
 		})

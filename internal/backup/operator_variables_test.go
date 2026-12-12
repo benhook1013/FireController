@@ -12,6 +12,12 @@ import (
 func operatorVariableRestoreFixture(t *testing.T) *restoreFixture {
 	t.Helper()
 	f := newRestoreFixture(t)
+	seedOperatorVariableRestore(t, f)
+	return f
+}
+
+func seedOperatorVariableRestore(t *testing.T, f *restoreFixture) {
+	t.Helper()
 	if err := opvars.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
@@ -21,7 +27,6 @@ func operatorVariableRestoreFixture(t *testing.T) *restoreFixture {
 	f.request(t, "PUT", base, map[string]any{"scope": "instance", "value": "codex-low"})
 	f.request(t, "PUT", base, map[string]any{"scope": "project", "value": "claude-low"})
 	f.request(t, "PUT", base, map[string]any{"scope": "project", "value": nil})
-	return f
 }
 
 func TestOperatorVariableBundlePreservesHistory(t *testing.T) {

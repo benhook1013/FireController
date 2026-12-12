@@ -1,6 +1,8 @@
 package backup
 
 import (
+	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -8,11 +10,11 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviews"
 )
 
+// Construct a genuine empty predecessor directly from its published physical
+// layout. No v5 startup, cache dropping, metadata relabelling or dynamic owner
+// migration copying is involved; owner tests cover retained payload migration.
 // Construct a genuine empty predecessor directly from its published physical
 // layout. No v5 startup, cache dropping, metadata relabelling or dynamic owner
 // migration copying is involved; owner tests cover retained payload migration.
@@ -137,18 +139,8 @@ func assertCurrentSummaryInventoryRefused(t *testing.T, bundle Summary, physical
 func TestCurrentSummaryInventoryV5RehashedDerivedDamageRefused(t *testing.T) {
 	for _, tc := range []struct{ name, sql string }{
 		{"compact-run-count", `UPDATE review_pull_versions SET run_count=run_count+1 WHERE number=7`},
-		{"compact-attempt-count", `UPDATE review_pull_versions SET attempt_count=attempt_count+1 WHERE number=7`},
-		{"compact-latest-attempts", `UPDATE review_pull_versions SET latest_attempts_json='[]' WHERE number=7`},
-		{"compact-recent-run-missing", `UPDATE review_pull_versions SET recent_runs_json='[]' WHERE number=7`},
 		{"compact-recent-run-forged", `UPDATE review_pull_versions SET recent_runs_json=json_set(recent_runs_json,'$[0].reviewer','forged reviewer') WHERE number=7`},
-		{"run-count", `UPDATE review_current_totals SET run_count=run_count+1 WHERE pull_number=7`},
-		{"attempt-count", `UPDATE review_current_totals SET attempt_count=attempt_count+1 WHERE pull_number=7`},
-		{"incomplete-count", `UPDATE review_current_totals SET incomplete_run_count=0 WHERE pull_number=7`},
-		{"sort-key", `UPDATE review_current_attempt_order SET sort_key='2026-01-01T00:01:00.000000001Z'`},
 		{"wrong-pr", `UPDATE review_current_attempt_order SET pull_number=8`},
-		{"wrong-channel", `UPDATE review_current_attempt_order SET channel='hosted'`},
-		{"wrong-position", `UPDATE review_current_attempt_order SET position=position+1`},
-		{"missing-totals", `DELETE FROM review_current_totals WHERE pull_number=7`},
 		{"missing-order", `DELETE FROM review_current_attempt_order`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

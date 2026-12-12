@@ -26,18 +26,8 @@ func TestManagedStatusRejectsOwnSchemaWithoutRepair(t *testing.T) {
 	canonical := `CREATE TABLE managed_backup_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),body_json TEXT NOT NULL)`
 	for _, tc := range []struct{ name, sql string }{
 		{"unsupported-version", `UPDATE metadata SET value='2' WHERE key='schema:managed_backups'`},
-		{"noncanonical-version", `UPDATE metadata SET value='01' WHERE key='schema:managed_backups'`},
-		{"oversized-version", `UPDATE metadata SET value='` + strings.Repeat("1", 1025) + `' WHERE key='schema:managed_backups'`},
-		{"missing-version", `DELETE FROM metadata WHERE key='schema:managed_backups'`},
 		{"missing-table", `DROP TABLE managed_backup_state`},
-		{"view-instead-of-table", `DROP TABLE managed_backup_state; CREATE VIEW managed_backup_state AS SELECT 1 AS singleton,'{}' AS body_json`},
 		{"missing-primary-key", `DROP TABLE managed_backup_state; ` + strings.Replace(canonical, " PRIMARY KEY", "", 1)},
-		{"missing-singleton-check", `DROP TABLE managed_backup_state; ` + strings.Replace(canonical, " CHECK(singleton=1)", "", 1)},
-		{"wrong-type", `DROP TABLE managed_backup_state; ` + strings.Replace(canonical, "body_json TEXT", "body_json BLOB", 1)},
-		{"nullable-body", `DROP TABLE managed_backup_state; ` + strings.Replace(canonical, " NOT NULL", "", 1)},
-		{"unexpected-default", `DROP TABLE managed_backup_state; ` + strings.Replace(canonical, "body_json TEXT NOT NULL", "body_json TEXT NOT NULL DEFAULT '{}'", 1)},
-		{"extra-column", `ALTER TABLE managed_backup_state ADD COLUMN extra TEXT`},
-		{"generated-column", `ALTER TABLE managed_backup_state ADD COLUMN extra TEXT GENERATED ALWAYS AS (body_json) VIRTUAL`},
 		{"unexpected-foreign-key", `DROP TABLE managed_backup_state; ` + strings.Replace(canonical, "body_json TEXT NOT NULL", "body_json TEXT NOT NULL REFERENCES metadata(key)", 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

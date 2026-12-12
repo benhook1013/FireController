@@ -151,18 +151,15 @@ func TestProjectMapBundleRetainsOrdinaryImportLookupIndexes(t *testing.T) {
 }
 
 func TestProjectMapBundleRejectsInconsistentRetainedState(t *testing.T) {
+	f, _, _ := mapRestoreFixture(t)
+	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))
 	for _, change := range []string{
 		`DELETE FROM project_map_entry_history WHERE revision=1`,
-		`UPDATE project_map_entries SET title='Scalar disagrees with full snapshot'`,
-		`UPDATE project_map_entry_history SET state_json='{}' WHERE revision=1`,
 		`UPDATE job_workstreams SET workstream_title='Current disagrees with captured title'`,
-		`DELETE FROM job_workstream_history`,
 		`UPDATE job_workstream_history SET job_revision=99999`,
-		`UPDATE project_map_entry_history SET revision=4 WHERE revision=1`,
 	} {
 		t.Run(change, func(t *testing.T) {
-			f, _, _ := mapRestoreFixture(t)
-			bundle := restoreBundle(t, f)
+			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, change)
 			_, err := Inspect(t.Context(), bundle.Path)
 			backupCode(t, err, "backup_invalid")

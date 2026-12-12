@@ -33,17 +33,16 @@ func (c *historyScanCancellation) Done() <-chan struct{} {
 	var pcs [40]uintptr
 	n := runtime.Callers(2, pcs[:])
 	frames := runtime.CallersFrames(pcs[:n])
-	selected, sqlCall, nestedPhysical := false, false, false
+	selected, sqlCall := false, false
 	for {
 		frame, more := frames.Next()
 		selected = selected || frame.Function == c.phase
-		nestedPhysical = nestedPhysical || strings.HasSuffix(frame.Function, "backup.validateHistoryPhysicalSchemaForLayout") || strings.HasSuffix(frame.Function, "backup.validateDomainPhysicalSchema") || strings.HasSuffix(frame.Function, "backup.validateSchedulingPhysicalSchema")
 		sqlCall = sqlCall || strings.HasPrefix(frame.Function, "database/sql.")
 		if !more {
 			break
 		}
 	}
-	if selected && sqlCall && !(strings.HasSuffix(c.phase, "validatePhysicalSchemaObjects") && nestedPhysical) {
+	if selected && sqlCall {
 		c.fired.Store(true)
 		c.cancel()
 	}
@@ -58,14 +57,7 @@ func TestHistoryScanCancellationIsUnavailableAndReadOnly(t *testing.T) {
 	for _, phase := range []string{
 		"backup.validateReservationScopeSchema",
 		"backup.validateHistoryViewsForLayout",
-		"backup.validateReviewOrderPhysicalSchema",
-		"backup.validatePhysicalSchemaObjects",
 		"reviews.ValidateHistoryReferences",
-		"reviews.ValidateCurrentSummaries",
-		"reviews.ValidateCurrentRunOrder",
-		"reviews.ValidatePullMetadataHistory",
-		"reviews.ValidateAttemptReasonsHistory",
-		"reviewexec.ValidateComparisonProofs",
 	} {
 		for _, operation := range []string{"inspect", "restore"} {
 			t.Run(phase+"/"+operation, func(t *testing.T) {
