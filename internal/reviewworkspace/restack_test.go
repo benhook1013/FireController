@@ -163,8 +163,12 @@ func TestRestackMergesTheParentIntoABranchKeptCurrentByMerges(t *testing.T) {
 	r.git(r.work, "checkout", "-q", "parent")
 	clash := r.commit("shared.txt", "parent side\n")
 	r.git(r.work, "checkout", "-q", "child")
-	if err := exec.Command("git", "-C", r.work, "merge", "-q", clash).Run(); err == nil {
-		t.Fatal("fixture merge should conflict")
+	// Same isolated identity as r.git: on a runner with no global git
+	// identity a bare merge refuses before writing MERGE_MSG.
+	merge := exec.Command("git", "-C", r.work, "merge", "-q", clash)
+	merge.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=Agent", "GIT_AUTHOR_EMAIL=agent@example.test", "GIT_COMMITTER_NAME=Agent", "GIT_COMMITTER_EMAIL=agent@example.test")
+	if out, err := merge.CombinedOutput(); err == nil || !strings.Contains(string(out), "CONFLICT") {
+		t.Fatalf("fixture merge should conflict: %v\n%s", err, out)
 	}
 	if err := os.WriteFile(filepath.Join(r.work, "shared.txt"), []byte("resolved\n"), 0o600); err != nil {
 		t.Fatal(err)
