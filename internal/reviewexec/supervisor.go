@@ -331,7 +331,10 @@ func (e *Engine) scanPendingWithQuotaBudget(ctx context.Context, probeDrafts boo
 	JOIN projects p ON p.id=o.project_id
 	LEFT JOIN installed i ON i.id=CASE WHEN json_valid(c.body_json) THEN json_extract(c.body_json,'$.capability_id') END AND i.fingerprint=o.capability_fingerprint
 	WHERE o.state='queued'
-	AND NOT (o.channel='cli' AND COALESCE(i.cli_quota_held,0)=1)
+	AND NOT (o.channel='cli' AND COALESCE(i.cli_quota_held,0)=1 AND EXISTS (
+  SELECT 1 FROM review_execution_config latest WHERE latest.project_id=o.project_id
+  AND latest.revision=(SELECT MAX(revision) FROM review_execution_config WHERE project_id=o.project_id)
+  AND CASE WHEN json_valid(latest.body_json) THEN json_extract(latest.body_json,'$.capability_id') END=i.id))
 	AND NOT EXISTS (SELECT 1 FROM review_operation_waits w WHERE w.operation_id=o.id AND (w.paused=1 OR (w.retry_not_before<>'' AND julianday(w.retry_not_before)>julianday(?))))
 	AND NOT EXISTS (SELECT 1 FROM review_execution_config latest WHERE latest.project_id=o.project_id AND latest.revision=(SELECT MAX(revision) FROM review_execution_config WHERE project_id=o.project_id) AND json_valid(latest.body_json) AND json_extract(latest.body_json,'$.paused')=1)
 	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.account=i.account AND r.action_class=o.channel AND o.channel='hosted' AND r.repository_id=p.github_repository_id)
