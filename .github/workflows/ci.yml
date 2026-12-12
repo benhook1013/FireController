@@ -25,7 +25,7 @@ jobs:
   changes:
     name: Select development checks
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 8
     permissions:
       contents: read
       actions: read
@@ -33,6 +33,8 @@ jobs:
       website_only: ${{ steps.select.outputs.website_only }}
       docs_only: ${{ steps.select.outputs.docs_only }}
       develop_stand_in: ${{ steps.stand_in.outputs.develop_stand_in }}
+      race_packages: ${{ steps.race.outputs.packages }}
+      race_shards: ${{ steps.race.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -45,6 +47,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -53,7 +56,7 @@ jobs:
           # Only a same-repository PR whose head is develop, and only while its
           # base is contained in develop, so the merge it tests is the head that
           # the develop push run tests in full.
-          if [ "$EVENT_NAME" = pull_request ] && [ "$HEAD_REF" = develop ] && [ "$HEAD_REPO" = "$GH_REPO" ] && [ -z "${CHECKOUT_REF:-}" ]; then
+          if [ "$EVENT_NAME" = pull_request ] && [ "$HEAD_REF" = develop ] && [ "$BASE_REF" != main ] && [ "$HEAD_REPO" = "$GH_REPO" ] && [ -z "${CHECKOUT_REF:-}" ]; then
             behind="$(timeout 20s gh api "repos/$GH_REPO/compare/$BASE_SHA...$HEAD_SHA" --jq .behind_by || echo unknown)"
             if [ "$behind" = 0 ]; then
               echo develop_stand_in=true >> "$GITHUB_OUTPUT"
@@ -91,10 +94,59 @@ jobs:
             base=''
           fi
           python3 tools/ci/development-checks.py --base "$base" --head "$GITHUB_SHA" "$website" >> "$GITHUB_OUTPUT"
+          printf 'base=%s\n' "$base" >> "$GITHUB_OUTPUT"
           if [ -n "$base" ]; then
-            printf 'Qualified comparison source: `%s`. Documentation-only changes, and on develop pushes website-only changes, may reuse it; all other changes require full checks.\n' "$base" >> "$GITHUB_STEP_SUMMARY"
+            printf 'Qualified comparison source: `%s`. Eligible documentation and develop website changes can reuse qualification.\n' "$base" >> "$GITHUB_STEP_SUMMARY"
           else
             printf 'Full checks selected: no verified qualification reference is available for this event.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Verify full race on the PR base
+        id: race_base
+        if: >-
+          github.event_name == 'pull_request' && github.base_ref != 'main'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && steps.select.outputs.base != '' && steps.select.outputs.docs_only != 'true'
+          && steps.stand_in.outputs.develop_stand_in != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          QUALIFIED_BASE: ${{ steps.select.outputs.base }}
+        run: |
+          set -euo pipefail
+          # The qualified source can be a previously raced develop/main commit
+          # even when a stack branch points at it. Older docs/web pushes could
+          # pass validate with race skipped, so check the exact run attempt.
+          run="$(timeout 20s gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=push&status=success&head_sha=$QUALIFIED_BASE&per_page=20" \
+            --jq '[.workflow_runs[] | select(.head_branch == "develop" or .head_branch == "main")][0] | "\(.id)/attempts/\(.run_attempt)"' 2>/dev/null || true)"
+          if [[ "$run" =~ ^[0-9]+/attempts/[0-9]+$ ]] &&
+             timeout 20s gh api "repos/$GH_REPO/actions/runs/$run/jobs?per_page=100" 2>/dev/null |
+               jq -e '[.jobs[] | select(.conclusion == "success") | .name] as $passed
+                 | all(range(12); "Go race (\(.))" as $shard | ($passed | index($shard)) != null)' >/dev/null; then
+            echo verified=true >> "$GITHUB_OUTPUT"
+          else
+            echo 'Full race suite selected: no complete race proof for the PR base.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        id: race_go
+        if: steps.race_base.outputs.verified == 'true'
+        continue-on-error: true # Failure only disables scope selection.
+        timeout-minutes: 2
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Plan race for changed packages and reverse dependencies
+        id: race
+        if: steps.race_go.outcome == 'success'
+        env:
+          QUALIFIED_BASE: ${{ steps.select.outputs.base }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if plan="$(timeout 170s python3 tools/ci/go-tests.py pr-race-scope --base "$QUALIFIED_BASE" --head "$GITHUB_SHA" --pr-head "$PR_HEAD" --max-shards 12)"; then
+            printf '%s\n' "$plan" >> "$GITHUB_OUTPUT"
+            printf 'Scoped Go race plan:\n\n```\n%s\n```\n' "$plan" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Full race suite selected: see the selector log for the fallback reason.' >> "$GITHUB_STEP_SUMMARY"
           fi
 
   static:
@@ -133,7 +185,9 @@ jobs:
   linux:
     name: Go race (${{ matrix.shard }})
     needs: [changes]
-    if: needs.changes.outputs.website_only != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'
+    if: >-
+      needs.changes.outputs.develop_stand_in != 'true'
+      && (needs.changes.outputs.docs_only != 'true' || github.base_ref == 'main' || github.ref == 'refs/heads/develop')
     runs-on: ubuntu-latest
     # A shard normally takes 11-19 minutes; a stuck shard must not hold a
     # runner for hours.
@@ -141,7 +195,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: ${{ fromJSON(needs.changes.outputs.race_shards || '[0,1,2,3,4,5,6,7,8,9,10,11]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -157,7 +211,11 @@ jobs:
       # One duration-balanced slice of the suite in one test process: concurrent
       # race processes on a hosted runner push request-deadline tests past their budgets.
       - name: Run fresh race tests
-        run: make test-race GO_TEST_SHARDS=12 GO_TEST_SHARD=${{ matrix.shard }} GO_TEST_JOBS=1 GO_TEST_LOGS="$RUNNER_TEMP/go-test-logs"
+        env:
+          RACE_PACKAGES: ${{ needs.changes.outputs.race_packages }}
+          RACE_SHARDS: ${{ strategy.job-total }}
+          RACE_SHARD: ${{ matrix.shard }}
+        run: make test-race GO_TEST_PACKAGES="${RACE_PACKAGES:-./...}" GO_TEST_SHARDS="$RACE_SHARDS" GO_TEST_SHARD="$RACE_SHARD" GO_TEST_JOBS=1 GO_TEST_LOGS="$RUNNER_TEMP/go-test-logs"
       # Timing events only, for refreshing the shard balance with go-tests.py record.
       - name: Keep test durations
         if: ${{ !cancelled() }}
@@ -369,7 +427,7 @@ jobs:
       actions: read
     steps:
       - name: Require the develop push run's validation for this exact head
-        if: ${{ needs.changes.outputs.develop_stand_in == 'true' }}
+        if: ${{ github.base_ref != 'main' && needs.changes.outputs.develop_stand_in == 'true' }}
         timeout-minutes: 150
         env:
           GH_TOKEN: ${{ github.token }}
@@ -395,26 +453,42 @@ jobs:
             sleep 30
           done
       - name: Require every check family
-        if: ${{ !(needs.changes.outputs.develop_stand_in == 'true') }}
+        if: ${{ github.base_ref == 'main' || needs.changes.outputs.develop_stand_in != 'true' }}
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           WEBSITE_ONLY: ${{ needs.changes.outputs.website_only }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           EVENT_NAME: ${{ github.event_name }}
           SOURCE_REF: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
+          RACE_PACKAGES: ${{ needs.changes.outputs.race_packages }}
+          RACE_SHARDS: ${{ needs.changes.outputs.race_shards }}
           STATIC_RESULT: ${{ needs.static.result }}
           LINUX_RESULT: ${{ needs.linux.result }}
           QUALIFICATION_RESULT: ${{ needs.qualification.result }}
           CONTAINER_RESULT: ${{ needs.container.result }}
           NATIVE_RESULT: ${{ needs.native-smoke.result }}
         run: |
+          set -euo pipefail
           test "$CHANGES_RESULT" = success
           test "$STATIC_RESULT" = success
+          if [ -n "$RACE_PACKAGES" ]; then
+            test -n "$RACE_SHARDS"
+          else
+            test -z "$RACE_SHARDS"
+          fi
+          if [ "$BASE_REF" = main ] || [ "$SOURCE_REF" = refs/heads/develop ]; then
+            test -z "$RACE_PACKAGES$RACE_SHARDS"
+            test "$LINUX_RESULT" = success
+          elif [ "$DOCS_ONLY" = true ]; then
+            test "$LINUX_RESULT" = skipped
+          else
+            test "$LINUX_RESULT" = success
+          fi
           if [ "$DOCS_ONLY" = true ]; then
             # Documentation only: source/browser and documentation checks still run.
             test "$QUALIFICATION_RESULT" = skipped
             test "$CONTAINER_RESULT" = skipped
-            test "$LINUX_RESULT" = skipped
             test "$NATIVE_RESULT" = skipped
             exit 0
           fi
@@ -423,10 +497,8 @@ jobs:
           if [ "$WEBSITE_ONLY" = true ]; then
             test "$EVENT_NAME" = push
             test "$SOURCE_REF" = refs/heads/develop
-            test "$LINUX_RESULT" = skipped
             test "$NATIVE_RESULT" = skipped
           else
-            test "$LINUX_RESULT" = success
             test "$NATIVE_RESULT" = success
           fi
 

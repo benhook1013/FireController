@@ -42,6 +42,61 @@ class PlanTests(unittest.TestCase):
         skip = re.compile(GO.anchored(call["skip"])) if call["skip"] else None
         return {n for n in names if run.search(n) and not (skip and skip.fullmatch(n))}
 
+    def test_pr_race_closure_uses_both_trees_and_falls_back_for_unmapped_changes(self):
+        core, client, daemon, tool = (P + part for part in ("internal/core", "internal/client", "cmd/fcd", "cmd/tool"))
+        owners = {"internal/core/service.go": {core}, "cmd/fcd/server_test.go": {daemon},
+                  "internal/core/schema.sql": {core}}
+        # A test-only importer lost its edge in the candidate. The base still
+        # connects it to core, and the candidate adds the daemon's import.
+        before = ({core: set(), client: {core}, daemon: set(), tool: set()}, owners)
+        after = ({core: set(), client: set(), daemon: {client}, tool: set()}, owners)
+        for status, path, expected in [
+            ("M", "cmd/fcd/server_test.go", {daemon}),
+            ("M", "internal/core/service.go", {core, client, daemon}),
+            ("M", "internal/core/schema.sql", {core, client, daemon}),
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(GO.affected_packages([(status, path)], before, after, lambda _: False), sorted(expected))
+        for change in [[], [("M", "go.mod")], [("M", "tools/ci/README.md")],
+                       [("M", "cmd/fcd/unknown.json")], [("T", "cmd/fcd/server_test.go")]]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                GO.affected_packages(change, before, after, lambda _: False)
+
+    def test_pr_race_scope_checks_the_merge_parents_in_a_shallow_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, shallow = root / "source", root / "shallow"
+
+            def git(cwd, *args):
+                return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+            git(root, "init", "-q", str(source))
+            git(source, "config", "user.name", "CI fixture")
+            git(source, "config", "user.email", "ci@example.invalid")
+            daemon = source / "cmd/fcd/main.go"
+            daemon.parent.mkdir(parents=True)
+            daemon.write_text("package main\n")
+            git(source, "add", ".")
+            git(source, "commit", "-qm", "base")
+            base = git(source, "rev-parse", "HEAD")
+            daemon.write_text("package main\n\nfunc main() {}\n")
+            git(source, "commit", "-qam", "daemon")
+            head = git(source, "rev-parse", "HEAD")
+            tree = git(source, "rev-parse", "HEAD^{tree}")
+            merge = git(source, "commit-tree", tree, "-p", base, "-p", head, "-m", "merge")
+            git(source, "branch", "merge", merge)
+            git(root, "clone", "-q", "--depth=1", "--branch", "merge", source.as_uri(), str(shallow))
+            git(shallow, "fetch", "-q", "--depth=1", "origin", base)
+            daemon_pkg = P + "cmd/fcd"
+            inventory = ({daemon_pkg: set(), P + "cmd/fc": set()}, {"cmd/fcd/main.go": {daemon_pkg}})
+            output = io.StringIO()
+            with mock.patch.object(GO, "ROOT", shallow), mock.patch.object(GO, "race_inventory", return_value=inventory):
+                with contextlib.redirect_stdout(output):
+                    GO.pr_race_scope("go", base, merge, head, 12)
+                self.assertIn("packages=" + daemon_pkg + "\n", output.getvalue())
+                with self.assertRaisesRegex(ValueError, "expected PR merge"):
+                    GO.pr_race_scope("go", base, merge, base, 12)
+
     def test_every_recorded_and_new_test_runs_exactly_once(self):
         record = durations()
         actual = {p: set(r["tests"]) for p, r in record.items()}

@@ -41,11 +41,11 @@ def docs_only(changes):
     return bool(changes) and all(status in ("A", "M") and docs_eligible(path) for status, path in changes)
 
 
-def diff(base, head):
+def diff(base, head, *, cwd=None):
     """(status, path) pairs between two exact commits, renames split."""
     result = subprocess.run(
         ["git", "diff", "--name-status", "--no-renames", "-z", base, head, "--"],
-        capture_output=True, check=True, timeout=30,
+        cwd=cwd, capture_output=True, check=True, timeout=30,
     )
     fields = result.stdout.decode("utf-8").rstrip("\0").split("\0")
     if fields == [""]:

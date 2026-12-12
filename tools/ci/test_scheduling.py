@@ -6,7 +6,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/ci.yml'
-DOCS_SKIPPED = ('linux', 'native-smoke', 'qualification', 'container', 'publish')
+DOCS_SKIPPED = ('native-smoke', 'qualification', 'container', 'publish')
 STAND_IN = "needs.changes.outputs.develop_stand_in == 'true'"
 WORKFLOW_SUPERSESSION = """concurrency:
   group: firecontroller-ci-${{ github.event_name }}-${{ github.ref }}
@@ -48,6 +48,9 @@ def inventory(text):
     result = []
     for job, block in jobs.items():
         assert f'    name: {expected_names[job]}\n' in block
+        if job == 'changes':
+            # This optional setup failure selects the full matrix.
+            block = block.replace('        continue-on-error: true # Failure only disables scope selection.\n', '')
         assert 'continue-on-error:' not in block
         # A first run checks out the event revision; only a rerun of a pull
         # request run checks out the live merge (CHECKOUT_REF).
@@ -65,7 +68,12 @@ def inventory(text):
                 matrix = matrix.split('    env:', 1)[0]
             # Extra matrix dimensions/rows would invalidate the expanded inventory.
             assert set(re.findall(r'^        ([\w-]+):', matrix, re.M)) == {axis}
-            values = re.search(r'^        '+axis+r': \[([^]]+)\]$', block, re.M)[1].split(', ')
+            if job == 'linux':
+                values = re.search(r"^        shard: \$\{\{ fromJSON\(needs\.changes\.outputs\.race_shards \|\| '\[([\d,]+)\]'\) \}\}$",
+                                   block, re.M)[1].split(',')
+                assert 'RACE_SHARDS: ${{ strategy.job-total }}' in block
+            else:
+                values = re.search(r'^        os: \[([^]]+)\]$', block, re.M)[1].split(', ')
             assert len(values) == len(set(values))
             for value in values:
                 result.append((expected_names[job].replace('${{ matrix.'+axis+' }}', value), job))
@@ -105,9 +113,17 @@ class DevelopmentRun:
     This is a success-only DAG, not hosted timing. Failure/cancellation gate
     behavior is exercised by the real shell tests.
     """
-    def __init__(self, scheduler, jobs, run, website=False, publish=True, slow=None, stand_in=False, docs=False):
+    def __init__(self, scheduler, jobs, run, website=False, publish=True, slow=None, stand_in=False, docs=False,
+                 full_race_required=False, race_shards=12):
         self.scheduler, self.run = scheduler, run
-        self.jobs, self.website, self.publish = jobs, website, publish and not docs
+        omitted = set(DOCS_SKIPPED if docs else ())
+        if docs and not (website or full_race_required):
+            omitted.add('linux')
+        if website:
+            omitted.add('native-smoke')
+        self.jobs = [(name, family) for name, family in jobs if family not in omitted
+                     and (family != 'linux' or int(name.removeprefix('Go race (').removesuffix(')')) < race_shards)]
+        self.publish = publish and not docs
         self.docs, self.stand_in, self.slow = docs, stand_in, slow
         self.done = set()
         self.offered = set()
@@ -121,15 +137,8 @@ class DevelopmentRun:
                 continue
             if self.stand_in and family not in ('changes', 'validate'):
                 continue
-            if self.docs and family in DOCS_SKIPPED:
-                continue
-            if family in ('linux', 'native-smoke'):
-                if self.website:
-                    continue
-            elif family == 'validate':
+            if family == 'validate':
                 required = {n for n, f in self.jobs if f not in ('validate', 'publish')
-                            and not (self.website and f in ('linux', 'native-smoke'))
-                            and not (self.docs and f in DOCS_SKIPPED)
                             and not (self.stand_in and f != 'changes')}
                 if not required <= self.done:
                     continue
@@ -168,7 +177,7 @@ class DevelopmentSchedulingTests(unittest.TestCase):
             for run, name in scheduler.step():
                 by_id[run].complete(name)
         for run in runs:
-            expected = 2 if run.stand_in else 3 if run.docs else 6 if run.website else 20
+            expected = 2 if run.stand_in else len(run.jobs)
             if not run.publish and not run.stand_in and not run.docs:
                 expected -= 1
             self.assertEqual(len(run.done), expected)
@@ -185,7 +194,7 @@ class DevelopmentSchedulingTests(unittest.TestCase):
     def test_exact_development_inventory_and_preserved_conditions(self):
         self.assertEqual(len(self.jobs), 20)
         self.assertIn(WORKFLOW_SUPERSESSION, self.text)
-        self.assertEqual(self.text.count("if: needs.changes.outputs.website_only != 'true'"), 2)
+        self.assertEqual(self.text.count("if: needs.changes.outputs.website_only != 'true'"), 1)
         self.assertEqual(self.text.count('    needs: [changes]\n'), 5)
         self.assertIn('needs: [changes, static, linux, qualification, container, native-smoke]', self.text)
         self.assertIn("if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')", self.text)
@@ -198,7 +207,7 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         jobs = dict(re.findall(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)', self.text.split('\njobs:\n', 1)[1], re.M | re.S))
         selector = jobs['changes']
         # Only a same-repository develop head whose base is already in develop.
-        for fragment in ('[ "$EVENT_NAME" = pull_request ] && [ "$HEAD_REF" = develop ] && [ "$HEAD_REPO" = "$GH_REPO" ]',
+        for fragment in ('[ "$EVENT_NAME" = pull_request ] && [ "$HEAD_REF" = develop ] && [ "$BASE_REF" != main ] && [ "$HEAD_REPO" = "$GH_REPO" ]',
                          'HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}',
                          'compare/$BASE_SHA...$HEAD_SHA" --jq .behind_by || echo unknown',
                          'if [ "$behind" = 0 ]; then\n              echo develop_stand_in=true',
@@ -207,16 +216,16 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         self.assertIn("    needs: [changes]\n    if: needs.changes.outputs.develop_stand_in != 'true'\n", jobs['static'])
         for job in ('qualification', 'container'):
             self.assertIn("    needs: [changes]\n    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'\n", jobs[job])
-        for job in ('linux', 'native-smoke'):
-            self.assertIn("    if: needs.changes.outputs.website_only != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'\n", jobs[job])
+        self.assertIn("    if: needs.changes.outputs.website_only != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'\n", jobs['native-smoke'])
+        self.assertIn("&& (needs.changes.outputs.docs_only != 'true' || github.base_ref == 'main' || github.ref == 'refs/heads/develop')", jobs['linux'])
         self.assertIn("    needs: [changes, validate]\n", jobs['publish'])
         self.assertIn("&& needs.changes.outputs.docs_only != 'true'\n", jobs['publish'])
         # The gate always runs and mirrors the push run's own validate result
         # for the exact head; it is never a skipped stand-in.
         gate = jobs['validate']
         self.assertIn('    if: ${{ always() }}\n', gate)
-        self.assertIn('        if: ${{ ' + STAND_IN + ' }}\n', gate)
-        self.assertIn('        if: ${{ !(' + STAND_IN + ') }}\n', gate)
+        self.assertIn("        if: ${{ github.base_ref != 'main' && " + STAND_IN + " }}\n", gate)
+        self.assertIn("        if: ${{ github.base_ref == 'main' || needs.changes.outputs.develop_stand_in != 'true' }}\n", gate)
         self.assertIn('HEAD_SHA: ${{ github.event.pull_request.head.sha }}', gate)
         self.assertIn('event=push&branch=develop&head_sha=$HEAD_SHA', gate)
         self.assertIn('"completed success") echo', gate)
@@ -272,13 +281,13 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         # Seventeen checks start together once the selector finishes.
         self.assertEqual(sum(1 for start, _, _, _ in s.intervals if start == 1), 17)
 
-    def test_website_only_dag_preserves_six_jobs_and_skips_only_race_native(self):
+    def test_develop_website_only_dag_runs_full_race_and_skips_native(self):
         s = Scheduler()
         run = DevelopmentRun(s, self.jobs, 'develop-website', website=True)
         self.finish(s, [run])
         self.assertEqual(run.done, {'Select development checks', 'Source and browser checks',
                                    'Packaged qualification', 'Container runtime', 'validate',
-                                   'Publish tested container'})
+                                   'Publish tested container'} | {f'Go race ({i})' for i in range(12)})
 
     def test_docs_only_dag_runs_selector_source_checks_and_gate(self):
         for publish in (True, False):
@@ -289,9 +298,10 @@ class DevelopmentSchedulingTests(unittest.TestCase):
 
     def test_pr_does_not_publish(self):
         s = Scheduler()
-        run = DevelopmentRun(s, self.jobs, 'PR', publish=False)
+        run = DevelopmentRun(s, self.jobs, 'PR', publish=False, race_shards=2)
         self.finish(s, [run])
         self.assertNotIn('Publish tested container', run.done)
+        self.assertEqual({name for name in run.done if name.startswith('Go race')}, {'Go race (0)', 'Go race (1)'})
 
     def test_concurrent_runs_never_wait_on_each_other(self):
         # A slow shard in one run delays only that run's gate.
