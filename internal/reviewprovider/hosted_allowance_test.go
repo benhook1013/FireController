@@ -745,6 +745,10 @@ func TestHostedAllowancePrefacedReplyReadsFinalSentence(t *testing.T) {
 		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\n" + plan + "Reviews are available now.": "available_observed",
 		preface + plan + "More reviews will be available in 12 minutes.":                                           "cooldown_observed",
 		preface + plan + "Something new.":                                                                          "unproven",
+		// 12 Dec 2026, FireController #168 on a per-review CodeRabbit plan.
+		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this consumption plan are exempt from the included-review rate limit.\n":   "available_observed",
+		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this consumption plan are exempt from the included-review rate limit.":     "available_observed",
+		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\nPR reviews on this consumption plan are exempt from the included-review rate limit.\n\n": "unproven",
 	} {
 		s, i, p, b, e := allowanceFixture(t)
 		s.IssueComments[1].Body = hostedAllowanceGeneratedEnvelope + strings.ReplaceAll(name, "@poster", "@"+p.Login)

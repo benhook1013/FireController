@@ -171,6 +171,14 @@ var hostedAllowanceCommand = regexp.MustCompile(`(?i)@coderabbitai(?:[ \t]|$)`)
 const hostedAllowanceAvailable = "<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans#fair-usage-limits-policy) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now."
 const hostedAllowanceAvailableBasePlan = "<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now."
 
+// hostedAllowanceAvailableConsumption is the 12 Dec 2026 answer on an org
+// whose CodeRabbit plan bills per review (FireController #168 after the repo
+// moved to the FireController-FireDevOps org). Usage-based PR reviews have no
+// per-developer hourly quota, so the reply proves a review may start now. It
+// arrived with one trailing newline, tolerated for this sentence only; the
+// older sentences keep their exact no-suffix guard.
+const hostedAllowanceAvailableConsumption = "<!-- This is an auto-generated reply by CodeRabbit -->\nPR reviews on this consumption plan are exempt from the included-review rate limit."
+
 const hostedAllowanceGeneratedEnvelope = "<!-- coderabbit-ai-generated:v1 -->\n\n"
 
 // ValidHostedAllowanceOutcome validates the retained result's shape and finite
@@ -286,7 +294,7 @@ func ResolveHostedAllowance(snapshot HostedAllowanceSnapshot, intent HostedTrigg
 			if wait == 0 {
 				delay = hostedChatLimitFallback
 			}
-		} else if reply != hostedAllowanceAvailable && reply != hostedAllowanceAvailableBasePlan {
+		} else if reply != hostedAllowanceAvailable && reply != hostedAllowanceAvailableBasePlan && strings.TrimSuffix(reply, "\n") != hostedAllowanceAvailableConsumption {
 			match := hostedAllowanceCooldown.FindStringSubmatch(reply)
 			if match == nil {
 				unsupported = true
