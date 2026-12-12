@@ -70,6 +70,9 @@ type observation struct {
 	escalate time.Duration
 	// repeat counts a new discrete occurrence (an unclean start) immediately.
 	repeat bool
+	// renotify tells the operators again about an open issue whose cause
+	// changed (a red branch failing on a different set of checks).
+	renotify bool
 	// project and recipient make this an owned condition: only the
 	// recipient worker is told, and it never reaches the operators.
 	project, recipient string
@@ -277,6 +280,11 @@ func observe(ctx context.Context, tx *sql.Tx, ops operators, now time.Time, o ob
 		return nil
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET severity=?,detail=?,last_seen_at=?,occurrences=occurrences+1,project_id=?,recipient=? WHERE id=? AND state='open'`, severity, o.detail, at, o.project, o.recipient, issue.ID)
+	if err != nil || !o.renotify || o.recipient != "" {
+		return err
+	}
+	issue.Severity, issue.Detail = severity, o.detail
+	_, err = notify(ctx, tx, ops, issue, "changed:"+at, noticeBody(issue, "issue changed"))
 	return err
 }
 

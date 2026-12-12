@@ -76,9 +76,6 @@ type Monitor struct {
 	lastTestPush         time.Time
 	reviewIdleCursor     reviewIdleCursor
 	reviewIdleOpenOffset int
-	// lastGreen is each watched branch's last head seen green by this
-	// process, to name the commit range of a break. Lost on restart.
-	lastGreen map[string]string
 }
 
 func New(store *core.Store, config Config) *Monitor {

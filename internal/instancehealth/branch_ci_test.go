@@ -74,9 +74,12 @@ func TestWatchedBranchCIAlertsOperators(t *testing.T) {
 		reader.runs[head] = reviewprovider.ActionsHeadInventory{Runs: []reviewprovider.ActionsHeadRun{{CheckSuiteID: 1, Event: "push"}}}
 	}
 	now := time.Now().UTC()
-	m := instancehealth.New(f.store, instancehealth.Config{DataDir: f.dir, Now: func() time.Time { return now }, LocalBackup: func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error) {
-		return backuphealth.LocalRecord{}, nil
-	}, BranchCI: func(context.Context, string) instancehealth.BranchCIReader { return reader }})
+	newMonitor := func() *instancehealth.Monitor {
+		return instancehealth.New(f.store, instancehealth.Config{DataDir: f.dir, Now: func() time.Time { return now }, LocalBackup: func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error) {
+			return backuphealth.LocalRecord{}, nil
+		}, BranchCI: func(context.Context, string) instancehealth.BranchCIReader { return reader }})
+	}
+	m := newMonitor()
 	branchIssues := func() map[string]instancehealth.Issue {
 		out := map[string]instancehealth.Issue{}
 		for name, issue := range issues(t, f.store) {
@@ -84,6 +87,15 @@ func TestWatchedBranchCIAlertsOperators(t *testing.T) {
 				out[name] = issue
 			}
 		}
+		return out
+	}
+	countNotices := func() (sent int) {
+		_ = f.store.DB().QueryRow(`SELECT count(*) FROM inbox_messages WHERE body LIKE 'FireController health %branch_ci_failed%'`).Scan(&sent)
+		return sent
+	}
+	detail := func(subject string) string {
+		var out string
+		_ = f.store.DB().QueryRow(`SELECT detail FROM instance_health_issues WHERE kind='branch_ci_failed' AND subject=? AND state='open'`, subject).Scan(&out)
 		return out
 	}
 	_ = m.Check(t.Context())
@@ -101,13 +113,33 @@ func TestWatchedBranchCIAlertsOperators(t *testing.T) {
 	if len(notices) != before+1 || !strings.Contains(notices[len(notices)-1], "Smoke Gate failed") || strings.Contains(notices[len(notices)-1], "Validation") || !strings.Contains(notices[len(notices)-1], "example/game/compare/"+green[:12]+"..."+red[:12]) {
 		t.Fatal("notice", notices[before:])
 	}
-	// Still red on a new head, a running head and an unreadable branch keep
-	// the one issue without another notice; after an hour it is critical.
+	// A restarted controller (every deploy) still knows the last green head,
+	// and a new head failing the same checks keeps the one issue silently.
+	m = newMonitor()
+	opened := countNotices()
+	sameCause := strings.Repeat("f", 40)
+	reader.results[sameCause] = reader.results[red]
+	reader.runs[sameCause] = reader.runs[red]
+	reader.heads["develop"] = sameCause
+	_ = m.Check(t.Context())
+	if got := branchIssues(); len(got) != 1 || !strings.Contains(detail(game+" develop"), "compare/"+green[:12]+"..."+sameCause[:12]) || countNotices() != opened {
+		t.Fatal("restart lost the last green, or the same failures notified again", got)
+	}
+	// A different set of failed checks is a new break and is notified again
+	// (7e26126 then a474836 sat silent for an hour, 12 Dec 2026). Still red,
+	// running or unreadable keeps the one issue; after an hour it is critical.
 	reader.heads["develop"] = redder
 	now = now.Add(2 * time.Hour)
 	_ = m.Check(t.Context())
-	if got := branchIssues(); len(got) != 1 || got[subject+"/open"].Severity != "critical" || len(pending(t, f.store, f.operator)) != before+1 {
-		t.Fatal("re-seen red", got)
+	notices = pending(t, f.store, f.operator)
+	// The new notice replaces the issue's earlier one in the inbox.
+	if got := branchIssues(); len(got) != 1 || got[subject+"/open"].Severity != "critical" || len(notices) != before+1 || !strings.Contains(notices[len(notices)-1], "issue changed") || !strings.Contains(notices[len(notices)-1], "Compile failed") {
+		t.Fatal("changed failures not notified", got, notices[before:])
+	}
+	at := countNotices()
+	_ = m.Check(t.Context())
+	if countNotices() != at {
+		t.Fatal("unchanged failures notified again")
 	}
 	delete(reader.heads, "develop")
 	_ = m.Check(t.Context())
@@ -144,7 +176,7 @@ func TestWatchedBranchCIAlertsOperators(t *testing.T) {
 	// Unwatching a red branch clears its issue too.
 	reader.heads["main"] = red
 	_ = m.Check(t.Context())
-	if got := branchIssues(); got["branch_ci_failed:"+game+" main/open"].State != "open" {
+	if got := branchIssues(); got["branch_ci_failed:"+game+" main/open"].State != "open" || !strings.Contains(detail(game+" main"), "Last green "+green[:12]) {
 		t.Fatal("main not alerted", got)
 	}
 	if w := f.do(http.MethodPut, "/api/v1/projects/"+game+"/watched-branches", f.admin, "", map[string]any{"expected_revision": 1, "branches": []string{"develop"}}); w.Code != http.StatusOK {

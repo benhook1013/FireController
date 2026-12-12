@@ -3,7 +3,9 @@ package instancehealth
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -110,16 +112,48 @@ func verdictOf(inv reviewprovider.CIResultInventory) branchVerdict {
 
 func branchSubject(project, branch string) string { return project + " " + branch }
 
+// branchStatePrefix keys each watched branch's persisted state in metadata,
+// so a restart (every deploy) keeps the last green head and the failure set
+// the operators were last told about.
+const branchStatePrefix = "instance_health:branch_ci:"
+
+// branchState is one watched branch's last head seen green and the failed
+// checks of its current red streak (empty while not red).
+type branchState struct {
+	Green  string   `json:"green,omitempty"`
+	Failed []string `json:"failed,omitempty"`
+}
+
 // branchCI reads every watched branch head and returns the branch_ci_failed
 // finding. A branch that cannot be read or is still running keeps its issue
 // as it is; only a finished green head or a branch no longer watched clears it.
 func (m *Monitor) branchCI(ctx context.Context, now time.Time) finding {
 	f := finding{kind: branchCIKind, keep: map[string]bool{}}
 	var watches []core.ProjectBranchWatch
+	states, stored := map[string]branchState{}, map[string]string{}
 	if err := m.store.BackgroundRead(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		watches, err = core.AllWatchedBranches(ctx, tx)
-		return err
+		if watches, err = core.AllWatchedBranches(ctx, tx); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT key,value FROM metadata WHERE key LIKE 'instance\_health:branch\_ci:%' ESCAPE '\'`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var key, value string
+			if err = rows.Scan(&key, &value); err != nil {
+				return err
+			}
+			subject := strings.TrimPrefix(key, branchStatePrefix)
+			stored[subject] = value
+			var state branchState
+			if json.Unmarshal([]byte(value), &state) == nil {
+				states[subject] = state
+			}
+		}
+		return rows.Err()
 	}); err != nil {
 		m.config.Report(err)
 		return f
@@ -154,39 +188,90 @@ func (m *Monitor) branchCI(ctx context.Context, now time.Time) finding {
 				}
 				v = verdictOf(ownChecks(inv, runs))
 			}
-			key := w.ProjectID + "\x00" + branch
+			state := states[subject]
 			switch {
 			case len(v.failed) > 0:
-				f.problems = append(f.problems, observation{kind: branchCIKind, subject: subject, severity: "warning", escalate: branchCIEscalate, detail: m.branchDetail(w, branch, head, key, v.failed)})
+				// A new failure set while already red is a new break: tell
+				// the operators again (7e26126 then a474836, 12 Dec 2026).
+				changed := len(state.Failed) > 0 && !slices.Equal(state.Failed, v.failed)
+				state.Failed = v.failed
+				f.problems = append(f.problems, observation{kind: branchCIKind, subject: subject, severity: "warning", escalate: branchCIEscalate, renotify: changed, detail: branchDetail(w, branch, head, state.Green, v.failed)})
 			case v.pending || v.checks == 0:
 				f.keep[subject] = true
 			default:
-				m.mu.Lock()
-				if m.lastGreen == nil {
-					m.lastGreen = map[string]string{}
-				}
-				m.lastGreen[key] = head
-				m.mu.Unlock()
+				state = branchState{Green: head}
 			}
+			states[subject] = state
 		}
 	}
+	m.saveBranchStates(ctx, watches, states, stored)
 	f.ok = true
 	return f
 }
 
-// branchDetail names the red head, its failed checks and, when this process
-// saw the branch green earlier, the commit range that broke it.
-func (m *Monitor) branchDetail(w core.ProjectBranchWatch, branch, head, key string, failed []string) string {
+// saveBranchStates writes the states that changed and drops those of
+// branches no longer watched. A failed write only costs the next notice's
+// accuracy, so it is reported, not fatal.
+func (m *Monitor) saveBranchStates(ctx context.Context, watches []core.ProjectBranchWatch, states map[string]branchState, stored map[string]string) {
+	watched := map[string]bool{}
+	for _, w := range watches {
+		for _, branch := range w.Branches {
+			watched[branchSubject(w.ProjectID, branch)] = true
+		}
+	}
+	upsert, drop := map[string]string{}, []string{}
+	for subject, state := range states {
+		if !watched[subject] {
+			continue
+		}
+		raw, err := json.Marshal(state)
+		if err != nil {
+			m.config.Report(err)
+			return
+		}
+		if stored[subject] != string(raw) {
+			upsert[subject] = string(raw)
+		}
+	}
+	for subject := range stored {
+		if !watched[subject] {
+			drop = append(drop, subject)
+		}
+	}
+	if len(upsert) == 0 && len(drop) == 0 {
+		return
+	}
+	if err := m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for subject, value := range upsert {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, branchStatePrefix+subject, value); err != nil {
+				return err
+			}
+		}
+		for _, subject := range drop {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM metadata WHERE key=?`, branchStatePrefix+subject); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		m.config.Report(err)
+	}
+}
+
+// branchDetail is the one message for every project's red branch: the red
+// head, its failed checks, and the last green head with the compare link of
+// the break, or plainly that no green head has been seen yet.
+func branchDetail(w core.ProjectBranchWatch, branch, head, green string, failed []string) string {
 	names := failed
 	if len(names) > 3 {
 		names = append(append([]string{}, names[:3]...), fmt.Sprintf("%d more", len(failed)-3))
 	}
 	detail := fmt.Sprintf("%s branch %s is red at %s: %s failed.", w.ProjectName, branch, head[:12], strings.Join(names, ", "))
-	m.mu.Lock()
-	green := m.lastGreen[key]
-	m.mu.Unlock()
-	if green != "" && green != head {
+	switch {
+	case green != "" && green != head:
 		detail += fmt.Sprintf(" Last green %s; the break is in https://github.com/%s/compare/%s...%s .", green[:12], w.Repository, green[:12], head[:12])
+	case green == "":
+		detail += " FireController has not seen this branch green yet, so it cannot name the commit range of the break."
 	}
 	return detail + " Every PR based on this branch inherits the break; fix the branch first."
 }
