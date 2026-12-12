@@ -26,17 +26,18 @@ type ownerManagementInvocation struct {
 	grant         client.GrantProjectCredentialRequest
 	update        client.UpdateProjectCredentialRequest
 	control       client.ReviewOperationControl
+	watched       client.ReplaceWatchedBranchesRequest
 }
 
 func ownerManagementTool(name string) bool {
 	switch name {
-	case "review_operation_control", "review_policy_read", "review_policy_configure", "review_execution_configure", "review_attempt_settle", "review_hosted_recover", "review_hosted_release", "worker_create", "worker_retirement_read", "worker_retire", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_list", "project_create", "project_archive", "project_restore", "project_delete", "project_credentials_list", "project_credential_add", "project_credential_label", "worker_restore", "worker_wake_location_clear":
+	case "review_operation_control", "review_policy_read", "review_policy_configure", "review_execution_configure", "review_attempt_settle", "review_hosted_recover", "review_hosted_release", "worker_create", "worker_retirement_read", "worker_retire", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_list", "project_create", "project_archive", "project_restore", "project_delete", "project_credentials_list", "project_credential_add", "project_credential_label", "worker_restore", "worker_wake_location_clear", "project_watched_branches_read", "project_watched_branches_set":
 		return true
 	}
 	return false
 }
 func ownerManagementWrite(name string) bool {
-	return ownerManagementTool(name) && name != "review_policy_read" && name != "worker_retirement_read" && name != "project_list" && name != "project_credentials_list"
+	return ownerManagementTool(name) && name != "review_policy_read" && name != "worker_retirement_read" && name != "project_list" && name != "project_credentials_list" && name != "project_watched_branches_read"
 }
 func ownerManagementDestructive(name string) bool {
 	return ownerManagementWrite(name) && name != "worker_create" && name != "project_credential_grant" && name != "project_create" && name != "project_credential_add" && name != "project_credential_label" && name != "project_restore" && name != "worker_restore"
@@ -46,7 +47,7 @@ func ownerManagementDestructive(name string) bool {
 // the same credential manages, addressed without an acting worker.
 func targetProjectTool(name string) bool {
 	switch name {
-	case "review_execution_configure", "worker_create", "worker_retire", "worker_restore", "project_credential_label", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_credential_add", "project_credentials_list", "project_archive", "project_restore", "project_delete":
+	case "review_execution_configure", "worker_create", "worker_retire", "worker_restore", "project_credential_label", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_credential_add", "project_credentials_list", "project_archive", "project_restore", "project_delete", "project_watched_branches_read", "project_watched_branches_set":
 		return true
 	}
 	return false
@@ -106,7 +107,7 @@ func ownerManagementArguments(name string, raw json.RawMessage) (arguments, erro
 		args.ownerManagement = in
 		return args, nil
 	}
-	if name == "project_credentials_list" {
+	if name == "project_credentials_list" || name == "project_watched_branches_read" {
 		var input struct {
 			TargetProject string `json:"target_project"`
 		}
@@ -178,6 +179,8 @@ func ownerManagementArguments(name string, raw json.RawMessage) (arguments, erro
 		valid = ownerDecode(body, &struct{}{})
 	case "project_create":
 		valid = ownerDecode(body, &in.create, "name", "repository") && client.ValidateCreateProject(in.create) == nil
+	case "project_watched_branches_set":
+		valid = ownerDecode(body, &in.watched, "expected_revision", "branches") && in.watched.ExpectedRevision >= 0 && client.ValidWatchedBranches(in.watched.Branches)
 	case "project_delete":
 		var input struct {
 			ConfirmHandle string `json:"confirm_handle"`
@@ -227,6 +230,10 @@ func executeOwnerManagement(ctx context.Context, c *client.Client, in *ownerMana
 		return c.DeleteProject(ctx, in.key, in.confirm)
 	case "project_credentials_list":
 		return c.ProjectCredentials(ctx)
+	case "project_watched_branches_read":
+		return c.WatchedBranches(ctx)
+	case "project_watched_branches_set":
+		return c.ReplaceWatchedBranches(ctx, in.key, in.watched)
 	case "project_credential_add":
 		return c.AddProjectCredential(ctx, in.key, in.id, in.add)
 	case "project_credential_label":
@@ -307,9 +314,14 @@ func ownerManagementDefinitions() []definition {
 	add("project_credential_grant", "Project manager: grant this project to a distinct non-admin credential using only its lowercase SHA-256 digest. Raw tokens never enter tool arguments/output; generate/store credentials privately through onboarding. manage implies read/write. Select connector_worker_id to bind one active worker immutably. Explicit key; no other-project or instance authority.", map[string]any{"idempotency_key": key, "token_sha256": digest, "permissions": permissions, "connector_worker_id": text(128)}, "idempotency_key", "token_sha256", "permissions")
 	target := text(128)
 	target["description"] = "Optional: another project ID your credential manages (such as one just created), addressed without an acting worker. Omit for this project."
+	branch := text(200)
+	branch["minLength"] = 1
+	branchList := map[string]any{"type": "array", "maxItems": 10, "uniqueItems": true, "items": branch}
 	workerList := map[string]any{"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": text(128)}
 	add("project_list", "List projects your credential can read (the instance administrator sees all). Archived projects are hidden unless include_archived.", map[string]any{"include_archived": map[string]any{"type": "boolean"}})
-	add("project_create", "Project manager: register a GitHub repository as a new project with your own (non-connector) credential, which becomes its manager. Optional worker_name creates the first worker. One repository belongs to one project. See docs/project-lifecycle.md.", map[string]any{"idempotency_key": key, "name": text(200), "repository": text(140), "handle": text(63), "worker_name": text(200)}, "idempotency_key", "name", "repository")
+	add("project_create", "Project manager: register a GitHub repository as a new project with your own (non-connector) credential, which becomes its manager. Optional worker_name creates the first worker. One repository belongs to one project. See docs/project-lifecycle.md.", map[string]any{"idempotency_key": key, "name": text(200), "repository": text(140), "handle": text(63), "worker_name": text(200), "watched_branches": branchList}, "idempotency_key", "name", "repository")
+	add("project_watched_branches_read", "Read this project's watched branches: the branches whose head CI the instance health monitor watches, with the revision to pass when replacing them.", map[string]any{"target_project": target})
+	add("project_watched_branches_set", "Project writer: replace the watched branches (zero to ten plain names, usually main and develop) under the current expected_revision (0 if never set). A watched branch whose head CI goes red opens a branch_ci_failed health issue for the operators; it clears when the head is green or the branch is unwatched. See docs/instance-health.md#watched-branch-ci.", map[string]any{"idempotency_key": key, "expected_revision": revision, "branches": branchList, "target_project": target}, "idempotency_key", "expected_revision", "branches")
 	add("project_archive", "Project manager: hide a project and make it read-only for everyone, keeping all data and its repository. project_restore undoes it.", map[string]any{"idempotency_key": key, "target_project": target}, "idempotency_key")
 	add("project_restore", "Project manager: make an archived project visible and writable again.", map[string]any{"idempotency_key": key, "target_project": target}, "idempotency_key")
 	add("project_delete", "Project manager: permanently delete a project and every record in it, freeing its repository. confirm_handle must equal the project's handle. The server snapshots the whole database first. Credentials left with no project are revoked.", map[string]any{"idempotency_key": key, "confirm_handle": text(63), "target_project": target}, "idempotency_key", "confirm_handle")

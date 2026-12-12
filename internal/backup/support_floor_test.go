@@ -28,7 +28,7 @@ func TestBackupIntakeCurrentSchemaFloor(t *testing.T) {
 			t.Fatal(err)
 		}
 		versions, err := validateSchema(ctx, store.DB(), false)
-		if err != nil || versions["jobs"] != 13 || versions[instancehealth.Domain] != 4 || versions["reviews"] != 0 {
+		if err != nil || versions["jobs"] != 13 || versions[instancehealth.Domain] != 5 || versions["reviews"] != 0 {
 			t.Fatalf("expected current jobs and health and no reviews marker, got %v, %v", versions, err)
 		}
 		if err := ValidateSource(ctx, source); err != nil {

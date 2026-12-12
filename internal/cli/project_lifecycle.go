@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/benhook1013/FireController/internal/client"
@@ -12,7 +13,9 @@ import (
 // lifecycleInvocation covers manager-run project setup and lifecycle:
 //
 //	projects list [--archived]
-//	projects create --name TEXT --repository OWNER/REPO [--handle H] [--worker NAME] --key KEY
+//	projects create --name TEXT --repository OWNER/REPO [--handle H] [--worker NAME] [--watch-branch B]... --key KEY
+//	projects watched-branches [--project ID]
+//	projects watched-branches-set --revision N [--branch B]... [--project ID] --key KEY
 //	projects archive|restore [--project ID] --key KEY
 //	projects delete --confirm HANDLE [--project ID] --key KEY
 //	credentials list [--project ID]
@@ -31,11 +34,12 @@ type lifecycleInvocation struct {
 	create                               client.CreateProjectRequest
 	claim                                client.WakeLocationClaim
 	add                                  client.AddProjectCredentialRequest
+	watched                              client.ReplaceWatchedBranchesRequest
 }
 
 func lifecycleOperation(operation string) bool {
 	switch operation {
-	case "projects list", "projects create", "projects archive", "projects restore", "projects delete", "credentials list", "credentials add", "credentials label", "workers restore", "workers wake-clear", "workers wake-claim":
+	case "projects list", "projects create", "projects watched-branches", "projects watched-branches-set", "projects archive", "projects restore", "projects delete", "credentials list", "credentials add", "credentials label", "workers restore", "workers wake-clear", "workers wake-claim":
 		return true
 	}
 	return false
@@ -50,7 +54,13 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 	case "projects list":
 		allowed = map[string]bool{"--archived": true}
 	case "projects create":
-		allowed = map[string]bool{"--key": true, "--name": true, "--repository": true, "--handle": true, "--worker": true}
+		allowed = map[string]bool{"--key": true, "--name": true, "--repository": true, "--handle": true, "--worker": true, "--watch-branch": true}
+		repeat["--watch-branch"] = true
+	case "projects watched-branches":
+		allowed = map[string]bool{"--project": true}
+	case "projects watched-branches-set":
+		allowed["--revision"], allowed["--branch"] = true, true
+		repeat["--branch"] = true
 	case "projects archive", "projects restore":
 	case "projects delete":
 		allowed["--confirm"] = true
@@ -132,9 +142,18 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 	}
 	switch operation {
 	case "projects create":
-		in.create = client.CreateProjectRequest{Name: first("--name"), Repository: first("--repository"), Handle: first("--handle"), WorkerName: first("--worker")}
+		in.create = client.CreateProjectRequest{Name: first("--name"), Repository: first("--repository"), Handle: first("--handle"), WorkerName: first("--worker"), WatchedBranches: values["--watch-branch"]}
 		if client.ValidateCreateProject(in.create) != nil {
 			return nil, false
+		}
+	case "projects watched-branches-set":
+		revision, err := strconv.ParseInt(first("--revision"), 10, 64)
+		in.watched = client.ReplaceWatchedBranchesRequest{ExpectedRevision: revision, Branches: values["--branch"]}
+		if err != nil || revision < 0 || !client.ValidWatchedBranches(in.watched.Branches) {
+			return nil, false
+		}
+		if in.watched.Branches == nil {
+			in.watched.Branches = []string{}
 		}
 	case "projects delete":
 		if in.confirm == "" {
@@ -179,6 +198,10 @@ func executeLifecycle(ctx, parent context.Context, c *client.Client, in *lifecyc
 		v, err = c.ListProjects(ctx, in.archived, client.PageOptions{Limit: 100})
 	case "projects create":
 		v, err = c.CreateProject(ctx, in.key, in.create)
+	case "projects watched-branches":
+		v, err = target.WatchedBranches(ctx)
+	case "projects watched-branches-set":
+		v, err = target.ReplaceWatchedBranches(ctx, in.key, in.watched)
 	case "projects archive":
 		v, err = target.ArchiveProject(ctx, in.key)
 	case "projects restore":
@@ -231,16 +254,26 @@ func lifecycleHelp(operation string) (operationHelpResponse, bool) {
 	switch operation {
 	case "projects help":
 		out.Usage = "<bound launcher> projects help"
-		out.Optional = []string{"projects list --help", "projects create --help", "projects archive --help", "projects restore --help", "projects delete --help"}
+		out.Optional = []string{"projects list --help", "projects create --help", "projects watched-branches --help", "projects watched-branches-set --help", "projects archive --help", "projects restore --help", "projects delete --help"}
 	case "projects list":
 		out.Usage += " [--archived]"
 		out.Optional = []string{"--archived (include archived projects)"}
 		out.Semantics = []string{"Projects your credential can read; the instance administrator sees all. Archived projects are hidden unless --archived."}
 	case "projects create":
-		out.Usage += " --name TEXT --repository OWNER/REPO [--handle HANDLE] [--worker NAME] --key KEY"
+		out.Usage += " --name TEXT --repository OWNER/REPO [--handle HANDLE] [--worker NAME] [--watch-branch BRANCH]... --key KEY"
 		out.Required = []string{"--name TEXT", "--repository OWNER/REPO (GitHub)", "--key KEY"}
-		out.Optional = []string{"--handle HANDLE (lowercase, digits and -)", "--worker NAME (create the first worker too)"}
+		out.Optional = []string{"--handle HANDLE (lowercase, digits and -)", "--worker NAME (create the first worker too)", "--watch-branch BRANCH (repeat; usually main and develop: a red head CI alerts the operators)"}
 		out.Semantics = append(out.Semantics, "Needs a credential that manages a project (not a connector). Your credential becomes a manager of the new project. One repository belongs to one project: an archived project keeps its repository; delete it to reuse the repository.")
+	case "projects watched-branches":
+		out.Usage += " [--project PROJECT_ID]"
+		out.Optional = []string{project}
+		out.Semantics = []string{"The branches whose head CI the instance health monitor watches, and the revision to pass when replacing them."}
+		out.Documentation = "docs/instance-health.md"
+	case "projects watched-branches-set":
+		out.Usage += " --revision N [--branch BRANCH]... [--project PROJECT_ID] --key KEY"
+		out.Required, out.Optional = []string{"--revision N (current revision; 0 if never set)", "--key KEY"}, []string{"--branch BRANCH (repeat, up to ten; none watches nothing)", project}
+		out.Semantics = append(out.Semantics, "Project writer: replace the watched branches. A watched branch whose head CI goes red opens a branch_ci_failed health issue for the operators; it clears when the head is green or the branch is unwatched.")
+		out.Documentation = "docs/instance-health.md"
 	case "projects archive":
 		out.Usage += " [--project PROJECT_ID] --key KEY"
 		out.Required, out.Optional = []string{"--key KEY"}, []string{project}

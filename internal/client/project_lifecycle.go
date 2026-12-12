@@ -22,6 +22,9 @@ type CreateProjectRequest struct {
 	Repository string `json:"repository"`
 	Handle     string `json:"handle,omitempty"`
 	WorkerName string `json:"worker_name,omitempty"`
+	// WatchedBranches are the branches whose head CI the instance health
+	// monitor watches, typically main and develop. Optional; none by default.
+	WatchedBranches []string `json:"watched_branches,omitempty"`
 }
 
 type ProjectCreateReceipt struct {
@@ -111,7 +114,7 @@ func (c *Client) ForProject(project string) (*Client, error) {
 }
 
 func ValidateCreateProject(r CreateProjectRequest) error {
-	if !ownerText(r.Name, 200, false) || !repositoryPattern.MatchString(r.Repository) || r.Handle != "" && !handlePattern.MatchString(r.Handle) || r.WorkerName != "" && !ownerText(r.WorkerName, 200, false) {
+	if !ownerText(r.Name, 200, false) || !repositoryPattern.MatchString(r.Repository) || r.Handle != "" && !handlePattern.MatchString(r.Handle) || r.WorkerName != "" && !ownerText(r.WorkerName, 200, false) || !ValidWatchedBranches(r.WatchedBranches) {
 		return validation()
 	}
 	return nil

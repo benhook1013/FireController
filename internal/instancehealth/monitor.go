@@ -62,8 +62,11 @@ type Config struct {
 	CgroupDir        string
 	LocalBackup      func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error)
 	Pusher           *Pusher
-	Report           func(error)
-	Now              func() time.Time
+	// BranchCI returns the CI reader for a project's watched branches, or
+	// nil when the project has none; nil disables the branch CI check.
+	BranchCI func(context.Context, string) BranchCIReader
+	Report   func(error)
+	Now      func() time.Time
 }
 
 // Monitor runs the detectors on one goroutine and owns this process's boot record.
@@ -78,6 +81,9 @@ type Monitor struct {
 	lastTestPush         time.Time
 	reviewIdleCursor     reviewIdleCursor
 	reviewIdleOpenOffset int
+	// lastGreen is each watched branch's last head seen green by this
+	// process, to name the commit range of a break. Lost on restart.
+	lastGreen map[string]string
 }
 
 func New(store *core.Store, config Config) *Monitor {
@@ -181,6 +187,9 @@ func (m *Monitor) Check(ctx context.Context) error {
 	findings := []finding{m.offsite(now), m.disk(), m.memory()}
 	if m.config.RestoreProofFile != "" {
 		findings = append(findings, m.restoreProof(now))
+	}
+	if m.config.BranchCI != nil {
+		findings = append(findings, m.branchCI(ctx, now))
 	}
 	// The owner-idle scan reads stored review results for many PRs. Do it in
 	// a read snapshot so the single writer is held only for reconciliation.

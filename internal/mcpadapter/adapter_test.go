@@ -666,6 +666,8 @@ var managementDiscoveryContract = map[string]struct{ write, destructive, externa
 	"project_restore":                   {true, false, false},
 	"project_delete":                    {true, true, false},
 	"project_credentials_list":          {false, false, false},
+	"project_watched_branches_read":     {false, false, false},
+	"project_watched_branches_set":      {true, true, false},
 	"project_credential_add":            {true, false, false},
 	"project_credential_label":          {true, false, false},
 	"worker_restore":                    {true, false, false},

@@ -246,7 +246,8 @@ var minimumDomainVersions = map[string]int{jobs.ProgressRetentionDomain: 1, revi
 var supportedDomains = func() map[string]int {
 	versions := maps.Clone(minimumDomainVersions)
 	versions["jobs"] = 13
-	versions[instancehealth.Domain] = 4
+	versions[instancehealth.Domain] = 5
+	versions["project_watched_branches"] = 1
 	return versions
 }()
 var tables = map[string]tableVersion{
@@ -277,6 +278,7 @@ var tables = map[string]tableVersion{
 	"review_automatic_selections":       {"review_scheduling", 1, "selection_id project_id scheduling_revision basis_sha256 settled_basis_sha256 pull_number pull_basis_sha256 actor_id worker_id credential_id"},
 	"worker_retirements":                {"worker_retirements", 1, "project_id worker_id retired_at actor_id"},
 	"project_archives":                  {"project_archives", 1, "project_id archived_at actor_id"},
+	"project_watched_branches":          {"project_watched_branches", 1, "project_id branches_json revision actor_id updated_at"},
 	"credential_labels":                 {"credential_labels", 1, "credential_id label updated_at actor_id"},
 	"connector_worker_grants":           {"connector_workers", 1, "credential_id project_id worker_id"},
 	"review_hosted_discovery_state":     {"reviews", 10, "project_id repository_id pull_number cutoff_at initialized_at"},
@@ -982,6 +984,11 @@ func validateSchemaLayout(ctx context.Context, db sqlReader, allowInactive bool,
 			if contextErr := checkContext(ctx); contextErr != nil {
 				return nil, contextErr
 			}
+			return nil, err
+		}
+	}
+	if versions["project_watched_branches"] > 0 {
+		if err := validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{"project_watched_branches": {"table", core.WatchedBranchesSchemaSQL()}}, []string{"project_watched_branches"}); err != nil {
 			return nil, err
 		}
 	}
@@ -2428,6 +2435,7 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"review_automatic_selections":       {canonicalFK("review_selections", "selection_id", "id", "NO ACTION"), canonicalFK("projects", "project_id", "id", "NO ACTION")},
 	"worker_retirements":                {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"project_archives":                  {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+	"project_watched_branches":          {canonicalFK("projects", "project_id", "id", "NO ACTION")},
 	"credential_labels":                 {canonicalFK("credentials", "credential_id", "id", "NO ACTION")},
 	"connector_worker_grants":           {canonicalFK("grants", "credential_id,project_id", "credential_id,project_id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"job_blockers":                      {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("jobs", "project_id,blocker_job_id", "project_id,id", "CASCADE")},

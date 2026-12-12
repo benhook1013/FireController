@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -159,13 +160,15 @@ func (a *api) createProject(w http.ResponseWriter, r *http.Request) {
 		Repository string `json:"repository"`
 		Handle     string `json:"handle,omitempty"`
 		WorkerName string `json:"worker_name,omitempty"`
+		// Optional at setup; see core.WatchedBranches.
+		WatchedBranches []string `json:"watched_branches,omitempty"`
 	}
 	if err = core.ReadJSON(w, r, &request); err != nil {
 		core.WriteError(w, err)
 		return
 	}
-	if !boundedText(request.Name, 200) || strings.IndexFunc(request.Name, unicode.IsControl) >= 0 || !validRepository(request.Repository) || request.Handle != "" && !core.ValidProjectHandle(request.Handle) || request.WorkerName != "" && !validWorkerName(request.WorkerName) {
-		core.WriteError(w, core.Fail("validation_failed", "Provide a bounded project name, an owner/repository GitHub reference, an optional lowercase handle and an optional first worker name.", 400))
+	if !boundedText(request.Name, 200) || strings.IndexFunc(request.Name, unicode.IsControl) >= 0 || !validRepository(request.Repository) || request.Handle != "" && !core.ValidProjectHandle(request.Handle) || request.WorkerName != "" && !validWorkerName(request.WorkerName) || request.WatchedBranches != nil && !core.ValidWatchedBranches(request.WatchedBranches) {
+		core.WriteError(w, core.Fail("validation_failed", "Provide a bounded project name, an owner/repository GitHub reference, an optional lowercase handle, an optional first worker name and up to ten distinct watched branch names.", 400))
 		return
 	}
 	k, err := key(r)
@@ -255,6 +258,11 @@ func (a *api) createProject(w http.ResponseWriter, r *http.Request) {
 				return nil, err
 			}
 			receipt["worker_id"] = worker
+		}
+		if len(request.WatchedBranches) > 0 {
+			if _, err = core.ReplaceWatchedBranches(ctx, tx, id, scope.PrincipalID, 0, request.WatchedBranches, time.Now()); err != nil {
+				return nil, err
+			}
 		}
 		return receipt, nil
 	})

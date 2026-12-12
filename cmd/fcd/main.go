@@ -280,7 +280,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		diagnostic(stderr, "configuration_invalid", "The --restore-proof-health-file must be a clean absolute path.")
 		return 2
 	}
-	monitor := instancehealth.New(store, instancehealth.Config{DataDir: *dataDir, OffsiteFiles: backupHealthFiles, RestoreProofFile: *restoreProofFile, LocalBackup: backup.ReadHealthRecord, Pusher: pusher, Report: func(err error) { diagnosticError(stderr, err) }})
+	monitor := instancehealth.New(store, instancehealth.Config{DataDir: *dataDir, OffsiteFiles: backupHealthFiles, RestoreProofFile: *restoreProofFile, LocalBackup: backup.ReadHealthRecord, Pusher: pusher, BranchCI: branchCIReaders(execution, drivers), Report: func(err error) { diagnosticError(stderr, err) }})
 	if err = monitor.Boot(ctx); err != nil {
 		diagnosticError(stderr, err)
 		return 3

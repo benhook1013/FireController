@@ -15,6 +15,7 @@ const healthLabels: Record<string, string> = {
   wake_failed: 'Worker wake failed',
   wake_stuck: 'Worker wake stuck',
   controller_fault: 'Reported controller fault',
+  branch_ci_failed: 'Branch CI is red',
 };
 
 // A plain label: never the raw kind or an internal ID. Only an offsite

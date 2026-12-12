@@ -22,9 +22,16 @@ One daemon goroutine checks 30 seconds after start and then every 5 minutes, wit
 | `memory_high` | cgroup working set (usage minus inactive file cache) above 85% of `memory.max` for 3 checks | warning | at or below 85% |
 | `wake_failed`, `wake_stuck` (subject `<project>/<worker>`) | reported open by the worker wake helper | warning, critical after 24 hours open | reported resolved |
 | `controller_fault` (subject `<project>/<worker>[/<reference>]`) | reported open by an agent in any project when FireController itself misbehaves or it needs access it lacks | warning, critical after 24 hours open | reported resolved, or an operator resolves it |
+| `branch_ci_failed` (subject `<project> <branch>`) | a [watched branch](#watched-branch-ci)'s head has a failed check: the newest run of a check ended `failure`, `timed_out` or `startup_failure`, or a commit status is `failure` or `error` | warning, critical after 1 hour open | the branch head's checks all finished with none failed, or the branch is no longer watched; a running, unreadable or check-less head keeps it as it is |
 | `restore_proof` | no result for this instance, or no success for more than 8 days | warning; critical when the last proof failed | a recent success |
 
 A local backup counts as overdue only after interval + attempt timeout + 40 minutes + 5 minutes reporter age: a due backup may wait that long on the shared backup phase lease behind the offsite batch or a deploy.
+
+## Watched branch CI
+
+A red shared branch breaks every PR based on it, and each PR's own red CI looks like that PR's problem (FireMUD develop, 12 Dec 2026: two PRs merged clean together and stopped the integration tests compiling, seen only when a third PR went red). So each project keeps a list of watched branches, `project_watched_branches` (zero to ten plain branch names, revision-guarded). The manager picks them at setup (`project_create` `watched_branches`, CLI `projects create --watch-branch`), usually `main` and `develop`, and replaces them with `project_watched_branches_set` or `projects watched-branches-set`; nothing is added automatically and a project without the list is not watched.
+
+Each health check reads every watched branch head and that commit's check runs and commit statuses through the GitHub reader of the project's review capability (a project with no review configuration is skipped). Cancelled, skipped and neutral results are not failures, and a failed check rerun green counts green. A red head opens `branch_ci_failed` for the operators, naming the failed checks and, when the controller saw the branch green earlier since its last start, the compare range that broke it. It stays one issue while the branch stays red, even across new red heads, and clears on the first fully green head.
 
 ## Owned conditions
 

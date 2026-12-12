@@ -1,0 +1,27 @@
+package main
+
+import (
+	"context"
+
+	"github.com/benhook1013/FireController/internal/instancehealth"
+	"github.com/benhook1013/FireController/internal/reviewexec"
+)
+
+// branchCIReaders gives the health monitor each project's GitHub reader: the
+// source reader of the review capability that project is configured with.
+// A project without a review configuration has no reader, and its watched
+// branches stay as they are until it gets one.
+func branchCIReaders(execution *reviewexec.Engine, drivers map[string]reviewexec.Driver) func(context.Context, string) instancehealth.BranchCIReader {
+	return func(ctx context.Context, project string) instancehealth.BranchCIReader {
+		configured, err := execution.MergeGateProject(ctx, project)
+		if err != nil {
+			return nil
+		}
+		provider, ok := drivers[configured.Configuration.CapabilityID].(sourceReaderProvider)
+		if !ok {
+			return nil
+		}
+		reader, _ := provider.SourceReader().(instancehealth.BranchCIReader)
+		return reader
+	}
+}
