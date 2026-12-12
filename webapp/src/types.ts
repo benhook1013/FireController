@@ -1,6 +1,6 @@
 export interface PageOptions {limit?: number; cursor?: string}
 export interface Page<T> {items: T[]; cursor?: string; has_more: boolean}
-export interface Project {id: string; name: string; github_repository_id: number; repository: string}
+export interface Project {id: string; handle?: string; name: string; github_repository_id: number; repository: string}
 export interface Worker {id: string; project_id: string; name: string; retired?: boolean}
 export interface JobSummary {id: string; title: string; worker_id: string; status: 'active'|'parked'|'blocked'|'completed'; revision: number; progress_summary?: string; blocker?: string; progress_truncated?: boolean; blocker_truncated?: boolean}
 export interface JobProgress {summary: string; next: string; blocker: string; evidence: string[]}
@@ -41,7 +41,8 @@ export interface ReviewAttemptSummary {source_attempt_id: string; channel: Revie
 export interface ReviewSize {pull_number:number; message:string; suggested_max_pr_files?:number; max_review_files?:number; files?:number; remaining_files?:number; excess_files?:number; completed_reviews?:number; retained_reviews?:number; above_suggested?:boolean; unavailable?:boolean}
 export interface ReviewPullSummary {number: number; title: string; state: 'open'|'merged'|'closed'|'unknown'; head_sha: string; base_ref: string; base_sha: string; ci_state: 'unknown'|'pending'|'success'|'failure'|'not_required'; mergeability: 'unknown'|'mergeable'|'conflicting'; complete: boolean; diff?: {files:number;additions:number;deletions:number}; is_draft?:boolean; merged_at?:string; review_size?:ReviewSize; parent_pull_number?:number; run_count: number; run_counts:{hosted:number;cli:number;subagent:number;manual:number}; attempt_count: number; recent_runs: ReviewRunSummary[]; latest_attempts: ReviewAttemptSummary[]}
 export interface ReviewFindingRoute {id:string;target_pull_number:number;revision:number;state:"active"|"superseded";disposition:"unadjudicated"|"accepted"|"rejected";reason:string;actor:string;decided_at:string;fix_sha:string;proof_note:string;fixed_at:string}
-export interface ReviewFinding {route?:ReviewFindingRoute;source_finding_id: string; title: string; detail: string; severity: 'info'|'low'|'medium'|'high'|'critical'|'unknown'; disposition: 'unadjudicated'|'accepted'|'routed'|'rejected'; decision_reason: string; actor: string; decided_at: string; fix_sha: string; proof_note: string; resolved_at: string}
+export interface ReviewOperationalProof {digest: string; note: string; actor_id: string; recorded_at: string}
+export interface ReviewFinding {operational_proof?:ReviewOperationalProof;route?:ReviewFindingRoute;source_finding_id: string; title: string; detail: string; severity: 'info'|'low'|'medium'|'high'|'critical'|'unknown'; disposition: 'unadjudicated'|'accepted'|'routed'|'rejected'; decision_reason: string; actor: string; decided_at: string; fix_sha: string; proof_note: string; resolved_at: string}
 export interface ReviewSnapshot {project_id: string; revision: number; snapshot_id: string; source: string; observed_at: string; recorded_at: string}
 export interface ReviewQueue extends ReviewSnapshot, Page<ReviewPullSummary> {configured: boolean}
 export interface ReviewPull extends ReviewSnapshot {pull: ReviewPullSummary}

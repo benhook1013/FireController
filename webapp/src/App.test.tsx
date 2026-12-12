@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from './api';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
-import { CapturedComparisonRefusal, CapturedComparisonResult, JobOwnerAttribution, restoredWorker } from './App';
+import { CapturedComparisonRefusal, CapturedComparisonResult, JobOwnerAttribution, projectOptionLabels, restoredWorker } from './App';
 
 describe('captured comparison refusal presentation', () => {
   it('explains the repository binding refusal without suggesting a refresh', () => {
@@ -70,5 +70,21 @@ describe('job owner attribution', () => {
 
     const linked = renderToStaticMarkup(<MemoryRouter><JobOwnerAttribution home="/projects/project_one" workerId="worker_one" /></MemoryRouter>);
     expect(linked).toContain('href="/projects/project_one/workers/worker_one"');
+  });
+});
+
+describe('project choice labels', () => {
+  const projects = [
+    { id: 'project_one', handle: 'one', name: 'Shared project' },
+    { id: 'project_two', handle: 'two', name: 'Shared project' },
+    { id: 'project_three', handle: 'three', name: 'Other project' },
+  ];
+  it('uses familiar names and adds a handle only for shared names', () => {
+    expect(projectOptionLabels(projects)).toEqual(['Shared project (one)', 'Shared project (two)', 'Other project']);
+  });
+  it('keeps every rendered choice distinct if a name looks like a generated label', () => {
+    expect(projectOptionLabels([...projects.slice(0, 2), { ...projects[2]!, name: 'Shared project (one)' }])).toEqual([
+      'project_one: Shared project', 'project_two: Shared project', 'project_three: Shared project (one)',
+    ]);
   });
 });

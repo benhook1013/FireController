@@ -13,6 +13,10 @@ import { newSessionID, sessionExpiry, sessionIdentity, sessionProjectIdentity, s
 
 const maxBytes = 1 << 20;
 const maxItems = 100;
+// Up to eight retained labels at 4096 UTF-8 bytes each, including worst-case
+// JSON escaping, plus bounded project IDs, handles and cookie metadata.
+const browserProjectSessionBytes = 256 << 10;
+const projectHandle = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(v);
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const jobStatuses = new Set(['active', 'parked', 'blocked', 'completed']);
 const serverErrorCodes = new Set([
@@ -39,13 +43,79 @@ export class ApiError extends Error {
   }
 }
 
+// The named lock is scoped by the browser to this origin, across documents.
+// An already-held lease is explicit: independent calls in the same tab must
+// wait just like calls from another tab.
+export interface BrowserCookieLease {
+  readonly browserCookieLease: unique symbol;
+}
+const activeCookieLeases = new WeakSet<BrowserCookieLease>();
+const cookieLockName = 'firecontroller:browser-session-cookie';
+
+export function withBrowserCookieLock<T>(
+  signal: AbortSignal | undefined,
+  callback: (lease: BrowserCookieLease) => Promise<T>,
+  lease?: BrowserCookieLease,
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(new ApiError('cancelled', 'The browser session operation was cancelled.'));
+  if (lease && activeCookieLeases.has(lease)) return callback(lease);
+  const operate = async () => {
+    const acquired = {} as BrowserCookieLease;
+    activeCookieLeases.add(acquired);
+    try {
+      return await callback(acquired);
+    } finally {
+      activeCookieLeases.delete(acquired);
+    }
+  };
+  // Node unit clients have no browser cookie jar. Every actual browser must
+  // coordinate through Web Locks; never substitute tab-local storage or a
+  // lock which other documents cannot see.
+  if (typeof window === 'undefined') return operate();
+  if (!navigator.locks?.request)
+    return Promise.reject(
+      new ApiError(
+        'browser_lock_unavailable',
+        'Open the service in a secure browser that supports Web Locks to change browser sign-in.',
+      ),
+    );
+  // Queue admission has its own bounded wait. It must not cancel a lease
+  // already held or truncate the running operation's own transport budget.
+  const queued = requestBudget([signal], 10000);
+  return navigator.locks
+    .request(cookieLockName, { mode: 'exclusive', signal: queued.signal }, () => {
+      queued.close();
+      return operate();
+    })
+    .catch((error: unknown) => {
+      if (signal?.aborted && !(error instanceof ApiError))
+        throw new ApiError('cancelled', 'The browser session operation was cancelled.');
+      if (queued.expired() && !(error instanceof ApiError))
+        throw new ApiError('timeout', 'Another tab is still changing browser sign-in.');
+      throw error;
+    })
+    .finally(queued.close);
+}
+
 export interface BrowserCapabilities { allow_writes: boolean; can_edit_presentation: boolean }
-export interface BrowserSessionView extends BrowserCapabilities { session_id: string; instance_id: string; project_id: string; expires_at: string }
+export interface BrowserProjectOption { id: string; handle: string; name: string }
+export interface BrowserSessionView extends BrowserCapabilities { projects?: BrowserProjectOption[]; session_id: string; instance_id: string; project_id: string; expires_at: string }
 export type BrowserPresentationConfig = PresentationConfig;
 export interface BrowserMessageReceipt { id: string; conversation_id: string; outcome: 'sent' | 'seen' | 'acknowledged' | 'unchanged' }
 export interface BrowserPresentationReceipt { project_id: string; revision: number; outcome: 'updated' | 'unchanged' }
 function browserSessionView(value: unknown, selector: string, instance: string, project: string): value is BrowserSessionView {
-  return record(value) && keys(value, ['session_id', 'instance_id', 'project_id', 'expires_at', 'allow_writes', 'can_edit_presentation']) && value.session_id === selector && value.instance_id === instance && value.project_id === project && sessionExpiry(value.expires_at) && Date.parse(value.expires_at) > Date.now() && typeof value.allow_writes === 'boolean' && typeof value.can_edit_presentation === 'boolean' && (!value.can_edit_presentation || value.allow_writes);
+  return record(value) && keys(value, ['session_id', 'instance_id', 'project_id', 'expires_at', 'allow_writes', 'can_edit_presentation'], ['projects']) && validBrowserProjects(value.projects, project) && value.session_id === selector && value.instance_id === instance && value.project_id === project && sessionExpiry(value.expires_at) && Date.parse(value.expires_at) > Date.now() && typeof value.allow_writes === 'boolean' && typeof value.can_edit_presentation === 'boolean' && (!value.can_edit_presentation || value.allow_writes);
+}
+function validBrowserProjects(value: unknown, current: string): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value) || value.length < 1 || value.length > 8) return false;
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!record(item) || !keys(item, ['id', 'handle', 'name']) || !sessionProjectIdentity(item.id) ||
+        !(projectHandle(item.handle) || item.handle === item.id) || !contentText(item.name, 4096) || seen.has(item.id)) return false;
+    seen.add(item.id);
+  }
+  return seen.has(current);
 }
 function mutationKey(value: unknown): value is string { return typeof value === 'string' && value.length > 0 && value.length <= 128 && value.trim() === value && !/[^\x20-\x7e]/u.test(value); }
 
@@ -157,7 +227,7 @@ async function readFailure(response: Response, signal: AbortSignal): Promise<Api
 }
 
 function validProject(value: unknown): value is Project {
-  return record(value) && keys(value, ['id', 'name', 'github_repository_id', 'repository']) && sessionProjectIdentity(value.id) && contentText(value.name, 200) && Number.isSafeInteger(value.github_repository_id) && Number(value.github_repository_id) > 0 && text(value.repository, 300);
+  return record(value) && keys(value, ['id', 'name', 'github_repository_id', 'repository'], ['handle']) && sessionProjectIdentity(value.id) && (!Object.hasOwn(value, 'handle') || projectHandle(value.handle)) && contentText(value.name, 200) && Number.isSafeInteger(value.github_repository_id) && Number(value.github_repository_id) > 0 && text(value.repository, 300);
 }
 function validWorker(value: unknown, projectId: string, historical = false): value is Worker {
   return record(value) && keys(value, ['id', 'project_id', 'name'], historical ? ['retired'] : []) && workerIdentity(value.id) && value.project_id === projectId && displayName(value.name) && (!Object.hasOwn(value, 'retired') || typeof value.retired === 'boolean');
@@ -466,8 +536,14 @@ function validFindingRoute(value: unknown): boolean {
   if (value.fix_sha === '') return value.proof_note === '' && value.fixed_at === '';
   return value.disposition === 'accepted' && checkpointText(value.proof_note,2048,true) && timestamp(value.fixed_at);
 }
-function validReviewFinding(value: unknown): value is ReviewFinding {
-  return record(value) && keys(value, ['source_finding_id', 'title', 'detail', 'severity', 'disposition', 'decision_reason', 'actor', 'decided_at', 'fix_sha', 'proof_note', 'resolved_at'], ['route']) && (value.route === undefined || value.disposition === 'routed' && validFindingRoute(value.route)) && checkpointText(value.source_finding_id, 256, true) && checkpointText(value.title, 500, true) && checkpointText(value.detail, 16 << 10, false) && typeof value.severity === 'string' && ['info', 'low', 'medium', 'high', 'critical', 'unknown'].includes(value.severity) && typeof value.disposition === 'string' && ['unadjudicated', 'accepted', 'routed', 'rejected'].includes(value.disposition) && checkpointText(value.decision_reason, 2048, false) && checkpointText(value.actor, 128, false) && maybeTimestamp(value.decided_at) && sha(value.fix_sha) && checkpointText(value.proof_note, 2048, false) && maybeTimestamp(value.resolved_at) && (value.disposition === 'accepted' || value.fix_sha === '' && value.proof_note === '' && value.resolved_at === '') && (value.resolved_at === '' || value.fix_sha !== '');
+function validReviewFinding(value: unknown, channel: ReviewRunSummary['channel']): value is ReviewFinding {
+  if (!(record(value) && keys(value, ['source_finding_id', 'title', 'detail', 'severity', 'disposition', 'decision_reason', 'actor', 'decided_at', 'fix_sha', 'proof_note', 'resolved_at'], ['route', 'operational_proof']) && (value.route === undefined || value.disposition === 'routed' && validFindingRoute(value.route)) && checkpointText(value.source_finding_id, 256, true) && checkpointText(value.title, channel === 'cli' ? 4096 : 500, true) && checkpointText(value.detail, 16 << 10, false) && typeof value.severity === 'string' && ['info', 'low', 'medium', 'high', 'critical', 'unknown'].includes(value.severity) && typeof value.disposition === 'string' && ['unadjudicated', 'accepted', 'routed', 'rejected'].includes(value.disposition) && checkpointText(value.decision_reason, 2048, false) && checkpointText(value.actor, 128, false) && maybeTimestamp(value.decided_at) && sha(value.fix_sha) && checkpointText(value.proof_note, 2048, false) && maybeTimestamp(value.resolved_at) && (value.disposition === 'accepted' || value.fix_sha === '' && value.proof_note === '' && value.resolved_at === '') && (value.resolved_at === '' || value.fix_sha !== ''))) return false;
+  if (value.operational_proof === undefined) return true;
+  const proof = value.operational_proof;
+  return value.disposition === 'accepted' && value.fix_sha === '' && value.proof_note === '' && value.resolved_at === '' &&
+    record(proof) && keys(proof, ['digest', 'note', 'actor_id', 'recorded_at']) && typeof proof.digest === 'string' &&
+    /^[a-f0-9]{64}$/u.test(proof.digest) && checkpointText(proof.note, 2048, true) && checkpointText(proof.actor_id, 128, true) &&
+    !/\p{Cc}/u.test((proof.note + proof.actor_id).replace(/[\t\r\n]/gu, '')) && timestamp(proof.recorded_at);
 }
 function reviewQuery(snapshot?: string): URLSearchParams {
   if (snapshot !== undefined && !reviewSnapshotID(snapshot)) throw new ApiError('invalid_request', 'The review snapshot identifier is invalid.');
@@ -507,6 +583,8 @@ export class Api {
   private browserSessionID?: string;
   private pendingBrowserSessionID?: string;
   private expectedInstanceID?: string;
+  private currentSession?: BrowserSessionView;
+  private switching = false;
   private capabilities: BrowserCapabilities = { allow_writes: false, can_edit_presentation: false };
 
   constructor(token: string, projectId: string) {
@@ -516,6 +594,7 @@ export class Api {
   }
   get projectId(): string { return this.canonicalProjectId ?? this.projectAddress; }
   get instanceId(): string | undefined { return this.verifiedInstanceId; }
+  get browserSession(): BrowserSessionView | undefined { return this.currentSession; }
   get browserCapabilities(): BrowserCapabilities { return { ...this.capabilities }; }
 
   static resume(projectID: string, sessionID: string, expectedInstanceID: string): Api {
@@ -533,6 +612,7 @@ export class Api {
     if (this.closed) return;
     this.closed = true;
     this.verifiedInstanceId = undefined;
+    this.currentSession = undefined;
     this.capabilities = { allow_writes: false, can_edit_presentation: false };
     this.token = '';
     this.session.abort();
@@ -544,6 +624,7 @@ export class Api {
     this.ensureOpen();
     const budget = requestBudget([signal, this.session.signal], 5000);
     this.verifiedInstanceId = undefined;
+    this.currentSession = undefined;
     this.capabilities = { allow_writes: false, can_edit_presentation: false };
     try {
       const value = await this.getJson('/api/v1/instance', this.expectedInstanceID, budget.signal);
@@ -553,12 +634,13 @@ export class Api {
       // Only the first bearer connection can resolve a handle. Once a
       // canonical ID is known, every later read and resumed session is exact.
       const mayResolveHandle = !this.browserSessionID && !this.canonicalProjectId
-        && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(this.projectAddress);
+        && projectHandle(this.projectAddress);
       if (!validProject(project) || project.id !== this.projectId && !mayResolveHandle) throw new ApiError('invalid_response', 'The service returned a project outside this binding.');
       let capabilities: BrowserCapabilities = { allow_writes: false, can_edit_presentation: false };
       if (this.browserSessionID) {
-        const current = await this.getJson(this.projectRoute('browser-session'), value.instance_id, budget.signal, undefined, 4096, assessmentJSON);
+        const current = await this.getJson(this.projectRoute('browser-session'), value.instance_id, budget.signal, undefined, browserProjectSessionBytes, assessmentJSON);
         if (!browserSessionView(current, this.browserSessionID, value.instance_id, this.projectId)) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
+        this.currentSession = current;
         capabilities = { allow_writes: current.allow_writes, can_edit_presentation: current.can_edit_presentation };
       }
       if (budget.signal.aborted) throw new ApiError('cancelled', 'The browser connection was cancelled.');
@@ -570,7 +652,12 @@ export class Api {
     finally { budget.close(); }
   }
 
-  async startBrowserSession(signal?: AbortSignal, allowWrites = false): Promise<BrowserSessionView> {
+  startBrowserSession(signal?: AbortSignal, allowWrites = false, switching = false, lease?: BrowserCookieLease): Promise<BrowserSessionView> {
+    const lifetime = signal ? AbortSignal.any([signal, this.session.signal]) : this.session.signal;
+    return withBrowserCookieLock(lifetime, () => this.startBrowserSessionLocked(signal, allowWrites, switching), lease);
+  }
+
+  private async startBrowserSessionLocked(signal: AbortSignal | undefined, allowWrites: boolean, switching: boolean): Promise<BrowserSessionView> {
     this.ensureOpen();
     if (typeof allowWrites !== 'boolean') throw new ApiError('invalid_request', 'Choose whether browser changes are enabled.');
     if (!this.verifiedInstanceId || !this.token || this.browserSessionID || this.pendingBrowserSessionID) throw new ApiError('not_connected', 'Verify the project credential before starting a browser session.');
@@ -585,21 +672,96 @@ export class Api {
       // Keep exchange authorization on the entered address: the server
       // permits stable handles, but mutable publication aliases are read-only.
       // The returned session must still match the already verified canonical ID.
-      const response = await fetch(urlFor(this.projectRoute('browser-session', this.projectAddress)), { method: 'POST', headers, body: JSON.stringify({ session_id: selector, allow_writes: allowWrites }), redirect: 'error', credentials: 'same-origin', cache: 'no-store', signal: budget.signal });
+      const response = await fetch(urlFor(this.projectRoute('browser-session', this.projectAddress)), { method: 'POST', headers, body: JSON.stringify({ session_id: selector, allow_writes: allowWrites, ...(switching ? { project_switching: true } : {}) }), redirect: 'error', credentials: 'same-origin', cache: 'no-store', signal: budget.signal });
       if (!response.ok) throw await readFailure(response, budget.signal);
-      const value = await readJson(response, budget.signal, 4096, assessmentJSON);
+      const value = await readJson(response, budget.signal, switching ? browserProjectSessionBytes : 4096, assessmentJSON);
       if (!browserSessionView(value, selector, instance, this.projectId) || !allowWrites && value.allow_writes) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
       if (budget.signal.aborted) throw new ApiError('cancelled', 'The browser connection was cancelled.');
       this.browserSessionID = selector;
       this.pendingBrowserSessionID = undefined;
       this.token = '';
+      this.currentSession = value;
       this.capabilities = { allow_writes: value.allow_writes, can_edit_presentation: value.can_edit_presentation };
       return value;
     } catch (error) { throw this.transportError(error, budget.expired(), budget.signal); }
     finally { budget.close(); }
   }
 
-  async endBrowserSession(signal?: AbortSignal): Promise<void> {
+  async switchBrowserSession(
+    projectID: string,
+    sessionID: string,
+    signal?: AbortSignal,
+    lease?: BrowserCookieLease,
+  ): Promise<BrowserSessionView> {
+    this.ensureOpen();
+    if (!this.browserSessionID || !this.verifiedInstanceId)
+      throw new ApiError('not_connected', 'Verify the browser session before switching projects.');
+    if (
+      !sessionSelector(sessionID) ||
+      sessionID === this.browserSessionID ||
+      projectID === this.projectId ||
+      !this.currentSession?.projects?.some((option) => option.id === projectID)
+    )
+      throw new ApiError('invalid_request', 'Select a project from this connection.');
+    if (this.switching) throw new ApiError('invalid_request', 'A project switch is already in progress.');
+    this.switching = true;
+    try {
+      const lifetime = signal ? AbortSignal.any([signal, this.session.signal]) : this.session.signal;
+      return await withBrowserCookieLock(
+        lifetime,
+        () => this.switchBrowserSessionLocked(projectID, sessionID, signal),
+        lease,
+      );
+    } finally {
+      this.switching = false;
+    }
+  }
+
+  private async switchBrowserSessionLocked(
+    projectID: string,
+    sessionID: string,
+    signal?: AbortSignal,
+  ): Promise<BrowserSessionView> {
+    const instance = this.verifiedInstanceId!;
+    /* keep request and decode inside the same cookie lease */
+    const budget = requestBudget([signal, this.session.signal], 5000);
+    let dispatched = false,
+      knownRefusal = false;
+    try {
+      const headers = this.headers(instance);
+      headers.set('Content-Type', 'application/json');
+      if (budget.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      dispatched = true;
+      const response = await fetch(urlFor(this.projectRoute('browser-session/switch')), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ project_id: projectID, session_id: sessionID }),
+        redirect: 'error',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: budget.signal,
+      });
+      knownRefusal = !response.ok && response.status < 500;
+      if (!response.ok) throw await readFailure(response, budget.signal);
+      const value = await readJson(response, budget.signal, browserProjectSessionBytes, assessmentJSON);
+      if (!browserSessionView(value, sessionID, instance, projectID))
+        throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
+      if (budget.signal.aborted || this.closed) throw new DOMException('Aborted', 'AbortError');
+      return value;
+    } catch (error) {
+      const failure = this.transportError(error, budget.expired(), budget.signal);
+      throw new ApiError(failure.code, failure.message, failure.status, dispatched && !knownRefusal);
+    } finally {
+      budget.close();
+    }
+  }
+
+  endBrowserSession(signal?: AbortSignal, lease?: BrowserCookieLease): Promise<void> {
+    if (!this.browserSessionID && !this.pendingBrowserSessionID) return Promise.resolve();
+    return withBrowserCookieLock(signal, () => this.endBrowserSessionLocked(signal), lease);
+  }
+
+  private async endBrowserSessionLocked(signal?: AbortSignal): Promise<void> {
     const selector = this.browserSessionID ?? this.pendingBrowserSessionID;
     if (!selector) return;
     const budget = requestBudget([signal], 5000);
@@ -610,6 +772,7 @@ export class Api {
       if (!response.ok) throw await readFailure(response, budget.signal);
       const value = await readJson(response, budget.signal, 4096);
       if (!record(value) || !keys(value, ['session_id', 'logged_out']) || value.session_id !== selector || value.logged_out !== true) throw new ApiError('invalid_response', 'The service returned an invalid logout response.');
+      this.currentSession = undefined;
       this.capabilities = { allow_writes: false, can_edit_presentation: false };
     } catch (error) { throw this.transportError(error, budget.expired(), budget.signal); }
     finally { budget.close(); }
@@ -727,14 +890,8 @@ export class Api {
     if (options.status !== undefined) { if (!['pending', 'consumed', 'dismissed', 'all'].includes(options.status)) throw new ApiError('invalid_request', 'The note status filter is invalid.'); query.set('status', options.status); }
     if (options.include_assigned_jobs !== undefined) { if (typeof options.include_assigned_jobs !== 'boolean' || options.include_assigned_jobs && options.worker_id === undefined) throw new ApiError('invalid_request', 'Assigned-job notes require a worker filter.'); query.set('include_assigned_jobs', String(options.include_assigned_jobs)); }
     const value = await this.finiteGet(withQuery(this.projectRoute('notes'), query), signal, undefined, 512 << 10, assessmentJSON);
-    if (!coordinationPage(value, defaultLimit(options))) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
-    const seen = new Set<string>(); let previous: NoteSummary | undefined;
-    for (const item of value.items) {
-      if (!validNoteSummary(item, this.projectId) || seen.has(item.id) || options.job_id !== undefined && item.job_id !== options.job_id || options.phase !== undefined && item.phase !== options.phase || options.kind !== undefined && item.kind !== options.kind || options.status !== 'all' && item.status !== (options.status ?? 'pending') || options.job_id === undefined && options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
-      if (previous && !followsNote(previous, item)) throw new ApiError('invalid_response', 'The service returned an unordered note page.');
-      seen.add(item.id); previous = item;
-    }
-    return value as Page<NoteSummary>;
+    if (!validNotePage(value, defaultLimit(options), this.projectId, options)) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
+    return value;
   }
   async note(noteId: string, signal?: AbortSignal): Promise<Note> {
     if (!id(noteId)) throw new ApiError('invalid_request', 'The note identifier is invalid.');
@@ -902,7 +1059,7 @@ export class Api {
     const value = await this.finiteGet(withQuery(this.projectRoute(`reviews/runs/${encodeURIComponent(runId)}`), reviewQuery(snapshot)), signal, undefined, 4 << 20);
     if (!record(value) || !keys(value, [...reviewMetadata, 'pull_number', 'run', 'findings']) || !validReviewSnapshot(value, this.projectId, snapshot) || !pullNumber(value.pull_number) || !validReviewRun(value.run, value.pull_number) || value.run.id !== runId || !Array.isArray(value.findings)) throw new ApiError('invalid_response', 'The service returned an invalid review run detail.');
     const run = value.run;
-    if (value.findings.length > 100 || value.findings.length > run.found || run.complete && value.findings.length !== run.found || !value.findings.every(item => validReviewFinding(item) && (item.route === undefined || item.route.target_pull_number !== value.pull_number) && (run.source !== 'native-executor' || item.disposition !== 'routed' || item.route?.state === 'active')) || new Set(value.findings.map(item => item.source_finding_id)).size !== value.findings.length || value.findings.filter(item => item.fix_sha !== '').length !== value.run.fixed) throw new ApiError('invalid_response', 'The service returned an invalid review run detail.');
+    if (value.findings.length > 100 || value.findings.length > run.found || run.complete && value.findings.length !== run.found || !value.findings.every(item => validReviewFinding(item, run.channel) && (item.route === undefined || item.route.target_pull_number !== value.pull_number) && (run.source !== 'native-executor' || item.disposition !== 'routed' || item.route?.state === 'active')) || new Set(value.findings.map(item => item.source_finding_id)).size !== value.findings.length || value.findings.filter(item => item.fix_sha !== '' || item.operational_proof !== undefined).length !== value.run.fixed) throw new ApiError('invalid_response', 'The service returned an invalid review run detail.');
     return value as unknown as ReviewRunDetail;
   }
   async reviewPolicyAssessment(evidenceId: string, signal?: AbortSignal): Promise<ReviewPolicyAssessment> {
