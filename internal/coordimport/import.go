@@ -162,11 +162,16 @@ func admit(ctx context.Context, tx *sql.Tx, scope core.Scope, batch Batch) (Coun
 		id := resourceID(scope.ProjectID, batch.Source, "job", "", item.SourceKey)
 		var oldID string
 		var oldHash, oldBody sql.NullString
+		var original bool
 		err := tx.QueryRowContext(ctx, `SELECT job_id,CASE WHEN typeof(item_sha256)='text' AND length(CAST(item_sha256 AS BLOB))=64*`+importStorageTextScale+` THEN item_sha256 END,
-CASE WHEN typeof(item_json)='text' AND length(CAST(item_json AS BLOB))<=262144*`+importStorageTextScale+` THEN item_json END
-FROM coordination_import_records WHERE project_id COLLATE BINARY=? AND source COLLATE BINARY=? AND source_key COLLATE BINARY=?`, scope.ProjectID, batch.Source, item.SourceKey).Scan(&oldID, &oldHash, &oldBody)
+CASE WHEN typeof(item_json)='text' AND length(CAST(item_json AS BLOB))<=262144*`+importStorageTextScale+` THEN item_json END,
+EXISTS(SELECT 1 FROM coordination_import_batches b
+ WHERE b.project_id COLLATE BINARY=r.project_id AND b.revision=r.import_revision
+ AND b.source COLLATE BINARY=r.source AND b.source_sha256 COLLATE BINARY=r.source_sha256
+ AND b.created_at COLLATE BINARY=r.created_at)
+FROM coordination_import_records r WHERE r.project_id COLLATE BINARY=? AND r.source COLLATE BINARY=? AND r.source_key COLLATE BINARY=?`, scope.ProjectID, batch.Source, item.SourceKey).Scan(&oldID, &oldHash, &oldBody, &original)
 		if err == nil {
-			if oldID != id || !oldHash.Valid || oldHash.String != digest(body) || !oldBody.Valid || oldBody.String != string(body) {
+			if !original || oldID != id || !oldHash.Valid || oldHash.String != digest(body) || !oldBody.Valid || oldBody.String != string(body) {
 				return Counts{}, nil, conflict()
 			}
 			counts.UnchangedJobs++

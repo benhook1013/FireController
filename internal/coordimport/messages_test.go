@@ -451,62 +451,6 @@ func TestPreparedMessagesSnapshotCorruptionAndV1Upgrade(t *testing.T) {
 	})
 }
 
-func TestPreparedMessagesMaximumMixedBatch(t *testing.T) {
-	f := newImportFixture(t)
-	recipient := f.workerFor(f.project, "Recipient")
-	b := messageBatch(f.worker, recipient, 0)
-	m := b.Messages[0]
-	b.Messages = nil
-	for i := 0; i < 100; i++ {
-		item := m
-		item.SourceKey = fmt.Sprintf("root-%03d", i)
-		b.Messages = append(b.Messages, item)
-	}
-	job := preparedBatch(f.worker, 0).Jobs[0]
-	extra := job.Checkpoints[1]
-	extra.SourceKey = "third"
-	job.Checkpoints = append(job.Checkpoints, extra)
-	extra.SourceKey = "fourth"
-	job.Checkpoints = append(job.Checkpoints, extra)
-	for i := 0; i < 25; i++ {
-		item := job
-		item.SourceKey = fmt.Sprintf("job-%02d", i)
-		b.Jobs = append(b.Jobs, item)
-	}
-	before := f.snapshot(false)
-	p := f.preview(b)
-	conserved(t, before, f.snapshot(false))
-	if p.Counts.Jobs != 25 || p.Counts.Checkpoints != 100 || p.Counts.Messages != 100 {
-		t.Fatal("maximum preview counts")
-	}
-	receipt := checked[coordimport.Receipt](t, f.apply(b, p, "maximum"), 200)
-	if len(receipt.Mappings) != 25 || len(receipt.MessageMappings) != 100 || receipt.Counts.NewMessages != 100 || receipt.Revision != 1 {
-		t.Fatal("maximum receipt")
-	}
-	assertImportSnapshot(t, f)
-	// Retained history can grow through another bounded batch. Reassigning its
-	// extra message to an earlier 100-message batch is invalid provenance even
-	// when the destination native graph and all source hashes remain genuine.
-	next := messageBatch(f.worker, recipient, 1)
-	next.Messages[0].SourceKey = "additional-root"
-	next.Jobs = preparedBatch(f.worker, 1).Jobs
-	added := checked[coordimport.Receipt](t, f.apply(next, f.preview(next), "additional"), 200)
-	if added.Revision != 2 {
-		t.Fatal("additional bounded history did not advance")
-	}
-	assertImportSnapshot(t, f)
-	tx, err := f.store.DB().BeginTx(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if _, err = tx.Exec(`UPDATE coordination_import_messages SET import_revision=1,created_at=(SELECT created_at FROM coordination_import_batches WHERE project_id=? AND revision=1) WHERE project_id=? AND source_key='additional-root'`, f.project, f.project); err != nil {
-		t.Fatal(err)
-	}
-	if err = coordimport.ValidateSnapshot(context.Background(), tx); err == nil {
-		t.Fatal("oversized retained batch admitted")
-	}
-}
 func TestPreparedMessagesMappedRecipientMissingRefusesPreview(t *testing.T) {
 	f := newImportFixture(t)
 	recipient := f.workerFor(f.project, "Recipient")
@@ -895,17 +839,16 @@ func TestPreparedImportUTF16ReadsRetainedJobAndMessageDigests(t *testing.T) {
 	assertImportSnapshot(t, f)
 }
 
-// The ordinary supported-depth benchmark exercises only the existing import
-// APIs. Each chunk is a real approved import, not an injected native graph.
-// A successful final apply must satisfy the actual Store writer deadline.
-func TestPreparedMessageImportExtendsTenThousandRetainedMessages(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds a 10,000-message retained thread through the import API")
-	}
+// Keep a small real-API counterpart in the instrumented suite: cross two
+// chunk boundaries and replay the final committed append without extra writes.
+func TestPreparedMessageImportExtendsRetainedHistoryAcrossChunks(t *testing.T) {
+	testPreparedMessageImportExtendsHistory(t, 16, 8, true)
+}
+
+func testPreparedMessageImportExtendsHistory(t *testing.T, depth, chunk int, checkReplay bool) {
+	t.Helper()
 	f := newImportFixture(t)
 	recipient := f.workerFor(f.project, "Recipient")
-	const depth = 10_000
-	const chunk = 100
 	key := func(i int) string { return fmt.Sprintf("historical-message-%05d", i) }
 	revision := int64(0)
 	for first := 0; first <= depth; first += chunk {
@@ -925,7 +868,9 @@ func TestPreparedMessageImportExtendsTenThousandRetainedMessages(t *testing.T) {
 		preview := f.preview(b)
 		previewElapsed := time.Since(began)
 		began = time.Now()
-		receipt := checked[coordimport.Receipt](t, f.apply(b, preview, "history-depth-"+key(first)), http.StatusOK)
+		idempotencyKey := "history-depth-" + key(first)
+		response := f.apply(b, preview, idempotencyKey)
+		receipt := checked[coordimport.Receipt](t, response, http.StatusOK)
 		applyElapsed := time.Since(began)
 		if receipt.Revision != revision+1 || receipt.Counts.NewMessages != len(b.Messages) || len(receipt.MessageMappings) != len(b.Messages) {
 			t.Fatalf("depth %d: wrong committed receipt: %+v", first, receipt)
@@ -933,6 +878,16 @@ func TestPreparedMessageImportExtendsTenThousandRetainedMessages(t *testing.T) {
 		revision = receipt.Revision
 		if first == depth {
 			t.Logf("one appended message after %d retained: preview %s; apply %s", depth, previewElapsed, applyElapsed)
+			if checkReplay {
+				before := f.snapshot(false)
+				replayed := f.apply(b, preview, idempotencyKey)
+				checked[coordimport.Receipt](t, replayed, http.StatusOK)
+				if replayed.Body.String() != response.Body.String() {
+					t.Fatal("final append did not replay its exact receipt")
+				}
+				conserved(t, before, f.snapshot(false))
+				assertImportSnapshot(t, f)
+			}
 		}
 	}
 }

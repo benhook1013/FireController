@@ -31,6 +31,21 @@ func ValidateRoundSnapshot(ctx context.Context, q EvidenceQuery) error {
 		`SELECT EXISTS(SELECT 1 FROM review_round_completions c LEFT JOIN review_round_operation_bindings b ON b.operation_id=c.operation_id WHERE b.operation_id IS NULL OR b.project_id!=c.project_id OR b.pull_number!=c.pull_number OR b.channel!=c.channel OR b.epoch!=c.epoch)`,
 	}
 	if version >= 6 {
+		// Legacy observer runs may have no identity; credited runs need one
+		// to preserve the scope and future provider-overlap checks.
+		var haveMembers bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_round_external_members)`).Scan(&haveMembers); err != nil {
+			return err
+		}
+		if haveMembers {
+			queries = append(queries, `SELECT EXISTS(
+ SELECT 1 FROM review_round_external_members m
+ JOIN review_round_external_credits c ON c.batch_id=m.batch_id
+ JOIN projects p ON p.id=c.project_id
+ LEFT JOIN review_external_hosted_identities x ON x.project_id=m.project_id AND x.run_id=m.run_id
+  AND x.repository_id=p.github_repository_id AND x.pull_number=c.pull_number
+ WHERE x.run_id IS NULL)`)
+		}
 		queries = append(queries,
 			`SELECT EXISTS(SELECT 1 FROM review_round_external_credits x LEFT JOIN review_round_controls c USING(project_id,pull_number,channel) LEFT JOIN review_round_changes h ON h.project_id=x.project_id AND h.pull_number=x.pull_number AND h.channel=x.channel AND h.revision=x.revision AND h.epoch=x.epoch WHERE c.project_id IS NULL OR c.epoch<x.epoch OR h.project_id IS NULL OR h.action='close')`,
 			`SELECT EXISTS(SELECT 1 FROM review_round_external_members m LEFT JOIN review_round_external_credits x USING(batch_id) WHERE x.batch_id IS NULL OR x.project_id!=m.project_id)`,

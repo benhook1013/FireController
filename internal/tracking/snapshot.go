@@ -156,7 +156,7 @@ func validateItems(ctx context.Context, tx *sql.Tx) error {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				return unavailable()
+				return err
 			}
 		}
 		var last Item

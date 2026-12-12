@@ -5,7 +5,10 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"slices"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 // CLIRestartSettlementReason marks a CLI result that a daemon restart cut off.
@@ -16,13 +19,14 @@ const CLIRestartSettlementReason = "cli_restart_settled"
 const CLICoverageProofUnavailable = "coverage_proof_unavailable"
 
 func requireEndedCLIWithoutCoverage(ctx context.Context, tx *sql.Tx, a Attempt, o Operation) error {
-	if a.State != "active" && (a.State != "uncertain" || o.Reason != "source_unavailable") {
+	if a.State != "active" && (a.State != "uncertain" || (o.Reason != "source_unavailable" && o.Reason != "capture_retention_failed" && o.Reason != "supervisor_interrupted")) {
 		return conflict()
 	}
-	return requireEndedCLIWithExactOutcome(ctx, tx, a, o, "uncertain")
+	requireRecordedSourceFailure := a.State == "uncertain" && o.Reason != "source_unavailable"
+	return requireEndedCLIWithExactOutcome(ctx, tx, a, o, "uncertain", requireRecordedSourceFailure)
 }
 
-func requireEndedCLIWithExactOutcome(ctx context.Context, tx *sql.Tx, a Attempt, o Operation, outcome string) error {
+func requireEndedCLIWithExactOutcome(ctx context.Context, tx *sql.Tx, a Attempt, o Operation, outcome string, requireRecordedSourceFailure bool) error {
 	if o.Channel != "cli" || o.AttemptID != a.ID || o.State != a.State || a.ExternalID != "" || a.Anchor == nil {
 		return conflict()
 	}
@@ -46,7 +50,7 @@ AND r.repository_id=? AND r.pull_number=? AND r.provider=? AND r.account=? AND r
 	if _, valid := hostedObservationTime(ended); !valid || fingerprint != hex.EncodeToString(digest[:]) ||
 		evidence.AttemptID != a.ID || evidence.OperationID != o.ID || evidence.Anchor != *a.Anchor ||
 		evidence.Capture.ExpectedAnchor != *a.Anchor || evidence.CapabilityFingerprint != o.CapabilityFingerprint ||
-		evidence.Capture.Hosted != nil || evidence.Capture.Review.Complete || evidence.Capture.Review.Outcome != outcome {
+		evidence.Capture.Hosted != nil || evidence.Capture.Review.Complete || evidence.Capture.Review.Outcome != outcome || requireRecordedSourceFailure && !evidence.Capture.CLISourceUnavailable {
 		return conflict()
 	}
 	return nil
@@ -66,18 +70,21 @@ func (e *Engine) RestartedCLIAttempts(ctx context.Context, capabilityID, after s
 	}
 	var result []RestartedCLIAttempt
 	err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT a.project_id,a.id,a.revision,v.id IS NOT NULL,o.reason,
-CASE WHEN o.reason='capture_retention_failed' AND json_valid(v.body_json)
-	THEN json_extract(v.body_json,'$.capture.review.Outcome') ELSE '' END
+		rows, err := tx.QueryContext(ctx, `SELECT a.project_id,a.id,a.revision,COALESCE(v.id,''),o.reason,
+CASE WHEN o.reason IN ('capture_retention_failed','supervisor_interrupted') AND json_valid(v.body_json)
+	AND json_extract(v.body_json,'$.capture.review.Complete')=0
+	THEN COALESCE(json_extract(v.body_json,'$.capture.review.Outcome'),'') ELSE '' END,
+CASE WHEN json_valid(v.body_json) THEN COALESCE(json_extract(v.body_json,'$.capture.cli_source_unavailable')=1,0) ELSE 0 END
 FROM review_operations o
 JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.operation_id=o.id AND a.project_id=o.project_id AND a.state=o.state
 JOIN review_execution_reservations r ON r.attempt_id=a.id AND r.action_class='cli'
 LEFT JOIN review_execution_evidence v ON v.attempt_id=a.id
 WHERE o.channel='cli' AND o.state='uncertain' AND r.execution_ended_at<>''
 AND ((? AND o.reason='supervisor_interrupted') OR (o.reason='source_unavailable' AND v.id IS NOT NULL)
-	OR (o.reason='capture_retention_failed' AND CASE WHEN json_valid(v.body_json) THEN
+	OR (o.reason IN ('capture_retention_failed','supervisor_interrupted') AND CASE WHEN json_valid(v.body_json) THEN
 		json_extract(v.body_json,'$.capture.review.Complete')=0
-		AND json_extract(v.body_json,'$.capture.review.Outcome') IN ('failed','cancelled','rate_limited')
+		AND (json_extract(v.body_json,'$.capture.review.Outcome') IN ('failed','cancelled','rate_limited')
+			OR (json_extract(v.body_json,'$.capture.review.Outcome')='uncertain' AND json_extract(v.body_json,'$.capture.cli_source_unavailable')=1))
 		ELSE 0 END))
 AND a.provider=? AND a.account=? AND o.capability_fingerprint=?
 AND (v.id IS NULL OR NOT (json_valid(v.body_json) AND json_extract(v.body_json,'$.capture.review.Complete')=1 AND json_extract(v.body_json,'$.capture.review.Outcome')='completed'))
@@ -88,9 +95,10 @@ AND a.id>? ORDER BY a.id LIMIT 32`, e.restartEndsCLI, capability.Provider, capab
 		defer rows.Close()
 		for rows.Next() {
 			var x RestartedCLIAttempt
-			if err := rows.Scan(&x.ProjectID, &x.AttemptID, &x.Revision, &x.HasEvidence, &x.originalReason, &x.retainedOutcome); err != nil {
+			if err := rows.Scan(&x.ProjectID, &x.AttemptID, &x.Revision, &x.evidenceID, &x.originalReason, &x.retainedOutcome, &x.recordedSourceFailure); err != nil {
 				return err
 			}
+			x.HasEvidence = x.evidenceID != ""
 			result = append(result, x)
 		}
 		return rows.Err()
@@ -100,12 +108,14 @@ AND a.id>? ORDER BY a.id LIMIT 32`, e.restartEndsCLI, capability.Provider, capab
 
 // RestartedCLIAttempt identifies one ended CLI result awaiting settlement.
 type RestartedCLIAttempt struct {
-	ProjectID       string
-	AttemptID       string
-	Revision        int64
-	HasEvidence     bool
-	originalReason  string
-	retainedOutcome string
+	ProjectID             string
+	AttemptID             string
+	Revision              int64
+	HasEvidence           bool
+	evidenceID            string
+	originalReason        string
+	retainedOutcome       string
+	recordedSourceFailure bool
 }
 
 // SettleRestartedCLI settles one ended CLI attempt without coverage or
@@ -116,18 +126,49 @@ func (e *Engine) SettleRestartedCLI(ctx context.Context, x RestartedCLIAttempt) 
 	if x.originalReason == "source_unavailable" {
 		return e.Advance(ctx, x.ProjectID, x.AttemptID, x.Revision, "failed", CLICoverageProofUnavailable, "")
 	}
-	if x.originalReason == "capture_retention_failed" {
-		switch x.retainedOutcome {
-		case "failed", "cancelled", "rate_limited":
-		default:
-			return Attempt{}, conflict()
+	if x.retainedOutcome == "failed" || x.retainedOutcome == "cancelled" || x.retainedOutcome == "rate_limited" ||
+		x.retainedOutcome == "uncertain" && x.recordedSourceFailure {
+		state, reason := x.retainedOutcome, "cli_evidence_recovered"
+		if state == "failed" && x.originalReason == "supervisor_interrupted" {
+			reason = CLIRestartSettlementReason
 		}
-		return e.advanceGuarded(ctx, x.ProjectID, x.AttemptID, x.Revision, x.retainedOutcome, "cli_evidence_recovered", "", nil, func(ctx context.Context, tx *sql.Tx, a Attempt, o Operation) error {
-			if a.State != "uncertain" || o.Reason != "capture_retention_failed" {
+		if x.recordedSourceFailure {
+			state, reason = "failed", CLICoverageProofUnavailable
+		}
+		guard := func(ctx context.Context, tx *sql.Tx, a Attempt, o Operation) error {
+			if a.State != "uncertain" || a.Revision != x.Revision ||
+				o.Reason != x.originalReason || (o.Reason != "capture_retention_failed" && o.Reason != "supervisor_interrupted") {
 				return conflict()
 			}
-			return requireEndedCLIWithExactOutcome(ctx, tx, a, o, x.retainedOutcome)
-		})
+			return requireEndedCLIWithExactOutcome(ctx, tx, a, o, x.retainedOutcome, x.recordedSourceFailure)
+		}
+		// Verify the retained terminal result before publishing it. A restart
+		// policy is not necessary when the original exit is already recorded.
+		if err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			a, err := readAttempt(ctx, tx, x.ProjectID, x.AttemptID)
+			if err != nil {
+				return err
+			}
+			o, err := readOperation(ctx, tx, x.ProjectID, a.OperationID)
+			if err != nil {
+				return err
+			}
+			return guard(ctx, tx, a, o)
+		}); err != nil {
+			return Attempt{}, err
+		}
+		// The same immutable evidence can be published repeatedly. If a
+		// transient publication error occurs, leave settlement for a later pass.
+		if _, err := e.PublishEvidence(ctx, x.ProjectID, x.evidenceID, nil); err != nil {
+			var missing *core.Error
+			if !errors.As(err, &missing) || missing.Code != "review_projection_missing" {
+				return Attempt{}, err
+			}
+		}
+		return e.advanceGuarded(ctx, x.ProjectID, x.AttemptID, x.Revision, state, reason, "", nil, guard)
+	}
+	if x.originalReason == "capture_retention_failed" {
+		return Attempt{}, conflict()
 	}
 	if !e.restartEndsCLI {
 		return Attempt{}, conflict()

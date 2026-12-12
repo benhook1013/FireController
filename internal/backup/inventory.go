@@ -239,7 +239,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviewexec.ReviewObservedEventIndexDomain: 1, "review_queue_priority": 1, "review_scheduling": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, reviews.ExternalHostedIdentityDomain: 1, "coordination_import": 2, opvars.Domain: 1, tracking.Domain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 6, "review_comparison": 2, "review_route_policy": 2, "review_applicability": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 10, jobs.ProgressRetentionDomain: 1, jobs.AssignmentProvenanceDomain: 1, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 12, "review_source_refusals": 4, "review_execution_indexes": 4, "review_evidence": 6, "review_hosted_submission_evidence": 1, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, managedRetentionDomain: 1}
+var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviewexec.ReviewObservedEventIndexDomain: 1, "review_queue_priority": 1, "review_scheduling": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, reviews.ExternalHostedIdentityDomain: 1, "coordination_import": 2, opvars.Domain: 1, tracking.Domain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 6, "review_comparison": 2, "review_route_policy": 2, "review_applicability": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 10, jobs.ProgressRetentionDomain: 1, jobs.AssignmentProvenanceDomain: 1, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 12, "review_source_refusals": 4, "review_execution_indexes": 4, "review_evidence": 6, "review_hosted_submission_evidence": 1, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, managedRetentionDomain: 1, managedUnusableDomain: 1}
 var tables = map[string]tableVersion{
 	"review_external_hosted_identities": {reviews.ExternalHostedIdentityDomain, 1, "project_id run_id origin_snapshot_id origin_revision origin_event_sequence repository_id pull_number source_run_id head_sha provider_attempt_id review_ids_json"},
 	"operator_variable_history":         {"operator_variables", 1, "project_id key revision value actor_id created_at"},
@@ -301,6 +301,7 @@ var tables = map[string]tableVersion{
 	"project_publications":                {"public_site", 1, "project_id revision slug enabled manifest_json round_salt generation public_revision public_updated_at refresh_error"},
 	"public_project_snapshots":            {"public_site", 1, "project_id generation revision content_json created_at"},
 	"managed_backup_retention_scopes":     {managedRetentionDomain, 1, "source_instance_id destination pending"},
+	"managed_backup_unusable":             {managedUnusableDomain, 1, "bundle_id destination source_instance_id manifest_sha256 reason recorded_at"},
 	"managed_backup_publication_holds":    {"managed_backup_publications", 1, "bundle_id destination source_instance_id manifest_sha256 summary_json"},
 	"project_presentations":               {"project_presentation", 1, "project_id revision state_json"},
 	"project_presentation_history":        {"project_presentation", 1, "project_id revision actor_id state_json created_at"},
@@ -1127,36 +1128,22 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 		return nil, invalid()
 	}
-	if versions["review_evidence"] >= 5 {
-		const table = "review_activity_evidence"
-		if err = validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{table: {"table", historyDefinitionSQL(reviewexec.ActivityEvidenceTableSQL)}}, []string{table}); err != nil {
-			return nil, err
+	for _, object := range []struct {
+		installed bool
+		name      string
+		schema    []string
+	}{
+		{versions["review_evidence"] >= 5, "review_activity_evidence", []string{reviewexec.ActivityEvidenceTableSQL}},
+		{versions["review_evidence"] >= 6, "review_cli_evidence_recovery", reviewexec.CLIEvidenceRecoverySchemaSQL()},
+		{versions["review_hosted_submission_evidence"] > 0, "review_hosted_submission_evidence", []string{reviewexec.HostedSubmissionEvidenceTableSQL}},
+	} {
+		if err = validateDomainPhysicalSchemaPresence(ctx, db, object.installed, object.schema, object.name); err != nil {
+			return nil, schemaInventoryError(ctx)
 		}
 	}
-	if versions["review_evidence"] >= 6 {
-		if err = validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{"review_cli_evidence_recovery": {"table", historyDefinitionSQL(reviewexec.CLIEvidenceRecoverySchemaSQL()[0])}}, []string{"review_cli_evidence_recovery"}); err != nil {
-			if contextErr := checkContext(ctx); contextErr != nil {
-				return nil, contextErr
-			}
-			return nil, err
-		}
-	}
-	if versions["review_hosted_submission_evidence"] > 0 {
-		const table = "review_hosted_submission_evidence"
-		if err = validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{table: {"table", historyDefinitionSQL(reviewexec.HostedSubmissionEvidenceTableSQL)}}, []string{table}); err != nil {
-			return nil, err
-		}
-	}
-	if versions["review_rounds"] >= 6 {
-		definitions := reviewexec.RoundSchemaSQL()[len(reviewexec.RoundSchemaV5SQL()):]
-		objects := map[string]physicalSchemaObject{
-			"review_round_external_credits":       {"table", historyDefinitionSQL(definitions[0])},
-			"review_round_external_members":       {"table", historyDefinitionSQL(definitions[1])},
-			"review_round_external_members_batch": {"index", historyDefinitionSQL(definitions[2])},
-		}
-		if err := validatePhysicalSchemaObjects(ctx, db, objects, []string{"review_round_external_credits", "review_round_external_members"}); err != nil {
-			return nil, err
-		}
+	definitions := reviewexec.RoundSchemaSQL()[len(reviewexec.RoundSchemaV5SQL()):]
+	if err := validateDomainPhysicalSchemaPresence(ctx, db, versions["review_rounds"] >= 6, definitions, "review_round_external_credits", "review_round_external_members"); err != nil {
+		return nil, err
 	}
 	if err = validateExternalHostedEvidenceIndexes(ctx, db, versions["review_evidence"]); err != nil {
 		return nil, err
@@ -1340,6 +1327,15 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		if contextErr := checkContext(ctx); contextErr != nil {
 			return nil, contextErr
 		}
+		return nil, err
+	}
+
+	hasManagedUnusable := versions[managedUnusableDomain] > 0
+	if hasManagedUnusable && versions["managed_backups"] == 0 {
+		return nil, invalid()
+	}
+	if err := validateDomainPhysicalSchemaMode(ctx, db, hasManagedUnusable,
+		[]string{managedUnusableSchemaSQL}, false, managedUnusableInventoryReadError, "managed_backup_unusable"); err != nil {
 		return nil, err
 	}
 
@@ -2028,6 +2024,11 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		if err = validateEvidenceReferences(ctx, tx, refs); err != nil {
 			return err
 		}
+		if versions["review_evidence"] >= 6 {
+			if err = validateCLIEvidenceRecoveryReferences(ctx, tx); err != nil {
+				return err
+			}
+		}
 	}
 	if versions["review_evidence"] >= 3 {
 		if err = validateObservationReferences(ctx, tx, refs); err != nil {
@@ -2205,6 +2206,52 @@ func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[stri
 	}
 	return nil
 }
+
+// Current evidence has already been checked by validateEvidenceReferences.
+// The recovery descriptor and archive must agree in both directions.
+func validateCLIEvidenceRecoveryReferences(ctx context.Context, db sqlReader) error {
+	rows, err := db.QueryContext(ctx, `SELECT
+ CASE WHEN typeof(a.original_fingerprint)='text' AND length(a.original_fingerprint)=64 THEN a.original_fingerprint END,
+ CASE WHEN typeof(a.recovered_at)='text' AND length(a.recovered_at)<=64 THEN a.recovered_at END,
+ e.id IS NOT NULL AND a.recovered_fingerprint IS e.fingerprint
+    AND a.original_fingerprint IS NOT e.fingerprint
+    AND a.original_fingerprint IS json_extract(e.body_json,'$.recovery.prior_fingerprint')
+    AND a.recovered_at IS json_extract(e.body_json,'$.recovery.recovered_at')
+    AND json_extract(e.body_json,'$.recovery.reason') IS 'cli_capture_reparsed'
+    AND json_type(e.body_json,'$.capture.hosted') IS NULL
+ FROM review_cli_evidence_recovery a
+ LEFT JOIN review_execution_evidence e ON e.id=a.evidence_id AND e.project_id=a.project_id`)
+	if err != nil {
+		return schemaInventoryError(ctx)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var original, at string
+		var matches bool
+		if rows.Scan(&original, &at, &matches) != nil || !matches || !digest.MatchString(original) {
+			return schemaInventoryError(ctx)
+		}
+		t, err := time.Parse(time.RFC3339Nano, at)
+		if err != nil || t.IsZero() {
+			return schemaInventoryError(ctx)
+		}
+	}
+	if rows.Err() != nil {
+		return schemaInventoryError(ctx)
+	}
+	if err := rows.Close(); err != nil {
+		return schemaInventoryError(ctx)
+	}
+	var inconsistent bool
+	if err = db.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM review_execution_evidence e
+ LEFT JOIN review_cli_evidence_recovery a ON a.evidence_id=e.id AND a.project_id=e.project_id
+ WHERE json_type(e.body_json,'$.recovery') IS 'object' AND a.evidence_id IS NULL)`).Scan(&inconsistent); err != nil || inconsistent {
+		return schemaInventoryError(ctx)
+	}
+	return nil
+}
+
 func validateObservationReferences(ctx context.Context, db sqlReader, refs map[string]Artifact) error {
 	rows, err := db.QueryContext(ctx, `SELECT id,project_id,attempt_id,operation_id,position,capture_sha256,capture_bytes,CASE WHEN length(CAST(body_json AS BLOB))<=24576 THEN body_json ELSE NULL END FROM review_hosted_observations`)
 	if err != nil {
@@ -2792,6 +2839,13 @@ func validateNamedPhysicalSchemaObjectsWithLimit(ctx context.Context, db sqlRead
 	if readFailure == nil {
 		readFailure = func(ctx context.Context, _ error) error { return schemaInventoryError(ctx) }
 	}
+	// Schema mismatch is authoritative only while the inventory read remains live.
+	mismatch := func() error {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		return invalid()
+	}
 	if len(expected) == 0 || len(names) == 0 {
 		return invalid()
 	}
@@ -2826,11 +2880,11 @@ func validateNamedPhysicalSchemaObjectsWithLimit(ctx context.Context, db sqlRead
 			return readFailure(ctx, err)
 		}
 		if !name.Valid || !definition.Valid || seen[name.String] {
-			return invalid()
+			return mismatch()
 		}
 		want, known := expected[name.String]
 		if !known || kind != want.kind || !physicalSchemaDefinitionMatches(name.String, definition.String, want.definition) {
-			return invalid()
+			return mismatch()
 		}
 		seen[name.String] = true
 	}
@@ -2841,7 +2895,7 @@ func validateNamedPhysicalSchemaObjectsWithLimit(ctx context.Context, db sqlRead
 		return readFailure(ctx, err)
 	}
 	if len(seen) != len(expected) {
-		return invalid()
+		return mismatch()
 	}
 	return nil
 }
@@ -2908,6 +2962,8 @@ func validateDomainPhysicalSchemaMode(ctx context.Context, db sqlReader, install
 		kind, name := "table", fields[2]
 		switch fields[1] {
 		case "TABLE":
+			// The develop declaration writes the opening parenthesis next to the name.
+			name, _, _ = strings.Cut(name, "(")
 			if !tables[name] || seenTables[name] {
 				return invalid()
 			}
@@ -3019,7 +3075,57 @@ func validateAdministrationContent(ctx context.Context, db sqlReader, versions m
 		}
 	}
 
+	if versions[managedUnusableDomain] > 0 {
+		return validateManagedUnusableInventory(ctx, db)
+	}
+
 	return nil
+}
+
+// A failed read is not evidence that a protected keeper is corrupt.
+func managedUnusableInventoryReadError(ctx context.Context, _ error) error {
+	if stop := checkContext(ctx); stop != nil {
+		return stop
+	}
+	return unavailable()
+}
+
+func validateManagedUnusableInventory(ctx context.Context, db sqlReader) error {
+	// An exclusion is authorized by the exact immutable ledger identity, not
+	// by a matching bundle ID alone. Treat unbound marks as invalid inventory.
+	rows, err := db.QueryContext(ctx, `SELECT
+ CASE WHEN typeof(u.bundle_id)='text' AND octet_length(u.bundle_id)<=128 THEN u.bundle_id END,
+ CASE WHEN typeof(u.source_instance_id)='text' AND octet_length(u.source_instance_id)<=128 THEN u.source_instance_id END,
+ CASE WHEN typeof(u.manifest_sha256)='text' AND octet_length(u.manifest_sha256)=64 THEN u.manifest_sha256 END,
+ CASE WHEN typeof(u.recorded_at)='text' AND octet_length(u.recorded_at)<=64 THEN u.recorded_at END,
+ typeof(u.destination)='text' AND octet_length(u.destination) BETWEEN 1 AND 4096 AND length(u.destination)<=2048,
+ typeof(u.reason)='text' AND u.reason COLLATE BINARY IN ('missing','corrupt'),
+ EXISTS(SELECT 1 FROM managed_backup_bundles b
+  WHERE b.id COLLATE BINARY=u.bundle_id AND b.destination COLLATE BINARY=u.destination
+    AND b.source_instance_id COLLATE BINARY=u.source_instance_id
+    AND b.manifest_sha256 COLLATE BINARY=u.manifest_sha256 AND b.state COLLATE BINARY='retained')
+ FROM managed_backup_unusable u`)
+	if err != nil {
+		return managedUnusableInventoryReadError(ctx, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, source, hash, stamp sql.NullString
+		var destinationValid, reasonValid, bound bool
+		if err := rows.Scan(&id, &source, &hash, &stamp, &destinationValid, &reasonValid, &bound); err != nil {
+			return managedUnusableInventoryReadError(ctx, err)
+		}
+		at, err := time.Parse(time.RFC3339Nano, stamp.String)
+		if !id.Valid || !backupID.MatchString(id.String) || !source.Valid || !instanceID.MatchString(source.String) ||
+			!hash.Valid || !digest.MatchString(hash.String) || !stamp.Valid || err != nil || at.IsZero() ||
+			stamp.String != managedStamp(at) || !destinationValid || !reasonValid || !bound {
+			return schemaInventoryError(ctx)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return managedUnusableInventoryReadError(ctx, err)
+	}
+	return checkContext(ctx)
 }
 
 // Validate the exact copied private bytes, without opening a mutable runtime

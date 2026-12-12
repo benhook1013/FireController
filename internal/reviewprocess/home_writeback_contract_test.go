@@ -242,7 +242,7 @@ func TestHomeLoginRevisionFollowsOrdinaryAtomicPublications(t *testing.T) {
 	}
 }
 
-func TestRunnerWritesBackAfterOutputCollectionCancellation(t *testing.T) {
+func TestRunnerWritesBackBeforeCancellationAfterCompletion(t *testing.T) {
 	f := newIsolatedHomeFixture(t)
 	shared := filepath.Join(f.dir, "shared")
 	name := ".coderabbit/machine-id"
@@ -255,12 +255,13 @@ func TestRunnerWritesBackAfterOutputCollectionCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	result := r.runWithCompletion(ctx, f.dir, nil, 1024, 1024, nil, nil, func([]byte, bool) { cancel() })
+	result := r.runWithCompletion(ctx, f.dir, nil, 1024, 1024, nil, nil, nil)
+	cancel()
 	if !errors.Is(ctx.Err(), context.Canceled) {
-		t.Fatal("collection callback did not cancel the command context")
+		t.Fatal("test did not cancel the completed command context")
 	}
 	if result.err != nil || !result.capture.Exited || result.capture.ExitCode != 0 || result.commandContextErr != nil {
-		t.Fatalf("clean completion lost after output collection: %+v", result)
+		t.Fatalf("clean completion lost after post-completion cancellation: %+v", result)
 	}
 	if body, err := os.ReadFile(filepath.Join(shared, name)); err != nil || string(body) != "refreshed" {
 		t.Fatal("clean writeback was discarded", err)

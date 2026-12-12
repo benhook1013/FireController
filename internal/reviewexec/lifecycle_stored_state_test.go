@@ -119,7 +119,7 @@ func TestLifecycleOrdinaryObservationPublishesQueueBranchTopology(t *testing.T) 
 		t.Fatal("did not observe both stack members", observed)
 	}
 	var child reviews.PullResponse
-	projectionRead(t, f, "/pulls/4", &child)
+	projectionRead(t, f, "/pulls/4?include_merge_status=true", &child)
 	if child.Pull.ParentPullNumber != 2 || child.Pull.ParentBaseMoved {
 		t.Fatal("ordinary source publication did not establish exact stack relationship", child.Pull)
 	}
