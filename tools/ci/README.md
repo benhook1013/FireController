@@ -10,4 +10,4 @@ The initial main weights are estimates based on the observed race-step family to
 
 Local `make check`, `make test`, build and smoke entry points retain their existing coverage. `GO_TEST_PACKAGES` and `GO_TEST_RUN` select an explicit race/vet slice; their defaults include all packages and tests. The ordinary local race entry point keeps its existing twenty-minute default per-package deadline. [Development](../../docs/development.md#build-and-checks) owns commands and qualification boundaries. Selection performs no provider work and grants no publication or deployment authority.
 
-The [CI scheduling contract](scheduling.md) owns this workflow's job inventory, per-PR and per-branch supersession, twenty shared job lanes and rollout checks.
+The [CI scheduling contract](scheduling.md) owns this workflow's job inventory and per-PR and per-branch supersession.
