@@ -25,6 +25,8 @@ def inventory(text):
     blocks = re.split(r'^  ([\w-]+):\n', body, flags=re.M)
     jobs = dict(zip(blocks[1::2], blocks[2::2]))
     assert set(jobs) == {'changes', 'static', 'linux', 'qualification', 'native-smoke', 'validate'}
+    # Keys are read as text, so a quoted key could hide from these checks.
+    assert not re.search(r'''^\s*(- )?['"][^'"]+['"]\s*:''', text, re.M), 'workflow keys must be unquoted'
     # Jobs share no repository-wide lanes; GitHub's account limit admits them.
     assert 'firecontroller-ci-slot' not in text
     assert not re.search(r'^\s*queue:', text, re.M)
@@ -110,6 +112,8 @@ class SchedulingTests(unittest.TestCase):
             re.sub(r'(?m)^(        os: \[.*)windows-latest', r'\1ubuntu-latest', self.text, count=1),
             self.text.replace('    runs-on: ${{ matrix.os }}\n', '    runs-on: ubuntu-latest\n', 1),
             self.text + '\n  uncounted:\n    runs-on: ubuntu-latest\n',
+            self.text.replace('        shard:', "        'exclude': [{shard: 0}]\n        shard:", 1),
+            self.text.replace('    runs-on: ubuntu-latest\n', "    'concurrency': shared\n    runs-on: ubuntu-latest\n", 1),
             self.text.replace('        shard:', '        other: [one, two]\n        shard:', 1),
         ]
         for changed in mutations:
