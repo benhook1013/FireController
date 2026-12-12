@@ -141,6 +141,25 @@ func TestRestackOnlyAConflictBlocksTheOwner(t *testing.T) {
 		t.Fatal("an already-selected PR ahead in the walk hid the stale ancestor", tried[2:])
 	}
 	tried = tried[:2]
+	// PRs held on their own work (results to adjudicate) are not next in
+	// line, so the stale PR behind them is (#143 behind #167/#163/#142).
+	clear(restacks.last)
+	pending := fmt.Sprintf(`{"sequence":0,"phase":"selection","outcome":"held","reason":"review_evidence_pending","candidates":[{"pull_number":7,"head_sha":"%s","outcome":"held","reason":"review_evidence_pending"},{"pull_number":2,"head_sha":"%s","outcome":"held","reason":"parent_moved"}],"first_seen_at":"","last_seen_at":"","occurrences":0}`, strings.Repeat("e", 40), head)
+	admissionSQL(t, f, `INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,'hosted','selection','k1',?,?,?,1)`, attemptProject, pending, stamp(), stamp())
+	f.e.restackPass(t.Context(), io.Discard)
+	if len(tried) != 3 || tried[2].PullNumber != 2 {
+		t.Fatal("a PR awaiting adjudication hid the stale PR behind it", tried[2:])
+	}
+	// The selected PR is recorded "ready"; the one after it is next in line.
+	tried = tried[:2]
+	clear(restacks.last)
+	selected := fmt.Sprintf(`{"sequence":0,"phase":"selection","outcome":"selected","selected_pull_number":7,"candidates":[{"pull_number":7,"head_sha":"%s","outcome":"ready"},{"pull_number":2,"head_sha":"%s","outcome":"held","reason":"parent_moved"}],"first_seen_at":"","last_seen_at":"","occurrences":0}`, strings.Repeat("e", 40), head)
+	admissionSQL(t, f, `INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,'hosted','selection','k2',?,?,?,1)`, attemptProject, selected, stamp(), stamp())
+	f.e.restackPass(t.Context(), io.Discard)
+	if len(tried) != 3 || tried[2].PullNumber != 2 {
+		t.Fatal("the PR under review counted as next in line", tried[2:])
+	}
+	tried = tried[:2]
 	clear(restacks.last)
 	ancestor("k", "parent_moved")
 	f.e.restackPass(t.Context(), io.Discard)

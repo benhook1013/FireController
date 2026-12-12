@@ -101,6 +101,13 @@ func blockedPullsFor(ctx context.Context, tx *sql.Tx, since time.Time, holds []s
 		if json.Unmarshal([]byte(body), &decision) != nil || !repository.Valid {
 			continue
 		}
+		// The walk records the PR it selected as "ready"; mark it selected so
+		// the front skips the PR now under review.
+		for i := range decision.Candidates {
+			if decision.SelectedPullNumber > 0 && decision.Candidates[i].PullNumber == decision.SelectedPullNumber {
+				decision.Candidates[i].Outcome = "selected"
+			}
+		}
 		for _, c := range decision.Candidates {
 			if c.Outcome == "held" && slices.Contains(holds, c.Reason) && sha.MatchString(c.HeadSHA) {
 				found = append(found, held{project: project, name: name, channel: channel, repository: repository.Int64, candidate: c, walk: decision.Candidates})
@@ -264,14 +271,17 @@ func staleExplicitRequests(ctx context.Context, tx *sql.Tx, since time.Time) ([]
 }
 
 // laneFront is the PR next in line on a lane: the first in the selection
-// walk, other than the one selected for review, that still owes the lane a
-// review. Zero when none does or progress cannot be read. A PR held
-// automatic_intent_retained was already selected for this state (usually the
-// review now running; later walks no longer mark it selected), so it is not
-// next in line either: counting it left #140 unrestacked behind #168 (12 Dec).
+// walk that still owes the lane a review and that the lane could review next
+// once its source is current: ready, or held only on its stack (its own stale
+// base, or a stale ancestor). The PR under review is skipped, and so is one
+// held on its own work (results to adjudicate, an already-selected state, a
+// draft or a pause): a stale PR behind those would otherwise wait unrestacked
+// while the lane idles (#143 behind #167/#163/#142 awaiting adjudication, and
+// #140 behind an already-selected #168, 12 Dec 2026). Zero when none, or when
+// progress cannot be read.
 func laneFront(ctx context.Context, tx *sql.Tx, project string, repository int64, channel string, walk []SelectionCandidateDecision) (int64, error) {
 	for _, c := range walk {
-		if c.Outcome == "selected" || c.Outcome == "held" && c.Reason == "automatic_intent_retained" || c.PullNumber <= 0 {
+		if c.PullNumber <= 0 || c.Outcome == "selected" || c.Outcome == "held" && !slices.Contains(restackHolds, c.Reason) && c.Reason != "predecessor_unfinished" {
 			continue
 		}
 		state, err := channelProgress(ctx, tx, project, repository, c.PullNumber, channel)
