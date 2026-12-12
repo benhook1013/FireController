@@ -52,6 +52,7 @@ def inventory(text):
             # Extra matrix dimensions/rows would invalidate the expanded inventory.
             matrix = block.split('      matrix:\n', 1)[1].split('    steps:', 1)[0]
             if job == 'native-smoke':
+                assert '    runs-on: ${{ matrix.os }}\n' in block, 'native smoke must run on its matrix OS'
                 matrix = matrix.split('    env:', 1)[0]
             assert set(re.findall(r'^        ([\w-]+):', matrix, re.M)) == {axis}
             values = re.search(r'^        '+axis+r': \[([^]]+)\]$', block, re.M)[1].split(', ')
@@ -106,11 +107,13 @@ class SchedulingTests(unittest.TestCase):
             self.text.replace('    steps:\n', '    steps:\n      - with:\n          ref: main\n', 1),
             self.text.replace('    name: validate', '    name: renamed'),
             self.text.replace('      - develop\n', ''),
-            self.text.replace('os: [windows-latest, macos-latest]', 'os: [ubuntu-latest, macos-latest]'),
+            re.sub(r'(?m)^(        os: \[.*)windows-latest', r'\1ubuntu-latest', self.text, count=1),
+            self.text.replace('    runs-on: ${{ matrix.os }}\n', '    runs-on: ubuntu-latest\n', 1),
             self.text + '\n  uncounted:\n    runs-on: ubuntu-latest\n',
             self.text.replace('        shard:', '        other: [one, two]\n        shard:', 1),
         ]
         for changed in mutations:
+            self.assertNotEqual(changed, self.text, 'a mutation must change the workflow')
             with self.subTest(changed=changed[-100:]):
                 with self.assertRaises(AssertionError):
                     inventory(changed)
