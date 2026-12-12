@@ -32,7 +32,7 @@ func processingSection(body string) ([]string, bool) {
 	if end <= start || start > 0 && body[start-1] != '\n' || end > 0 && body[end-1] != '\n' {
 		return nil, false
 	}
-	prefix := hostedComparisonScanner{}
+	prefix := hostedComparisonScanner{visibilityOnly: true}
 	if !prefix.body(body[:start]) {
 		return nil, false
 	}
@@ -58,6 +58,16 @@ func processingSection(body string) ([]string, bool) {
 		lines = append(lines, line)
 	}
 	return lines, true
+}
+
+// Markdown angle-wrapped destinations are allowed; HTML and comments are not.
+func visibleHostedConfigurationValue(value string) bool {
+	for _, tok := range hostedComparisonTokens.FindAllString(value, -1) {
+		if tok == "<!--" || tok == "-->" || hostedComparisonTag.MatchString(tok) {
+			return false
+		}
+	}
+	return true
 }
 
 func parseHostedProcessing(body string) (run, head string, ok bool) {
@@ -94,7 +104,7 @@ func parseHostedProcessing(body string) (run, head string, ok bool) {
 		// Configuration values cannot change the visibility of the run
 		// identity or comparison that follows this block.
 		if !validPlainText(value, 1000) || strings.TrimSpace(value) == "" ||
-			strings.Contains(value, "<!--") || strings.Contains(value, "-->") {
+			!visibleHostedConfigurationValue(value) {
 			return "", "", false
 		}
 		switch prefix {
@@ -205,8 +215,8 @@ func ExtractHostedProcessing(snapshot, baseline HostedPublicationSnapshot, inten
 			}
 			if old.ID == comment.ID {
 				// A bound pre-POST snapshot can contain an edit stamped in
-				// the same GitHub second as the command.
-				if !old.CreatedAt.Equal(comment.CreatedAt) || old.UpdatedAt.After(trigger.CreatedAt) {
+				// the same second as the adjusted pre-POST cutoff.
+				if !old.CreatedAt.Equal(comment.CreatedAt) || old.UpdatedAt.After(baselineCutoff) {
 					return nil, nil
 				}
 				prior = true
