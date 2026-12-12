@@ -82,11 +82,11 @@ func readScheduling(ctx context.Context, tx *sql.Tx, project string) (s scheduli
 	s.credential, credentialOK = credential.(string)
 	s.UpdatedAt, updatedOK = updated.(string)
 	if !revisionOK || !hostedOK || !cliOK || !actorOK || !workerOK || !credentialOK || !updatedOK || hostedValue < 0 || hostedValue > 1 || cliValue < 0 || cliValue > 1 {
-		return s, schedulingUnavailable()
+		return s, &automaticProjectStateError{schedulingUnavailable()}
 	}
 	s.AutomaticHosted, s.AutomaticCLI = hostedValue == 1, cliValue == 1
 	if s.Revision < 1 || !identifier.MatchString(s.actor) || !roundTime(s.UpdatedAt) || (s.AutomaticHosted || s.AutomaticCLI) && (!identifier.MatchString(s.AuthorizingWorkerID) || !identifier.MatchString(s.credential)) {
-		return s, schedulingUnavailable()
+		return s, &automaticProjectStateError{schedulingUnavailable()}
 	}
 	return s, nil
 }

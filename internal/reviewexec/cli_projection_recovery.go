@@ -50,7 +50,10 @@ func (e *Engine) RecoverInvalidCLIProjection(ctx context.Context, project, attem
 		// Exact replay never reopens a completed operation or repeats an audit.
 		if prior == fingerprint {
 			var original, recovered, at string
-			err := tx.QueryRowContext(ctx, `SELECT original_fingerprint,recovered_fingerprint,recovered_at FROM review_cli_evidence_recovery WHERE evidence_id=? AND project_id=?`, id, project).Scan(&original, &recovered, &at)
+			var archive sql.NullString
+			err := tx.QueryRowContext(ctx, `SELECT original_fingerprint,recovered_fingerprint,recovered_at,
+ CASE WHEN typeof(original_body_json)='text' AND octet_length(original_body_json)<=? THEN original_body_json END
+ FROM review_cli_evidence_recovery WHERE evidence_id=? AND project_id=?`, evidenceInputLimit+(8<<10), id, project).Scan(&original, &recovered, &at, &archive)
 			if errors.Is(err, sql.ErrNoRows) {
 				return conflict()
 			}
@@ -62,13 +65,14 @@ func (e *Engine) RecoverInvalidCLIProjection(ctx context.Context, project, attem
 				current.ID != id || current.ProjectID != project || current.AttemptID != a.ID || current.OperationID != o.ID ||
 				encoded(current.Capture) != string(canonical) || current.Recovery == nil || current.Recovery.Reason != "cli_capture_reparsed" ||
 				recovered != fingerprint || !hash.MatchString(original) || original == recovered ||
-				current.Recovery.PriorFingerprint != original || current.Recovery.RecoveredAt != at || !roundTime(at) {
+				current.Recovery.PriorFingerprint != original || current.Recovery.RecoveredAt != at || !roundTime(at) ||
+				!archive.Valid || ValidateCLIProjectionArchive(archive.String, original, current) != nil {
 				return conflict()
 			}
 			receipt = Receipt{ID: id, State: "captured", Revision: 1}
 			return nil
 		}
-		if a.Revision != expectedRevision || a.State != "uncertain" || o.State != a.State || o.Reason != "capture_invalid" || o.Channel != "cli" || o.AttemptID != a.ID || a.Intent != "" || a.ExternalID != "" || a.Anchor == nil || *a.Anchor != input.ExpectedAnchor {
+		if a.Revision != expectedRevision || a.State != "uncertain" || o.State != a.State || (o.Reason != "capture_invalid" && o.Reason != "capture_retention_failed") || o.Channel != "cli" || o.AttemptID != a.ID || a.Intent != "" || a.ExternalID != "" || a.Anchor == nil || *a.Anchor != input.ExpectedAnchor {
 			return conflict()
 		}
 		var configurationBody string
@@ -106,7 +110,7 @@ func (e *Engine) RecoverInvalidCLIProjection(ctx context.Context, project, attem
 		if err = tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, project).Scan(&repositoryID); err != nil {
 			return err
 		}
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=? AND provider=? AND account=? AND action_class='cli' AND repository_id=? AND pull_number=?)`, a.ID, a.Provider, a.Account, repositoryID, o.PullNumber).Scan(&reserved); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=? AND provider=? AND account=? AND action_class='cli' AND repository_id=? AND pull_number=? AND (?='capture_invalid' OR execution_ended_at=?))`, a.ID, a.Provider, a.Account, repositoryID, o.PullNumber, o.Reason, input.FinishedAt).Scan(&reserved); err != nil {
 			return err
 		}
 		if !reserved || repositoryID != a.Anchor.RepositoryID || o.HeadSHA != a.Anchor.CandidateSHA || o.PullNumber != a.Anchor.PullNumber {
@@ -167,4 +171,27 @@ func (e *Engine) RecoverInvalidCLIProjection(ctx context.Context, project, attem
 		return nil
 	})
 	return receipt, err
+}
+
+// ValidateCLIProjectionArchive verifies the bounded original fallback and
+// ensures recovery changed only its parser projection and recovery descriptor.
+func ValidateCLIProjectionArchive(body, fingerprint string, current ReviewEvidence) error {
+	var original ReviewEvidence
+	if len(body) > evidenceInputLimit+(8<<10) || json.Unmarshal([]byte(body), &original) != nil ||
+		encoded(original) != body || original.Recovery != nil || original.Capture.Hosted != nil ||
+		ValidateRetainedReviewCapture(original.Capture) != nil {
+		return conflict()
+	}
+	digest := sha256.Sum256([]byte(encoded(original.Capture)))
+	r := original.Capture.Review
+	if hex.EncodeToString(digest[:]) != fingerprint || r.Complete || r.Outcome != "uncertain" ||
+		len(r.Findings) != 0 || r.ReportedFindings != 0 || len(r.ReviewedFiles) != 0 || len(r.CoverageLimits) != 0 {
+		return conflict()
+	}
+	original.Recovery = current.Recovery
+	original.Capture.Review = current.Capture.Review
+	if encoded(original) != encoded(current) {
+		return conflict()
+	}
+	return nil
 }

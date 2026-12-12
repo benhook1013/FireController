@@ -2222,6 +2222,8 @@ func validateCLIEvidenceRecoveryReferences(ctx context.Context, db sqlReader) er
 	rows, err := db.QueryContext(ctx, `SELECT
  CASE WHEN typeof(a.original_fingerprint)='text' AND length(a.original_fingerprint)=64 THEN a.original_fingerprint END,
  CASE WHEN typeof(a.recovered_at)='text' AND length(a.recovered_at)<=64 THEN a.recovered_at END,
+ CASE WHEN typeof(a.original_body_json)='text' AND octet_length(a.original_body_json)<=2105344 THEN a.original_body_json END,
+ CASE WHEN typeof(e.body_json)='text' AND octet_length(e.body_json)<=2105344 THEN e.body_json END,
  e.id IS NOT NULL AND a.recovered_fingerprint IS e.fingerprint
     AND a.original_fingerprint IS NOT e.fingerprint
     AND a.original_fingerprint IS json_extract(e.body_json,'$.recovery.prior_fingerprint')
@@ -2236,8 +2238,12 @@ func validateCLIEvidenceRecoveryReferences(ctx context.Context, db sqlReader) er
 	defer rows.Close()
 	for rows.Next() {
 		var original, at string
+		var archived, currentBody sql.NullString
 		var matches bool
-		if rows.Scan(&original, &at, &matches) != nil || !matches || !digest.MatchString(original) {
+		var current reviewexec.ReviewEvidence
+		if rows.Scan(&original, &at, &archived, &currentBody, &matches) != nil || !matches || !digest.MatchString(original) ||
+			!archived.Valid || !currentBody.Valid || json.Unmarshal([]byte(currentBody.String), &current) != nil ||
+			reviewexec.ValidateCLIProjectionArchive(archived.String, original, current) != nil {
 			return schemaInventoryError(ctx)
 		}
 		t, err := time.Parse(time.RFC3339Nano, at)

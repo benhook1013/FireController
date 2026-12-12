@@ -367,6 +367,19 @@ func automaticPlanningBasisChannel(ctx context.Context, tx *sql.Tx, project stri
 	values := make([]any, 0, len(c.Queue))
 	remaining := []int64{}
 	for position, pull := range c.Queue {
+		p, err := readPullScheduling(ctx, tx, project, pull)
+		if err != nil {
+			return "", false, err
+		}
+		if p.Paused {
+			values = append(values, []any{pull, "paused", p.Revision})
+			if position >= limit {
+				traceDecision(ctx, pull, heads[pull], "held", "queued_prefix", 0)
+			} else {
+				traceDecision(ctx, pull, heads[pull], "held", "pull_scheduling_paused", 0)
+			}
+			continue
+		}
 		basis, err := automaticPullBasisAtRevision(ctx, tx, project, pull, channel, revision)
 		if err != nil {
 			return "", false, err
@@ -375,14 +388,6 @@ func automaticPlanningBasisChannel(ctx context.Context, tx *sql.Tx, project stri
 		traceDecision(ctx, pull, heads[pull], "candidate", "source_selection_required", 0)
 		if position >= limit {
 			traceDecision(ctx, pull, heads[pull], "held", "queued_prefix", 0)
-			continue
-		}
-		p, err := readPullScheduling(ctx, tx, project, pull)
-		if err != nil {
-			return "", false, err
-		}
-		if p.Paused {
-			traceDecision(ctx, pull, heads[pull], "held", "pull_scheduling_paused", 0)
 			continue
 		}
 		pending, err := automaticHostedPendingPullChannel(ctx, tx, project, pull, channel)

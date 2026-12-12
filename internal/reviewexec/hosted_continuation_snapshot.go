@@ -100,8 +100,8 @@ func ValidateHostedContinuationsSnapshot(ctx context.Context, tx *sql.Tx) error 
 		if a.OperationID != o.ID || a.Anchor == nil || encoded(*a.Anchor) != c.AnchorJSON || o.Channel != "hosted" || a.Revision < c.Revision || o.ConfigurationRevision != c.Configuration || o.PolicyRevision != c.Policy {
 			return waitUnavailable()
 		}
-		var capture string
-		if err := tx.QueryRowContext(ctx, `SELECT capture_sha256 FROM review_hosted_observations WHERE attempt_id=? ORDER BY position DESC LIMIT 1`, c.Root).Scan(&capture); err != nil {
+		capture, err := latestHostedContinuationCapture(ctx, tx, c.Root)
+		if err != nil {
 			return waitDependencyError(err)
 		}
 		if capture != c.Capture {

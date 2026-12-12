@@ -53,6 +53,12 @@ func ParseCLIReview(capture []byte, exitCode int, expected CLIContext) (ParsedRe
 	return parseCLIReview(capture, exitCode, expected, true, cliLiveFindingTitleBytes)
 }
 
+// ParseCLIReviewRecovery verifies an already-retained capture against its
+// reopened owned workspace without reapplying the live output title ceiling.
+func ParseCLIReviewRecovery(capture []byte, exitCode int, expected CLIContext) (ParsedReview, error) {
+	return parseCLIReview(capture, exitCode, expected, true, MaxFindingTitleBytes)
+}
+
 // ParseCLIReviewArtifact checks the retained artifact's structure and, for a
 // completed review, binds it to the expected comparison ref. Failed captures
 // are diagnostic only. Unlike ParseCLIReview, it has no independent workspace

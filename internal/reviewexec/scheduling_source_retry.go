@@ -196,7 +196,13 @@ func automaticSourceRetryHistory(ctx context.Context, tx *sql.Tx, r Run) (bool, 
 	var count, distinct, first, last, invalid, holds, currentHold int64
 	err := tx.QueryRowContext(ctx, `SELECT count(*),count(DISTINCT revision),COALESCE(min(revision),0),COALESCE(max(revision),0),COALESCE(sum(
  CASE WHEN typeof(revision)='integer' AND json_valid(payload_json) THEN
-  CASE WHEN json_extract(payload_json,'$.state') IN ('queued','selecting') AND json_extract(payload_json,'$.reason')='' THEN 0
+  CASE WHEN json_extract(payload_json,'$.state')='queued' AND json_extract(payload_json,'$.reason')='' THEN 0
+   WHEN json_extract(payload_json,'$.state')='selecting' AND json_extract(payload_json,'$.reason')=''
+    AND (revision=2 OR EXISTS(SELECT 1 FROM events prev WHERE prev.project_id=events.project_id AND prev.resource_id=events.resource_id
+     AND prev.event_type=events.event_type AND prev.revision=events.revision-1
+     AND CASE WHEN json_valid(prev.payload_json) THEN json_extract(prev.payload_json,'$.state')='queued'
+     AND json_extract(prev.payload_json,'$.reason')='' ELSE 0 END))
+    THEN 0
    WHEN revision BETWEEN 3 AND 6 AND json_extract(payload_json,'$.state')='held' AND json_extract(payload_json,'$.reason') IN (?,?,?,?,?,?)
     AND EXISTS(SELECT 1 FROM events prev WHERE prev.project_id=events.project_id AND prev.resource_id=events.resource_id
      AND prev.event_type=events.event_type AND prev.revision=events.revision-1
