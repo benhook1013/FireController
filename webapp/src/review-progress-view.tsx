@@ -95,19 +95,21 @@ function laneSummary(value: ReviewRoundProgress, queued: boolean, showingFixes: 
   const stopReason = roundProgressStopReason(value);
   const allowance = roundProgressAllowance(value);
   const lead = showingFixes
-    ? stopReason || allowance === 'No reviews remaining' || allowance === 'No more reviews'
-      ? 'No more runs'
+    ? stopReason || allowance === 'No reviews remaining' || /^No (more|further) reviews$/u.test(allowance)
+      ? value.pending > 0
+        ? 'No further runs'
+        : 'No more runs'
       : allowance.replace(/reviews?$/u, (noun) => (noun === 'review' ? 'run' : 'runs'))
     : (stopReason ?? allowance);
   const held = value.pending > 0 ? ` and ${value.pending} pending` : '';
-  const beyond = value.pending > 0 ? ' "More" counts beyond the rounds pending.' : '';
+  const beyond = value.pending > 0 ? ' "Further" counts beyond the rounds pending.' : '';
   const leadDetail = stopReason
     ? roundProgressStopDetail(value)
     : value.maximum_unbounded
       ? `${value.used} rounds used${held}; no maximum is set.${beyond}`
       : `${value.used} of ${value.maximum} rounds used${held}${value.minimum ? `, at least ${value.minimum} required` : ''}.${beyond}`;
   const rest: { text: string; detail?: string }[] = [];
-  // Like the allowance, the streak shows only when it can still end reviews:
+  // Like the allowance, the streak shows only when it can still complete:
   // the rounds left, pending ones included, cover the clean results it needs.
   const streakReachable =
     value.maximum_unbounded || value.dry >= value.taper || value.maximum - value.used >= value.taper - value.dry;

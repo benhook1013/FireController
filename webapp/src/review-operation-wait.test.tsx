@@ -56,7 +56,7 @@ describe('retained automatic review waiting', () => {
   it('preserves limits/counts without claiming that queued cooldown is a review in flight', () => {
     expect(validRoundProgress(progress, 'hosted')).toBe(true);
     const html = renderToStaticMarkup(<ReviewProgressView value={progress} />);
-    expect(html).toContain('1 to 2 more reviews');
+    expect(html).toContain('1 to 2 further reviews');
     expect(html).toContain('Clean streak 0/2');
     expect(html).not.toMatch(/in flight|awaiting review result|review pending/u);
     const adjudication = renderToStaticMarkup(
@@ -80,7 +80,7 @@ describe('retained automatic review waiting', () => {
     expect(html).not.toContain('Rate limit · retry in ');
     expect(html).toContain('data-lane-label-tone="timed"');
     const counts = renderToStaticMarkup(<ReviewProgressView value={cliProgress} />);
-    expect(counts).toContain('1 to 2 more reviews');
+    expect(counts).toContain('1 to 2 further reviews');
     expect(counts).not.toContain('awaiting review result');
     expect(operationWaitLabel({ ...wait, paused: true }, Date.now(), 'cli')).toBe('Paused');
     vi.setSystemTime('2026-10-30T12:30:01Z');

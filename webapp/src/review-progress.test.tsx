@@ -194,8 +194,8 @@ describe('current round progress', () => {
   });
   it('keeps historical run counts separate and does not turn allowance into permission to dispatch', () => {
     const html = renderToStaticMarkup(<ReviewProgressView value={current} />);
-    // "More" counts beyond the pending review, whose own clean result could end the lane.
-    expect(html).toContain('Up to 2 more reviews');
+    // "Further" counts beyond the pending review, whose own clean result could end the lane.
+    expect(html).toContain('Up to 2 further reviews');
     expect(html).not.toContain('of 5 used');
     expect(html).toContain('1 review pending');
     expect(html).toContain('Clean streak 0/1');
@@ -205,27 +205,34 @@ describe('current round progress', () => {
     expect(roundProgressState({ ...current, tapered: true, dry: 1 })).toBe('No reviews remaining');
     expect(roundProgressState({ ...current, used: 5 })).toBe('No reviews remaining');
     const exact = renderToStaticMarkup(<ReviewProgressView value={{ ...current, minimum: 5 }} />);
-    expect(exact).toContain('2 more reviews');
+    expect(exact).toContain('2 further reviews');
     expect(exact).not.toMatch(/Up to|At least/);
     const unreachable = renderToStaticMarkup(<ReviewProgressView value={{ ...current, taper: 4 }} />);
-    expect(unreachable).toContain('2 more reviews');
-    expect(unreachable).not.toMatch(/to 2 more/);
+    expect(unreachable).toContain('2 further reviews');
+    expect(unreachable).not.toMatch(/to 2 (more|further)/);
     // 3 rounds left (1 pending) cannot reach a 4-review clean streak.
     expect(unreachable).not.toContain('Clean streak');
     const lastPending = renderToStaticMarkup(
       <ReviewProgressView value={{ ...current, used: 4, pending: 1, dry: 0, taper: 2 }} />,
     );
-    expect(lastPending).toContain('No more reviews');
+    expect(lastPending).toContain('No further reviews');
     expect(lastPending).not.toContain('Clean streak');
     expect(
       renderToStaticMarkup(<ReviewProgressView value={{ ...current, used: 4, pending: 1, dry: 1, taper: 2 }} />),
     ).toContain('Clean streak 1/2');
     expect(renderToStaticMarkup(<ReviewProgressView value={{ ...current, minimum: 3, taper: 2 }} />)).toContain(
-      '1 to 2 more reviews',
+      '1 to 2 further reviews',
     );
     expect(renderToStaticMarkup(<ReviewProgressView value={{ ...current, pending: 0 }} />)).toContain(
       '1 to 3 more reviews',
     );
+    // "Further" only while a review is pending: the count excludes that one.
+    expect(
+      renderToStaticMarkup(<ReviewProgressView value={{ ...current, maximum_unbounded: true, maximum: 0 }} />),
+    ).toContain('Further reviews allowed');
+    expect(
+      renderToStaticMarkup(<ReviewProgressView value={{ ...current, used: 4, pending: 1 }} fixesDue={1} />),
+    ).toContain('No further runs');
   });
   it('renders a minimum-only rule without fabricating an exhausted maximum', async () => {
     const value: ReviewRoundProgress = {
@@ -384,7 +391,7 @@ describe('current round progress', () => {
     expect(html).toContain('Rounds used up');
     expect(html).not.toMatch(/more review|Clean streak \d/u);
     const open = renderToStaticMarkup(<ReviewProgressView value={current} status={<span>Queued</span>} />);
-    expect(open).toContain('Up to 2 more reviews');
+    expect(open).toContain('Up to 2 further reviews');
     // Tone follows the state: a met limit reads done, a manual close is muted.
     expect(renderToStaticMarkup(<ReviewProgressView value={{ ...current, used: 5 }} />)).toContain(
       'review-lane-state-ok',
