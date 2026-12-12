@@ -216,7 +216,7 @@ func TestParallelCLICapacityBusyAllowsNoObservation(t *testing.T) {
 }
 
 func TestParallelCLIRespectsOnlyBoundPreselectionAllowance(t *testing.T) {
-	f, attempts := parallelCLIFixture(t, 3)
+	f, attempts := parallelCLIFixture(t, 4)
 	first, second := attempts[0], attempts[1]
 	if err := admitWithAllowance(t, f, first, attemptProject, 2, 3); err != nil {
 		t.Fatal(err)

@@ -72,7 +72,7 @@ func (e *Engine) RecoverInvalidCLIProjection(ctx context.Context, project, attem
 			receipt = Receipt{ID: id, State: "captured", Revision: 1}
 			return nil
 		}
-		if a.Revision != expectedRevision || a.State != "uncertain" || o.State != a.State || (o.Reason != "capture_invalid" && o.Reason != "capture_retention_failed") || o.Channel != "cli" || o.AttemptID != a.ID || a.Intent != "" || a.ExternalID != "" || a.Anchor == nil || *a.Anchor != input.ExpectedAnchor {
+		if a.Revision != expectedRevision || a.State != "uncertain" || o.State != a.State || (o.Reason != "capture_invalid" && o.Reason != "capture_retention_failed" && o.Reason != "supervisor_interrupted") || o.Channel != "cli" || o.AttemptID != a.ID || a.Intent != "" || a.ExternalID != "" || a.Anchor == nil || *a.Anchor != input.ExpectedAnchor {
 			return conflict()
 		}
 		var configurationBody string

@@ -1209,4 +1209,8 @@ func TestHostedContinuationKeepsOrdinaryRoutedFindingWait(t *testing.T) {
 	if continuationSelectionWait(run) {
 		t.Fatal("an owned operation is not a read-only selection")
 	}
+	run = Run{Channel: "hosted", State: "held", Reason: "predecessor_unfinished"}
+	if !continuationSelectionWait(run) {
+		t.Fatal("an unfinished predecessor stranded a read-only continuation")
+	}
 }

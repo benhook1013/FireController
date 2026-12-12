@@ -81,12 +81,12 @@ func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo i
 			}
 			return evaluatedFront{}, err
 		}
-		suppressed, err := e.automaticPullSuppressed(ctx, q, r, plan)
+		reason, err := e.automaticPullSuppressionReason(ctx, q, r, plan)
 		if err != nil {
 			return evaluatedFront{}, err
 		}
-		if suppressed {
-			return evaluatedFront{state: "held", reason: "automatic_intent_already_served", plan: plan}, nil
+		if reason != "" {
+			return evaluatedFront{state: "held", reason: reason, plan: plan}, nil
 		}
 	}
 	if plan.Pull.State != "open" {

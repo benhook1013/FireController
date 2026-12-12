@@ -61,6 +61,11 @@ func decisionHistoryTime(value string) (time.Time, bool) {
 	at, err := time.Parse(time.RFC3339Nano, value)
 	const wholeSeconds = "2006-01-02T15:04:05"
 	_, offset := at.Zone()
+	// Go accepts a zone minute of 60 and carries it into the hour, but
+	// SQLite rejects that spelling and cannot construct the age key.
+	if err == nil && value[len(value)-1] != 'Z' && value[len(value)-2] >= '6' {
+		return time.Time{}, false
+	}
 	return at, err == nil && len(value) > len(wholeSeconds) &&
 		value[:len(wholeSeconds)] == at.Format(wholeSeconds) &&
 		offset > -15*60*60 && offset < 15*60*60
