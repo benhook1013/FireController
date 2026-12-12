@@ -33,7 +33,9 @@ func main() {
 	profilesDir := flag.String("profiles", filepath.Join(profile.ConfigDirectory(environ()), "firecontroller"), "directory holding worker profiles")
 	check := flag.Bool("check", false, "list the workers found and where each lives, then exit")
 	testWake := flag.String("test-wake", "", "deliver one wake to the named worker's chat now, then exit")
-	launch := flag.Bool("launch", false, "start a new Codex chat on the shared app-server (-cwd, -name, -message-file, optional -model, -effort), print its thread ID, then exit")
+	launch := flag.Bool("launch", false, "start a new chat (-kind codex|claude, -cwd, -name, -message-file, optional -model, -effort; claude also -permission-mode), print its ID, then exit")
+	launchKind := flag.String("kind", "codex", "with -launch: codex (shared Codex app-server) or claude (background Claude Code session with Remote Control)")
+	launchPermission := flag.String("permission-mode", "", "with -launch -kind claude: Claude Code permission mode for the session")
 	launchCwd := flag.String("cwd", "", "with -launch: absolute folder the chat works in")
 	launchName := flag.String("name", "", "with -launch: chat title")
 	launchModel := flag.String("model", "", "with -launch: model (default: the user's default)")
@@ -42,7 +44,7 @@ func main() {
 	flag.Parse()
 	log.SetFlags(log.LstdFlags)
 	if *launch {
-		os.Exit(runLaunch(*launchCwd, *launchModel, *launchEffort, *launchName, *launchMessage))
+		os.Exit(runLaunch(*launchKind, *launchPermission, *launchCwd, *launchModel, *launchEffort, *launchName, *launchMessage))
 	}
 
 	config, err := loadConfig(*configPath)
