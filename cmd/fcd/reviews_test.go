@@ -162,7 +162,7 @@ func TestDaemonExplicitCLICatalogStartsAndStopsWithoutProviderWork(t *testing.T)
 	dir := filepath.Join(t.TempDir(), "private")
 	ctx, cancel := context.WithCancel(t.Context())
 	stdout := &output{ready: make(chan struct{})}
-	stderr := &output{ready: make(chan struct{})}
+	stderr := newReviewTestDiagnostics()
 	done := make(chan int, 1)
 	joined := false
 	t.Cleanup(func() {

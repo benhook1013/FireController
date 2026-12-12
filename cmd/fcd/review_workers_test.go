@@ -213,6 +213,23 @@ func (f *observerTestFixture) coordination(t *testing.T, project string) {
 	}
 }
 
+// Review diagnostics tests check startup and worker failures. The restack
+// pause notice is informational and must not signal that a failure arrived.
+type reviewTestDiagnostics struct {
+	output
+}
+
+func newReviewTestDiagnostics() *reviewTestDiagnostics {
+	return &reviewTestDiagnostics{output: output{ready: make(chan struct{})}}
+}
+
+func (d *reviewTestDiagnostics) Write(p []byte) (int, error) {
+	if string(p) == "Auto-restack is paused; no restack will push.\n" {
+		return len(p), nil
+	}
+	return d.output.Write(p)
+}
+
 func TestReviewWorkersObserverExitDoesNotStopCoordinationOrSupervisor(t *testing.T) {
 	for _, terminal := range []struct {
 		name string
@@ -230,7 +247,7 @@ func TestReviewWorkersObserverExitDoesNotStopCoordinationOrSupervisor(t *testing
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			defer release()
-			diagnostics := &output{ready: make(chan struct{})}
+			diagnostics := newReviewTestDiagnostics()
 			done, err := startReviewWorkers(ctx, f.engine, map[string]reviewexec.Driver{"failed": failed, "sibling": sibling}, diagnostics)
 			if err != nil {
 				t.Fatal(err)
@@ -297,7 +314,7 @@ func TestReviewWorkersObserverStartupFailureRemainsFatal(t *testing.T) {
 	failed, sibling := newObserverTestDriver(), newObserverTestDriver()
 	startupFailure := core.Fail("configuration_invalid", "Synthetic observer binding rejected.", 500)
 	failed.startError = startupFailure
-	diagnostics := &output{ready: make(chan struct{})}
+	diagnostics := newReviewTestDiagnostics()
 	done, err := startReviewWorkers(t.Context(), f.engine, map[string]reviewexec.Driver{"failed": failed, "sibling": sibling}, diagnostics)
 	if !errors.Is(err, startupFailure) || done == nil {
 		t.Fatalf("observer startup failure lost fatal ownership: %v", err)
@@ -325,7 +342,7 @@ func TestReviewWorkersObserverStartupFailureRemainsFatal(t *testing.T) {
 func TestReviewWorkersSupervisorFailureRemainsFatalAndJoinsObservers(t *testing.T) {
 	f := newObserverTestFixture(t)
 	first, second := newObserverTestDriver(), newObserverTestDriver()
-	diagnostics := &output{ready: make(chan struct{})}
+	diagnostics := newReviewTestDiagnostics()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done, err := startReviewWorkers(ctx, f.engine, map[string]reviewexec.Driver{"failed": first, "sibling": second}, diagnostics)
