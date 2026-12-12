@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 // A changed provider head and archived external Hosted review must not erase

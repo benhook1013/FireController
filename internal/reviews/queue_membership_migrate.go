@@ -9,7 +9,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // MigrateQueueMembership moves both legacy authorities into one store. Old

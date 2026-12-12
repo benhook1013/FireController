@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/projectmap"
+	"github.com/FireController-FireDevOps/FireController/internal/projectmap"
 )
 
 // Exact published pre-section DDL, retained to prove older bundles remain

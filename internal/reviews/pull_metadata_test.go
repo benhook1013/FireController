@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func metadataRead(t *testing.T, f *apiFixture, number int64, snapshot string) PullResponse {

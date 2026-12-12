@@ -14,8 +14,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/benhook1013/FireController/internal/presentationmodel"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/presentationmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 const (

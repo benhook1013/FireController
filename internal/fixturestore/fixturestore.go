@@ -18,7 +18,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Ensure installs one domain schema, such as reviews.EnsureSchema.

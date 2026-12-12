@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // removeFindingTextsForLegacyFixture rebuilds the version-thirteen copied-text

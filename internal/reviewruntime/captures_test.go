@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviewprocess"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprocess"
 )
 
 func captureTestRecord(capture reviewprocess.Capture) CaptureRecord {

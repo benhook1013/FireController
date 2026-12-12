@@ -7,12 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"slices"
 	"strconv"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // settlementDisposition verifies original retained authority, never current

@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 const decisionBatchJSON = `{"expected_revision":0,"items":[{"finding":0,"disposition":"accepted","reason":"  Exact selected reason\n"},{"finding":2,"disposition":"rejected","reason":"Explicit rejection","expected_route_revision":3}]}`

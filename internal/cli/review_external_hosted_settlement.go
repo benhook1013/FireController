@@ -3,7 +3,7 @@ package cli
 import (
 	"strconv"
 
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func parseExternalHostedSettlement(args []string) (*mutationInvocation, bool) {

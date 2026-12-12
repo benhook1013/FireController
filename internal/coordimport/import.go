@@ -15,11 +15,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/benhook1013/FireController/internal/apiroutes"
-	"github.com/benhook1013/FireController/internal/coordimportmodel"
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/inbox"
-	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/FireController-FireDevOps/FireController/internal/apiroutes"
+	"github.com/FireController-FireDevOps/FireController/internal/coordimportmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/inbox"
+	"github.com/FireController-FireDevOps/FireController/internal/jobs"
 )
 
 type Batch = coordimportmodel.Batch

@@ -3,9 +3,9 @@ package mcpadapter_test
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/benhook1013/FireController/internal/client"
-	"github.com/benhook1013/FireController/internal/profile"
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"net/http"
 	"net/http/httptest"
 	"strings"

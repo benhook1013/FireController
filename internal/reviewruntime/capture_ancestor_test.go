@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewprocess"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprocess"
 )
 
 func TestCaptureAncestorAliasCanonicalRoundTrip(t *testing.T) {

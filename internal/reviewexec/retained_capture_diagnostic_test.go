@@ -3,7 +3,7 @@ package reviewexec
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"os"
 	"testing"
 )

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/buildinfo"
+	"github.com/FireController-FireDevOps/FireController/internal/buildinfo"
 )
 
 func waitClientProbeIdle(t *testing.T, probe *clientUpdateProbe) {

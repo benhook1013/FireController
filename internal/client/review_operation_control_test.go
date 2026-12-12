@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"io"
 	"net/http"
 	"net/http/httptest"

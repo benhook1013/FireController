@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviewexec"
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func sourceOperation(f *cliDriverFixture, number int64, channel string) reviewexec.Operation {

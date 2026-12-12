@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/client"
-	"github.com/benhook1013/FireController/internal/inbox"
-	"github.com/benhook1013/FireController/internal/server"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/inbox"
+	"github.com/FireController-FireDevOps/FireController/internal/server"
 )
 
 func TestHostWakeAttention(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 // PRActionableDebt is an exact stored comparison with as-of reminder facts.

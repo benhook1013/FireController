@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/inbox"
 )
 
 // NotificationSchemaSQL owns current worker preferences, independently of the

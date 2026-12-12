@@ -8,7 +8,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func TestReviewControlValidationCancellationIsUnavailableAndReadOnly(t *testing.T) {
@@ -28,7 +28,7 @@ func TestReviewControlValidationCancellationIsUnavailableAndReadOnly(t *testing.
 					defer cancel()
 					// Reuse the existing SQL-phase cancellation fixture: earlier
 					// inventory checks finish normally, without a timer or hook.
-					ctx := &historyScanCancellation{Context: base, cancel: cancel, phase: "github.com/benhook1013/FireController/internal/reviewexec." + phase}
+					ctx := &historyScanCancellation{Context: base, cancel: cancel, phase: "github.com/FireController-FireDevOps/FireController/internal/reviewexec." + phase}
 					target := filepath.Join(t.TempDir(), "output")
 					var err error
 					switch operation {

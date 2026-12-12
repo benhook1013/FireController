@@ -1,6 +1,6 @@
 package reviewexec
 
-import "github.com/benhook1013/FireController/internal/reviewprovider"
+import "github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 
 // These are selected retained identities, never full provider inventories or
 // newly collected results. Context state/reason remains the original assessment.

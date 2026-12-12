@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/apiroutes"
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/historycollect"
-	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/apiroutes"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/historycollect"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
 )
 
 func TestDaemonRouteIndex(t *testing.T) {

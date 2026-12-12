@@ -6,8 +6,8 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/benhook1013/FireController/internal/adoptionholds"
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // LanePendingSelection exposes retained pre-child selection facts, not a review run.

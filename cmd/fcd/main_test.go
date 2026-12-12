@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewexec"
-	"github.com/benhook1013/FireController/internal/server"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/server"
 )
 
 type output struct {

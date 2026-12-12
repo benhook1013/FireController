@@ -19,10 +19,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/cli"
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/historycollect"
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/historycollect"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 const historyCLISource = "PRIVATE_SELECTED_HISTORY_SOURCE"

@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/workerspawn"
+	"github.com/FireController-FireDevOps/FireController/internal/workerspawn"
 )
 
 func (c *Client) SpawnWorker(ctx context.Context, key string, request workerspawn.Request) (workerspawn.Receipt, error) {

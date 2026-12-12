@@ -4,9 +4,9 @@ import (
 	"net/http"
 	"strconv"
 
-	m "github.com/benhook1013/FireController/internal/adoptionholdsmodel"
-	"github.com/benhook1013/FireController/internal/apiroutes"
-	"github.com/benhook1013/FireController/internal/core"
+	m "github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/apiroutes"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func (s *Service) Register(mux apiroutes.Registrar) {

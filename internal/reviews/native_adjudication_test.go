@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func applyNativeAdjudication(f *apiFixture, input NativeAdjudication) (Receipt, bool, error) {

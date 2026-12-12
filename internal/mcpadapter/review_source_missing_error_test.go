@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/profile"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
 )
 
 func TestMissingSourceAssessmentMCPKeepsRecoveryAndDoesNotRefresh(t *testing.T) {

@@ -4,7 +4,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // CIWorkflowObservation names an already observed latest workflow run only.

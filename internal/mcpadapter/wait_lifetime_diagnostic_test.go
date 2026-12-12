@@ -10,11 +10,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/cli"
-	"github.com/benhook1013/FireController/internal/client"
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/mcpadapter"
-	"github.com/benhook1013/FireController/internal/profile"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/mcpadapter"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
 )
 
 func TestWaitLifetimeDiagnosticPreservedThroughCLIAndRegisteredMCP(t *testing.T) {

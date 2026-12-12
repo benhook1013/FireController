@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/profile"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
 )
 
 // Transport timers may fire before the enclosing command timer. They remain

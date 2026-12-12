@@ -26,7 +26,7 @@ func (c *publicSiteValidationCancellation) Err() error {
 	frames := runtime.CallersFrames(pcs[:n])
 	for {
 		frame, more := frames.Next()
-		if frame.Function == "github.com/benhook1013/FireController/internal/publicsite.ValidateSnapshot" {
+		if frame.Function == "github.com/FireController-FireDevOps/FireController/internal/publicsite.ValidateSnapshot" {
 			c.fired.Store(true)
 			c.cancel()
 			break

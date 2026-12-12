@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func routeFixture(t *testing.T, n int) (*attemptFixture, Attempt, string) {

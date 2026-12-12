@@ -15,10 +15,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/cli"
-	"github.com/benhook1013/FireController/internal/client"
-	"github.com/benhook1013/FireController/internal/coordimport"
-	"github.com/benhook1013/FireController/internal/coordimportmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/coordimport"
+	"github.com/FireController-FireDevOps/FireController/internal/coordimportmodel"
 )
 
 func coordinationCLIBatch(worker string) coordimportmodel.Batch {

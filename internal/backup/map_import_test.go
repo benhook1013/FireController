@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/projectmap"
+	"github.com/FireController-FireDevOps/FireController/internal/projectmap"
 )
 
 // Use actual import admissions and map edits rather than manufacturing source

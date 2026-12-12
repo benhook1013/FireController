@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Repeated integrity checks must prepare this bounded winner lookup even when

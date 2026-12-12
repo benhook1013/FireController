@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"errors"
 
-	"github.com/benhook1013/FireController/internal/adoptionholds"
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Carried obligations restrict execution without supplying native evidence or

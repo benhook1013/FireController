@@ -12,8 +12,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/benhook1013/FireController/internal/coordimportmodel"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/coordimportmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 type CoordinationImportBatch = coordimportmodel.Batch

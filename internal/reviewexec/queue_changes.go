@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"slices"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviews"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // QueueChange edits only an existing project's scheduling list. No provider,

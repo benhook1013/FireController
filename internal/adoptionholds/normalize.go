@@ -2,8 +2,8 @@ package adoptionholds
 
 import (
 	"encoding/json"
-	m "github.com/benhook1013/FireController/internal/adoptionholdsmodel"
-	"github.com/benhook1013/FireController/internal/core"
+	m "github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"regexp"
 )
 

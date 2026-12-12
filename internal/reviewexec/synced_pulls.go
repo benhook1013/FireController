@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // syncedPulls holds the PR metadata the lifecycle observer last read live.

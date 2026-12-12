@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func ciWatchMixedFailure(target reviewprovider.CITarget, gate string) reviewprovider.CIObservation {

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
 )
 
 func runtimeRoundGrant(t *testing.T, f *cliDriverFixture, pull int64, channel string, maximum int64) {

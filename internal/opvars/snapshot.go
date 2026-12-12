@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 
-	"github.com/benhook1013/FireController/internal/opvarsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/opvarsmodel"
 )
 
 // ValidateSnapshot checks every retained operator-variable revision in the

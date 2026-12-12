@@ -6,10 +6,10 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/adoptionholds"
-	"github.com/benhook1013/FireController/internal/adoptionholdsmodel"
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // ValidateRoundAdoptionSnapshot validates immutable configuration provenance.

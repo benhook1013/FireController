@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 // A default history page must remain readable after ordinary bounded updates.

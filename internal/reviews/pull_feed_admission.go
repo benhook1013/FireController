@@ -3,7 +3,7 @@ package reviews
 import (
 	"net/http"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // pullFeedSlots bounds concurrent per-PR run and attempt history reads. The

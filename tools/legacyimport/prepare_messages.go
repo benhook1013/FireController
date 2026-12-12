@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
-	"github.com/benhook1013/FireController/tools/legacyimport/internal/legacy"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/tools/legacyimport/internal/legacy"
 )
 
 const prepareMessagesUsage = `Usage: legacyimport prepare-messages --snapshot ABSOLUTE_PATH --selection ABSOLUTE_JSON --output ABSOLUTE_JSON

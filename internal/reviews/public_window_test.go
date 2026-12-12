@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/presentationmodel"
-	"github.com/benhook1013/FireController/internal/publicsite"
+	"github.com/FireController-FireDevOps/FireController/internal/presentationmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/publicsite"
 )
 
 const publicWindowSource = "PRIVATE_ARCHIVE_PRODUCER"

@@ -12,7 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/profile"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
 )
 
 type identityBootstrapTransport func(*http.Request) (*http.Response, error)

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 var checkpointRefreshID = regexp.MustCompile(`<!-- firecontroller-checkpoint:v1 publication=(review_publication_[a-f0-9]{32}) semantic=[a-f0-9]{64} -->`)

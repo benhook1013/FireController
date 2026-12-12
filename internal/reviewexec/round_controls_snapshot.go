@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // ValidateRoundSnapshot checks the retained acceptance graph, native completion

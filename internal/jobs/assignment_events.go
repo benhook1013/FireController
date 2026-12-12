@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Assignment attention is committed with ownership, without manufacturing an

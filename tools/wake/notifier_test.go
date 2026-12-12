@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func TestQuietUntil(t *testing.T) {

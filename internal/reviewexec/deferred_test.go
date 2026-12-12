@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 // A deferred finding is a closed decision: it finalizes the source like a

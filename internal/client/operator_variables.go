@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"sort"
 
-	"github.com/benhook1013/FireController/internal/opvarsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/opvarsmodel"
 )
 
 // OperatorVariable is one effective value: a project override, else the

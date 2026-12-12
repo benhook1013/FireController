@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/presentationmodel"
-	"github.com/benhook1013/FireController/internal/publicsite"
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/presentationmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/publicsite"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 // A contained projection failure can leave a valid backup behind current review

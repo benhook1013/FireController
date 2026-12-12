@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func lifecycleProject(t *testing.T, f *attemptFixture, id, cap string, repo int64) {

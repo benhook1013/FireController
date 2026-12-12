@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 const catalogHostedSettings = `{"provider_actor_id":101,"provider_login":"coderabbitai[bot]","progress_mode":"commit_status","progress_app_id":0}`

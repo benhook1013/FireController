@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PREFIX = "github.com/benhook1013/FireController/"
+PREFIX = "github.com/FireController-FireDevOps/FireController/"
 DURATIONS = Path(__file__).with_name("go-test-durations.json")
 # Unrecorded packages and the unrecorded tests of a split package are planned
 # with these estimates. They still run; only their placement is approximate.

@@ -7,9 +7,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviews"
-	"github.com/benhook1013/FireController/internal/reviewsize"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewsize"
 )
 
 // FrontSnapshot is an as-of local explanation, never review/CI/merge authority.

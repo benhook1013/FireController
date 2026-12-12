@@ -3,7 +3,7 @@ package cli
 import (
 	"context"
 
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 // parseJobStatus receives only arguments following "jobs status".

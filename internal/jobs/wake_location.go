@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // wakeLocation is where a worker's agent last said it lives, so a local wake

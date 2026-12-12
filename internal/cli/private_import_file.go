@@ -7,7 +7,7 @@ import (
 	"os"
 	"runtime"
 
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 // readPrivateImportFile bounds private prepared input before profile access.

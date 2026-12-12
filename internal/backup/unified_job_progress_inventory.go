@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/FireController-FireDevOps/FireController/internal/jobs"
 )
 
 // Bind schema-eight keys, checks, sequence allocation and indexes to the job

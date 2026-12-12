@@ -7,7 +7,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // cliAdmissionMargin treats still-live runs admitted shortly before an

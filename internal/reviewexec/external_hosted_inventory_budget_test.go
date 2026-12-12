@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // Exercise the actual admitted provider snapshot ceiling, while retaining the

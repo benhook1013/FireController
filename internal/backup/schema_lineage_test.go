@@ -1,13 +1,13 @@
 package backup
 
 import (
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 // removeFindingTextsForLegacyFixture rebuilds the version-thirteen copied-text

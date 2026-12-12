@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/client"
-	domain "github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	domain "github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func queueEditDocument(revision int64) json.RawMessage {

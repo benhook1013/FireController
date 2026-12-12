@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/backuphealth"
-	"github.com/benhook1013/FireController/internal/server"
+	"github.com/FireController-FireDevOps/FireController/internal/backuphealth"
+	"github.com/FireController-FireDevOps/FireController/internal/server"
 )
 
 func TestBackupHealthPrivateProjectScopeAndRedactedStoredFacts(t *testing.T) {

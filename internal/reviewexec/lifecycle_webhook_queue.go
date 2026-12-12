@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/githubhook"
+	"github.com/FireController-FireDevOps/FireController/internal/githubhook"
 )
 
 // Webhook deliveries used to wait for one of the two hint slots inside the

@@ -9,8 +9,8 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/publicsitemodel"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/publicsitemodel"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 const MaxPublicationDocumentBytes = 256 << 10

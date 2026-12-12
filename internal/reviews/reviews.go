@@ -5,8 +5,8 @@ package reviews
 import (
 	"net/http"
 
-	"github.com/benhook1013/FireController/internal/apiroutes"
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/apiroutes"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Register mounts the review observation write boundary and its provider-free

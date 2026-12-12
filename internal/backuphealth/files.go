@@ -9,7 +9,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 var ErrInvalid = errors.New("backup health report is unavailable or invalid")

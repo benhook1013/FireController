@@ -7,8 +7,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // CLIAllowanceObservation records successfully observed included allowance and

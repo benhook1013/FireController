@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/profile"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
 )
 
 func TestReviewFixCorrectionCatalogParityProjectAugmentationAndBudget(t *testing.T) {

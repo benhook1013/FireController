@@ -3,8 +3,8 @@ package reviewexec
 import (
 	"context"
 	"encoding/json"
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"net/http/httptest"
 	"reflect"
 	"strings"

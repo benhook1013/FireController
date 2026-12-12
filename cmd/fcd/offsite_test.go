@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/offsite"
+	"github.com/FireController-FireDevOps/FireController/internal/offsite"
 )
 
 func TestOffsiteOperatorArgumentsFailBeforeServingOrOpeningSecrets(t *testing.T) {

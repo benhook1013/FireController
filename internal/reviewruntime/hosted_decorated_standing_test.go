@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/reviewexec"
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // Use the complete pre-POST baseline owned by the existing runtime fixture.

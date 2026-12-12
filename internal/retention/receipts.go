@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func pruneReceipts(ctx context.Context, p *pass, cutoff time.Time) error {

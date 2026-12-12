@@ -6,7 +6,7 @@ import (
 	"errors"
 	"regexp"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 var attemptReasonCode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,127}$`)

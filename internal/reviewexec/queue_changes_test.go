@@ -8,7 +8,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func queueChangeHTTP(t *testing.T, f *attemptFixture, token, key, action string, r QueueChange) Receipt {

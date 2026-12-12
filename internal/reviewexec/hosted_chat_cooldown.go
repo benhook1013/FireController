@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // checkHostedChatCooldown derives a shared negative gate from the existing

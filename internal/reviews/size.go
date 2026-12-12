@@ -7,8 +7,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewsize"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewsize"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // Size limits are read-only context. The suggestion is a presentation preference;

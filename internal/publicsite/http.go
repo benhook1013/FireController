@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/apiroutes"
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/apiroutes"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func (s *Service) Register(mux apiroutes.Registrar, shutdown context.Context) {

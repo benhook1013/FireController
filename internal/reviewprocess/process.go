@@ -16,8 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/benhook1013/FireController/internal/reviewworkspace"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewworkspace"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // CodeRabbit's usage endpoint took 16-45 s on 8 Dec 2026 (the local CLI

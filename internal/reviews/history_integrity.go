@@ -6,7 +6,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // HistoryQuery is satisfied by standard SQL databases, connections and

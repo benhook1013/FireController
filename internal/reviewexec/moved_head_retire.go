@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // movedHeadMargin keeps a queued request created around the time of a PR read

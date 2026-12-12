@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func TestTimelineSeverityPreservesFinalizedPartitionAfterRoutingAndCorrection(t *testing.T) {

@@ -6,9 +6,9 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/client"
-	"github.com/benhook1013/FireController/internal/profile"
-	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
 )
 
 func TestSchedulingSDKBoundControlsAndDiscovery(t *testing.T) {

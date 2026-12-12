@@ -3,7 +3,7 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"slices"
 )
 

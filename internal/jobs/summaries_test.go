@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/FireController-FireDevOps/FireController/internal/jobs"
 )
 
 func summaryBody(job, revision int64, title, body string) map[string]any {

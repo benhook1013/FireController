@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/coordimportmodel"
-	"github.com/benhook1013/FireController/tools/legacyimport/internal/legacy"
+	"github.com/FireController-FireDevOps/FireController/internal/coordimportmodel"
+	"github.com/FireController-FireDevOps/FireController/tools/legacyimport/internal/legacy"
 )
 
 const prepareFixtureBrief = "  PRIVATE_CONVERTER_BRIEF 雪\n\tunchanged  "

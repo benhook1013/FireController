@@ -6,7 +6,7 @@ package tracking
 import (
 	"context"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Domain is the schema domain recorded in the store and checked by backups.

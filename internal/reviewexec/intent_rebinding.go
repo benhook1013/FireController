@@ -7,7 +7,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // IntentLineage keeps PR-level intent separate from immutable execution generations.

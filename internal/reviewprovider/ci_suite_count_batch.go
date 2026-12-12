@@ -3,7 +3,7 @@ package reviewprovider
 import (
 	"context"
 	"encoding/json"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 	"net/http"
 	"strings"
 	"time"

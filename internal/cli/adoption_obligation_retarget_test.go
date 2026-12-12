@@ -3,16 +3,16 @@ package cli_test
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/benhook1013/FireController/internal/adoptionholds"
-	"github.com/benhook1013/FireController/internal/adoptionholdsmodel"
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
 )
 
 func TestAdoptionObligationRetargetSyntaxBeforeProfiles(t *testing.T) {

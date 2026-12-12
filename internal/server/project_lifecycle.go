@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Manager-run project lifecycle: archive, restore and delete a project, list

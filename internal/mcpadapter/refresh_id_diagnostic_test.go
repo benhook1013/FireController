@@ -2,7 +2,7 @@ package mcpadapter_test
 
 import (
 	"encoding/json"
-	"github.com/benhook1013/FireController/internal/profile"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
 	"net/http"
 	"net/http/httptest"
 	"strings"

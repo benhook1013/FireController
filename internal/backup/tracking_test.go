@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/tracking"
+	"github.com/FireController-FireDevOps/FireController/internal/tracking"
 )
 
 func trackingRestoreFixture(t *testing.T) *restoreFixture {

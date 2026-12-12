@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Intercept only the selected semantic query, leaving schema reads untouched.
@@ -101,10 +101,10 @@ func (c *administrationOperationCancellation) Done() <-chan struct{} {
 		administration, retirement, sqlQuery, inspecting := false, false, false, false
 		for {
 			frame, more := frames.Next()
-			administration = administration || frame.Function == "github.com/benhook1013/FireController/internal/backup.validateAdministrationContent"
-			retirement = retirement || frame.Function == "github.com/benhook1013/FireController/internal/core.ValidateWorkerRetirementsSnapshot"
+			administration = administration || frame.Function == "github.com/FireController-FireDevOps/FireController/internal/backup.validateAdministrationContent"
+			retirement = retirement || frame.Function == "github.com/FireController-FireDevOps/FireController/internal/core.ValidateWorkerRetirementsSnapshot"
 			sqlQuery = sqlQuery || frame.Function == "database/sql.(*Tx).QueryContext"
-			inspecting = inspecting || frame.Function == "github.com/benhook1013/FireController/internal/backup.inspectManifest"
+			inspecting = inspecting || frame.Function == "github.com/FireController-FireDevOps/FireController/internal/backup.inspectManifest"
 			if !more {
 				break
 			}

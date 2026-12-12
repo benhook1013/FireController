@@ -1,8 +1,8 @@
 package mcpadapter_test
 
 import (
-	"github.com/benhook1013/FireController/internal/client"
-	"github.com/benhook1013/FireController/internal/publicsite"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/publicsite"
 	"net/http"
 	"net/http/httptest"
 	"strings"

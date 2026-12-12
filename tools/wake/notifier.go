@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 // notifier coalesces one worker's attention signals into wakes: it waits for a

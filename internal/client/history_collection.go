@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // HistorySelection selects explicit PRs, including closed and merged history.

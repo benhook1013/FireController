@@ -4,7 +4,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func reviewFieldArgumentDiagnostic(err error) *diagnostic {

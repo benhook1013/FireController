@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 const maxMapImportDocument = 256 << 10

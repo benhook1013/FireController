@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviewqueueprojection"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewqueueprojection"
 )
 
 func TestActiveQueueProjectionCandidateBackfillAndPinnedSeek(t *testing.T) {

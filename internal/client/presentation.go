@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"unicode/utf8"
 
-	"github.com/benhook1013/FireController/internal/presentationmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/presentationmodel"
 )
 
 type PresentationConfig = presentationmodel.Config

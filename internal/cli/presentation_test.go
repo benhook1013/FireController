@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/cli"
-	"github.com/benhook1013/FireController/internal/presentation"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/presentation"
 )
 
 func presentationCLIService(t *testing.T) *serviceFixture {

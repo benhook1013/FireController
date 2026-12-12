@@ -9,7 +9,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 type PreparedSnapshotReader interface {

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/adoptionholdsmodel"
-	"github.com/benhook1013/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
 )
 
 func obligationBatch() adoptionholdsmodel.Batch {

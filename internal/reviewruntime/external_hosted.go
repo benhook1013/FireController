@@ -3,7 +3,7 @@ package reviewruntime
 import (
 	"context"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 type hostedArchiveSource struct {

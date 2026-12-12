@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/adoptionholds"
-	"github.com/benhook1013/FireController/internal/adoptionholdsmodel"
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/roundadoptionmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/roundadoptionmodel"
 )
 
 func normalizeRoundAdoption(p roundadoptionmodel.Prepared) (roundadoptionmodel.Prepared, []byte, error) {

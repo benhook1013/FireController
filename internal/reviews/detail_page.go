@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 const maxRunDetailQueryBytes = 4096

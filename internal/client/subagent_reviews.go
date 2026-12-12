@@ -8,7 +8,7 @@ import (
 	"math"
 	"net/http"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 const maxSubagentDocument = 256 << 10

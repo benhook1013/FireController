@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func collectionGrant(t *testing.T, f *collectionStoreFixture, p, w, permissions string) (token, id string) {

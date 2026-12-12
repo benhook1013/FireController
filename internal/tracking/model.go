@@ -13,9 +13,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/strictjson"
-	"github.com/benhook1013/FireController/internal/trackingmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/trackingmodel"
 )
 
 // The wire types live in trackingmodel so clients avoid storage dependencies.

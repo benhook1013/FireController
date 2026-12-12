@@ -19,7 +19,7 @@ import (
 	"strings"
 )
 
-const modulePath = "github.com/benhook1013/FireController"
+const modulePath = "github.com/FireController-FireDevOps/FireController"
 
 func main() {
 	out, err := generate(".")

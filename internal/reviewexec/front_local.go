@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 // Local positions explain remaining queue work, never source readiness. Read

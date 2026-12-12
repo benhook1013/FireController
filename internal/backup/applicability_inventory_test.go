@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
 )
 
 // Genuine finalized native evidence supplies the original authority. Only the
@@ -207,7 +207,7 @@ func TestApplicabilityInventoryCancellationIsUnavailableAndReadOnly(t *testing.T
 		t.Run(operation, func(t *testing.T) {
 			base, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			ctx := &historyScanCancellation{Context: base, cancel: cancel, phase: "github.com/benhook1013/FireController/internal/reviewexec.ValidateReviewApplicability"}
+			ctx := &historyScanCancellation{Context: base, cancel: cancel, phase: "github.com/FireController-FireDevOps/FireController/internal/reviewexec.ValidateReviewApplicability"}
 			target := filepath.Join(t.TempDir(), "must-not-create")
 			var err error
 			if operation == "inspect" {

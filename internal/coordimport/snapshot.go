@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/jobs"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/jobs"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 type SnapshotReader interface {

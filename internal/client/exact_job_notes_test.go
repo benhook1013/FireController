@@ -1,7 +1,7 @@
 package client_test
 
 import (
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http/httptest"
 	"testing"
 )

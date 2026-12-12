@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewworkspace"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewworkspace"
 )
 
 func openPrepared(m *reviewworkspace.Manager, ctx context.Context, w reviewworkspace.Workspace) (reviewworkspace.Workspace, error) {

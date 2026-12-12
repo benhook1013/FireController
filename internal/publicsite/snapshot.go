@@ -8,7 +8,7 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/publicsitemodel"
+	"github.com/FireController-FireDevOps/FireController/internal/publicsitemodel"
 )
 
 var publicSaltPattern = regexp.MustCompile(`^public_salt_[0-9a-f]{32}$`)

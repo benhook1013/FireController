@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/logring"
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/logring"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // Triage is the evidence a controller_fault arrives with, gathered by plain

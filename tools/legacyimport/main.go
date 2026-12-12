@@ -14,7 +14,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/benhook1013/FireController/tools/legacyimport/internal/legacy"
+	"github.com/FireController-FireDevOps/FireController/tools/legacyimport/internal/legacy"
 )
 
 const usage = `Usage: legacyimport inspect --snapshot ABSOLUTE_PATH [options]

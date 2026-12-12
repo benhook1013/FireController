@@ -2,7 +2,7 @@ package client
 
 import (
 	"encoding/json"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // Absence is a normal worker message. A present discriminator is exact.

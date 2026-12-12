@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // ReadHostedPostingBoundary returns the exact local admission instant for

@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Match the existing public-site cancellation fixture: interrupt database/sql's
@@ -61,7 +61,7 @@ func TestHistoryScanCancellationIsUnavailableAndReadOnly(t *testing.T) {
 			t.Run(phase+"/"+operation, func(t *testing.T) {
 				base, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				ctx := &historyScanCancellation{Context: base, cancel: cancel, phase: "github.com/benhook1013/FireController/internal/" + phase}
+				ctx := &historyScanCancellation{Context: base, cancel: cancel, phase: "github.com/FireController-FireDevOps/FireController/internal/" + phase}
 				target := filepath.Join(t.TempDir(), "restored")
 				var err error
 				if operation == "inspect" {
@@ -102,7 +102,7 @@ func TestRoutePolicyScanCancellationIsUnavailableAndReadOnly(t *testing.T) {
 			ctx := &historyScanCancellation{
 				Context: base,
 				cancel:  cancel,
-				phase:   "github.com/benhook1013/FireController/internal/reviewexec.ValidateRoutePolicyFacts",
+				phase:   "github.com/FireController-FireDevOps/FireController/internal/reviewexec.ValidateRoutePolicyFacts",
 			}
 			target := filepath.Join(t.TempDir(), "restored")
 			var err error

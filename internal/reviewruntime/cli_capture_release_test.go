@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
 )
 
 func TestPruneCLICapturesRemovesOnlyAgedFinishedAttempts(t *testing.T) {

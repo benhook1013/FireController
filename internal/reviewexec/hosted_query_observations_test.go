@@ -3,13 +3,13 @@ package reviewexec
 import (
 	"errors"
 	"fmt"
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func queryObservationFixture(t *testing.T) (*attemptFixture, Attempt, HostedAllowanceQuery, HostedObservationInput) {

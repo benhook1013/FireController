@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // historyFindingColumns reads a finding's full retained value; text columns

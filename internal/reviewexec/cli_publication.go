@@ -7,8 +7,8 @@ import (
 	"errors"
 	"regexp"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 var publicationEvidenceID = regexp.MustCompile(`^review_evidence_[0-9a-f]{32}$`)

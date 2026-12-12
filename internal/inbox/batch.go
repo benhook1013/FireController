@@ -7,7 +7,7 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // MaxBatchReceipts bounds one batch receipt change.

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/adoptionholds"
-	m "github.com/benhook1013/FireController/internal/adoptionholdsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
+	m "github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
 )
 
 func TestAdoptionRetargetCanonicalExportInspectInactiveRestore(t *testing.T) {

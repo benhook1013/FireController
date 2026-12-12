@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func TestConnectorRecheckFailureSeparatesBusyFromRevoked(t *testing.T) {

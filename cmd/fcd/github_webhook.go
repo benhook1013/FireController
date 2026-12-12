@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // The operator secret is loaded only after the restore provider fence. It is

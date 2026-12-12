@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/coordimport"
-	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/FireController-FireDevOps/FireController/internal/coordimport"
+	"github.com/FireController-FireDevOps/FireController/internal/jobs"
 )
 
 func coordinationImportRestoreFixture(t *testing.T) (*restoreFixture, coordimport.Batch, string) {

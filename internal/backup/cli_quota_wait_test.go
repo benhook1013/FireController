@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
 )
 
 func TestCLIQuotaWaitCanonicalExportInspectInactiveRestore(t *testing.T) {

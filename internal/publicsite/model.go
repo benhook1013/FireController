@@ -1,7 +1,7 @@
 // Package publicsite serves explicitly approved anonymous project projections.
 package publicsite
 
-import "github.com/benhook1013/FireController/internal/publicsitemodel"
+import "github.com/FireController-FireDevOps/FireController/internal/publicsitemodel"
 
 const (
 	MaxManifestBytes = publicsitemodel.MaxManifestBytes

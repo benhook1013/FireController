@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // HostedCaptureReleaseDomain names the schema that records Hosted capture

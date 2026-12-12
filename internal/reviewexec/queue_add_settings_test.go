@@ -3,7 +3,7 @@ package reviewexec
 import (
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 // Enqueue settings land in the same transaction as enrollment, so the PR is

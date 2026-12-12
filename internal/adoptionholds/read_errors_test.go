@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	h "github.com/benhook1013/FireController/internal/adoptionholds"
-	"github.com/benhook1013/FireController/internal/core"
+	h "github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 type obligationQueryFailure struct {

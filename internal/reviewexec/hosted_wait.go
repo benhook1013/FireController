@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 const operationWaitHeader = "X-FC-Operation-Wait"

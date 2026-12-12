@@ -5,7 +5,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/benhook1013/FireController/internal/coordimportmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/coordimportmodel"
 )
 
 // Check bounded local message facts before credentials or transport. Resolving

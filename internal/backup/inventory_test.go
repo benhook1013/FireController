@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/jobs"
-	"github.com/benhook1013/FireController/internal/reviewexec"
-	"github.com/benhook1013/FireController/internal/reviewruntime"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/jobs"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewruntime"
 )
 
 func resealBundle(t *testing.T, path string, edit func(*Manifest)) {
@@ -1009,7 +1009,7 @@ func TestReviewInventoryControlCancellationIsRetryable(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			base, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			ctx := &historyScanCancellation{Context: base, cancel: cancel, phase: "github.com/benhook1013/FireController/internal/" + phase}
+			ctx := &historyScanCancellation{Context: base, cancel: cancel, phase: "github.com/FireController-FireDevOps/FireController/internal/" + phase}
 			_, err := Inspect(ctx, bundle.Path)
 			if !ctx.fired.Load() {
 				t.Fatal("selected validator was not interrupted", err)

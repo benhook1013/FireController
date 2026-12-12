@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/retention"
+	"github.com/FireController-FireDevOps/FireController/internal/retention"
 )
 
 func TestJobHistoryIntegratedRetentionInspectAndInactiveRestore(t *testing.T) {

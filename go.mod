@@ -1,4 +1,4 @@
-module github.com/benhook1013/FireController
+module github.com/FireController-FireDevOps/FireController
 
 go 1.27.0
 

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"github.com/benhook1013/FireController/internal/adoptionholdsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
 )
 
 type AdoptionObligationRetargetRequest = adoptionholdsmodel.RetargetRequest

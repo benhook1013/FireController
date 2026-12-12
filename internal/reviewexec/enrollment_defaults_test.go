@@ -8,8 +8,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/roundadoptionmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/roundadoptionmodel"
 )
 
 // Existing lifecycle tests start from the authentic predecessor format: one

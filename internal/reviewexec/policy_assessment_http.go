@@ -3,7 +3,7 @@ package reviewexec
 import (
 	"net/http"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func (e *Engine) readPolicyAssessmentHTTP(w http.ResponseWriter, r *http.Request) {

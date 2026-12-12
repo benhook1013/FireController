@@ -8,8 +8,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/presentationmodel"
-	"github.com/benhook1013/FireController/internal/publicsite"
+	"github.com/FireController-FireDevOps/FireController/internal/presentationmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/publicsite"
 )
 
 func TestNativePrivateAttemptSkipsPublicBuilderButPublicFactsRefresh(t *testing.T) {

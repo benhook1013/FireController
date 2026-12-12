@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/historycollect"
+	"github.com/FireController-FireDevOps/FireController/internal/historycollect"
 )
 
 // Collection inspection binds exact owning table and index semantics without

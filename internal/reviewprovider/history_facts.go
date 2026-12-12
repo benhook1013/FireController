@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // ValidateHistoryFacts validates one retained page of normalized adapter facts,

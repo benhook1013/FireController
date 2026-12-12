@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // Metadata, publication pages and CI inventories share this adapter's cache.

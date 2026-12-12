@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
 )
 
 func queueEditCLIDocument(revision int) []byte {

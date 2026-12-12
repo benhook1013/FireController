@@ -3,7 +3,7 @@ package cli
 import (
 	"strconv"
 
-	"github.com/benhook1013/FireController/internal/workerspawn"
+	"github.com/FireController-FireDevOps/FireController/internal/workerspawn"
 )
 
 func parseWorkerSpawn(in *ownerManagementInvocation, args []string) (*ownerManagementInvocation, bool) {

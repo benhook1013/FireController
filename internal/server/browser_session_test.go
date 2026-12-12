@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/server"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/server"
 )
 
 func browserRequest(f *fixture, method, path, token, id, body, host string, cookies ...*http.Cookie) *httptest.ResponseRecorder {

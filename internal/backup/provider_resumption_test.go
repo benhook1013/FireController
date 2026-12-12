@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
 )
 
 func resumptionFixture(t *testing.T) (*activationFixture, ProviderResumptionRequest, ActivationSummary) {
@@ -354,11 +354,11 @@ func (c *resumptionValidationCancellation) Done() <-chan struct{} {
 		selected, sqlCall, nestedValidation := false, false, false
 		for {
 			frame, more := frames.Next()
-			selected = selected || frame.Function == "github.com/benhook1013/FireController/internal/backup."+c.phase || frame.Function == "github.com/benhook1013/FireController/internal/reviewexec."+c.phase
+			selected = selected || frame.Function == "github.com/FireController-FireDevOps/FireController/internal/backup."+c.phase || frame.Function == "github.com/FireController-FireDevOps/FireController/internal/reviewexec."+c.phase
 			sqlCall = sqlCall || strings.HasPrefix(frame.Function, "database/sql.")
 			// readRecoveryStatus is also called by validateSchema. Select the
 			// independent later call in ResumeProviders, not the earlier nested one.
-			nestedValidation = nestedValidation || c.phase == "readRecoveryStatus" && frame.Function == "github.com/benhook1013/FireController/internal/backup.validateSchema"
+			nestedValidation = nestedValidation || c.phase == "readRecoveryStatus" && frame.Function == "github.com/FireController-FireDevOps/FireController/internal/backup.validateSchema"
 			if !more {
 				break
 			}

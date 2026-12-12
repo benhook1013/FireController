@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/FireController-FireDevOps/FireController/internal/inbox"
 )
 
 func preparedMessage(f *fixture) inbox.PreparedMessage {

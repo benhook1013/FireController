@@ -5,9 +5,9 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/adoptionholds"
-	m "github.com/benhook1013/FireController/internal/adoptionholdsmodel"
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
+	m "github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func TestRoutedRetargetUsesCurrentReceiverForAttentionAndAdmission(t *testing.T) {

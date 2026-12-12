@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // RolesDomain owns per-project roles: named responsibilities that each point

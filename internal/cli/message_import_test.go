@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/client"
-	"github.com/benhook1013/FireController/internal/coordimport"
-	"github.com/benhook1013/FireController/internal/coordimportmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/coordimport"
+	"github.com/FireController-FireDevOps/FireController/internal/coordimportmodel"
 )
 
 func TestMessageImportCLIHistoricalPendingStateAndReplay(t *testing.T) {

@@ -5,8 +5,8 @@ import (
 	"math"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/client"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 func queueChangeArguments(name string, raw json.RawMessage) (arguments, error) {

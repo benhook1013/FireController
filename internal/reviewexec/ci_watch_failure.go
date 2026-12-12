@@ -3,7 +3,7 @@ package reviewexec
 import (
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // Called only after the normal fresh observation and typed inventory validation.

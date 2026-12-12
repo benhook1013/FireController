@@ -2,7 +2,7 @@
 // administrator-imported review observations.
 package reviews
 
-import "github.com/benhook1013/FireController/internal/reviewsize"
+import "github.com/FireController-FireDevOps/FireController/internal/reviewsize"
 
 // ObservationRequest replaces the current immutable review observation for a
 // project. ExpectedRevision is a pointer so the required zero initial revision

@@ -11,8 +11,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/benhook1013/FireController/internal/roundadoptionmodel"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/roundadoptionmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 type PreparedReviewRoundControl = roundadoptionmodel.Prepared

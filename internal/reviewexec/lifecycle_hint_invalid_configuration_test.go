@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/githubhook"
+	"github.com/FireController-FireDevOps/FireController/internal/githubhook"
 )
 
 func TestLifecycleHintInvalidConfigurationIsRepositoryScoped(t *testing.T) {

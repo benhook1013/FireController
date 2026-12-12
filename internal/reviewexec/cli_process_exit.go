@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // RecordCLIProcessExit is a trusted native-runtime boundary, not a public

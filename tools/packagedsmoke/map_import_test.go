@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 // Exercise already built programs; trusted repository bootstrap stays separate

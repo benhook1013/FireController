@@ -7,7 +7,7 @@ import (
 	"math"
 	"net/http"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // ReviewQueueEditReceipt identifies the immutable queue edit snapshot.

@@ -7,7 +7,7 @@ import (
 	"math"
 	"net/http"
 
-	"github.com/benhook1013/FireController/internal/reviewsize"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewsize"
 )
 
 type ReviewQueueChange struct {

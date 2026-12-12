@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // Branch lookup uses explicitly published head refs; queue order is deliberately

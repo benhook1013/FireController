@@ -3,7 +3,7 @@ package reviews
 import (
 	"encoding/json"
 	"errors"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // Zero is explicit unassigned responsibility, never a missing receiver default.

@@ -8,7 +8,7 @@ import (
 	"errors"
 	"strconv"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Domain is the active queue projection schema identity, distinct from the

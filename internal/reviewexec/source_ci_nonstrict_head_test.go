@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func sourceCINonstrictHeadObservation(target reviewprovider.CITarget, state string) reviewprovider.CIObservation {

@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/FireController-FireDevOps/FireController/internal/jobs"
 )
 
 const retainedJobHistoryRevisions = 20

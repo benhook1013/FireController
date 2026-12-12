@@ -2,7 +2,7 @@ package cli_test
 
 import (
 	"encoding/json"
-	"github.com/benhook1013/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
 	"path/filepath"
 	"strings"
 	"testing"

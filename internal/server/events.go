@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func (a *api) messageEvents(w http.ResponseWriter, r *http.Request) {

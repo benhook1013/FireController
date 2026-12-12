@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewsize"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewsize"
 )
 
 // ReviewExecutionConfiguration contains stored project settings only. It does

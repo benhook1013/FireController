@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 type ciWatchInvocation struct {

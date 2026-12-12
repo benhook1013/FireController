@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/profile"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
 )
 
 // NewWaitDeadlineTestClient connects the production client and a real HTTP

@@ -3,7 +3,7 @@ package client_test
 import (
 	"encoding/json"
 	"errors"
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http"
 	"net/http/httptest"
 	"reflect"

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
 )
 
 func writeEventJSON(w http.ResponseWriter, status int, value any) {

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/FireController-FireDevOps/FireController/internal/inbox"
 )
 
 type reviewIdleOwnerActivity struct {

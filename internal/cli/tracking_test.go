@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/tracking"
-	"github.com/benhook1013/FireController/internal/trackingmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/tracking"
+	"github.com/FireController-FireDevOps/FireController/internal/trackingmodel"
 )
 
 func TestTrackingCommandsActualAPI(t *testing.T) {

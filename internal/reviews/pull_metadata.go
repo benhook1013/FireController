@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // PullDiff is one atomic observed diff size. A nil pointer means unknown.

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/jobs"
-	"github.com/benhook1013/FireController/internal/projectmap"
+	"github.com/FireController-FireDevOps/FireController/internal/jobs"
+	"github.com/FireController-FireDevOps/FireController/internal/projectmap"
 )
 
 func linkedID(prefix, digit string) string { return prefix + strings.Repeat(digit, 32) }

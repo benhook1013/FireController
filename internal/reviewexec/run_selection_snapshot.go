@@ -3,11 +3,11 @@ package reviewexec
 import (
 	"context"
 	"fmt"
-	"github.com/benhook1013/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"slices"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // ValidateSelectionSnapshot checks retained finite-run bindings without current

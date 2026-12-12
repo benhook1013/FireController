@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // WatchedBranchesRequest replaces a project's watched branches under an exact

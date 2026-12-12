@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/githubhook"
+	"github.com/FireController-FireDevOps/FireController/internal/githubhook"
 )
 
 func TestLifecycleHintAdmissionHoldsScheduleLifetime(t *testing.T) {

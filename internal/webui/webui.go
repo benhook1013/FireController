@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/publicsitemodel"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/publicsitemodel"
 )
 
 // all: keeps the tracked .gitkeep embeddable so a checkout without a browser

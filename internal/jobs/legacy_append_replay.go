@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // replayLegacyAppend is an HTTP compatibility path for a lost response to an

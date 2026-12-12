@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"sync"
 
-	"github.com/benhook1013/FireController/internal/buildinfo"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/buildinfo"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

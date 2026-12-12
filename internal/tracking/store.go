@@ -7,7 +7,7 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func nullable(v string) any {

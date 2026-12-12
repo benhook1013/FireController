@@ -6,7 +6,7 @@ import (
 	"errors"
 	"strconv"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 const hostedQueryDiagnosticHeader = "X-FC-Hosted-Query"

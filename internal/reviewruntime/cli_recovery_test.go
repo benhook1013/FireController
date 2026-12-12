@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewprocess"
-	"github.com/benhook1013/FireController/internal/reviewworkspace"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprocess"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewworkspace"
 )
 
 func TestCLIRecoveryWorkerCompletesRetainedEvidenceAndJoinsWithoutDispatch(t *testing.T) {

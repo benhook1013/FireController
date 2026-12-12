@@ -3,7 +3,7 @@ package inbox
 import (
 	"net/http"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Message direction changes only selection and cursor identity. Both views show

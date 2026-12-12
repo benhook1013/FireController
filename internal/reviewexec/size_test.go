@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/presentation"
-	"github.com/benhook1013/FireController/internal/reviews"
-	"github.com/benhook1013/FireController/internal/reviewsize"
+	"github.com/FireController-FireDevOps/FireController/internal/presentation"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewsize"
 )
 
 func TestSuggestedPRSizeViewsAndEnqueueNeverAlterReviewControls(t *testing.T) {

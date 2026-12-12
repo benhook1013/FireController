@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 const MaxBodyBytes = 4 << 20

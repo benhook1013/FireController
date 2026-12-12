@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/githubhook"
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/githubhook"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // A check run that has only started cannot move a pending verdict, so it must

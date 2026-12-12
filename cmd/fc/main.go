@@ -7,7 +7,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/benhook1013/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
 )
 
 func main() {

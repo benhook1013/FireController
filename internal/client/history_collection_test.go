@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 const collectionID = "history_collection_0123456789abcdef0123456789abcdef"

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 var errAutomaticParentCycle = errors.New("automatic scheduling retained parent cycle")

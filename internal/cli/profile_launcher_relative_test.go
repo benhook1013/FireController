@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
 )
 
 func TestProfileLauncherRejectsRelativeProfilesBeforeFileAccess(t *testing.T) {

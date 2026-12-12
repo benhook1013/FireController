@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/backuphealth"
-	"github.com/benhook1013/FireController/internal/offsite"
+	"github.com/FireController-FireDevOps/FireController/internal/backuphealth"
+	"github.com/FireController-FireDevOps/FireController/internal/offsite"
 )
 
 func runOffsiteCommand(ctx context.Context, command string, args []string, stdout, stderr io.Writer) int {

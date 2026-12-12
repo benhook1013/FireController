@@ -7,7 +7,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/benhook1013/FireController/internal/mcpadapter"
+	"github.com/FireController-FireDevOps/FireController/internal/mcpadapter"
 )
 
 func main() {

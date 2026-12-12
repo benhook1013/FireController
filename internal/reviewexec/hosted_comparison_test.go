@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func hostedComparisonFixture(t *testing.T, zero bool) (*attemptFixture, Attempt, string, SourcePlan) {

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func standingEvidenceFixture(t *testing.T) (*attemptFixture, Attempt, ReviewEvidenceInput) {

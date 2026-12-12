@@ -6,8 +6,8 @@ import (
 	"log"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/reviewexec"
-	"github.com/benhook1013/FireController/internal/reviewworkspace"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewworkspace"
 )
 
 func startWorkspaceCleanup(ctx context.Context, manager *reviewworkspace.Manager, engine *reviewexec.Engine, capability string) (<-chan error, error) {

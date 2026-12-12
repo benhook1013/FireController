@@ -3,7 +3,7 @@ package mcpadapter
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // selectedWorkerArguments removes only the explicit resource selector. It never

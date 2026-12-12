@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/FireController-FireDevOps/FireController/internal/inbox"
 )
 
 func TestPruneAcknowledgedConversationsDeletesOnlyFullyAcknowledged(t *testing.T) {

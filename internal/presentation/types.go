@@ -1,6 +1,6 @@
 package presentation
 
-import "github.com/benhook1013/FireController/internal/presentationmodel"
+import "github.com/FireController-FireDevOps/FireController/internal/presentationmodel"
 
 type Config = presentationmodel.Config
 

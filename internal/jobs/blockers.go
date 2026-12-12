@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"slices"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // maxBlockers bounds one job's blocked_by list.

@@ -25,7 +25,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // Remote MCP events follow ChatGPT's MCP Events contract (draft

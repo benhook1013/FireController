@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	holdmodel "github.com/benhook1013/FireController/internal/adoptionholdsmodel"
+	holdmodel "github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
 )
 
 func TestPolicyAssessmentCarriedObligationsWithoutPolicy(t *testing.T) {

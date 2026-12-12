@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
 )
 
 func TestCLIRecoversTimedOutIdentityBeforeSendingOneJobMutation(t *testing.T) {

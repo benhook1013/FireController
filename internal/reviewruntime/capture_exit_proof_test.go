@@ -1,7 +1,7 @@
 package reviewruntime
 
 import (
-	"github.com/benhook1013/FireController/internal/reviewprocess"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprocess"
 	"testing"
 )
 

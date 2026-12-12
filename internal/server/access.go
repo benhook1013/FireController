@@ -11,7 +11,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 type projectPermissions struct{ read, write, manage int }

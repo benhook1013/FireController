@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // ReviewOperationStatus omits private configuration and capture contents.

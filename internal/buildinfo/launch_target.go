@@ -34,7 +34,7 @@ func launchTarget(path string, read func(string) (*debug.BuildInfo, error)) (Sou
 		return Source{}, false
 	}
 	info, err := read(path)
-	if err != nil || info == nil || info.Path != "github.com/benhook1013/FireController/cmd/"+name {
+	if err != nil || info == nil || info.Path != "github.com/FireController-FireDevOps/FireController/cmd/"+name {
 		return Source{}, false
 	}
 	revision, state := source(info.Settings)

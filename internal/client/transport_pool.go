@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benhook1013/FireController/internal/profile"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
 )
 
 // TransportPool shares transport and one random client connection label. It

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/benhook1013/FireController/internal/presentationmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/presentationmodel"
 )
 
 func TestLinkedReferenceValidationAndLegacyWire(t *testing.T) {
