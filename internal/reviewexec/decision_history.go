@@ -127,7 +127,7 @@ func (e *Engine) readSelectionDecisionHistoryAt(ctx context.Context, scope core.
 			if err = rows.Scan(&seq, &body, &first, &last, &count); err != nil {
 				return err
 			}
-			if len(body) > 65536 || json.Unmarshal([]byte(body), &d) != nil {
+			if len(body) > 65536 || json.Unmarshal([]byte(body), &d) != nil || !validSelectionDecision(d) {
 				return runUnavailable()
 			}
 			d.Sequence = seq
