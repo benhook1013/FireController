@@ -1,13 +1,13 @@
 {
   "name": "firecontroller",
-  "version": "0.1.4905",
+  "version": "0.1.4910",
   "description": "Skills for working with a FireController instance: jobs, messages, notes and PR reviews.",
   "author": {
     "name": "FireController",
-    "url": "https://github.com/benhook1013/FireController"
+    "url": "https://github.com/FireController-FireDevOps/FireController"
   },
-  "homepage": "https://github.com/benhook1013/FireController",
-  "repository": "https://github.com/benhook1013/FireController",
+  "homepage": "https://github.com/FireController-FireDevOps/FireController",
+  "repository": "https://github.com/FireController-FireDevOps/FireController",
   "license": "Apache-2.0",
   "keywords": [
     "firecontroller",
@@ -26,6 +26,6 @@
       "Interactive",
       "Write"
     ],
-    "websiteURL": "https://github.com/benhook1013/FireController"
+    "websiteURL": "https://github.com/FireController-FireDevOps/FireController"
   }
 }
