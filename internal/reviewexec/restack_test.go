@@ -134,6 +134,14 @@ func TestRestackOnlyAConflictBlocksTheOwner(t *testing.T) {
 		t.Fatal("restacked behind a front that no restack can free", tried[2:])
 	}
 	clear(restacks.last)
+	retained := fmt.Sprintf(`{"sequence":0,"phase":"selection","outcome":"held","reason":"automatic_intent_retained","candidates":[{"pull_number":7,"head_sha":"%s","outcome":"held","reason":"automatic_intent_retained"},{"pull_number":2,"head_sha":"%s","outcome":"held","reason":"predecessor_unfinished","blocking_pull_number":5},{"pull_number":5,"head_sha":"%s","outcome":"held","reason":"parent_moved"}],"first_seen_at":"","last_seen_at":"","occurrences":0}`, strings.Repeat("e", 40), head, other)
+	admissionSQL(t, f, `INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,'hosted','selection','k0',?,?,?,1)`, attemptProject, retained, stamp(), stamp())
+	f.e.restackPass(t.Context(), io.Discard)
+	if len(tried) != 3 || tried[2].PullNumber != 5 {
+		t.Fatal("an already-selected PR ahead in the walk hid the stale ancestor", tried[2:])
+	}
+	tried = tried[:2]
+	clear(restacks.last)
 	ancestor("k", "parent_moved")
 	f.e.restackPass(t.Context(), io.Discard)
 	if len(tried) != 3 || tried[2].PullNumber != 5 || tried[2].Head != other || tried[2].Reason != "parent_moved" {

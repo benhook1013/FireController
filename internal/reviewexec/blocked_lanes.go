@@ -265,10 +265,13 @@ func staleExplicitRequests(ctx context.Context, tx *sql.Tx, since time.Time) ([]
 
 // laneFront is the PR next in line on a lane: the first in the selection
 // walk, other than the one selected for review, that still owes the lane a
-// review. Zero when none does or progress cannot be read.
+// review. Zero when none does or progress cannot be read. A PR held
+// automatic_intent_retained was already selected for this state (usually the
+// review now running; later walks no longer mark it selected), so it is not
+// next in line either: counting it left #140 unrestacked behind #168 (12 Dec).
 func laneFront(ctx context.Context, tx *sql.Tx, project string, repository int64, channel string, walk []SelectionCandidateDecision) (int64, error) {
 	for _, c := range walk {
-		if c.Outcome == "selected" || c.PullNumber <= 0 {
+		if c.Outcome == "selected" || c.Outcome == "held" && c.Reason == "automatic_intent_retained" || c.PullNumber <= 0 {
 			continue
 		}
 		state, err := channelProgress(ctx, tx, project, repository, c.PullNumber, channel)
