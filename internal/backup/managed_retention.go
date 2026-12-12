@@ -45,8 +45,9 @@ const eligibleManagedKeeperSQL = ` AND NOT EXISTS(SELECT 1 FROM managed_backup_u
  AND u.source_instance_id=managed_backup_bundles.source_instance_id AND u.manifest_sha256=managed_backup_bundles.manifest_sha256)`
 
 type unusableManagedKeeper struct {
-	bundle ownedBundle
-	reason string
+	bundle       ownedBundle
+	reason       string
+	observedRoot os.FileInfo
 }
 
 func (u *unusableManagedKeeper) Error() string { return "managed keeper " + u.reason }
@@ -165,6 +166,14 @@ func (m *Manager) setAsideKeeper(ctx context.Context, bad *unusableManagedKeeper
 				return unavailable()
 			}
 		}
+		if bad.reason == "corrupt" {
+			var current *unusableManagedKeeper
+			if !errors.As(m.classifyNewestKeeperFailure(ctx, b, unavailable()), &current) ||
+				current.reason != "corrupt" || bad.observedRoot == nil ||
+				!os.SameFile(bad.observedRoot, current.observedRoot) {
+				return unavailable()
+			}
+		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO managed_backup_unusable
 		(bundle_id,destination,source_instance_id,manifest_sha256,reason,recorded_at)
 		SELECT id,destination,source_instance_id,manifest_sha256,?,? FROM managed_backup_bundles
@@ -255,7 +264,9 @@ func (m *Manager) retainPass(ctx context.Context, outcome *managedRetentionOutco
 		manifest, before, err := m.verifyOwnedBundle(ctx, b)
 		if err != nil {
 			if errors.Is(err, errManagedCandidateMissing) {
-				return err
+				// A missing deletion candidate is not authority to unlink
+				// or to infer loss. Reuse the exact registered sibling witness.
+				return &unusableManagedKeeper{bundle: b, reason: "missing"}
 			}
 			if errors.Is(err, errManagedVerificationInterrupted) {
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -394,7 +405,7 @@ func (m *Manager) classifyNewestKeeperFailure(ctx context.Context, b ownedBundle
 	path := filepath.Join(b.destination, b.id)
 	before, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) && ctx.Err() == nil {
-		return &unusableManagedKeeper{b, "missing"}
+		return &unusableManagedKeeper{bundle: b, reason: "missing"}
 	}
 	if err != nil || !before.IsDir() || privateDirectory(path, false) != nil {
 		return original
@@ -409,7 +420,7 @@ func (m *Manager) classifyNewestKeeperFailure(ctx context.Context, b ownedBundle
 	}
 	hash := sha256.Sum256(body)
 	if hex.EncodeToString(hash[:]) != b.hash {
-		return &unusableManagedKeeper{b, "corrupt"}
+		return &unusableManagedKeeper{bundle: b, reason: "corrupt", observedRoot: after}
 	}
 	return original
 }
