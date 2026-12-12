@@ -3,10 +3,11 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func TestPartialFindingsNoticeUsesOriginalCaptureWithoutCompletedCredit(t *testing.T) {

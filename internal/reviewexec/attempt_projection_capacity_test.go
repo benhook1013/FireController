@@ -20,7 +20,7 @@ func replaceAttemptCapacity(t *testing.T, f *attemptFixture, total bool, spare i
 	}
 	queue := []reviews.PullInput{projectionPull(1), projectionPull(2), projectionPull(4)}
 	queue[0].State = "merged"
-	request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "replacement-before-transfer", ObservedAt: stamp(), Queue: queue}
+	request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "replacement-before-transfer", ObservedAt: stamp(), Queue: enrolledObservation(t, f.store.DB(), attemptProject, queue)}
 	if w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, fmt.Sprintf("replace-%d", revision), encoded(request)); w.Code != 201 {
 		t.Fatal("canonical replacement", w.Code, w.Body.String())
 	}

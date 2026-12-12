@@ -2,13 +2,14 @@ package backup
 
 import (
 	"bytes"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprocess"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewruntime"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprocess"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewruntime"
 )
 
 func TestExitedCLICaptureV3BackupRestore(t *testing.T) {

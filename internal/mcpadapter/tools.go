@@ -13,7 +13,7 @@ import (
 	"github.com/FireController-FireDevOps/FireController/internal/buildinfo"
 	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"github.com/FireController-FireDevOps/FireController/internal/profile"
-	"github.com/FireController-FireDevOps/FireController/skills/firecontroller-use"
+	useguidance "github.com/FireController-FireDevOps/FireController/skills/firecontroller-use"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )

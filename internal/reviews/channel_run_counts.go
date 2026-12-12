@@ -3,7 +3,6 @@ package reviews
 import (
 	"context"
 	"database/sql"
-	"strings"
 )
 
 // ChannelRunCounts counts completed review outcomes in the selected snapshot,
@@ -47,111 +46,15 @@ func (c *ChannelRunCounts) add(channel string, delta int64) error {
 
 const channelRunCountColumns = "hosted_run_count,cli_run_count,subagent_run_count,manual_run_count"
 
-var channelRunCountNames = []string{"hosted_run_count", "cli_run_count", "subagent_run_count", "manual_run_count"}
-
-func channelRunCountsMigrationSQL() []string {
-	var out []string
-	for _, name := range channelRunCountNames {
-		out = append(out, "ALTER TABLE review_current_totals ADD COLUMN "+name+" INTEGER NOT NULL DEFAULT 0 CHECK("+name+">=0)")
-	}
-	return out
-}
-
-// CurrentSummarySchemaSQL defines schema nine. Older bundles retain their exact
-// canonical declarations through CurrentSummarySchemaSQLV8.
-func CurrentSummarySchemaSQL() []string {
-	out := CurrentSummarySchemaSQLV8()
-	var fields []string
-	for _, name := range channelRunCountNames {
-		fields = append(fields, name+" INTEGER NOT NULL DEFAULT 0 CHECK("+name+">=0)")
-	}
-	out[0] = strings.Replace(out[0], ",\n PRIMARY KEY(project_id,pull_number)", ", "+strings.Join(fields, ", ")+",\n PRIMARY KEY(project_id,pull_number)", 1)
-	return out
-}
-
-const legacyChannelRunCountAggregate = `SELECT coalesce(sum(v.channel='hosted'),0),coalesce(sum(v.channel='cli'),0),coalesce(sum(v.channel='subagent'),0),coalesce(sum(v.channel='manual'),0)
+const channelRunCountAggregate = `SELECT coalesce(sum(v.channel='hosted'),0),coalesce(sum(v.channel='cli'),0),coalesce(sum(v.channel='subagent'),0),coalesce(sum(v.channel='manual'),0)
  FROM review_current_runs r
  CROSS JOIN review_run_memberships m ON m.project_id=r.project_id AND m.id=r.id AND m.start_revision=r.start_revision AND m.pull_number=r.pull_number AND m.run_order=r.run_order
  CROSS JOIN review_run_versions v ON v.project_id=m.project_id AND v.id=m.id AND v.version_revision=m.version_revision AND v.pull_number=m.pull_number
- WHERE r.project_id=t.project_id AND r.pull_number=t.pull_number`
+ WHERE r.project_id=t.project_id AND r.pull_number=t.pull_number AND v.outcome='completed'`
 
-// Schema twelve changes only derived cache meaning, not retained run records.
-const channelRunCountAggregate = legacyChannelRunCountAggregate + " AND v.outcome='completed'"
-
-func completedChannelRunCountsMigrationSQL() []string {
-	return []string{"UPDATE review_current_totals AS t SET (" + channelRunCountColumns + ")=(" + channelRunCountAggregate + ")"}
-}
-
-// Versions ten and eleven overlap across two released migration lineages.
-// The discovery frontier distinguished integrated v10 from main v10; the
-// Delivery-aware pull view distinguished integrated v11 from review-slice v11.
-// Never infer counter semantics from the cached values being validated.
-func completedChannelCountsForSchema(ctx context.Context, q HistoryQuery, version int) (bool, error) {
-	switch version {
-	case 10:
-		var table, index string
-		if err := q.QueryRowContext(ctx, `SELECT
-			coalesce((SELECT sql FROM sqlite_schema WHERE name='review_hosted_discovery_state' AND type='table'),''),
-			coalesce((SELECT sql FROM sqlite_schema WHERE name='review_run_versions_external_source' AND type='index'),'')`).Scan(&table, &index); err != nil {
-			return false, err
-		}
-		if table == "" && index == "" {
-			return true, nil
-		}
-		definitions := ExternalHostedSchemaSQL()
-		if reviewSchemaDefinition(table) != reviewSchemaDefinition(definitions[0]) ||
-			reviewSchemaDefinition(index) != reviewSchemaDefinition(definitions[1]) {
-			return false, historyInconsistent()
-		}
-		return false, nil
-	case 11:
-		var view string
-		if err := q.QueryRowContext(ctx, `SELECT coalesce((SELECT sql FROM sqlite_schema WHERE name='review_pulls' AND type='view'),'')`).Scan(&view); err != nil {
-			return false, err
-		}
-		switch reviewSchemaDefinition(view) {
-		case reviewSchemaDefinition(HistoryReadViewSQLV10()["review_pulls"]):
-			return true, nil
-		case reviewSchemaDefinition(HistoryReadViewSQLV12()["review_pulls"]):
-			return false, nil
-		default:
-			return false, historyInconsistent()
-		}
-	default:
-		return version >= 12, nil
-	}
-}
-
-func backfillChannelRunCounts(ctx context.Context, q currentSummarySQL) error {
-	var version int
-	if err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil {
-		return err
-	}
-	if version < 9 {
-		return nil
-	}
-	completedOnly, err := completedChannelCountsForSchema(ctx, q, version)
-	if err != nil {
-		return err
-	}
-	aggregate := legacyChannelRunCountAggregate
-	if completedOnly {
-		aggregate = channelRunCountAggregate
-	}
-	_, err = q.ExecContext(ctx, "UPDATE review_current_totals AS t SET ("+channelRunCountColumns+")=("+aggregate+")")
-	return err
-}
-func validateChannelRunCounts(ctx context.Context, q HistoryQuery, version int) error {
-	completedOnly, err := completedChannelCountsForSchema(ctx, q, version)
-	if err != nil {
-		return err
-	}
-	aggregate, comparison := legacyChannelRunCountAggregate, "!="
-	if completedOnly {
-		aggregate, comparison = channelRunCountAggregate, "<"
-	}
+func validateChannelRunCounts(ctx context.Context, q HistoryQuery) error {
 	var bad bool
-	err = q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM review_current_totals t WHERE typeof(hosted_run_count)!='integer' OR typeof(cli_run_count)!='integer' OR typeof(subagent_run_count)!='integer' OR typeof(manual_run_count)!='integer' OR hosted_run_count<0 OR cli_run_count<0 OR subagent_run_count<0 OR manual_run_count<0 OR run_count"+comparison+"hosted_run_count+cli_run_count+subagent_run_count+manual_run_count OR ("+channelRunCountColumns+")!=("+aggregate+"))").Scan(&bad)
+	err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM review_current_totals t WHERE typeof(hosted_run_count)!='integer' OR typeof(cli_run_count)!='integer' OR typeof(subagent_run_count)!='integer' OR typeof(manual_run_count)!='integer' OR hosted_run_count<0 OR cli_run_count<0 OR subagent_run_count<0 OR manual_run_count<0 OR run_count<hosted_run_count+cli_run_count+subagent_run_count+manual_run_count OR ("+channelRunCountColumns+")!=("+channelRunCountAggregate+"))").Scan(&bad)
 	if err != nil {
 		return err
 	}

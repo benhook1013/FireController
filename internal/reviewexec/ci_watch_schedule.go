@@ -626,14 +626,6 @@ func ciWatchObservationKey(project string, observation reviewprovider.CIObservat
 	return hex.EncodeToString(digest[:])
 }
 
-// Webhooks wake only active subscriptions; no unobserved repository inventory
-// is synthesized and no watch survives its last caller.
-func (s *lifecycleSchedule) hintCIWatches(hint githubhook.Hint) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.hintCIWatchesLocked(hint)
-}
-
 func (s *lifecycleSchedule) hintCIWatchesLocked(hint githubhook.Hint) {
 	for _, entry := range s.watches {
 		if entry.key.binding.repository != hint.RepositoryID {
@@ -701,4 +693,12 @@ func ciWatchHintIrrelevant(result CIWatchItem, hint githubhook.Hint) bool {
 		}
 	}
 	return true
+}
+
+// Webhooks wake only active subscriptions; no unobserved repository inventory
+// is synthesized and no watch survives its last caller.
+func (s *lifecycleSchedule) hintCIWatches(hint githubhook.Hint) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hintCIWatchesLocked(hint)
 }

@@ -2,13 +2,14 @@ package mcpadapter_test
 
 import (
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/profile"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
 )
 
 func TestJobUpdateDiscoveryKeepsRootAndProgressFieldsTyped(t *testing.T) {

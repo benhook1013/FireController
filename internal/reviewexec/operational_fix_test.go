@@ -3,9 +3,10 @@ package reviewexec
 import (
 	"bytes"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func TestOperationalFixAuthenticatedReplayAndReadiness(t *testing.T) {

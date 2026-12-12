@@ -1,11 +1,12 @@
 package client_test
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func TestReviewSelectionDecisionHistoryReadContract(t *testing.T) {

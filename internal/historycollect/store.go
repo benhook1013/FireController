@@ -16,18 +16,7 @@ import (
 // EnsureSchema owns acquisition records independently of native execution.
 // Installing it does not start provider work or grant an import capability.
 func EnsureSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, "history_collection", SchemaSQL())
-}
-
-// SchemaSQL returns an owned copy of this domain's canonical physical schema.
-func SchemaSQL() []string {
-	return []string{
-		`CREATE TABLE history_collections(id TEXT NOT NULL PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),repository_id INTEGER NOT NULL,actor_id TEXT NOT NULL,worker_id TEXT NOT NULL,reader_fingerprint TEXT NOT NULL,selection_json TEXT NOT NULL,state TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),reason TEXT NOT NULL,position_json TEXT NOT NULL,pass_number INTEGER NOT NULL CHECK(pass_number>0),page_count INTEGER NOT NULL CHECK(page_count>=0),record_count INTEGER NOT NULL CHECK(record_count>=0),created_at TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(project_id,id))`,
-		`CREATE INDEX history_collection_pending ON history_collections(state,updated_at,id)`,
-		`CREATE INDEX history_collection_project_pending ON history_collections(project_id,state)`,
-		`CREATE TABLE history_collection_pages(id TEXT NOT NULL PRIMARY KEY,project_id TEXT NOT NULL,collection_id TEXT NOT NULL,sequence INTEGER NOT NULL CHECK(sequence>0),pass_number INTEGER NOT NULL CHECK(pass_number>0),reader_fingerprint TEXT NOT NULL,pull_number INTEGER NOT NULL,resource TEXT NOT NULL,page_number INTEGER NOT NULL CHECK(page_number>0),record_count INTEGER NOT NULL CHECK(record_count>=0),body_sha256 TEXT NOT NULL,body_json TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(project_id,collection_id) REFERENCES history_collections(project_id,id),UNIQUE(project_id,collection_id,id),UNIQUE(collection_id,sequence),UNIQUE(collection_id,pass_number,page_number))`,
-		`CREATE TABLE history_collection_seen(project_id TEXT NOT NULL,collection_id TEXT NOT NULL,pass_number INTEGER NOT NULL CHECK(pass_number>0),record_id TEXT NOT NULL,page_id TEXT NOT NULL,PRIMARY KEY(collection_id,pass_number,record_id),FOREIGN KEY(project_id,collection_id,page_id) REFERENCES history_collection_pages(project_id,collection_id,id))`,
-	}
+	return store.EnsureSchema(ctx, "history_collection")
 }
 
 type Operation struct {

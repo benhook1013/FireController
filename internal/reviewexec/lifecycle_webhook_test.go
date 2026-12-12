@@ -303,12 +303,7 @@ func TestLifecycleWebhookFindsEnrolledPRAfterRetainedHistoryAndIgnoresRetirement
 	if err := f.e.HintGitHub(t.Context(), hint); !lifecycleHintOverloaded(err) {
 		t.Fatal("outstanding hints exceeded their own work budget", err)
 	}
-	// Visibility retirement is independent from the still-enrolled config.
-	revision := int64(2)
-	w := f.request("POST", base+"/queue/edits", f.admin, "webhook-retire", encoded(reviews.QueueEditRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "synthetic-retirement", Queue: []reviews.QueuePullInput{}, Retired: []reviews.RetiredPull{{Number: 2, Reason: "defunct"}}}))
-	if w.Code != 201 {
-		t.Fatal("canonical retirement failed", w.Code, w.Body.String())
-	}
+	removeFromQueue(t, f, attemptProject, 2, "defunct")
 	hintLifecycle(t, f, hint)
 	if s.due[key].hints[lifecycleMetadata].wanted != 2 {
 		t.Fatal("retired PR accepted another hint")

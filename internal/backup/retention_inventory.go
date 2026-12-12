@@ -10,7 +10,7 @@ import (
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
-func validateRetentionMetadata(ctx context.Context, db sqlReader, reviewsVersion int) error {
+func validateRetentionMetadata(ctx context.Context, db sqlReader) error {
 	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(key AS BLOB))<=128 THEN key END,CASE WHEN length(CAST(value AS BLOB))<=4096 THEN value END FROM metadata WHERE key GLOB 'retention:*'`)
 	if err != nil {
 		return retentionMetadataError(ctx)
@@ -27,7 +27,7 @@ func validateRetentionMetadata(ctx context.Context, db sqlReader, reviewsVersion
 			}
 			continue
 		}
-		if reviewsVersion < 4 || !strings.HasPrefix(key, core.ReviewHistoryFloorPrefix) || len(key) == len(core.ReviewHistoryFloorPrefix) {
+		if !strings.HasPrefix(key, core.ReviewHistoryFloorPrefix) || len(key) == len(core.ReviewHistoryFloorPrefix) {
 			return retentionMetadataError(ctx)
 		}
 		floor, err := strconv.ParseInt(value, 10, 64)

@@ -2,13 +2,14 @@ package cli_test
 
 import (
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/cli"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func TestReviewOperationControlCLIBoundWire(t *testing.T) {

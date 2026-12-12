@@ -1,9 +1,6 @@
 package reviewexec
 
 import (
-	"bytes"
-	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -132,70 +129,6 @@ func testBypassHTTPStrictBooleanAndRetainedChoice(t *testing.T, wire string) {
 		if response.Code == 202 || before != policyState(t, f) {
 			t.Fatal("explicit choice changed authorization", response.Code)
 		}
-	}
-}
-
-func TestExplicitOrderLegacyFingerprintMigrationAndRestart(t *testing.T) {
-	f := newAttemptFixture(t)
-	explicitOrderConfigure(t, f)
-	scope := f.scope(t, attemptProject, f.writer, false)
-	request := explicitOrderRequest("cli", false)
-	// This exact pre-extension struct is the historical fingerprint input.
-	legacy := struct {
-		ExpectedConfigurationRevision int64  `json:"expected_configuration_revision"`
-		PullNumber                    int64  `json:"pull_number"`
-		Channel                       string `json:"channel"`
-		HeadSHA                       string `json:"head_sha"`
-	}{1, 4, "cli", request.HeadSHA}
-	if encoded(legacy) != encoded(request) {
-		t.Fatal("ordinary request fingerprint bytes changed")
-	}
-	original, err := f.store.Mutate(t.Context(), scope, core.Mutation{Operation: "reviews.request", Target: "requests", Key: "legacy-order-key", Request: legacy}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		return f.e.enqueueRequestTx(ctx, tx, scope, request, "")
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var receipt Receipt
-	_ = json.Unmarshal(original, &receipt)
-	old, err := f.e.ReadOperation(t.Context(), scope, receipt.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Model a genuine schema6 snapshot: the new column is absent, not malformed.
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN override_file_limit`)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
-	restorePreCooldownAttemptSchema(t, f)
-	admissionSQL(t, f, `UPDATE metadata SET value='6' WHERE key='schema:review_execution'`)
-	if read, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, receipt.ID); err != nil || read.AllowOutOfOrder || !reflect.DeepEqual(old, read) {
-		t.Fatal("old snapshot read did not retain false", read, err)
-	}
-	explicitOrderReopen(t, f)
-	if after, err := f.e.ReadOperation(t.Context(), scope, receipt.ID); err != nil || !reflect.DeepEqual(old, after) {
-		t.Fatal("migration rewrote original operation", after, err)
-	}
-	replay, err := f.e.Enqueue(t.Context(), scope, "legacy-order-key", request)
-	if err != nil || !bytes.Equal(original, replay) {
-		t.Fatal("legacy key no longer replays", err)
-	}
-	request.AllowOutOfOrder = true
-	_, err = f.e.Enqueue(t.Context(), scope, "legacy-order-key", request)
-	attemptCode(t, err, "idempotency_conflict")
-	explicit := explicitOrderEnqueue(t, f, "retained-explicit", "hosted", true, 1)
-	a := explicitOrderAdmit(t, f, f.start(t, attemptProject, explicit), "hosted")
-	before := attemptState(t, f, a)
-	intent := a.Intent
-	explicitOrderReopen(t, f)
-	op, err := f.e.ReadOperation(t.Context(), scope, explicit.ID)
-	if err != nil || !op.AllowOutOfOrder || attemptState(t, f, a) != before {
-		t.Fatal("restart lost retained choice/intent", op, err)
-	}
-	retained, err := readAttempt(t.Context(), f.store.DB(), attemptProject, a.ID)
-	if err != nil || retained.Intent != intent || retained.Intent == "" {
-		t.Fatal("restart changed exact external intent", err)
-	}
-	if _, err = f.store.DB().Exec(`UPDATE review_operations SET allow_out_of_order=2 WHERE id=?`, explicit.ID); err == nil {
-		t.Fatal("schema admitted nonboolean")
 	}
 }
 
@@ -344,97 +277,14 @@ func TestExplicitOrderIncomingRoutesGuardEveryDirectBoundary(t *testing.T) {
 	}
 }
 
-func TestExplicitOrderAutomaticChildRemainsFalseIncludingOldSnapshot(t *testing.T) {
-	f, scope := selectionSnapshotFixture(t)
-	receipt := selectionSnapshotEnqueue(t, f, scope, "automatic-order")
-	if worked, err := f.e.runNext(t.Context(), map[string]TargetReader{"test-capability": selectionSnapshotReader{}}); err != nil || !worked {
-		t.Fatal(err)
-	}
-	run, err := readRun(t.Context(), f.store.DB(), attemptProject, receipt.ID)
-	if err != nil || run.State != "selected" {
-		t.Fatal(run, err)
-	}
-	op, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, run.OperationID)
-	if err != nil || op.AllowOutOfOrder {
-		t.Fatal("automatic selection gained bypass", op, err)
-	}
-	if err = ValidateSelectionSnapshot(t.Context(), f.store.DB()); err != nil {
-		t.Fatal(err)
-	}
-	admissionSQL(t, f, `UPDATE review_operations SET allow_out_of_order=1 WHERE id=?`, op.ID)
-	if err = ValidateSelectionSnapshot(t.Context(), f.store.DB()); err == nil {
-		t.Fatal("forged automatic bypass admitted")
-	}
-	admissionSQL(t, f, `UPDATE review_operations SET allow_out_of_order=0 WHERE id=?`, op.ID)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN override_file_limit`)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
-	restorePreCooldownAttemptSchema(t, f)
-	admissionSQL(t, f, `UPDATE metadata SET value='6' WHERE key='schema:review_execution'`)
-	if err = ValidateSelectionSnapshot(t.Context(), f.store.DB()); err != nil {
-		t.Fatal("genuine schema6 automatic child refused", err)
-	}
-}
-
-func TestExplicitOrderMalformedStoredFlagOrVersionNeverDefaults(t *testing.T) {
-	for _, mode := range []string{"nonboolean", "text", "blob", "missing-current-column", "unknown-version", "noncanonical-version"} {
-		t.Run(mode, func(t *testing.T) {
-			f := newAttemptFixture(t)
-			explicitOrderConfigure(t, f)
-			receipt := explicitOrderEnqueue(t, f, "stored-flag", "cli", true, 1)
-			switch mode {
-			case "nonboolean", "text", "blob":
-				value := map[string]string{"nonboolean": "2", "text": "'true'", "blob": "CAST('1' AS BLOB)"}[mode]
-				admissionSQL(t, f, `PRAGMA ignore_check_constraints=ON`)
-				admissionSQL(t, f, `UPDATE review_operations SET allow_out_of_order=`+value+` WHERE id=?`, receipt.ID)
-				admissionSQL(t, f, `PRAGMA ignore_check_constraints=OFF`)
-			case "missing-current-column":
-				admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
-			case "unknown-version":
-				admissionSQL(t, f, `UPDATE metadata SET value='999' WHERE key='schema:review_execution'`)
-			case "noncanonical-version":
-				admissionSQL(t, f, `UPDATE metadata SET value='07' WHERE key='schema:review_execution'`)
-			}
-			if _, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, receipt.ID); err == nil {
-				t.Fatal("malformed current state silently became false")
-			}
-		})
-	}
-}
-
-func TestExplicitOrderRestoredProviderReleaseRequiresMigratedSeven(t *testing.T) {
-	f := newAttemptFixture(t)
-	explicitOrderConfigure(t, f)
-	receipt := explicitOrderEnqueue(t, f, "old-queued", "cli", false, 1)
-	restoredHeld(t, f)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN override_file_limit`)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
-	restorePreCooldownAttemptSchema(t, f)
-	admissionSQL(t, f, `UPDATE metadata SET value='6' WHERE key='schema:review_execution'`)
-	before := policyState(t, f)
-	_, err := restoredCall(t, f, time.Now())
-	attemptCode(t, err, "restore_reconciliation_schema")
-	if policyState(t, f) != before || restoredSQL(t, f, `SELECT state FROM review_operations WHERE id=?`, receipt.ID) != "queued" {
-		t.Fatal("unmigrated reconciliation changed work")
-	}
-	if err = EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	summary, err := restoredCall(t, f, time.Now())
-	if err != nil || summary.QueuedOperations != 1 || restoredSQL(t, f, `SELECT allow_out_of_order FROM review_operations WHERE id=?`, receipt.ID) != "0" {
-		t.Fatal("current migration did not preserve/reconcile old work", summary, err)
-	}
-}
-
 func TestExplicitOrderRestoredProviderReleaseRetainsChoiceAndRefusesCorruptFlags(t *testing.T) {
-	for _, mode := range []string{"valid", "nonboolean", "text", "blob", "missing-column"} {
+	for _, mode := range []string{"valid", "nonboolean", "text", "blob"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAttemptFixture(t)
 			explicitOrderConfigure(t, f)
 			receipt := explicitOrderEnqueue(t, f, "restored-explicit", "cli", true, 1)
 			restoredHeld(t, f)
-			if mode == "missing-column" {
-				admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
-			} else if mode != "valid" {
+			if mode != "valid" {
 				value := map[string]string{"nonboolean": "2", "text": "'true'", "blob": "CAST('1' AS BLOB)"}[mode]
 				admissionSQL(t, f, `PRAGMA ignore_check_constraints=ON`)
 				admissionSQL(t, f, `UPDATE review_operations SET allow_out_of_order=`+value+` WHERE id=?`, receipt.ID)
@@ -447,11 +297,7 @@ func TestExplicitOrderRestoredProviderReleaseRetainsChoiceAndRefusesCorruptFlags
 					t.Fatal("reconciliation lost explicit provenance", summary, err)
 				}
 			} else {
-				code := "restore_reconciliation_invalid"
-				if mode == "missing-column" {
-					code = "restore_reconciliation_schema"
-				}
-				attemptCode(t, err, code)
+				attemptCode(t, err, "restore_reconciliation_invalid")
 				if before != policyState(t, f) || restoredSQL(t, f, `SELECT state FROM review_operations WHERE id=?`, receipt.ID) != "queued" {
 					t.Fatal("corrupt flag refusal partially settled work")
 				}

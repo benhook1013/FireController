@@ -68,7 +68,7 @@ func newRestoreFixture(t *testing.T) *restoreFixture {
 	f.principal = principal
 	// Retain a genuine preparing operation, reservation and fixed provider
 	// intent. Restore must not settle, reconcile, dispatch or rewrite them.
-	e, err := reviewexec.New(s, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}})
+	e, err := reviewexec.New(s, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,9 @@ func newRestoreFixture(t *testing.T) *restoreFixture {
 	// This recovery fixture models an installed predecessor, whose enrollment
 	// did not create round rules. Later ordinary Configure calls still exercise
 	// the current enrollment defaults.
-	seedPredecessorExecutionConfiguration(t, f, scope, "restore-config", reviewexec.Configuration{ExpectedRevision: &zero, CapabilityID: "restore-cap", Mode: "independent", Queue: []int64{2}, Channels: []string{"hosted"}})
+	if _, err := e.Configure(ctx, scope, "restore-config", reviewexec.Configuration{ExpectedRevision: &zero, CapabilityID: "restore-cap", Mode: "independent", Queue: []int64{2}, Channels: []string{"hosted"}}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = e.ConfigurePolicy(ctx, scope, "restore-policy", reviewexec.PolicyConfiguration{ExpectedRevision: &zero, RequiredChannels: []string{"hosted"}, MaxReviewFiles: 0}); err != nil {
 		t.Fatal("policy", err)
 	}
@@ -240,7 +242,7 @@ func TestRestoreInactiveRotatesIdentityRevokesAndPreservesRecords(t *testing.T) 
 	original := map[string][][]any{}
 	for _, row := range tables {
 		name := row[0].(string)
-		original[name] = restoreRows(t, f.store.DB(), "SELECT * FROM "+name+" ORDER BY rowid")
+		original[name] = restoreRows(t, f.store.DB(), "SELECT * FROM "+name)
 	}
 	for table, count := range map[string]int{
 		"tracking_items": 2, "tracking_milestones": 1, "tracking_item_links": 2,
@@ -299,12 +301,12 @@ func TestRestoreInactiveRotatesIdentityRevokesAndPreservesRecords(t *testing.T) 
 		t.Fatal("credential history replaced")
 	}
 	for name, want := range original {
-		if !reflect.DeepEqual(want, restoreRows(t, s.DB(), "SELECT * FROM "+name+" ORDER BY rowid")) {
+		if !reflect.DeepEqual(want, restoreRows(t, s.DB(), "SELECT * FROM "+name)) {
 			t.Fatalf("retained table changed: %s", name)
 		}
 	}
 	for table, want := range original {
-		if !reflect.DeepEqual(want, restoreRows(t, f.store.DB(), "SELECT * FROM "+table+" ORDER BY rowid")) {
+		if !reflect.DeepEqual(want, restoreRows(t, f.store.DB(), "SELECT * FROM "+table)) {
 			t.Fatalf("source table changed: %s", table)
 		}
 	}

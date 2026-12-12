@@ -1,13 +1,14 @@
 package mcpadapter_test
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/client"
-	"github.com/FireController-FireDevOps/FireController/internal/profile"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
 )
 
 func TestOperationStatusStdioCompactDiagnosticsAndNoProviders(t *testing.T) {

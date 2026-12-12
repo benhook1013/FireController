@@ -68,16 +68,6 @@ func TestSourceRefusalSupervisorRetainsOriginalComparisonAndReadCompatibility(t 
 			if err != nil || legacy.SourceRefusal != nil || legacy.State != "held" || legacy.Reason != status.Reason {
 				t.Fatal("missing original facts were fabricated", legacy, err)
 			}
-			if _, err := f.store.DB().Exec(`DELETE FROM metadata WHERE key='schema:review_source_refusals'`); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.store.DB().Exec(`ALTER TABLE review_execution_transitions DROP COLUMN source_refusal_json`); err != nil {
-				t.Fatal(err)
-			}
-			legacy, err = f.e.ReadOperationStatus(t.Context(), scope, queued.ID)
-			if err != nil || legacy.SourceRefusal != nil || legacy.State != "held" {
-				t.Fatal("pre-feature snapshot read failed", legacy, err)
-			}
 		})
 	}
 }

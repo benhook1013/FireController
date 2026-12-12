@@ -2,7 +2,6 @@ package reviewexec
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -89,57 +88,12 @@ func TestSelectedParentRefusalResolveSupervisorAndResponses(t *testing.T) {
 			if hostedObservationState(t, f, a) != before || reader.calls != 3 || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_evidence`) != 0 || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=?`, a.ID) != 0 {
 				t.Fatal("diagnostic read dispatched or changed native state")
 			}
-			for _, version := range []string{"1", "2", "3", "4"} {
-				admissionSQL(t, f, `UPDATE metadata SET value=? WHERE key='schema:review_source_refusals'`, version)
-				tx, err := f.store.DB().BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
-				if err != nil {
-					t.Fatal(err)
-				}
-				validation := ValidateSourceRefusalsSnapshot(t.Context(), tx)
-				tx.Rollback()
-				_, readErr := f.e.ReadOperationStatus(t.Context(), scope, receipt.ID)
-				if (validation == nil) != (version == "4") || (readErr == nil) != (version == "4") {
-					t.Fatal("selected metadata accepted under old semantic format", version, validation, readErr)
-				}
-			}
 			admissionSQL(t, f, `UPDATE review_execution_transitions SET source_refusal_json='null' WHERE attempt_id=?`, a.ID)
 			legacy, err := f.e.ReadOperationStatus(t.Context(), scope, receipt.ID)
 			if err != nil || legacy.SourceRefusal != nil {
 				t.Fatal("old unknown selected hold fabricated metadata", legacy, err)
 			}
 		})
-	}
-}
-
-func TestSelectedParentRefusalStrictBindingAndLegacyVariants(t *testing.T) {
-	good := &SourceRefusal{PullNumber: 2, ParentPullNumber: 4, ObservedBaseSHA: strings.Repeat("a", 40), ExpectedParentSHA: strings.Repeat("b", 40)}
-	if !validSourceRefusal(good, "held", "parent_moved", 2) || validSourceRefusal(good, "held", "predecessor_parent_moved", 2) {
-		t.Fatal("selected and ancestor unions overlap")
-	}
-	for _, change := range []func(*SourceRefusal){func(v *SourceRefusal) { v.PullNumber = 6 }, func(v *SourceRefusal) { v.ParentPullNumber = 2 }, func(v *SourceRefusal) { v.ParentPullNumber = 0 }, func(v *SourceRefusal) { v.ExpectedParentSHA = v.ObservedBaseSHA }, func(v *SourceRefusal) { v.ObservedBaseSHA = "abc" }, func(v *SourceRefusal) { v.Cause = "discovery_incomplete" }, func(v *SourceRefusal) { v.BaseRef = "private-branch" }} {
-		bad := *good
-		change(&bad)
-		if validSourceRefusal(&bad, "held", "parent_moved", 2) {
-			t.Fatal("contradictory selected refusal accepted", bad)
-		}
-	}
-	variants := []struct {
-		reason string
-		v      *SourceRefusal
-		first  string
-	}{{"predecessor_parent_moved", &SourceRefusal{PullNumber: 6, ParentPullNumber: 4, ObservedBaseSHA: good.ObservedBaseSHA, ExpectedParentSHA: good.ExpectedParentSHA}, "1"}, {"parent_unavailable", &SourceRefusal{PullNumber: 2, BaseRef: "parent"}, "2"}, {"predecessor_unfinished", &SourceRefusal{PullNumber: 4, Cause: "not_in_queue"}, "3"}, {"parent_moved", good, "4"}}
-	for _, variant := range variants {
-		for _, version := range []string{"1", "2", "3", "4"} {
-			if sourceRefusalVersionAllows(variant.v, variant.reason, version) != (version >= variant.first) {
-				t.Fatal("historical variant changed", variant.reason, version)
-			}
-		}
-		for _, header := range []string{"true", "v2", "v3", "v4"} {
-			expected := header == "v4" || variant.first == "1" || variant.first == "2" && (header == "v2" || header == "v3") || variant.first == "3" && header == "v3"
-			if (sourceRefusalForResponse(variant.v, header, variant.reason) != nil) != expected {
-				t.Fatal("legacy header changed existing variant", variant.reason, header)
-			}
-		}
 	}
 }
 
@@ -190,43 +144,5 @@ func TestRunSelectedParentRefusalHeaderAndOriginalChild(t *testing.T) {
 	}
 	if selectionCounts(t, f) != before {
 		t.Fatal("run diagnostics created or changed work")
-	}
-}
-
-func TestSelectedParentRefusalFormatMigrationPreservesHistory(t *testing.T) {
-	f := supervisorFixture(t)
-	a := f.start(t, attemptProject, f.enqueue(t, attemptProject, "old-ancestor-refusal", "cli", 2, 1))
-	old := &SourceRefusal{PullNumber: 4, ParentPullNumber: 6, ObservedBaseSHA: strings.Repeat("a", 40), ExpectedParentSHA: strings.Repeat("b", 40)}
-	var err error
-	a, err = f.e.advanceWithSourceRefusal(t.Context(), attemptProject, a.ID, a.Revision, "held", "predecessor_parent_moved", "", old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var schema string
-	if err = f.store.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name='review_execution_transitions'`).Scan(&schema); err != nil {
-		t.Fatal(err)
-	}
-	admissionSQL(t, f, `UPDATE metadata SET value='3' WHERE key='schema:review_source_refusals'`)
-	admissionSQL(t, f, `CREATE TRIGGER refuse_selected_format BEFORE UPDATE ON metadata WHEN NEW.key='schema:review_source_refusals' AND NEW.value='4' BEGIN SELECT RAISE(ABORT,'synthetic format failure'); END`)
-	if err = EnsureSchema(t.Context(), f.store); err == nil {
-		t.Fatal("failed format marker upgrade ignored")
-	}
-	var version, body string
-	if err = f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_source_refusals'`).Scan(&version); err != nil || version != "3" {
-		t.Fatal("failed upgrade changed old declared format", version, err)
-	}
-	admissionSQL(t, f, `DROP TRIGGER refuse_selected_format`)
-	if err = EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if err = f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_source_refusals'`).Scan(&version); err != nil || version != "4" {
-		t.Fatal(version, err)
-	}
-	if err = f.store.DB().QueryRow(`SELECT source_refusal_json FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, a.Revision).Scan(&body); err != nil || body != sourceRefusalJSON(old) {
-		t.Fatal("format upgrade changed original history", body, err)
-	}
-	var after string
-	if err = f.store.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name='review_execution_transitions'`).Scan(&after); err != nil || after != schema {
-		t.Fatal("semantic format marker changed table shape", err)
 	}
 }

@@ -441,14 +441,6 @@ func RefreshForJob(ctx context.Context, tx *sql.Tx, project, job string, reader 
 // failed projection is contained and reported privately, preserving both the
 // authoritative review write and the last successfully published snapshot.
 func Refresh(ctx context.Context, tx *sql.Tx, project string, reader SourceReader) error {
-	var version string
-	err := tx.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:public_site'`).Scan(&version)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil || version != "1" {
-		return unavailable()
-	}
 	r, found, err := readRecord(ctx, tx, project)
 	if err != nil {
 		// A malformed optional projection has made no writes yet. Contain that

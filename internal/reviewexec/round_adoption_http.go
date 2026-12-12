@@ -3,10 +3,11 @@ package reviewexec
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"github.com/FireController-FireDevOps/FireController/internal/roundadoptionmodel"
 	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
-	"net/http"
 )
 
 func decodeRoundAdoption(raw json.RawMessage) (roundadoptionmodel.Prepared, error) {

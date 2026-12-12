@@ -2,10 +2,11 @@ package mcpadapter_test
 
 import (
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func TestFixGuardMCPDescribesAndRecoversStoredSHAConflict(t *testing.T) {

@@ -16,26 +16,6 @@ import (
 // Project lifecycle for managers: register a project, archive and restore it,
 // and delete it after a database snapshot. See docs/project-lifecycle.md.
 
-const projectArchivesV1Table = `CREATE TABLE project_archives(project_id TEXT PRIMARY KEY REFERENCES projects(id),archived_at TEXT NOT NULL,actor_id TEXT NOT NULL)`
-
-// ProjectArchivesSchemaSQL is the canonical definition for backup inspection.
-func ProjectArchivesSchemaSQL() string { return projectArchivesV1Table }
-
-func (s *Store) ensureProjectArchives(ctx context.Context) error {
-	return s.EnsureSchema(ctx, "project_archives", []string{projectArchivesV1Table})
-}
-
-// Credential labels are an instance-wide display name per credential, so a
-// manager can tell logins and connectors apart. They grant nothing.
-const credentialLabelsV1Table = `CREATE TABLE credential_labels(credential_id TEXT PRIMARY KEY REFERENCES credentials(id),label TEXT NOT NULL CHECK(length(label) BETWEEN 1 AND 80),updated_at TEXT NOT NULL,actor_id TEXT NOT NULL)`
-
-// CredentialLabelsSchemaSQL is the canonical definition for backup inspection.
-func CredentialLabelsSchemaSQL() string { return credentialLabelsV1Table }
-
-func (s *Store) ensureCredentialLabels(ctx context.Context) error {
-	return s.EnsureSchema(ctx, "credential_labels", []string{credentialLabelsV1Table})
-}
-
 // ProjectArchived reports whether a project is archived and since when.
 func ProjectArchived(ctx context.Context, q querier, project string) (bool, string, error) {
 	var at string

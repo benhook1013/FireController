@@ -3,12 +3,13 @@ package reviewruntime
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func TestCLIReparseRecoversOriginalInvalidProjectionWithoutProvider(t *testing.T) {

@@ -53,44 +53,7 @@ func WithSourceReadGroups(groups map[string]string) EngineOption {
 	return func(e *Engine) { e.sourceReadGroups = copy }
 }
 
-func sourceRetrySchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, "review_source_retries", []string{
-		`CREATE TABLE review_source_retries(attempt_id TEXT PRIMARY KEY REFERENCES review_execution_attempts(id),operation_id TEXT NOT NULL REFERENCES review_operations(id),source_group TEXT NOT NULL,observed_at TEXT NOT NULL,retry_not_before TEXT NOT NULL,sequence INTEGER NOT NULL CHECK(sequence BETWEEN 1 AND 3),UNIQUE(operation_id,sequence))`,
-		`CREATE INDEX review_source_retries_group ON review_source_retries(source_group,` + sourceRetryOrder + `)`,
-		`CREATE INDEX review_source_retries_due ON review_source_retries(julianday(retry_not_before))`,
-	}, []string{`ALTER TABLE review_source_retries ADD COLUMN timing_state TEXT NOT NULL DEFAULT 'proven' CHECK(timing_state IN ('proven','conservative'))`})
-}
-
-func sourceRetriesPresent(ctx context.Context, q EvidenceQuery) (bool, error) {
-	var version string
-	err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_source_retries'`).Scan(&version)
-	if errors.Is(err, sql.ErrNoRows) {
-		var exists bool
-		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_source_retries')`).Scan(&exists); err != nil {
-			return false, err
-		}
-		if exists {
-			return false, waitUnavailable()
-		}
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if version != "1" && version != "2" {
-		return false, waitUnavailable()
-	}
-	return true, nil
-}
-
 func sourceRetryTimingState(ctx context.Context, q EvidenceQuery, attempt string) (string, error) {
-	var version string
-	if err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_source_retries'`).Scan(&version); err != nil {
-		return "", err
-	}
-	if version == "1" {
-		return "proven", nil
-	}
 	var state string
 	err := q.QueryRowContext(ctx, `SELECT timing_state FROM review_source_retries WHERE attempt_id=?`, attempt).Scan(&state)
 	if err == nil && state != "proven" && state != "conservative" {
@@ -100,10 +63,6 @@ func sourceRetryTimingState(ctx context.Context, q EvidenceQuery, attempt string
 }
 
 func readSourceRetry(ctx context.Context, q EvidenceQuery, o Operation) (*SourceRetry, error) {
-	present, err := sourceRetriesPresent(ctx, q)
-	if err != nil || !present {
-		return nil, err
-	}
 	var latest *SourceRetry
 	var originalGroup string
 	for sequence := 1; sequence <= sourceRetryLimit+1; sequence++ {
@@ -176,10 +135,7 @@ func validateSourceRetry(ctx context.Context, q EvidenceQuery, o Operation, a At
 }
 
 func historicalSourceRetryOperation(ctx context.Context, q EvidenceQuery, o Operation, a Attempt) (Operation, bool, error) {
-	present, err := sourceRetriesPresent(ctx, q)
-	if err != nil || !present {
-		return Operation{}, false, err
-	}
+	var err error
 	var r SourceRetry
 	err = q.QueryRowContext(ctx, `SELECT attempt_id,observed_at,retry_not_before,sequence FROM review_source_retries WHERE attempt_id=? AND operation_id=?`, a.ID, o.ID).Scan(&r.AttemptID, &r.ObservedAt, &r.RetryNotBefore, &r.Sequence)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -228,10 +184,7 @@ func (e *Engine) SourceReadGate(ctx context.Context, group string) error {
 }
 
 func sourceGroupRetry(ctx context.Context, q EvidenceQuery, group string, now time.Time) (*SourceRetry, error) {
-	present, err := sourceRetriesPresent(ctx, q)
-	if err != nil || !present {
-		return nil, err
-	}
+	var err error
 	var project, id, latestDeadline string
 	err = q.QueryRowContext(ctx, `SELECT o.project_id,o.id,r.retry_not_before FROM review_source_retries r JOIN review_operations o ON o.id=r.operation_id WHERE r.source_group=? ORDER BY `+sourceRetryOrder+` LIMIT 1`, group).Scan(&project, &id, &latestDeadline)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -284,6 +237,10 @@ func (e *Engine) deferRetainedSourceGate(ctx context.Context, a Attempt, failure
 		var c Configuration
 		var body string
 		if err := tx.QueryRowContext(ctx, `SELECT body_json FROM review_execution_config WHERE project_id=? AND revision=?`, o.ProjectID, o.ConfigurationRevision).Scan(&body); err != nil {
+			return err
+		}
+		body, err := reviews.ResolveQueueConfiguration(ctx, tx, o.ProjectID, body)
+		if err != nil {
 			return err
 		}
 		if err := json.Unmarshal([]byte(body), &c); err != nil {
@@ -547,10 +504,7 @@ func (e *Engine) recordedSourceRetry(ctx context.Context, project, operationID, 
 // ValidateSourceRetriesSnapshot rejects fabricated clocks, detached ownership,
 // missing evidence and changed history before a backup may be restored.
 func ValidateSourceRetriesSnapshot(ctx context.Context, tx *sql.Tx) error {
-	present, err := sourceRetriesPresent(ctx, tx)
-	if err != nil || !present {
-		return err
-	}
+	var err error
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT o.project_id,r.operation_id FROM review_source_retries r LEFT JOIN review_operations o ON o.id=r.operation_id UNION SELECT project_id,id FROM review_operations WHERE reason=? UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason=?`, sourceRetryReason, sourceRetryReason)
 	if err != nil {
 		return err

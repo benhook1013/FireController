@@ -4,11 +4,9 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/FireController-FireDevOps/FireController/internal/core"
-	"github.com/FireController-FireDevOps/FireController/internal/inbox"
 )
 
 func TestNewestPendingInboxKeepsSeenWorkAndScopedContinuation(t *testing.T) {
@@ -98,57 +96,4 @@ func TestNewestPendingInboxKeepsSeenWorkAndScopedContinuation(t *testing.T) {
 		t.Fatalf("continuation changed the original snapshot watermark: %+v", replay)
 	}
 
-}
-
-func TestWorkerOnlyInboxMigrationUsesPartialSequenceSeek(t *testing.T) {
-	f := setup(t)
-	oldest := f.send(f.a, f.clientA, f.sender, f.recipient, "ordinary worker message", "", "")
-	f.send(f.a, f.clientA, f.sender, f.recipient, "another ordinary worker message", "", "")
-	if _, err := f.store.DB().Exec("DROP INDEX inbox_recipient_worker_page; UPDATE metadata SET value='5' WHERE key='schema:inbox'"); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	f.open()
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 6); err != nil {
-		t.Fatal("index-only v5 migration", err)
-	}
-	var sequence int64
-	if err := f.store.DB().QueryRow("SELECT sequence FROM inbox_messages WHERE project_id=? AND id=?", f.a, oldest.ID).Scan(&sequence); err != nil {
-		t.Fatal(err)
-	}
-	for _, newest := range []bool{false, true} {
-		query, args := inbox.InboxPageSQLForTest(t.Context(), f.a, f.recipient, newest, 1, sequence)
-		rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var seek bool
-		for rows.Next() {
-			var a, b, c int
-			var detail string
-			if err := rows.Scan(&a, &b, &c, &detail); err != nil {
-				rows.Close()
-				t.Fatal(err)
-			}
-			if strings.HasPrefix(detail, "SEARCH m ") && strings.Contains(detail, "USING INDEX inbox_recipient_worker_page") &&
-				strings.Contains(detail, "project_id=?") && strings.Contains(detail, "recipient_worker_id=?") && strings.Contains(detail, "sequence") {
-				seek = true
-			}
-			if strings.Contains(detail, "TEMP B-TREE") {
-				rows.Close()
-				t.Fatal("worker-only inbox required a temporary sort", detail)
-			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil || !seek {
-			t.Fatal("worker-only inbox did not seek its partial sequence index", newest, err)
-		}
-	}
-	page := f.inbox(f.a, f.clientA, f.recipient, "?limit=1")
-	if len(page.Items) != 1 || page.Items[0].ID != oldest.ID || !page.HasMore {
-		t.Fatal("index migration changed worker-only message order")
-	}
 }

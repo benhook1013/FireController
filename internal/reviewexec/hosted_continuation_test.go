@@ -445,7 +445,7 @@ func TestHostedContinuationEarlierFrontRunsBeforeSameSelectionResumes(t *testing
 	f, _, now := continuationFixture(t, func(f *attemptFixture) {
 		// Synthetic fixture starts with PR4 ahead of original PR2; retain the
 		// same exact configuration revision throughout the observed release.
-		admissionSQL(t, f, `UPDATE review_execution_config SET body_json=json_set(body_json,'$.queue',json('[4,2]')) WHERE project_id=?`, attemptProject)
+		setConfiguredQueue(t, f, attemptProject, []int64{4, 2})
 		scope := f.scope(t, attemptProject, f.admin, true)
 		if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 			_, err := reviews.PublishExecutionQueue(ctx, tx, scope, []int64{2, 4}, []int64{4, 2}, 0)
@@ -580,7 +580,7 @@ func TestPausedHostedContinuationKeepsSelectionAndLetsOtherWorkRun(t *testing.T)
 
 func TestHostedContinuationWaitsForExternalSettlementThenResumesSameReceipt(t *testing.T) {
 	f, _, now := continuationFixture(t, func(f *attemptFixture) {
-		admissionSQL(t, f, `UPDATE review_execution_config SET body_json=json_set(body_json,'$.queue',json('[2]')) WHERE project_id=?`, attemptProject)
+		setConfiguredQueue(t, f, attemptProject, []int64{2})
 		scope := f.scope(t, attemptProject, f.admin, true)
 		if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 			_, err := reviews.PublishExecutionQueue(ctx, tx, scope, []int64{2}, []int64{2}, 0)

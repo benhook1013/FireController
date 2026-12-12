@@ -2,9 +2,10 @@ package cli
 
 import (
 	"context"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"strconv"
 	"strings"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 type reviewOperationStatusInvocation struct {

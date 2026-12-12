@@ -3,6 +3,7 @@ package mcpadapter
 import (
 	"bytes"
 	"encoding/json"
+
 	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 

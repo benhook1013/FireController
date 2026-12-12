@@ -487,8 +487,6 @@ func (m *Manager) attempt(parent context.Context) error {
 	return m.maintainCarrying(parent, carryKeeperWarning)
 }
 
-func (m *Manager) maintain(parent context.Context) error { return m.maintainCarrying(parent, false) }
-
 // maintainCarrying runs one maintenance pass. carryKeeperWarning keeps a
 // keeper set aside earlier in the same attempt reported even when this pass
 // is clean; a later attempt's clean pass clears it.
@@ -541,12 +539,6 @@ func (m *Manager) maintainCarrying(parent context.Context, carryKeeperWarning bo
 	return nil
 }
 
-// A returned transaction error does not prove rollback. Recover only an exact
-// committed row plus its atomic success record; otherwise preserve the bundle.
-func (m *Manager) registerCreated(ctx context.Context, b createdBundle, started string) error {
-	return m.registerCreatedCarrying(ctx, b, started, false)
-}
-
 func (m *Manager) registerCreatedCarrying(ctx context.Context, b createdBundle, started string, carryKeeperWarning bool) error {
 	current, err := os.Lstat(b.Path)
 	if err != nil || b.owned == nil || !os.SameFile(b.owned, current) || !current.IsDir() || current.Mode()&os.ModeSymlink != 0 || filepath.Dir(b.Path) != m.config.Destination || b.SourceInstanceID != m.store.InstanceID() || b.manifest.ID != b.ID || b.manifest.SourceInstanceID != b.SourceInstanceID || !digest.MatchString(b.hash) {
@@ -588,3 +580,11 @@ func (m *Manager) registerCreatedCarrying(ctx context.Context, b createdBundle, 
 	}
 	return nil
 }
+
+// A returned transaction error does not prove rollback. Recover only an exact
+// committed row plus its atomic success record; otherwise preserve the bundle.
+func (m *Manager) registerCreated(ctx context.Context, b createdBundle, started string) error {
+	return m.registerCreatedCarrying(ctx, b, started, false)
+}
+
+func (m *Manager) maintain(parent context.Context) error { return m.maintainCarrying(parent, false) }

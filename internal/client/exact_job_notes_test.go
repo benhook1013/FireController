@@ -1,9 +1,10 @@
 package client_test
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func TestNotesExactJobIgnoresWorkerResponseConstraint(t *testing.T) {

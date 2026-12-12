@@ -2,12 +2,13 @@ package server_test
 
 import (
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func TestBrowserProjectSwitchHTTPOptInLegacyIsolationAndNoEffects(t *testing.T) {

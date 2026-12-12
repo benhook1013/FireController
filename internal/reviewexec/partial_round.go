@@ -40,6 +40,6 @@ func finalizableEvidence(ctx context.Context, q EvidenceQuery, evidence ReviewEv
 	if err != nil || !usablePartialOperation(operation) {
 		return false, err
 	}
-	proof, _, _, err := deriveComparisonProofFromOperation(ctx, q, evidence.ProjectID, evidence.OperationID, "2", operation)
+	proof, _, _, err := deriveComparisonProofFromOperation(ctx, q, evidence.ProjectID, evidence.OperationID, operation)
 	return proof.evidence == evidence.ID, err
 }

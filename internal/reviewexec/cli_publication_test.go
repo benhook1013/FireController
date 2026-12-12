@@ -281,33 +281,12 @@ func TestPublishEvidenceNilMetadataPreservesCurrentFactsWithoutHTTP(t *testing.T
 }
 
 func TestPublishEvidenceNilMetadataMissingCurrentPullRefusesAtomically(t *testing.T) {
-	for _, mode := range []string{"unconfigured", "current-other-pull", "historical-target-only"} {
-		t.Run(mode, func(t *testing.T) {
-			f, a, evidence := cliPublicationFixture(t, 2, "completed")
-			if mode != "unconfigured" {
-				revision := int64(0)
-				var retired []reviews.RetiredPull
-				if mode == "historical-target-only" {
-					if _, err := f.e.PublishEvidence(context.Background(), attemptProject, evidence.ID, cliPublicationPull(2)); err != nil {
-						t.Fatal(err)
-					}
-					revision = 1
-					retired = []reviews.RetiredPull{{Number: 2, Reason: "superseded"}}
-				}
-				other := projectionPull(1)
-				other.State = "merged"
-				w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "current-without-target", encoded(reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: evidence.Anchor.RepositoryID, Source: "synthetic-import", ObservedAt: stamp(), Queue: []reviews.PullInput{other}, Retired: retired}))
-				if w.Code != 201 {
-					t.Fatalf("fixture import: %d %s", w.Code, w.Body.String())
-				}
-			}
-			state, digest := adjudicationState(t, f, a), projectionDigest(t, f, "")
-			receipt, err := f.e.PublishEvidence(context.Background(), attemptProject, evidence.ID, nil)
-			attemptCode(t, err, "review_projection_missing")
-			if receipt != (reviews.Receipt{}) || adjudicationState(t, f, a) != state || projectionDigest(t, f, "") != digest {
-				t.Fatal("missing current target invented metadata or emitted effects")
-			}
-		})
+	f, a, evidence := cliPublicationFixture(t, 2, "completed")
+	state, digest := adjudicationState(t, f, a), projectionDigest(t, f, "")
+	receipt, err := f.e.PublishEvidence(context.Background(), attemptProject, evidence.ID, nil)
+	attemptCode(t, err, "review_projection_missing")
+	if receipt != (reviews.Receipt{}) || adjudicationState(t, f, a) != state || projectionDigest(t, f, "") != digest {
+		t.Fatal("missing current target invented metadata or emitted effects")
 	}
 }
 

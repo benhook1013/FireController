@@ -166,7 +166,7 @@ func TestRunSelectionContentionCompletionRechecksCurrentBinding(t *testing.T) {
 			} else {
 				previous := int64(1)
 				c := Configuration{ExpectedRevision: &previous, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{2, 4}, Channels: []string{"cli", "hosted"}, Paused: true}
-				if _, err := tx.ExecContext(t.Context(), `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,2,?)`, attemptProject, encoded(c)); err != nil {
+				if err := insertExecutionConfiguration(t.Context(), tx, attemptProject, 2, c); err != nil {
 					t.Fatal(err)
 				}
 				reason = "configuration_changed"

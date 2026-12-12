@@ -2,12 +2,13 @@ package mcpadapter_test
 
 import (
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/profile"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
 )
 
 func TestRefreshIDDiagnosticNamesFormatBeforeCredentialsOrNetwork(t *testing.T) {

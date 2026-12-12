@@ -3,14 +3,15 @@ package cli_test
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
-	"github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
+	"github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 
 	"github.com/FireController-FireDevOps/FireController/internal/cli"
 )

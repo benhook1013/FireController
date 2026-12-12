@@ -3,15 +3,16 @@ package mcpadapter_test
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
-	"github.com/FireController-FireDevOps/FireController/internal/profile"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/profile"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func TestQueueChangeMCPOrdinaryWriterAndLostResponse(t *testing.T) {

@@ -425,12 +425,6 @@ func (e *Engine) lifecycleBinding(ctx context.Context, tx *sql.Tx, target lifecy
 	return visible, nil
 }
 
-// Use the final branch's required-check authority without replacing the actual
-// PR comparison. A stacked result never claims a hypothetical final merge ran.
-func observeLifecycleCIGate(ctx context.Context, reader TargetReader, plan SourcePlan) (reviewprovider.CIObservation, string, error) {
-	return observeLifecycleCIGateWithCohort(ctx, reader, plan, nil)
-}
-
 func observeLifecycleCIGateWithCohort(ctx context.Context, reader TargetReader, plan SourcePlan, cohort *reviewprovider.CIGateCohort) (reviewprovider.CIObservation, string, error) {
 	var observation reviewprovider.CIObservation
 	gate := plan.Repository.DefaultBranch
@@ -478,4 +472,10 @@ func lifecycleCIWorkflowActive(o reviewprovider.CIObservation) bool {
 		}
 	}
 	return false
+}
+
+// Use the final branch's required-check authority without replacing the actual
+// PR comparison. A stacked result never claims a hypothetical final merge ran.
+func observeLifecycleCIGate(ctx context.Context, reader TargetReader, plan SourcePlan) (reviewprovider.CIObservation, string, error) {
+	return observeLifecycleCIGateWithCohort(ctx, reader, plan, nil)
 }

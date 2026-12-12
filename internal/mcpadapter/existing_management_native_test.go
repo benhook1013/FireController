@@ -1,12 +1,13 @@
 package mcpadapter_test
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/client"
-	"github.com/FireController-FireDevOps/FireController/internal/publicsite"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/publicsite"
 )
 
 func TestExistingManagementOfficialSDKNativePublicationAndCurrentAuthority(t *testing.T) {

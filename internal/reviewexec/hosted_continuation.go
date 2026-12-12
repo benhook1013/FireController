@@ -26,9 +26,6 @@ type hostedContinuation struct {
 
 const continuationColumns = `root_attempt,project_id,root_operation,release_revision,capture_sha256,anchor_json,scheduling_revision,configuration_revision,policy_revision,accepted_sequence,not_before,coalesce(child_selection,''),coalesce(child_operation,'')`
 
-func hostedContinuationSchema(ctx context.Context, s *core.Store) error {
-	return s.EnsureSchema(ctx, "review_hosted_continuations", []string{`CREATE TABLE review_hosted_continuations(root_attempt TEXT PRIMARY KEY REFERENCES review_execution_attempts(id),project_id TEXT NOT NULL REFERENCES projects(id),root_operation TEXT NOT NULL UNIQUE REFERENCES review_operations(id),release_revision INTEGER NOT NULL CHECK(release_revision>2),capture_sha256 TEXT NOT NULL,anchor_json TEXT NOT NULL,scheduling_revision INTEGER NOT NULL CHECK(scheduling_revision>0),configuration_revision INTEGER NOT NULL CHECK(configuration_revision>0),policy_revision INTEGER NOT NULL CHECK(policy_revision>0),accepted_sequence INTEGER NOT NULL CHECK(accepted_sequence>0),not_before TEXT NOT NULL,child_selection TEXT UNIQUE REFERENCES review_selections(id),child_operation TEXT UNIQUE REFERENCES review_operations(id),CHECK(child_operation IS NULL OR child_selection IS NOT NULL))`})
-}
 func scanContinuation(row interface{ Scan(...any) error }) (*hostedContinuation, error) {
 	c := new(hostedContinuation)
 	err := row.Scan(&c.Root, &c.Project, &c.Operation, &c.Revision, &c.Capture, &c.AnchorJSON, &c.Scheduling, &c.Configuration, &c.Policy, &c.Event, &c.Due, &c.Selection, &c.Child)

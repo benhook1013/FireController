@@ -7,18 +7,12 @@ import (
 )
 
 func (w *historySnapshotWrite) pull(ctx context.Context, tx *sql.Tx, number int64, position int, body []any) error {
-	active, err := w.useCanonicalQueue(ctx, tx)
-	if err != nil {
-		return err
-	}
 	spec := historyPullRecord
-	if active {
-		if len(body) != len(spec.body) || (body[13] != int64(0) && body[13] != int64(1)) {
-			return historyInconsistent()
-		}
-		w.queueCandidates[number] = workspaceQueueCandidate{position: position, selected: body[13] == int64(1)}
-		spec, body = historyPullFactsRecord, body[:len(historyPullFactsRecord.body)]
+	if len(body) != len(spec.body) || (body[13] != int64(0) && body[13] != int64(1)) {
+		return historyInconsistent()
 	}
+	w.queueCandidates[number] = workspaceQueueCandidate{position: position, selected: body[13] == int64(1)}
+	spec, body = historyPullFactsRecord, body[:len(historyPullFactsRecord.body)]
 	version, err := w.version(ctx, tx, spec, []any{number}, body, false)
 	if err != nil {
 		return err
@@ -26,13 +20,7 @@ func (w *historySnapshotWrite) pull(ctx context.Context, tx *sql.Tx, number int6
 	return w.membership(ctx, tx, spec, []any{number}, version, []any{position})
 }
 func (w *historySnapshotWrite) retired(ctx context.Context, tx *sql.Tx, number int64, position int, reason string) error {
-	active, err := w.useCanonicalQueue(ctx, tx)
-	if err != nil {
-		return err
-	}
-	if active {
-		w.queueRetired[number] = true
-	}
+	w.queueRetired[number] = true
 	version, err := w.version(ctx, tx, historyRetiredRecord, []any{number}, []any{reason}, false)
 	if err != nil {
 		return err
@@ -43,13 +31,7 @@ func (w *historySnapshotWrite) retired(ctx context.Context, tx *sql.Tx, number i
 // A full observation is an explicit complete bounded replacement of current
 // membership. Immutable bodies remain retained across omissions and returns.
 func (w *historySnapshotWrite) observation(ctx context.Context, tx *sql.Tx, req ObservationRequest) error {
-	active, err := w.useCanonicalQueue(ctx, tx)
-	if err != nil {
-		return err
-	}
-	if active {
-		w.queueOverride = observationQueue(req.Queue)
-	}
+	w.queueOverride = observationQueue(req.Queue)
 	// A Delivery observation cannot itself introduce worker reports. Use the
 	// indexed incoming pull set to identify whether any prior current report
 	// requires the worker-preservation read. All writes remain in this snapshot.

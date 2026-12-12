@@ -2,11 +2,12 @@ package offsite
 
 import (
 	"context"
-	"github.com/FireController-FireDevOps/FireController/internal/backupphase"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/backupphase"
 )
 
 func batchTestLeasePath(t *testing.T) string {

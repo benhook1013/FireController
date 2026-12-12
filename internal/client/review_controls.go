@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"math"
 	"net/http"
 	"strconv"
@@ -13,6 +12,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 
 	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )

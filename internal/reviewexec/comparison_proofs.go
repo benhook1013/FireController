@@ -26,16 +26,12 @@ type comparisonWriter interface {
 // Evaluate exactly one native operation using the same retained authority as
 // the former all-history comparison loop. Missing capture remains an obligation.
 func deriveComparisonProof(ctx context.Context, q EvidenceQuery, project, id string) (comparisonProof, error) {
-	return deriveComparisonProofForVersion(ctx, q, project, id, "2")
-}
-
-func deriveComparisonProofForVersion(ctx context.Context, q EvidenceQuery, project, id, version string) (comparisonProof, error) {
-	return deriveComparisonProofWithOccupancy(ctx, q, project, id, version, nil)
+	return deriveComparisonProofWithOccupancy(ctx, q, project, id, nil)
 }
 
 // When requested, derive occupancy from the same fully validated capture and
 // adjudication already read in this transaction. Avoid a second decode.
-func deriveComparisonProofWithOccupancy(ctx context.Context, q EvidenceQuery, project, id, version string, occupied *bool) (comparisonProof, error) {
+func deriveComparisonProofWithOccupancy(ctx context.Context, q EvidenceQuery, project, id string, occupied *bool) (comparisonProof, error) {
 	if occupied != nil {
 		*occupied = false
 	}
@@ -46,7 +42,7 @@ func deriveComparisonProofWithOccupancy(ctx context.Context, q EvidenceQuery, pr
 	if err != nil {
 		return comparisonProof{}, err
 	}
-	proof, evidence, state, err := deriveComparisonProofFromOperation(ctx, q, project, id, version, operation)
+	proof, evidence, state, err := deriveComparisonProofFromOperation(ctx, q, project, id, operation)
 	if err == nil && occupied != nil && proof.evidence != "" {
 		*occupied = !state.Finalized && evidence.Capture.Review.Complete && evidence.Capture.Review.Outcome == "completed"
 	}
@@ -57,7 +53,7 @@ func deriveComparisonProofWithOccupancy(ctx context.Context, q EvidenceQuery, pr
 // transaction. Return the evidence already validated during derivation so a
 // snapshot-only caller need not deserialize and validate it a second time.
 // Nothing survives this synchronous call or is shared across operations.
-func deriveComparisonProofFromOperation(ctx context.Context, q EvidenceQuery, project, id, version string, operation Operation) (comparisonProof, ReviewEvidence, ReviewAdjudication, error) {
+func deriveComparisonProofFromOperation(ctx context.Context, q EvidenceQuery, project, id string, operation Operation) (comparisonProof, ReviewEvidence, ReviewAdjudication, error) {
 	var evidence ReviewEvidence
 	var state ReviewAdjudication
 	if !identifier.MatchString(project) || !identifier.MatchString(id) || operation.ID != id || operation.ProjectID != project {
@@ -115,7 +111,7 @@ func deriveComparisonProofFromOperation(ctx context.Context, q EvidenceQuery, pr
 	if partial && !usablePartialCapture(evidence.Capture) {
 		return proof, evidence, state, adjudicationStorageError()
 	}
-	ready, err := coverageProof(ctx, q, evidence, state, operation.Channel, version == "1", partial)
+	ready, err := coverageProof(ctx, q, evidence, state, operation.Channel, partial)
 	if err != nil {
 		return proof, evidence, state, err
 	}
@@ -189,10 +185,6 @@ func validateComparisonProofSet(ctx context.Context, q EvidenceQuery) error {
 // ValidateComparisonProofs is full read-only maintenance validation, not a
 // per-command scan. Re-derive credit from actual journals, captures and routes.
 func ValidateComparisonProofs(ctx context.Context, q EvidenceQuery) error {
-	var version string
-	if err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_comparison'`).Scan(&version); err != nil || version != "1" && version != "2" {
-		return adjudicationStorageError()
-	}
 	if err := validateComparisonProofSet(ctx, q); err != nil {
 		return err
 	}
@@ -219,7 +211,7 @@ func ValidateComparisonProofs(ctx context.Context, q EvidenceQuery) error {
 			return err
 		}
 		for _, stored := range page {
-			actual, err := deriveComparisonProofForVersion(ctx, q, stored.project, stored.operation, version)
+			actual, err := deriveComparisonProof(ctx, q, stored.project, stored.operation)
 			if err != nil {
 				return err
 			}

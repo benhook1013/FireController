@@ -18,9 +18,6 @@ import (
 func roundFixture(t *testing.T) *attemptFixture {
 	t.Helper()
 	f := newAttemptFixture(t)
-	if err := EnsureRoundSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
 	f.configure(t, attemptProject, "test-capability", 0, false)
 	return f
 }
@@ -65,7 +62,7 @@ func roundTables(t *testing.T, f *attemptFixture, exceptEvent ...int64) string {
 			query += ` WHERE sequence != ?`
 			args = append(args, exceptEvent[0])
 		}
-		rows, err := f.store.DB().Query(query+` ORDER BY rowid`, args...)
+		rows, err := f.store.DB().Query(query, args...)
 		if err != nil {
 			t.Fatal(err)
 		}

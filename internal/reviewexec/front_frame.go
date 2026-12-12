@@ -6,10 +6,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"log/slog"
 	"slices"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"github.com/FireController-FireDevOps/FireController/internal/strictjson"

@@ -187,7 +187,7 @@ func (f *importFixture) snapshot(skipReceipts bool) map[string]string {
 		if skipReceipts && table == "receipts" {
 			continue
 		}
-		rows, err := f.store.DB().Query("SELECT * FROM " + table + " ORDER BY rowid")
+		rows, err := f.store.DB().Query("SELECT * FROM " + table)
 		if err != nil {
 			f.t.Fatal(err)
 		}

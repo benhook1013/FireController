@@ -11,23 +11,8 @@ import (
 	"github.com/FireController-FireDevOps/FireController/internal/inbox"
 )
 
-// NotificationSchemaSQL owns current worker preferences, independently of the
-// immutable review-history schema and its expensive startup backfill.
-func NotificationSchemaSQL() []string {
-	return []string{`CREATE TABLE review_pr_followers (
- project_id TEXT NOT NULL REFERENCES projects(id),
- pull_number INTEGER NOT NULL CHECK(pull_number BETWEEN 1 AND 2147483647),
- worker_id TEXT NOT NULL,
- mode TEXT NOT NULL CHECK(mode IN ('auto','follow','muted')),
- revision INTEGER NOT NULL CHECK(revision>=1),
- updated_at TEXT NOT NULL,
- PRIMARY KEY(project_id,pull_number,worker_id),
- FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id)
-);`}
-}
-
 func EnsureNotificationSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, "review_notifications", NotificationSchemaSQL())
+	return store.EnsureSchema(ctx, "review_notifications")
 }
 
 type Following struct {

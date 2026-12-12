@@ -2,12 +2,13 @@ package client_test
 
 import (
 	"errors"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func TestOverloadedReadPreservesSafeTransientRecoveryWithoutChangingIdentity(t *testing.T) {

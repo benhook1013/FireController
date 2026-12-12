@@ -163,18 +163,6 @@ type pendingSchedulingCandidate struct {
 	channel, reason string
 }
 
-func (e *Engine) pendingCandidates(ctx context.Context) ([]pendingCandidateID, error) {
-	candidates, err := e.pendingSchedulingCandidates(ctx, true)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]pendingCandidateID, 0, len(candidates))
-	for _, candidate := range candidates {
-		ids = append(ids, candidate.pendingCandidateID)
-	}
-	return ids, nil
-}
-
 // Bound quota prefiltering independently for each account and for the whole
 // scan. A lookup that cannot finish is not evidence of an account hold.
 const (
@@ -1023,4 +1011,16 @@ func (e *Engine) persistAdvance(a Attempt, state, reason, externalID string, ref
 		}
 	}
 	return Attempt{}, persistenceFailureAt("outcome_write", nil, a.OperationID, a.ID)
+}
+
+func (e *Engine) pendingCandidates(ctx context.Context) ([]pendingCandidateID, error) {
+	candidates, err := e.pendingSchedulingCandidates(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]pendingCandidateID, 0, len(candidates))
+	for _, candidate := range candidates {
+		ids = append(ids, candidate.pendingCandidateID)
+	}
+	return ids, nil
 }

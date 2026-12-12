@@ -1,8 +1,9 @@
 package reviewruntime
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprocess"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprocess"
 )
 
 func TestCaptureExitProofDurableAndLegacyUnchanged(t *testing.T) {

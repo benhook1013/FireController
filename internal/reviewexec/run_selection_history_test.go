@@ -47,59 +47,6 @@ func selectionHistoryFixture(t *testing.T, queue []int64, merged int64) *attempt
 	return f
 }
 
-func TestQueueMembershipMigrationRetainsEnrollmentsWithoutObservedMetadata(t *testing.T) {
-	f := schedulingFixtureWithQueue(t, []int64{2, 4})
-	if err := reviews.EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	mux := http.NewServeMux()
-	reviews.Register(mux, f.store)
-	f.handler = mux
-	if err := reviews.MigrateQueueMembership(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	var queue reviews.QueueResponse
-	projectionRead(t, f, "/queue", &queue)
-	if len(queue.Items) != 2 || queue.Items[0].Number != 2 || queue.Items[1].Number != 4 {
-		t.Fatal("missing configuration-only memberships", queue.Items)
-	}
-	for _, pull := range queue.Items {
-		if pull.State != "unknown" || pull.HeadSHA != "" || pull.RunCount != 0 {
-			t.Fatal("migration invented observed metadata", pull)
-		}
-	}
-	if err := reviews.ValidateHistoryReferences(t.Context(), f.store.DB()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestQueueMembershipMigrationHonorsRetirementsWithoutPullFacts(t *testing.T) {
-	f := selectionHistoryFixture(t, []int64{2, 4}, 0)
-	merged := projectionPull(9)
-	merged.State = "merged"
-	request := reviews.ObservationRequest{
-		ExpectedRevision: adjudicationRevision(1), RepositoryID: 801,
-		Source: "retained-history", ObservedAt: "2026-01-02T00:00:00Z",
-		Queue:   []reviews.PullInput{projectionPull(2), merged},
-		Retired: []reviews.RetiredPull{{Number: 4, Reason: "defunct"}},
-	}
-	w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "replace-history", encoded(request))
-	if w.Code != http.StatusCreated {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	if err := reviews.MigrateQueueMembership(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if got := frontRead(t, f).Queue; !slices.Equal(got, []int64{2, 9}) {
-		t.Fatal("reconciliation lost merged history or restored a retired member", got)
-	}
-	var queue reviews.QueueResponse
-	projectionRead(t, f, "/queue", &queue)
-	if len(queue.Items) != 2 || queue.Items[0].Number != 2 || queue.Items[1].Number != 9 {
-		t.Fatal("current API diverged from reconciliation", queue.Items)
-	}
-}
-
 func TestRunSelectionKnownMergedPrefixAndInterleavedPausedDonorsUseNoCalls(t *testing.T) {
 	for _, channel := range []string{"cli", "hosted"} {
 		t.Run(channel, func(t *testing.T) {
@@ -323,45 +270,6 @@ func TestRunSelectionPausedActualParentsStillAcquired(t *testing.T) {
 	}
 }
 
-func TestRunSelectionRetainedMergedStillChecksSourceObligations(t *testing.T) {
-	f := selectionHistoryFixture(t, []int64{1, 2}, 2)
-	if err := reviews.MigrateQueueMembership(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	schedulingCLIEnable(t, f, 0, true)
-	planningBasis := func() string {
-		t.Helper()
-		var basis string
-		err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-			c, _, err := readConfiguration(ctx, tx, attemptProject)
-			if err != nil {
-				return err
-			}
-			basis, _, err = automaticPlanningBasisChannel(ctx, tx, attemptProject, c, "", "cli")
-			return err
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return basis
-	}
-	before := planningBasis()
-	integrationImportHold(t, f, 1)
-	if after := planningBasis(); before == after {
-		t.Fatal("a new source obligation on a merged member did not invalidate automatic planning")
-	}
-	receipt, _ := selectionEnqueue(t, f, "merged-obligations", "cli", nil)
-	reader := &refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) {
-		t.Error("merged obligation caused provider refresh")
-		return reviewprovider.Pull{}, nil
-	}}
-	selectionNext(t, f, reader)
-	got := selectionRead(t, f, receipt.ID)
-	if got.State != "held" || got.Reason != "source_obligations_pending" || reader.calls.Load() != 1 {
-		t.Fatal(got, reader.calls.Load())
-	}
-}
-
 func TestRunHistoryCurrentAllowsUnrelatedEvidence(t *testing.T) {
 	f := selectionHistoryFixture(t, []int64{1}, 1)
 	err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
@@ -503,5 +411,41 @@ func TestRunSelectionKnownLiveHintNeverReusesStaleSource(t *testing.T) {
 				t.Fatal("known-live suffix fetched speculatively", seen)
 			}
 		})
+	}
+}
+
+func TestRunSelectionRetainedMergedStillChecksSourceObligations(t *testing.T) {
+	f := selectionHistoryFixture(t, []int64{1, 2}, 2)
+	schedulingCLIEnable(t, f, 0, true)
+	planningBasis := func() string {
+		t.Helper()
+		var basis string
+		err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			c, _, err := readConfiguration(ctx, tx, attemptProject)
+			if err != nil {
+				return err
+			}
+			basis, _, err = automaticPlanningBasisChannel(ctx, tx, attemptProject, c, "", "cli")
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return basis
+	}
+	before := planningBasis()
+	integrationImportHold(t, f, 1)
+	if after := planningBasis(); before == after {
+		t.Fatal("a new source obligation on a merged member did not invalidate automatic planning")
+	}
+	receipt, _ := selectionEnqueue(t, f, "merged-obligations", "cli", nil)
+	reader := &refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) {
+		t.Error("merged obligation caused provider refresh")
+		return reviewprovider.Pull{}, nil
+	}}
+	selectionNext(t, f, reader)
+	got := selectionRead(t, f, receipt.ID)
+	if got.State != "held" || got.Reason != "source_obligations_pending" || reader.calls.Load() != 1 {
+		t.Fatal(got, reader.calls.Load())
 	}
 }

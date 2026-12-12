@@ -1,14 +1,5 @@
 package reviewexec
 
-import (
-	"context"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
-)
-
-func EnsureSelectionSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, "review_selection", SelectionSchemaSQL())
-}
-
 // SelectionSchemaSQL returns an independent canonical DDL slice.
 func SelectionSchemaSQL() []string {
 	return []string{

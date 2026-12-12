@@ -55,7 +55,10 @@ func TestSourceStatusCASPreservesHistoryConcurrentEvidenceAndOrder(t *testing.T)
 		t.Fatal("old history changed")
 	}
 	var position int
-	if err := f.store.DB().QueryRow(`SELECT position FROM review_current_pulls WHERE project_id=? AND number=1`, f.project).Scan(&position); err != nil || position != 1 {
+	if err := f.store.DB().QueryRow(`SELECT q.key FROM review_workspace w
+ JOIN review_queue_snapshots qs ON qs.project_id=w.project_id AND qs.snapshot_id=w.snapshot_id
+ JOIN review_queue_versions qv ON qv.project_id=qs.project_id AND qv.id=qs.queue_version
+ CROSS JOIN json_each(qv.queue_json) q WHERE w.project_id=? AND q.value=1`, f.project).Scan(&position); err != nil || position != 1 {
 		t.Fatal("concurrent order changed", position, err)
 	}
 	counts := historyTableCounts(t, f)

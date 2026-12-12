@@ -255,7 +255,7 @@ func TestSubagentReportFollowsPullThroughDeliveryPlacement(t *testing.T) {
 		}
 		var selected, complete bool
 		var runs int64
-		if err := f.store.DB().QueryRow(`SELECT v.delivery_selected,v.run_count,v.complete FROM review_current_pulls c JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision WHERE c.project_id=? AND c.number=7`, f.project).Scan(&selected, &runs, &complete); err != nil || selected != wantSelected || runs != wantRuns || complete != wantSelected {
+		if err := f.store.DB().QueryRow(`SELECT EXISTS(SELECT 1 FROM review_workspace w JOIN review_queue_snapshots qs ON qs.project_id=w.project_id AND qs.snapshot_id=w.snapshot_id JOIN review_queue_versions qv ON qv.project_id=qs.project_id AND qv.id=qs.queue_version CROSS JOIN json_each(qv.queue_json) q WHERE w.project_id=v.project_id AND q.value=v.number),v.run_count,v.complete FROM review_current_pulls c JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision WHERE c.project_id=? AND c.number=7`, f.project).Scan(&selected, &runs, &complete); err != nil || selected != wantSelected || runs != wantRuns || complete != wantSelected {
 			t.Fatalf("Delivery=%v runs=%d complete=%v, want %v, %d, %v; err=%v", selected, runs, complete, wantSelected, wantRuns, wantSelected, err)
 		}
 		assertCurrentSummaryReduction(t, f, 7)

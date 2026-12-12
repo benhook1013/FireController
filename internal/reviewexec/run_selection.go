@@ -467,14 +467,10 @@ func AbandonReviewRuns(ctx context.Context, tx *sql.Tx, at time.Time) (int64, er
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	present, err := restoredDomain(ctx, tx, "review_selection", "review_selections", "1")
-	if err != nil || !present {
-		return 0, err
-	}
 	if at.IsZero() {
 		return 0, runUnavailable()
 	}
-	if err = ValidateSelectionSnapshot(ctx, tx); err != nil {
+	if err := ValidateSelectionSnapshot(ctx, tx); err != nil {
 		return 0, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT project_id,id FROM review_selections WHERE state IN ('queued','selecting') ORDER BY id LIMIT 10001`)

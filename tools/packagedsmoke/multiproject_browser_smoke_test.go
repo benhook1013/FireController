@@ -6,8 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
-	"github.com/FireController-FireDevOps/FireController/internal/server"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +15,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/server"
 )
 
 // TestPackagedMultiProjectBrowserSmoke checks real rendered multiproject-data and

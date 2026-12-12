@@ -49,13 +49,10 @@ func TestRetentionFirstAndRepeatCadence(t *testing.T) {
 				if err = jobs.EnsureSchema(t.Context(), store); err != nil {
 					t.Fatal(err)
 				}
-				if err = store.EnsureIncrementalVacuum(t.Context()); err != nil {
-					t.Fatal(err)
-				}
-				// Omitting the diagnostics table produces a genuine failed phase
+				// Dropping the diagnostics table produces a genuine failed phase
 				// that still completes and records a report.
-				if !tc.failPass {
-					if _, err = store.DB().Exec(`CREATE TABLE review_selection_decision_history(sequence INTEGER PRIMARY KEY,last_seen_at TEXT NOT NULL)`); err != nil {
+				if tc.failPass {
+					if _, err = store.DB().Exec(`DROP TABLE review_selection_decision_history`); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -234,7 +231,7 @@ func TestRetentionDiagnosticsExactCutoffAndDryRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	if _, err = store.DB().Exec(`CREATE TABLE review_selection_decision_history(sequence INTEGER PRIMARY KEY,last_seen_at TEXT NOT NULL)`); err != nil {
+	if _, err = store.DB().Exec(`DROP TABLE IF EXISTS review_selection_decision_history; CREATE TABLE review_selection_decision_history(sequence INTEGER PRIMARY KEY,last_seen_at TEXT NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
 	base := time.Date(2026, 11, 19, 0, 0, 0, 0, time.UTC)
@@ -269,7 +266,7 @@ func TestRetentionDiagnosticsExactCutoffAndDryRun(t *testing.T) {
 	}
 }
 
-func TestRetentionVacuumConversionOnceAndReclamation(t *testing.T) {
+func TestRetentionVacuumReclamation(t *testing.T) {
 	store, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatal(err)
@@ -283,11 +280,8 @@ func TestRetentionVacuumConversionOnceAndReclamation(t *testing.T) {
 		}
 		return n
 	}
-	if got := mode(); got != 0 {
-		t.Fatal("fixture did not start in normal mode", got)
-	}
-	if err = store.EnsureIncrementalVacuum(t.Context()); err != nil || mode() != 2 {
-		t.Fatal(err)
+	if got := mode(); got != 2 {
+		t.Fatal("a new database is not in incremental auto-vacuum mode", got)
 	}
 	if _, err = store.DB().Exec(`CREATE TABLE synthetic_free_space(x BLOB);
 WITH RECURSIVE n(k) AS (VALUES(1) UNION ALL SELECT k+1 FROM n WHERE k<64)
@@ -306,9 +300,6 @@ DELETE FROM synthetic_free_space`); err != nil {
 	before := pages()
 	if before < 2000 {
 		t.Fatal("fixture did not create a multi-step freelist", before)
-	}
-	if err = store.EnsureIncrementalVacuum(t.Context()); err != nil || pages() != before {
-		t.Fatal("startup repeated conversion", err)
 	}
 	if err = reclaim(t.Context(), &pass{store: store}); err != nil || pages() != 0 {
 		t.Fatal("not fully reclaimed", err)

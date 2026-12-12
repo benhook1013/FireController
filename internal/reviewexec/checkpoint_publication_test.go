@@ -7,12 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func checkpointFixture(t *testing.T, count int) (*attemptFixture, Attempt, string) {

@@ -2,10 +2,11 @@ package reviewexec
 
 import (
 	"errors"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func TestFixBatchConflictIdentifiesStoredSHAAndRetainsAtomicRecovery(t *testing.T) {

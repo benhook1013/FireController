@@ -77,7 +77,7 @@ func TestAuthenticatedEnabledPublicationSlugResolution(t *testing.T) {
 	second := require(t, request(f.handler, "POST", "/api/v1/projects", f.admin, "publication-alias-two", "", `{"name":"Second","repository":"owner/two","handle":"second"}`), 200)
 	firstID := first["id"].(string)
 	secondID := second["id"].(string)
-	if _, err := f.store.DB().Exec(`CREATE TABLE project_publications (
+	if _, err := f.store.DB().Exec(`DROP TABLE project_publications; CREATE TABLE project_publications (
  project_id TEXT PRIMARY KEY NOT NULL,
  revision INTEGER NOT NULL,
  slug TEXT NOT NULL UNIQUE,

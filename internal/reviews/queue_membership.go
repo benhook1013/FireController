@@ -11,38 +11,8 @@ import (
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
-// A membership version is shared by execution configuration and workspace
-// snapshots. References are immutable; only the version owns its ordered PRs.
-func QueueMembershipSchemaSQL() []string {
-	return []string{
-		`CREATE TABLE review_queue_versions (
- project_id TEXT NOT NULL REFERENCES projects(id),
- id TEXT NOT NULL CHECK(length(id)=64),
- queue_json TEXT NOT NULL CHECK(json_valid(queue_json) AND json_type(queue_json)='array'),
- PRIMARY KEY(project_id,id)
-);`,
-		`CREATE TABLE review_queue_snapshots (
- project_id TEXT NOT NULL,
- snapshot_id TEXT NOT NULL,
- queue_version TEXT NOT NULL,
- PRIMARY KEY(project_id,snapshot_id),
- FOREIGN KEY(project_id,snapshot_id) REFERENCES review_snapshots(project_id,snapshot_id) ON DELETE CASCADE,
- FOREIGN KEY(project_id,queue_version) REFERENCES review_queue_versions(project_id,id)
-);`,
-		`CREATE INDEX review_queue_snapshot_versions ON review_queue_snapshots(project_id,queue_version,snapshot_id)`,
-	}
-}
-
 func EnsureQueueMembershipSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, "review_queue_membership", QueueMembershipSchemaSQL())
-}
-
-const queueMembershipActiveKey = "review_queue_membership:active"
-
-func QueueMembershipActive(ctx context.Context, q HistoryQuery) (bool, error) {
-	var active bool
-	err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM metadata WHERE key=? AND value='1')", queueMembershipActiveKey).Scan(&active)
-	return active, err
+	return store.EnsureSchema(ctx, "review_queue_membership")
 }
 
 // RetainQueueMembership deduplicates immutable orders within a project.
@@ -87,10 +57,6 @@ func LinkQueueSnapshot(ctx context.Context, q queueMembershipWriter, project, sn
 // StoredQueueConfiguration replaces the wire queue array with its version
 // reference. JSON field order stays stable for the historic config decoders.
 func StoredQueueConfiguration(ctx context.Context, q queueMembershipQueryWriter, project, wire string, numbers []int64) (string, error) {
-	active, err := QueueMembershipActive(ctx, q)
-	if err != nil || !active {
-		return wire, err
-	}
 	version, err := RetainQueueMembership(ctx, q, project, numbers)
 	if err != nil {
 		return "", err
@@ -116,12 +82,8 @@ func ResolveQueueConfiguration(ctx context.Context, q HistoryQuery, project, bod
 	if _, err := hex.DecodeString(version); err != nil {
 		return body, nil
 	}
-	active, err := QueueMembershipActive(ctx, q)
-	if err != nil || !active {
-		return body, err
-	}
 	var restored string
-	err = q.QueryRowContext(ctx, `SELECT json_set(?, '$.queue', json(queue_json)) FROM review_queue_versions
+	err := q.QueryRowContext(ctx, `SELECT json_set(?, '$.queue', json(queue_json)) FROM review_queue_versions
  WHERE project_id=? AND id=?`, body, project, version).Scan(&restored)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", historyInconsistent()

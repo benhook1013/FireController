@@ -15,15 +15,13 @@ import (
 
 type obligationCountingQuery struct {
 	*sql.DB
-	source, domain, project, originals, targets, resolutions int
+	source, project, originals, targets, resolutions int
 }
 
 func (q *obligationCountingQuery) count(query string) {
 	switch {
 	case strings.Contains(query, "SELECT repository_id,snapshot_sha256,revision FROM review_adoption_sources"):
 		q.source++
-	case strings.Contains(query, "schema:review_adoption_obligations"):
-		q.domain++
 	case strings.Contains(query, "SELECT github_repository_id FROM projects"):
 		q.project++
 	case strings.Contains(query, "SELECT id,project_id,namespace,source_revision"):
@@ -59,8 +57,8 @@ func TestReadFactsNamespaceCacheChecksEveryOriginalAndRefreshesNextCall(t *testi
 	if err != nil || facts.Open != 140 {
 		t.Fatal("scoped facts", facts, err)
 	}
-	if q.source != 2 || q.project != 2 || q.domain != 3 {
-		t.Fatalf("namespace validation repeated per original: source=%d project=%d domain=%d", q.source, q.project, q.domain)
+	if q.source != 2 || q.project != 2 {
+		t.Fatalf("namespace validation repeated per original: source=%d project=%d", q.source, q.project)
 	}
 	if q.originals != 140 || q.targets != 140 || q.resolutions != 140 {
 		t.Fatalf("cache skipped original/target/resolution validation: %+v", q)
@@ -155,8 +153,8 @@ func TestReadFactsNamespaceCacheRemainsBounded(t *testing.T) {
 	}
 	// 64 namespaces are cached; the remaining namespace is validated for each
 	// original. This remains true regardless of random obligation-ID ordering.
-	if q.source != 66 || q.project != 66 || q.domain != 67 {
-		t.Fatalf("cache exceeded 64 namespaces or skipped overflow validation: source=%d project=%d domain=%d", q.source, q.project, q.domain)
+	if q.source != 66 || q.project != 66 {
+		t.Fatalf("cache exceeded 64 namespaces or skipped overflow validation: source=%d project=%d", q.source, q.project)
 	}
 	if q.originals != 130 || q.targets != 130 || q.resolutions != 130 {
 		t.Fatalf("overflow cache skipped record validation: %+v", q)

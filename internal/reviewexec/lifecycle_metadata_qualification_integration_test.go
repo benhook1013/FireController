@@ -6,12 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func (r *metadataEngineReader) QualifyMetadataPair(ctx context.Context, id int64, repo string, n [2]int64) (reviewprovider.MetadataPairQualification, error) {

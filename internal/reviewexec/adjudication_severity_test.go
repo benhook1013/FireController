@@ -1,9 +1,10 @@
 package reviewexec
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"reflect"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func TestAcceptedSourceSeverityPartitionsAndExcludesOtherDecisions(t *testing.T) {

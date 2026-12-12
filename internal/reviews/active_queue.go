@@ -79,44 +79,9 @@ func activeQueue(store *core.Store) http.HandlerFunc {
 				return nil
 			}
 			out.Configured, out.SnapshotID, out.Revision = true, meta.SnapshotID, meta.Revision
-			enabled, err := activeQueueProjectionEnabled(ctx, tx)
+			out.Items, out.HasMore, err = activeQueueProjectedItems(ctx, tx, scope.ProjectID, meta, position, limit)
 			if err != nil {
 				return err
-			}
-			if enabled {
-				out.Items, out.HasMore, err = activeQueueProjectedItems(ctx, tx, scope.ProjectID, meta, position, limit)
-				if err != nil {
-					return err
-				}
-			} else {
-				// Filter before LIMIT, preserving original queue positions and excluding
-				// retired entries without reading run previews, bodies or archives.
-				relation, err := QueuePullReadRelation(ctx, tx)
-				if err != nil {
-					return err
-				}
-				rows, err := tx.QueryContext(ctx, `SELECT p.number,p.title,p.head_sha,p.base_ref,p.ci_state,p.mergeability,p.position,p.run_count FROM `+relation+` p WHERE p.project_id=? AND p.snapshot_id=? AND p.state='open' AND p.position>? AND NOT EXISTS (SELECT 1 FROM review_retired_pulls retired WHERE retired.project_id=p.project_id AND retired.snapshot_id=p.snapshot_id AND retired.number=p.number) ORDER BY p.position LIMIT ?`, scope.ProjectID, meta.SnapshotID, position, limit+1)
-				if err != nil {
-					return err
-				}
-				defer rows.Close()
-				for rows.Next() {
-					if len(out.Items) == limit {
-						out.HasMore = true
-						break
-					}
-					item, err := scanActiveQueueItem(rows)
-					if err != nil {
-						return err
-					}
-					if len(out.Items) > 0 && item.Position <= out.Items[len(out.Items)-1].Position {
-						return historyInconsistent()
-					}
-					out.Items = append(out.Items, item)
-				}
-				if err := rows.Err(); err != nil {
-					return err
-				}
 			}
 
 			if len(out.Items) != 0 {

@@ -224,7 +224,7 @@ func resumptionCommandSnapshot(t *testing.T, dir string) map[string][]byte {
 	}
 	defer db.Close()
 	for _, table := range []string{"metadata", "credentials", "grants", "receipts", "events", "review_execution_config", "review_hosted_allowance_queries", "jobs", "job_history", "inbox_messages"} {
-		rows, err := db.Query("SELECT * FROM " + table + " ORDER BY rowid")
+		rows, err := db.Query("SELECT * FROM " + table)
 		if err != nil {
 			t.Fatal(err)
 		}

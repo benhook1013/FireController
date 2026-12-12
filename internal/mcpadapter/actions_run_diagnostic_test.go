@@ -2,8 +2,9 @@ package mcpadapter
 
 import (
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func TestActionsRunDiagnosticMCPStrictArgumentsAndBudget(t *testing.T) {

@@ -3,9 +3,10 @@ package reviewexec
 import (
 	"context"
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // A corrupt retained automatic revision must remain local to its project.

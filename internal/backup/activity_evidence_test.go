@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
@@ -27,7 +26,7 @@ func TestActivityEvidenceCurrentSchemaBackup(t *testing.T) {
 
 func TestHostedSubmissionEvidenceSchemaBackupRestore(t *testing.T) {
 	f := newRestoreFixture(t)
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,30 +74,5 @@ func TestHostedSubmissionEvidenceSchemaBackupRestore(t *testing.T) {
 	mutateBundleSQL(t, bad.Path, `UPDATE review_hosted_submission_evidence SET trigger_id='102'`)
 	if _, err := Inspect(t.Context(), bad.Path); err == nil {
 		t.Fatal("accepted a receipt for a different trigger")
-	}
-	legacy := restoreBundle(t, f)
-	mutateBundleSQL(t, legacy.Path, `DROP TABLE review_hosted_submission_evidence; DELETE FROM metadata WHERE key='schema:review_hosted_submission_evidence'`)
-	if _, err := Inspect(t.Context(), legacy.Path); err != nil {
-		t.Fatal("pre-domain backup no longer supported", err)
-	}
-	legacyDestination := filepath.Join(t.TempDir(), "legacy-inactive")
-	if _, err := Restore(t.Context(), legacy.Path, legacyDestination); err != nil {
-		t.Fatal(err)
-	}
-	store, err := core.Open(t.Context(), legacyDestination)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	if err := reviewexec.EnsureEvidenceSchema(t.Context(), store); err != nil {
-		t.Fatal(err)
-	}
-	var version string
-	if err := store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_hosted_submission_evidence'`).Scan(&version); err != nil || version != "1" {
-		t.Fatalf("canonical migration did not install the diagnostic domain: %q %v", version, err)
-	}
-	var rows int
-	if err := store.DB().QueryRow(`SELECT count(*) FROM review_hosted_submission_evidence`).Scan(&rows); err != nil || rows != 0 {
-		t.Fatalf("migration guessed submission evidence: %d %v", rows, err)
 	}
 }

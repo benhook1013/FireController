@@ -25,7 +25,7 @@ func seedLegacyExecutionConfiguration(t *testing.T, f *attemptFixture, project, 
 	}
 	scope := f.scope(t, project, f.admin, true)
 	_, err := f.store.Mutate(t.Context(), scope, core.Mutation{Operation: "reviews.configure", Target: "configuration", Key: key, Request: c}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,1,?)`, project, encoded(c)); err != nil {
+		if err := insertExecutionConfiguration(ctx, tx, project, 1, c); err != nil {
 			return nil, err
 		}
 		if err := core.AppendEvent(ctx, tx, scope, "reviews.configured", project, 1, map[string]any{"revision": int64(1), "paused": c.Paused}); err != nil {

@@ -29,7 +29,7 @@ func TestJobProgressBackupRoundTripPreservesIndependentHistory(t *testing.T) {
 	tables := []string{"jobs", "job_blockers", "job_history", "job_progress", "job_progress_history", "job_checkpoints", "job_updates", "job_checklists", "job_checklist_history", "events", "receipts"}
 	original := map[string][][]any{}
 	for _, name := range tables {
-		original[name] = restoreRows(t, f.store.DB(), `SELECT * FROM `+name+` ORDER BY rowid`)
+		original[name] = restoreRows(t, f.store.DB(), `SELECT * FROM `+name)
 	}
 	bundle, err := Create(t.Context(), f.store, f.dir, filepath.Join(t.TempDir(), "bundles"))
 	if err != nil {
@@ -44,10 +44,10 @@ func TestJobProgressBackupRoundTripPreservesIndependentHistory(t *testing.T) {
 		t.Fatal("jobs3 restore failed", err)
 	}
 	for _, name := range tables {
-		if !reflect.DeepEqual(original[name], generationRead(t, destination, `SELECT * FROM `+name+` ORDER BY rowid`)) {
+		if !reflect.DeepEqual(original[name], generationRead(t, destination, `SELECT * FROM `+name)) {
 			t.Fatal("independent progress or receipt history changed", name)
 		}
-		if !reflect.DeepEqual(original[name], restoreRows(t, f.store.DB(), `SELECT * FROM `+name+` ORDER BY rowid`)) {
+		if !reflect.DeepEqual(original[name], restoreRows(t, f.store.DB(), `SELECT * FROM `+name)) {
 			t.Fatal("backup changed source", name)
 		}
 	}

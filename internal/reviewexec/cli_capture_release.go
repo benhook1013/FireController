@@ -13,15 +13,6 @@ import (
 // deliberately removed by retention. The evidence row and its findings stay.
 const CLICaptureReleaseDomain = "review_cli_capture_releases"
 
-// CLICaptureReleaseSchemaSQL is the exact retained schema, shared with backup validation.
-func CLICaptureReleaseSchemaSQL() []string {
-	return []string{`CREATE TABLE review_cli_capture_releases (attempt_id TEXT PRIMARY KEY REFERENCES review_execution_attempts(id),released_at TEXT NOT NULL)`}
-}
-
-func cliCaptureReleaseSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, CLICaptureReleaseDomain, CLICaptureReleaseSchemaSQL())
-}
-
 // agedFinishedAttempts selects, from a JSON array of attempt IDs, the ones in a
 // finished state whose last transition is older than the cutoff. These are the
 // same attempts whose Hosted captures HostedCaptureRetention releases.

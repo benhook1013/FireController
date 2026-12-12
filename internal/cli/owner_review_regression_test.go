@@ -3,12 +3,13 @@ package cli
 import (
 	"context"
 	"errors"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func TestOwnerReviewInboxOptionValues(t *testing.T) {

@@ -5432,45 +5432,6 @@
    "seconds": 0.0,
    "tests": {}
   },
-  "tools/legacyimport": {
-   "seconds": 4.81,
-   "tests": {
-    "TestCanceledInspectionHasNoSuccessOutput": 0.0,
-    "TestInvalidArgumentsDoNotRevealPrivateInput": 0.01,
-    "TestInvalidSnapshotIsReadOnlyAndDiagnosticsAreSafe": 0.0,
-    "TestPrepareJobsCLICancellationAndDeadlineDoNotPublish": 0.05,
-    "TestPrepareJobsCLIInspectionLimitsReachSourceInspection": 0.88,
-    "TestPrepareJobsCLIInspectionLimitsRejectInvalidExplicitValues": 0.07,
-    "TestPrepareJobsCLIOutputRecoveryAndConflict": 0.25,
-    "TestPrepareJobsCLIPublishesPrivateSnapshotAndExactRepeat": 0.19,
-    "TestPrepareJobsCLIRejectsUnsafeInputsAndPreservesSource": 0.24,
-    "TestPrepareMessagesCLICancellationAndHelp": 0.08,
-    "TestPrepareMessagesCLIInspectionLimitsValidateBeforeInputReads": 0.03,
-    "TestPrepareMessagesCLIInspectionOverridesAndReplayConserveSource": 1.29,
-    "TestPrepareMessagesCLIInvalidSelectionFlagsAndPrivateFiles": 0.15,
-    "TestPrepareMessagesCLIPrivateOutputExactReplayAndSafeSummary": 0.2,
-    "TestPrepareMessagesCLIRecoveryAndChangedSelectionOrSourceRefusesOverwrite": 0.34
-   }
-  },
-  "tools/legacyimport/internal/legacy": {
-   "seconds": 5.6,
-   "tests": {
-    "TestInspectSnapshotBoundsNeverTruncate": 0.3,
-    "TestInspectSnapshotCoreOnlyAndInvalidUTF8": 0.13,
-    "TestInspectSnapshotCountsBytesBlockersAndPrivacy": 0.13,
-    "TestInspectSnapshotReplyAndHandlingIntegrity": 0.14,
-    "TestInspectSnapshotSealAndFileRefusals": 0.05,
-    "TestInspectSnapshotUnsupportedSchemaAndCancellation": 0.37,
-    "TestPrepareMessagesCreationOrderUsesTimestampInstants": 0.11,
-    "TestPrepareMessagesExplicitRetainedParentBoundary": 0.17,
-    "TestPrepareMessagesPreservesExplicitFactsAndCreationOrder": 0.12,
-    "TestPrepareMessagesRefusesCoercionAmbiguityGraphAndNativeLimits": 1.45,
-    "TestPrepareMessagesSelectionRefusals": 0.48,
-    "TestPrepareRefusesAmbiguousOrCoercedSourceFacts": 0.55,
-    "TestPrepareRefusesMissingMappingUnknownScopeAndOversizeSource": 0.35,
-    "TestPrepareSelectedCurrentJobAndCheckpointFacts": 0.23
-   }
-  },
   "tools/rehearsal": {
    "seconds": 7.79,
    "tests": {

@@ -109,7 +109,7 @@ func TestCLIWaitRetainsIntentThroughRestartAndOriginalEvidence(t *testing.T) {
 	if after := cliWaitRead(t, f, o.ID); !reflect.DeepEqual(o, after) {
 		t.Fatal("restart changed queued intent", after)
 	}
-	if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB(), 10); err != nil {
+	if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB()); err != nil {
 		t.Fatal("detached exhaustion invalidates backup validation", err)
 	}
 	*now = due
@@ -131,7 +131,7 @@ func TestCLIWaitRetainsIntentThroughRestartAndOriginalEvidence(t *testing.T) {
 	if err := f.e.RecordCLIExhaustion(t.Context(), attemptProject, a.ID, 1, in); err != nil {
 		t.Fatal("exact original evidence replay failed after detachment", err)
 	}
-	if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB(), 10); err != nil {
+	if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB()); err != nil {
 		t.Fatal("historical allowance invalid after next attempt", err)
 	}
 	assertCLIWaitNoCredit(t, f)
@@ -158,7 +158,7 @@ func TestCLIWaitBackoffIsBoundedAndFirstComparisonIsRetained(t *testing.T) {
 		if delta := due.Sub(*now); delta < delay-time.Second || delta > delay+time.Second || o.Wait.BaselineAttemptID != first {
 			t.Fatal("incorrect bounded backoff or baseline", i, delta, o.Wait)
 		}
-		if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB(), 10); err != nil {
+		if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB()); err != nil {
 			t.Fatal("detached historical allowance validation", i, err)
 		}
 		baseline, err := f.e.RetryBaseline(t.Context(), attemptProject, o.ID)
@@ -277,7 +277,7 @@ func TestCLIWaitRecoveryRequiresProvenUnusedExhaustion(t *testing.T) {
 	cliWaitDue(t, o)
 	assertCLIWaitNoCredit(t, f)
 	assertCLIWaitSnapshot(t, f)
-	if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB(), 10); err != nil {
+	if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB()); err != nil {
 		t.Fatal("recovery lost retained exhaustion evidence", err)
 	}
 }

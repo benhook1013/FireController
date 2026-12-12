@@ -159,9 +159,6 @@ func TestRoundProgressStagesCancelledWaitRetainsExactUnusedBaseline(t *testing.T
 	for channel, fixture := range fixtures {
 		t.Run(channel, func(t *testing.T) {
 			f, a := fixture(t)
-			if err := EnsureRoundSchema(t.Context(), f.store); err != nil {
-				t.Fatal(err)
-			}
 			index := 0
 			if channel == "cli" {
 				index = 1
@@ -216,9 +213,6 @@ func TestRoundProgressStagesCancelledWaitRetainsExactUnusedBaseline(t *testing.T
 
 func TestRoundProgressStagesCancelledWaitRejectsUnrelatedAttemptBinding(t *testing.T) {
 	f, a, _, _ := queuedCooldown(t)
-	if err := EnsureRoundSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
 	timerControl(t, f, a.OperationID, "cancel", "cancel-bound-wait")
 	unrelated := f.start(t, attemptProject, f.enqueue(t, attemptProject, "unrelated-wait-attempt", "hosted", 4, 1))
 	admissionSQL(t, f, `UPDATE review_operation_waits SET baseline_attempt_id=? WHERE operation_id=?`, unrelated.ID, a.OperationID)

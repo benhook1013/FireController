@@ -3,9 +3,10 @@ package reviewexec
 import (
 	"context"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"slices"
 	"strings"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 
 	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
@@ -19,10 +20,6 @@ func ValidateSelectionSnapshot(ctx context.Context, q EvidenceQuery) error {
 	}
 	q, closeQueries := snapshotQueries(q)
 	defer closeQueries()
-	orderColumn, limitColumn, err := operationFlagColumns(ctx, q)
-	if err != nil {
-		return err
-	}
 	var bad bool
 	// Storage classes and empty keys are checked before scanned string keysets.
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections s LEFT JOIN projects p ON p.id=s.project_id LEFT JOIN workers w ON w.project_id=s.project_id AND w.id=s.worker_id WHERE p.id IS NULL OR w.id IS NULL OR NOT EXISTS(SELECT 1 FROM credentials c WHERE c.principal_id=s.actor_id))`).Scan(&bad); err != nil {
@@ -61,21 +58,17 @@ func ValidateSelectionSnapshot(ctx context.Context, q EvidenceQuery) error {
 			if invalidChild {
 				return runUnavailable()
 			}
-			if orderColumn != "0" {
-				if err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE id=(SELECT operation_id FROM review_selections WHERE id=?) AND (typeof(allow_out_of_order)!='integer' OR allow_out_of_order!=0))`, k.id).Scan(&invalidChild); err != nil {
-					return err
-				}
-				if invalidChild {
-					return runUnavailable()
-				}
+			if err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE id=(SELECT operation_id FROM review_selections WHERE id=?) AND (typeof(allow_out_of_order)!='integer' OR allow_out_of_order!=0))`, k.id).Scan(&invalidChild); err != nil {
+				return err
 			}
-			if limitColumn != "0" {
-				if err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE id=(SELECT operation_id FROM review_selections WHERE id=?) AND (typeof(override_file_limit)!='integer' OR override_file_limit!=0))`, k.id).Scan(&invalidChild); err != nil {
-					return err
-				}
-				if invalidChild {
-					return runUnavailable()
-				}
+			if invalidChild {
+				return runUnavailable()
+			}
+			if err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE id=(SELECT operation_id FROM review_selections WHERE id=?) AND (typeof(override_file_limit)!='integer' OR override_file_limit!=0))`, k.id).Scan(&invalidChild); err != nil {
+				return err
+			}
+			if invalidChild {
+				return runUnavailable()
 			}
 			r, err := readRun(ctx, q, k.project, k.id)
 			if err != nil {

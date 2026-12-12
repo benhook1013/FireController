@@ -16,8 +16,12 @@ import (
 func TestExternalRoundCreditBackupRetainsAuthorityAndRefusesTampering(t *testing.T) {
 	f := newRestoreFixture(t)
 	scope := routePolicyInventoryScope(t, f)
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}}, reviewexec.WithNativeProjection())
 	if err != nil {
+		t.Fatal(err)
+	}
+	one := int64(1)
+	if _, err = e.Configure(t.Context(), scope, "external-credit-queue", reviewexec.Configuration{ExpectedRevision: &one, CapabilityID: "restore-cap", Mode: "independent", Queue: []int64{2, 4}, Channels: []string{"hosted"}}); err != nil {
 		t.Fatal(err)
 	}
 	var revision int64
@@ -27,12 +31,11 @@ func TestExternalRoundCreditBackupRetainsAuthorityAndRefusesTampering(t *testing
 	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	pull := reviews.PullInput{Number: 4, Title: "External result target", State: "open", HeadSHA: head, BaseRef: "main", BaseSHA: base, CIState: "pending", Mergeability: "unknown", Complete: true}
 	f.request(t, "POST", "/api/v1/projects/"+f.project+"/reviews/observations", reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 991, Source: "external-credit-fixture", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: []reviews.PullInput{
-		{Number: 1, Title: "Retained merged history", State: "merged", BaseRef: "main", CIState: "success", Mergeability: "mergeable", Complete: true},
 		{Number: 2, Title: "Current source", State: "open", HeadSHA: head, BaseRef: "main", BaseSHA: base, CIState: "pending", Mergeability: "unknown", Complete: true},
 		pull,
 	}})
 	zero, maximum := int64(0), int64(3)
-	if _, err = e.ConfigureRoundControl(t.Context(), scope, "external-credit-grant", 4, "hosted", reviewexec.RoundControlRequest{ExpectedRevision: &zero, Action: "grant", Minimum: &zero, Maximum: &maximum}); err != nil {
+	if _, err = e.ConfigureRoundControl(t.Context(), scope, "external-credit-grant", 4, "hosted", reviewexec.RoundControlRequest{ExpectedRevision: currentControlRevision(t, e, scope, 4, "hosted"), Action: "grant", Minimum: &zero, Maximum: &maximum}); err != nil {
 		t.Fatal(err)
 	}
 	const sourceID = "publication:11111111-1111-1111-1111-111111111111"

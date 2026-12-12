@@ -13,7 +13,7 @@ import (
 
 func TestCLIQuotaWaitCanonicalExportInspectInactiveRestore(t *testing.T) {
 	f := newRestoreFixture(t)
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"cli", "hosted"}, Fingerprint: strings.Repeat("f", 64)}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"cli", "hosted"}, Fingerprint: strings.Repeat("f", 64)}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestCLIQuotaWaitCanonicalExportInspectInactiveRestore(t *testing.T) {
 	if err != nil || recovery.State != "inactive" || !recovery.ProvidersHeld {
 		t.Fatal("restore released provider work", recovery, err)
 	}
-	if err := reviewexec.ValidateAllowanceSnapshot(t.Context(), db, 10); err != nil {
+	if err := reviewexec.ValidateAllowanceSnapshot(t.Context(), db); err != nil {
 		t.Fatal("restored historical CLI preflight validation", err)
 	}
 	tx, err := db.BeginTx(t.Context(), nil)

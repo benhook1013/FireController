@@ -2,10 +2,11 @@ package cli_test
 
 import (
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/cli"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
 )
 
 func TestRefreshIDCLIRejectsBeforeProfileWithNamedDiagnostic(t *testing.T) {

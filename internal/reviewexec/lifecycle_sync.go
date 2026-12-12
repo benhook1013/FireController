@@ -301,12 +301,6 @@ func (e *Engine) lifecycleLoop(ctx context.Context, readers map[string]TargetRea
 	return nil
 }
 
-// The claim guard covers bounded local selection and pins only, never provider
-// I/O. Project and account reservations prevent duplicate ticks or slot hogging.
-func (e *Engine) claimLifecycle(ctx context.Context, readers map[string]TargetReader, s *lifecycleSchedule) (*lifecycleTarget, error) {
-	return e.claimLifecycleLane(ctx, readers, s, lifecycleMetadata)
-}
-
 func (e *Engine) claimLifecycleLane(ctx context.Context, readers map[string]TargetReader, s *lifecycleSchedule, lane lifecycleLane) (*lifecycleTarget, error) {
 	return e.claimLifecycleMember(ctx, readers, s, lane, nil)
 }
@@ -697,4 +691,10 @@ func (s *lifecycleSchedule) finishAccountLocked(target lifecycleTarget, provider
 	}
 	s.accounts[target.account] = a
 	return errorCode, delay
+}
+
+// The claim guard covers bounded local selection and pins only, never provider
+// I/O. Project and account reservations prevent duplicate ticks or slot hogging.
+func (e *Engine) claimLifecycle(ctx context.Context, readers map[string]TargetReader, s *lifecycleSchedule) (*lifecycleTarget, error) {
+	return e.claimLifecycleLane(ctx, readers, s, lifecycleMetadata)
 }

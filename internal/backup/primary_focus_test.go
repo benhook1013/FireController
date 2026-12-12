@@ -20,7 +20,7 @@ func TestPrimaryFocusBackupRoundTripAndStrictSchema(t *testing.T) {
 	tables := []string{"worker_primary_jobs", "worker_primary_job_history", "jobs", "job_history", "job_checkpoints", "job_updates", "job_checklists", "job_checklist_history", "receipts", "events"}
 	original := map[string][][]any{}
 	for _, table := range tables {
-		original[table] = restoreRows(t, f.store.DB(), `SELECT * FROM `+table+` ORDER BY rowid`)
+		original[table] = restoreRows(t, f.store.DB(), `SELECT * FROM `+table)
 	}
 	bundle, err := Create(t.Context(), f.store, f.dir, filepath.Join(t.TempDir(), "bundles"))
 	if err != nil {
@@ -39,10 +39,10 @@ func TestPrimaryFocusBackupRoundTripAndStrictSchema(t *testing.T) {
 		t.Fatal(summary)
 	}
 	for _, table := range tables {
-		if !reflect.DeepEqual(original[table], generationRead(t, destination, `SELECT * FROM `+table+` ORDER BY rowid`)) {
+		if !reflect.DeepEqual(original[table], generationRead(t, destination, `SELECT * FROM `+table)) {
 			t.Fatal("restore changed focus/standing ledger", table)
 		}
-		if !reflect.DeepEqual(original[table], restoreRows(t, f.store.DB(), `SELECT * FROM `+table+` ORDER BY rowid`)) {
+		if !reflect.DeepEqual(original[table], restoreRows(t, f.store.DB(), `SELECT * FROM `+table)) {
 			t.Fatal("source modified", table)
 		}
 	}

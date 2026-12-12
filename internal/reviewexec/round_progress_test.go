@@ -367,9 +367,6 @@ func TestRoundProgressLedgerOnlyTerminalTransitionInvalidatesWithoutProjection(t
 		}
 		t.Run(name, func(t *testing.T) {
 			f := attemptProjectionFixture(t, false)
-			if err := EnsureRoundSchema(t.Context(), f.store); err != nil {
-				t.Fatal(err)
-			}
 			roundGrant(t, f, 2, "cli", 0, 0, 3, "ledger-grant")
 			receipt := f.enqueue(t, attemptProject, "ledger-only-pending", "cli", 2, 1)
 			a := f.start(t, attemptProject, receipt)
@@ -411,9 +408,6 @@ func TestRoundProgressLedgerOnlyTerminalTransitionInvalidatesWithoutProjection(t
 
 func TestRoundProgressLedgerOnlyHostedSettlementInvalidatesAtomically(t *testing.T) {
 	f := attemptProjectionFixture(t, false)
-	if err := EnsureRoundSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
 	// Bind to the current grant through normal acceptance, before any attempt
 	// exists. Settlement must release pending capacity without final credit.
 	roundGrant(t, f, 2, "hosted", 0, 0, 2, "settlement-grant")
@@ -485,9 +479,6 @@ func TestRoundProgressLedgerOnlyHostedSettlementInvalidatesAtomically(t *testing
 
 func TestRoundProgressLedgerOnlyStartupRecoveryInvalidatesAtomically(t *testing.T) {
 	f := attemptProjectionFixture(t, false)
-	if err := EnsureRoundSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
 	roundGrant(t, f, 2, "cli", 0, 0, 3, "recovery-cli-grant")
 	roundGrant(t, f, 2, "hosted", 0, 0, 2, "recovery-hosted-grant")
 	preparingReceipt := f.enqueue(t, attemptProject, "recovery-preparing", "cli", 2, 1)

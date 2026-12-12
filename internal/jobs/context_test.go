@@ -10,7 +10,7 @@ func contextState(t *testing.T, a *testAPI, extraTables ...string) map[string][3
 	t.Helper()
 	out := map[string][32]byte{}
 	for _, table := range append([]string{"jobs", "job_history", "job_progress", "job_progress_history", "job_checkpoints", "job_updates", "job_checklists", "job_checklist_history", "worker_primary_jobs", "worker_primary_job_history", "worker_pause_state", "worker_pause_history", "notes", "note_revisions", "events", "receipts"}, extraTables...) {
-		rows, err := a.store.DB().Query(`SELECT * FROM ` + table + ` ORDER BY rowid`)
+		rows, err := a.store.DB().Query(`SELECT * FROM ` + table)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -396,13 +396,6 @@ func externalCapturedIdentity(captures []externalNativeCapture, run reviewprovid
 	return false, false
 }
 
-// Each candidate is independently bounded/validated. A rejected source does not
-// rollback lifecycle metadata or discard another complete independent group.
-// Savepoints also protect against later validation changes in the publisher.
-func publishExternalHostedInputs(ctx context.Context, tx *sql.Tx, target lifecycleTarget, runs []reviews.RunInput) (bool, error) {
-	return publishExternalHostedInputsBounded(ctx, tx, target, runs, 100)
-}
-
 func publishExternalHostedInputsBounded(ctx context.Context, tx *sql.Tx, target lifecycleTarget, runs []reviews.RunInput, limit int) (bool, error) {
 	held, appended := false, 0
 	for len(runs) > 0 && appended < limit {
@@ -517,4 +510,11 @@ func reconcileExternalHostedCapture(ctx context.Context, tx *sql.Tx, target life
 	}
 	_, err = tx.ExecContext(ctx, `RELEASE external_hosted_reconcile`)
 	return false, err
+}
+
+// Each candidate is independently bounded/validated. A rejected source does not
+// rollback lifecycle metadata or discard another complete independent group.
+// Savepoints also protect against later validation changes in the publisher.
+func publishExternalHostedInputs(ctx context.Context, tx *sql.Tx, target lifecycleTarget, runs []reviews.RunInput) (bool, error) {
+	return publishExternalHostedInputsBounded(ctx, tx, target, runs, 100)
 }

@@ -15,16 +15,6 @@ import (
 // pruned_through; the remaining positions stay contiguous up to the latest.
 const HostedObservationPruneDomain = "review_hosted_observation_prunes"
 
-// HostedObservationPruneSchemaSQL is the exact retained schema, shared with
-// backup validation.
-func HostedObservationPruneSchemaSQL() []string {
-	return []string{`CREATE TABLE review_hosted_observation_prunes (attempt_id TEXT PRIMARY KEY REFERENCES review_execution_attempts(id),pruned_through INTEGER NOT NULL CHECK(pruned_through BETWEEN 1 AND 199),pruned_at TEXT NOT NULL)`}
-}
-
-func hostedObservationPruneSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, HostedObservationPruneDomain, HostedObservationPruneSchemaSQL())
-}
-
 type rowQuerier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }

@@ -2,17 +2,18 @@ package mcpadapter_test
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
 	"github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
 	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"github.com/FireController-FireDevOps/FireController/internal/coordimportmodel"
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"github.com/FireController-FireDevOps/FireController/internal/profile"
 	"github.com/FireController-FireDevOps/FireController/internal/reviews"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"sync/atomic"
-	"testing"
 )
 
 type managementWireCase struct {

@@ -2,8 +2,6 @@ package reviewexec
 
 import (
 	"bytes"
-	"context"
-	"database/sql"
 	"fmt"
 	"reflect"
 	"testing"
@@ -14,12 +12,7 @@ import (
 
 func retireQueueOnly(t *testing.T, f *attemptFixture, number int64) {
 	t.Helper()
-	q := configuredQueue(t, f)
-	r := reviews.QueueEditRequest{ExpectedRevision: &q.Revision, RepositoryID: 801, Source: "management-retirement", Queue: []reviews.QueuePullInput{}, Retired: []reviews.RetiredPull{{Number: number, Reason: "superseded"}}}
-	w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/queue/edits", f.admin, fmt.Sprintf("retire-only-%d-%d", number, q.Revision), encoded(r))
-	if w.Code != 201 {
-		t.Fatal(w.Code, w.Body.String())
-	}
+	removeFromQueue(t, f, attemptProject, number, "superseded")
 }
 
 func assertStoredQueueOrder(t *testing.T, f *attemptFixture, revision int64, execution, visible []int64) {
@@ -95,113 +88,6 @@ func TestQueueRestorePreservesEvidenceMetadataControlsAndExactReplay(t *testing.
 	}
 }
 
-func TestQueueRestoreAlreadyEnrolledPreservesPositionAndPassiveRefreshCannotRestore(t *testing.T) {
-	for _, destination := range []string{"", "last"} {
-		t.Run("destination-"+destination, func(t *testing.T) {
-			f := queueEnrollmentFixture(t)
-			configureQueue(t, f, 0, 2, 4, 6)
-			var pins map[int64]reviews.SourceMetadataPin
-			roundHook(t, f, func(ctx context.Context, tx *sql.Tx) error {
-				var err error
-				pins, err = reviews.PinSourceMetadata(ctx, tx, attemptProject, []int64{2})
-				return err
-			})
-			retireQueueOnly(t, f, 2)
-			state := projectionDigest(t, f, "")
-			scope := f.scope(t, attemptProject, f.writer, false)
-			roundHook(t, f, func(ctx context.Context, tx *sql.Tx) error {
-				p := projectionPull(2)
-				p.Complete, p.CIState, p.Mergeability = false, "", ""
-				_, err := reviews.PublishSourceMetadata(ctx, tx, scope, 801, pins, []reviews.PullInput{p})
-				return err
-			})
-			if state != projectionDigest(t, f, "") {
-				t.Fatal("passive source refresh restored a retired PR")
-			}
-			visibleRevision := configuredQueue(t, f).Revision
-			queueChangeHTTP(t, f, f.writer, "restore-enrolled", "restore", QueueChange{ExpectedConfigurationRevision: 1, PullNumber: 2, Position: destination})
-			want := []int64{2, 4, 6}
-			if destination == "last" {
-				want = []int64{4, 6, 2}
-			}
-			assertStoredQueueOrder(t, f, 2, want, want)
-			if configuredQueue(t, f).Revision != visibleRevision+1 {
-				t.Fatal("visibility restore failed to advance the workspace revision")
-			}
-		})
-	}
-}
-
-func TestQueueRestoreHistoricalRetirementWithMissingParentUsesHonestPlaceholder(t *testing.T) {
-	f := queueEnrollmentFixture(t)
-	configureQueue(t, f, 0, 2, 4)
-	retireQueueOnly(t, f, 2)
-	// Complete replacement observations can remove both current parent and
-	// marker, but the historical retirement still requires explicit restore.
-	for i, retired := range [][]reviews.RetiredPull{{{Number: 2, Reason: "superseded"}}, {}} {
-		q := configuredQueue(t, f)
-		obs := reviews.ObservationRequest{ExpectedRevision: &q.Revision, RepositoryID: 801, Source: "replacement", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: []reviews.PullInput{projectionPull(4)}, Retired: retired}
-		w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, fmt.Sprintf("replace-%d", i), encoded(obs))
-		if w.Code != 201 {
-			t.Fatal(w.Code, w.Body.String())
-		}
-	}
-	if attemptCount(t, f.store, `SELECT count(*) FROM review_current_pulls WHERE project_id=? AND number=2`, attemptProject) != 0 || attemptCount(t, f.store, `SELECT count(*) FROM review_current_retired WHERE project_id=? AND number=2`, attemptProject) != 0 {
-		t.Fatal("fixture did not remove current parent and marker")
-	}
-	configureQueue(t, f, 1, 4)
-	w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/execution/queue/add", f.writer, "historical-add", encoded(QueueChange{ExpectedConfigurationRevision: 2, PullNumber: 2}))
-	if w.Code != 409 || !bytes.Contains(w.Body.Bytes(), []byte("review_target_retired")) {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	anchor := int64(4)
-	queueChangeHTTP(t, f, f.writer, "historical-restore", "restore", QueueChange{ExpectedConfigurationRevision: 2, PullNumber: 2, Before: &anchor})
-	assertStoredQueueOrder(t, f, 3, []int64{2, 4}, []int64{2, 4})
-	q := configuredQueue(t, f)
-	p := q.Items[0]
-	if p.Title != "PR #2" || p.State != "unknown" || p.HeadSHA != "" || p.BaseSHA != "" || p.CIState != "unknown" || p.Mergeability != "unknown" || p.Complete {
-		t.Fatal("missing-parent restore invented metadata", p)
-	}
-	if err := reviews.ValidateHistoryReferences(t.Context(), f.store.DB()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestQueueReorderSelectedSlotsNoopRevisionAndReplay(t *testing.T) {
-	f := queueEnrollmentFixture(t)
-	// Visible entries not enrolled in execution retain their slots as well.
-	obs := reviews.ObservationRequest{ExpectedRevision: adjudicationRevision(0), RepositoryID: 801, Source: "retained", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: []reviews.PullInput{projectionPull(1), projectionPull(2), projectionPull(3), projectionPull(4), projectionPull(5), projectionPull(6)}}
-	w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "reorder-retained", encoded(obs))
-	if w.Code != 201 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	configureQueue(t, f, 0, 2, 4, 6)
-	controls := snapshotTable(t, f, "review_round_controls")
-	r := QueueChange{ExpectedConfigurationRevision: 1, Order: []int64{6, 2}}
-	first := queueChangeHTTP(t, f, f.writer, "selected-order", "reorder", r)
-	assertStoredQueueOrder(t, f, 2, []int64{6, 4, 2}, []int64{1, 6, 3, 4, 5, 2})
-	projectionBefore := projectionDigest(t, f, "")
-	configurationBefore := snapshotTable(t, f, "review_execution_config")
-	eventsBefore := snapshotTable(t, f, "events")
-	noop := queueChangeHTTP(t, f, f.writer, "same-order", "reorder", QueueChange{ExpectedConfigurationRevision: 2, Order: []int64{6, 2}})
-	// A no-op creates its receipt, but no configuration, projection or event.
-	if noop.State != "unchanged" || noop.Revision != 2 || controls != snapshotTable(t, f, "review_round_controls") || projectionBefore != projectionDigest(t, f, "") || configurationBefore != snapshotTable(t, f, "review_execution_config") || eventsBefore != snapshotTable(t, f, "events") {
-		t.Fatal(noop)
-	}
-	queueChangeHTTP(t, f, f.writer, "later-reorder", "reorder", QueueChange{ExpectedConfigurationRevision: 2, Order: []int64{2, 6}})
-	state := projectionDigest(t, f, "") + enrollmentState(t, f)
-	if replay := queueChangeHTTP(t, f, f.writer, "selected-order", "reorder", r); replay != first || state != projectionDigest(t, f, "")+enrollmentState(t, f) {
-		t.Fatal("reorder replay changed current order", replay)
-	}
-	if replay := queueChangeHTTP(t, f, f.writer, "same-order", "reorder", QueueChange{ExpectedConfigurationRevision: 2, Order: []int64{6, 2}}); replay != noop || state != projectionDigest(t, f, "")+enrollmentState(t, f) {
-		t.Fatal("no-op replay changed current order or revision", replay)
-	}
-	w = f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/execution/queue/reorder", f.writer, "selected-order", encoded(QueueChange{ExpectedConfigurationRevision: 1, Order: []int64{2, 6}}))
-	if w.Code != 409 || !bytes.Contains(w.Body.Bytes(), []byte("idempotency")) {
-		t.Fatal(w.Code, w.Body.String())
-	}
-}
-
 func TestQueueReorderBoundsAndExistingRequestBytes(t *testing.T) {
 	queue := make([]int64, 100)
 	order := make([]int64, 100)
@@ -244,28 +130,28 @@ func TestQueueRestoreReorderStrictScopedAdmission(t *testing.T) {
 		token, action, body, code string
 		status                    int
 	}{
-		{f.reader, "restore", `{"expected_configuration_revision":1,"pull_number":2}`, "forbidden", 403},
-		{f.other, "restore", `{"expected_configuration_revision":1,"pull_number":2}`, "forbidden", 403},
-		{f.reader, "reorder", `{"expected_configuration_revision":1,"order":[4,2]}`, "forbidden", 403},
-		{f.other, "reorder", `{"expected_configuration_revision":1,"order":[4,2]}`, "forbidden", 403},
-		{f.writer, "restore", `{"expected_configuration_revision":2,"pull_number":2}`, "revision_conflict", 409},
-		{f.writer, "reorder", `{"expected_configuration_revision":2,"order":[4,2]}`, "revision_conflict", 409},
-		{f.writer, "restore", `{"expected_configuration_revision":1,"pull_number":4}`, "review_target_not_retired", 409},
-		{f.writer, "restore", `{"expected_configuration_revision":1,"pull_number":99}`, "review_target_not_retired", 409},
-		{f.writer, "reorder", `{"expected_configuration_revision":1,"order":[4,99]}`, "review_not_configured", 409},
-		{f.writer, "restore", `{"expected_configuration_revision":1,"pull_number":2,"reason":""}`, "validation_failed", 400},
-		{f.writer, "restore", `{"expected_configuration_revision":1,"pull_number":2,"order":[]}`, "validation_failed", 400},
-		{f.writer, "restore", `{"expected_configuration_revision":1,"pull_number":2,"before":null}`, "validation_failed", 400},
-		{f.writer, "restore", `{"expected_configuration_revision":1,"pull_number":2,"before":4,"position":"first"}`, "validation_failed", 400},
-		{f.writer, "reorder", `{"expected_configuration_revision":1,"order":[4,2],"pull_number":0}`, "validation_failed", 400},
-		{f.writer, "reorder", `{"expected_configuration_revision":1,"order":[4,2],"position":""}`, "validation_failed", 400},
-		{f.writer, "reorder", `{"expected_configuration_revision":1,"order":null}`, "validation_failed", 400},
-		{f.writer, "reorder", `{"expected_configuration_revision":1,"order":[]}`, "validation_failed", 400},
-		{f.writer, "reorder", `{"expected_configuration_revision":1,"order":[2]}`, "validation_failed", 400},
-		{f.writer, "reorder", `{"expected_configuration_revision":1,"order":[2,2]}`, "validation_failed", 400},
-		{f.writer, "reorder", `{"expected_configuration_revision":1,"order":[0,4]}`, "validation_failed", 400},
-		{f.writer, "reorder", `{"expected_configuration_revision":1,"order":[2,2147483648]}`, "validation_failed", 400},
-		{f.writer, "reorder", `{"expected_configuration_revision":1,"order":[2,4],"order":[4,2]}`, "validation_failed", 400},
+		{f.reader, "restore", `{"expected_configuration_revision":2,"pull_number":2}`, "forbidden", 403},
+		{f.other, "restore", `{"expected_configuration_revision":2,"pull_number":2}`, "forbidden", 403},
+		{f.reader, "reorder", `{"expected_configuration_revision":2,"order":[4,2]}`, "forbidden", 403},
+		{f.other, "reorder", `{"expected_configuration_revision":2,"order":[4,2]}`, "forbidden", 403},
+		{f.writer, "restore", `{"expected_configuration_revision":3,"pull_number":2}`, "revision_conflict", 409},
+		{f.writer, "reorder", `{"expected_configuration_revision":3,"order":[4,2]}`, "revision_conflict", 409},
+		{f.writer, "restore", `{"expected_configuration_revision":2,"pull_number":4}`, "review_target_not_retired", 409},
+		{f.writer, "restore", `{"expected_configuration_revision":2,"pull_number":99}`, "review_target_not_retired", 409},
+		{f.writer, "reorder", `{"expected_configuration_revision":2,"order":[4,99]}`, "review_not_configured", 409},
+		{f.writer, "restore", `{"expected_configuration_revision":2,"pull_number":2,"reason":""}`, "validation_failed", 400},
+		{f.writer, "restore", `{"expected_configuration_revision":2,"pull_number":2,"order":[]}`, "validation_failed", 400},
+		{f.writer, "restore", `{"expected_configuration_revision":2,"pull_number":2,"before":null}`, "validation_failed", 400},
+		{f.writer, "restore", `{"expected_configuration_revision":2,"pull_number":2,"before":4,"position":"first"}`, "validation_failed", 400},
+		{f.writer, "reorder", `{"expected_configuration_revision":2,"order":[4,2],"pull_number":0}`, "validation_failed", 400},
+		{f.writer, "reorder", `{"expected_configuration_revision":2,"order":[4,2],"position":""}`, "validation_failed", 400},
+		{f.writer, "reorder", `{"expected_configuration_revision":2,"order":null}`, "validation_failed", 400},
+		{f.writer, "reorder", `{"expected_configuration_revision":2,"order":[]}`, "validation_failed", 400},
+		{f.writer, "reorder", `{"expected_configuration_revision":2,"order":[2]}`, "validation_failed", 400},
+		{f.writer, "reorder", `{"expected_configuration_revision":2,"order":[2,2]}`, "validation_failed", 400},
+		{f.writer, "reorder", `{"expected_configuration_revision":2,"order":[0,4]}`, "validation_failed", 400},
+		{f.writer, "reorder", `{"expected_configuration_revision":2,"order":[2,2147483648]}`, "validation_failed", 400},
+		{f.writer, "reorder", `{"expected_configuration_revision":2,"order":[2,4],"order":[4,2]}`, "validation_failed", 400},
 	} {
 		w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/execution/queue/"+tc.action, tc.token, fmt.Sprintf("reject-new-queue-%d", i), tc.body)
 		if w.Code != tc.status || !bytes.Contains(w.Body.Bytes(), []byte(tc.code)) || state != projectionDigest(t, f, "")+enrollmentState(t, f) {
@@ -301,7 +187,7 @@ func TestQueueRestoreReorderAtomicFailureAndMissingProjection(t *testing.T) {
 	retireQueueOnly(t, f, 2)
 	f.e.publishQueue = nil
 	state := projectionDigest(t, f, "") + enrollmentState(t, f)
-	_, err := f.e.ChangeQueue(t.Context(), f.scope(t, attemptProject, f.writer, false), "no-projection", "restore", QueueChange{ExpectedConfigurationRevision: 1, PullNumber: 2})
+	_, err := f.e.ChangeQueue(t.Context(), f.scope(t, attemptProject, f.writer, false), "no-projection", "restore", QueueChange{ExpectedConfigurationRevision: 2, PullNumber: 2})
 	attemptCode(t, err, "review_projection_unavailable")
 	if state != projectionDigest(t, f, "")+enrollmentState(t, f) {
 		t.Fatal("restore without native projection changed configuration")

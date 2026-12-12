@@ -49,7 +49,7 @@ func activationRows(t *testing.T, dir string) map[string][][]any {
 	result := map[string][][]any{}
 	for _, row := range restoreRows(t, db, `SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name`) {
 		name := row[0].(string)
-		result[name] = restoreRows(t, db, `SELECT * FROM "`+name+`" ORDER BY rowid`)
+		result[name] = restoreRows(t, db, `SELECT * FROM "`+name+`"`)
 	}
 	return result
 }

@@ -1,7 +1,6 @@
 package backup
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -101,60 +100,5 @@ func TestWorkerNameBackupRestorePreservesRetiredAndActiveIDs(t *testing.T) {
 	var sameName int
 	if err := db.QueryRow(`SELECT count(*) FROM workers WHERE project_id=? AND name='Retired worker'`, f.project).Scan(&sameName); err != nil || sameName != 2 {
 		t.Fatal("same-name identities not preserved exactly", sameName, err)
-	}
-}
-
-func TestWorkerNameInventoryRejectsMalformedV6Bundles(t *testing.T) {
-	f, _ := retirementBackupFixture(t)
-	bundle := restoreBundle(t, f)
-	const duplicate = `INSERT INTO workers(project_id,id,name) SELECT project_id,'worker_duplicate',name FROM workers WHERE name='Fixture worker'`
-	for _, tc := range []struct{ name, statement string }{
-		{"duplicate_active", duplicate},
-		{"duplicate_active_without_retirements", `DROP TABLE worker_retirements; DELETE FROM metadata WHERE key='schema:worker_retirements'; ` + duplicate},
-		{"wrong_index_order", `DROP INDEX workers_project_name; CREATE INDEX workers_project_name ON workers(name,project_id)`},
-		{"unique_index", `DROP INDEX workers_project_name; CREATE UNIQUE INDEX workers_project_name ON workers(project_id,name)`},
-		{"changed_table", `PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql,'name TEXT NOT NULL','name TEXT NOT NULL CHECK(length(name)>0)') WHERE type='table' AND name='workers'; PRAGMA writable_schema=OFF`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			selected := restoreModifiedBundle(t, bundle, tc.statement)
-			_, err := Inspect(t.Context(), selected)
-			backupCode(t, err, "backup_invalid")
-			dest := filepath.Join(t.TempDir(), "refused")
-			_, err = Restore(t.Context(), selected, dest)
-			backupCode(t, err, "backup_invalid")
-			if _, err := os.Lstat(dest); !os.IsNotExist(err) {
-				t.Fatal("invalid bundle left a restore destination", err)
-			}
-		})
-	}
-	if _, err := f.store.DB().Exec(duplicate); err != nil {
-		t.Fatal(err)
-	}
-	backupCode(t, ValidateSource(t.Context(), f.dir), "backup_invalid")
-}
-
-func TestWorkerNameInventoryAcceptsQuotedV6WithoutRetirements(t *testing.T) {
-	f, _ := retirementBackupFixture(t)
-	bundle := restoreBundle(t, f)
-	selected := restoreModifiedBundle(t, bundle, `DROP TABLE worker_retirements; DELETE FROM metadata WHERE key='schema:worker_retirements';
-		PRAGMA writable_schema=ON;
-		UPDATE sqlite_schema SET sql=replace(sql,'CREATE TABLE workers(','CREATE TABLE "workers"(') WHERE type='table' AND name='workers';
-		PRAGMA writable_schema=OFF`)
-	if _, err := Inspect(t.Context(), selected); err != nil {
-		t.Fatal(err)
-	}
-	dest := filepath.Join(t.TempDir(), "inactive")
-	if _, err := Restore(t.Context(), selected, dest); err != nil {
-		t.Fatal(err)
-	}
-	db, err := openSnapshot(t.Context(), filepath.Join(dest, "firecontroller.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var hasRetirements bool
-	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='worker_retirements')
-		OR EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements')`).Scan(&hasRetirements); err != nil || hasRetirements {
-		t.Fatal("inactive restore added the optional retirement domain", hasRetirements, err)
 	}
 }

@@ -25,7 +25,7 @@ func TestEnqueueReceiptCommitsWhenOptionalReviewSizeTimesOut(t *testing.T) {
 		})
 	})
 	f := attemptProjectionFixture(t, true)
-	if _, err := f.store.DB().Exec(`CREATE TABLE project_presentations(project_id TEXT PRIMARY KEY,state_json TEXT NOT NULL);
+	if _, err := f.store.DB().Exec(`DROP TABLE IF EXISTS project_presentations; CREATE TABLE project_presentations(project_id TEXT PRIMARY KEY,state_json TEXT NOT NULL);
 		INSERT INTO project_presentations VALUES(?, '{"suggested_max_pr_files":80}')`, attemptProject); err != nil {
 		t.Fatal(err)
 	}

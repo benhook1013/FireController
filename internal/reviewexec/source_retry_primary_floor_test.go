@@ -1,10 +1,11 @@
 package reviewexec
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // Contract with GitHubQuota.primaryReadGate: the local refusal is observed

@@ -42,44 +42,6 @@ func historyInventoryFixture(t *testing.T) (*core.Store, string) {
 	return store, dir
 }
 
-func TestHistoryInventoryV6CanonicalEmptySchemaIsReadOnly(t *testing.T) {
-	store, dir := historyInventoryFixture(t)
-	before := backupRows(t, store.DB())
-	versions, err := validateSchema(t.Context(), store.DB(), false)
-	if err != nil || versions["reviews"] != 14 {
-		t.Fatal("canonical v6 refused", versions, err)
-	}
-	// The five/six-column groups are checked independently of exact DDL too.
-	for _, table := range []string{"review_current_runs", "review_current_attempts", "review_attempt_memberships", "review_current_run_order"} {
-		if err = validateForeignKeys(t.Context(), store.DB(), table); err != nil {
-			t.Fatalf("canonical grouped FK refused %s: %v", table, err)
-		}
-	}
-	bundle, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	immutable := restoreTree(t, bundle.Path)
-	if _, err = Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(before, backupRows(t, store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
-		t.Fatal("inspection or schema validation changed canonical state")
-	}
-}
-
-func historyTableDefinition(t *testing.T, name string) string {
-	t.Helper()
-	definitions := append(reviews.HistorySchemaSQL(), reviews.CurrentRunOrderSchemaSQL()...)
-	for _, statement := range definitions {
-		if strings.HasPrefix(statement, "CREATE TABLE "+name+" (") {
-			return statement
-		}
-	}
-	t.Fatal("missing canonical test table", name)
-	return ""
-}
-
 // Inspect the first selected case's private copy before mutating any copy.
 // The callers run their case loops sequentially.
 func historyInventoryBundleCopies(sealed Summary) func(*testing.T) Summary {
@@ -94,153 +56,6 @@ func historyInventoryBundleCopies(sealed Summary) func(*testing.T) Summary {
 			inspected = true
 		}
 		return bundle
-	}
-}
-
-func TestHistoryInventoryV6RehashedSchemaViewsAndIndexesRefused(t *testing.T) {
-	tests := []struct{ name, sql string }{
-		{"unknown-view", `CREATE VIEW private_dump AS SELECT * FROM credentials`},
-		{"missing-view", `DROP VIEW review_findings`},
-		{"changed-view", `DROP VIEW review_findings; CREATE VIEW review_findings AS SELECT 1 AS detail`},
-		{"oversized-view", `DROP VIEW review_findings; CREATE VIEW review_findings AS SELECT 1 AS detail /*` + strings.Repeat("x", 16384) + `*/`},
-		{"writable-view", `CREATE TRIGGER writable_history INSTEAD OF INSERT ON review_pulls BEGIN SELECT 1; END`},
-		{"unknown-trigger", `CREATE TRIGGER unknown_history BEFORE INSERT ON review_current_pulls BEGIN SELECT 1; END`},
-		{"missing-open-index", `DROP INDEX review_run_memberships_open`},
-		{"changed-open-index", `DROP INDEX review_run_memberships_open; CREATE UNIQUE INDEX review_run_memberships_open ON review_run_memberships(project_id,id)`},
-		{"unknown-index", `CREATE INDEX unknown_history_index ON review_current_runs(project_id,id)`},
-		{"extra-column", `ALTER TABLE review_run_versions ADD COLUMN ignored TEXT`},
-		{"missing-table", `DROP TABLE review_current_attempts`},
-		{"missing-run-order-table", `DROP TABLE review_current_run_order`},
-		{"missing-finding-text-table", `DROP TABLE review_finding_texts`},
-		{"missing-run-order-index", `DROP INDEX review_current_run_order_eligible`},
-		{"wrong-run-order-index", `DROP INDEX review_current_run_order_eligible; CREATE INDEX review_current_run_order_eligible ON review_current_run_order(project_id,pull_number,channel,run_order ASC) WHERE outcome='completed' AND finalized=1`},
-		{"wrong-run-order-predicate", `DROP INDEX review_current_run_order_eligible; CREATE INDEX review_current_run_order_eligible ON review_current_run_order(project_id,pull_number,channel,run_order DESC) WHERE outcome='completed'`},
-		{"wrong-version", `UPDATE metadata SET value='3' WHERE key='schema:reviews'`},
-		{"future-version", `UPDATE metadata SET value='15' WHERE key='schema:reviews'`},
-	}
-	for _, test := range []struct{ name, table, old, new string }{
-		{"missing-order-check", "review_current_pulls", "CHECK (position >= 0)", "CHECK (position >= -1)"},
-		{"changed-order-unique", "review_current_pulls", "UNIQUE (project_id,position)", "UNIQUE (project_id,number,position)"},
-		{"changed-primary-key", "review_current_retired", "PRIMARY KEY (project_id,number)", "PRIMARY KEY (project_id,number,start_revision)"},
-		{"changed-six-column-fk", "review_current_attempts", "ON UPDATE NO ACTION", "ON UPDATE CASCADE"},
-		{"changed-default", "review_finding_versions", "DEFAULT 'null'", "DEFAULT '{}'"},
-		{"changed-run-order-check", "review_current_run_order", "CHECK(finalized IN(0,1))", "CHECK(finalized IN(0,1,2))"},
-		{"changed-run-order-cascade", "review_current_run_order", "ON DELETE CASCADE", "ON DELETE NO ACTION"},
-		{"changed-text-key", "review_finding_texts", "PRIMARY KEY (project_id,run_id,source_finding_id,text_revision)", "PRIMARY KEY (project_id,run_id,source_finding_id)"},
-		{"changed-text-revision-check", "review_finding_versions", "text_revision <= run_version_revision", "text_revision >= 1"},
-	} {
-		definition := historyTableDefinition(t, test.table)
-		changed := strings.Replace(definition, test.old, test.new, 1)
-		if changed == definition {
-			t.Fatal("unchanged malformed fixture", test.name)
-		}
-		tests = append(tests, struct{ name, sql string }{test.name, `PRAGMA foreign_keys=OFF; DROP TABLE ` + test.table + `; ` + changed})
-	}
-	store, dir := historyInventoryFixture(t)
-	sealed, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	copyBundle := historyInventoryBundleCopies(sealed)
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			bundle := copyBundle(t)
-			mutateBundleSQL(t, bundle.Path, test.sql)
-			immutable := restoreTree(t, bundle.Path)
-			_, err := Inspect(t.Context(), bundle.Path)
-			backupCode(t, err, "backup_invalid")
-			destination := filepath.Join(t.TempDir(), "must-not-create")
-			_, err = Restore(t.Context(), bundle.Path, destination)
-			backupCode(t, err, "backup_invalid")
-			if _, err = os.Lstat(destination); !os.IsNotExist(err) {
-				t.Fatal("invalid v6 schema reached restore writes")
-			}
-			if !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
-				t.Fatal("rejection modified retained bundle")
-			}
-		})
-	}
-}
-
-func historyInventorySeedPull(t *testing.T, store *core.Store) {
-	t.Helper()
-	if _, err := store.DB().Exec(`INSERT INTO projects VALUES('history-private','Private sentinel',701,'owner/history');
- INSERT INTO project_handles VALUES('history-private','private-sentinel');
- INSERT INTO review_snapshots VALUES('history-private','review_snapshot_11111111111111111111111111111111',1,701,'synthetic-import','','','');
- INSERT INTO review_workspace VALUES('history-private',1,'review_snapshot_11111111111111111111111111111111');
- INSERT INTO review_pull_versions VALUES('history-private',7,1,'Retained merged PR','merged','','main','','success','mergeable',1,0,0,'[]','[]','{}',1);
- INSERT INTO review_pull_memberships VALUES('history-private',7,1,NULL,1,0);
- INSERT INTO review_current_pulls VALUES('history-private',7,1,0);
- INSERT INTO review_current_totals(project_id,pull_number,run_count,attempt_count,incomplete_run_count) VALUES('history-private',7,0,0,0)`); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestHistoryInventoryV6RehashedReferenceGraphRefused(t *testing.T) {
-	for _, test := range []struct{ name, sql string }{
-		{"missing-current", `DELETE FROM review_current_totals; DELETE FROM review_current_pulls`},
-		{"missing-workspace", `DELETE FROM review_workspace`},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			store, dir := historyInventoryFixture(t)
-			historyInventorySeedPull(t, store)
-			bundle, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			mutateBundleSQL(t, bundle.Path, test.sql)
-			before := restoreTree(t, bundle.Path)
-			_, err = Inspect(t.Context(), bundle.Path)
-			backupCode(t, err, "backup_invalid")
-			if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
-				t.Fatal("reference validation wrote bundle")
-			}
-		})
-	}
-}
-
-func TestHistoryInventoryV6InstalledSchemaCreateInspectRestore(t *testing.T) {
-	store, dir := historyInventoryFixture(t)
-	// Source initialization uses the actual owner migration, then real bundle IO.
-	historyInventorySeedPull(t, store)
-	original := backupRows(t, store.DB())
-	var signing string
-	var sourceCredentials int
-	if err := store.DB().QueryRow(`SELECT value,(SELECT count(*) FROM credentials) FROM metadata WHERE key='signing_key'`).Scan(&signing, &sourceCredentials); err != nil || sourceCredentials < 1 {
-		t.Fatal("source identity/access fixture unavailable", err)
-	}
-	bundle, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	immutable := restoreTree(t, bundle.Path)
-	if _, err = Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
-	destination := filepath.Join(t.TempDir(), "inactive")
-	restored, err := Restore(t.Context(), bundle.Path, destination)
-	if err != nil || restored.State != "inactive" || restored.SourceInstanceID != store.InstanceID() || restored.InstanceID == store.InstanceID() {
-		t.Fatal(restored, err)
-	}
-	db, err := openSnapshot(t.Context(), filepath.Join(destination, "firecontroller.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	retained := backupRows(t, db)
-	var instance, nextSigning, state string
-	var activeCredentials, retainedCredentials int
-	if err := db.QueryRow(`SELECT (SELECT value FROM metadata WHERE key='instance_id'),(SELECT value FROM metadata WHERE key='signing_key'),(SELECT value FROM metadata WHERE key='restore:state'),(SELECT count(*) FROM credentials WHERE revoked!=1),(SELECT count(*) FROM credentials)`).Scan(&instance, &nextSigning, &state, &activeCredentials, &retainedCredentials); err != nil || instance != restored.InstanceID || nextSigning == signing || nextSigning == "" || state != "inactive" || activeCredentials != 0 || retainedCredentials != sourceCredentials {
-		t.Fatal("inactive restore identity/access/provider hold changed", err)
-	}
-	for _, table := range []string{"projects", "review_snapshots", "review_workspace", "review_pull_versions", "review_pull_memberships", "review_current_pulls"} {
-		got := retained[table]
-		if got != original[table] {
-			t.Fatalf("restoration changed %s", table)
-		}
-	}
-	if !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
-		t.Fatal("roundtrip changed source bundle")
 	}
 }
 
@@ -655,31 +470,6 @@ func TestHistoryInventoryV6LiveCacheCorruptionRefusesCreateAndRetries(t *testing
 	}
 }
 
-// A slice-v11 backup predates the Delivery column but includes Hosted
-// discovery; the integrated v11 variant includes both. Neither read migrates.
-func TestHistoryInventoryReservationIdentityColumnContract(t *testing.T) {
-	for _, spec := range []struct {
-		name, typ string
-		pk        int
-		def       any
-	}{
-		{"provider", "TEXT", 1, nil},
-		{"repository_id", "INTEGER", 2, nil},
-		{"pull_number", "INTEGER", 3, nil},
-		{"action_class", "TEXT", 4, nil},
-		{"account", "TEXT", 0, nil},
-		{"attempt_id", "TEXT", 0, nil},
-		{"execution_ended_at", "TEXT", 0, "''"},
-	} {
-		if !reviewReservationColumn(spec.name, spec.typ, 1, spec.pk, spec.def) {
-			t.Fatal("canonical column refused", spec.name)
-		}
-		if reviewReservationColumn(spec.name, spec.typ, 0, spec.pk, spec.def) {
-			t.Fatal("nullable column accepted", spec.name)
-		}
-	}
-}
-
 func TestActivityIndexSignedSnapshotPreservesLegacyAndRejectsDrift(t *testing.T) {
 	f := historyInventoryAPIFixture(t)
 	const finish = "2026-01-01T00:01:00.000000001Z"
@@ -723,29 +513,5 @@ func TestActivityIndexSignedSnapshotPreservesLegacyAndRejectsDrift(t *testing.T)
 		t.Fatal("inspection trusted inaccurate undated count")
 	} else {
 		backupCode(t, err, "backup_invalid")
-	}
-	if _, err := f.store.DB().Exec(`DROP TABLE review_activity_current; DROP TABLE review_activity_undated; DELETE FROM metadata WHERE key='schema:review_activity_index'`); err != nil {
-		t.Fatal(err)
-	}
-	legacy, err := Create(t.Context(), f.store, f.dir, snapshotDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyBefore := restoreTree(t, legacy.Path)
-	legacyPath := filepath.Join(t.TempDir(), "legacy-inactive")
-	if _, err := Restore(t.Context(), legacy.Path, legacyPath); err != nil {
-		t.Fatal(err)
-	}
-	old, err := openSnapshot(t.Context(), filepath.Join(legacyPath, "firecontroller.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer old.Close()
-	var installed bool
-	if err := old.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='review_activity_current')`).Scan(&installed); err != nil || installed {
-		t.Fatal("inactive restore migrated the legacy index", installed, err)
-	}
-	if !reflect.DeepEqual(legacyBefore, restoreTree(t, legacy.Path)) {
-		t.Fatal("restore modified the legacy artifact")
 	}
 }

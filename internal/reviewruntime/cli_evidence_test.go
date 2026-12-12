@@ -130,7 +130,11 @@ func (f *cliEvidenceFixture) seedLegacyConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := f.store.Mutate(t.Context(), scope, core.Mutation{Operation: "reviews.configure", Target: "configuration", Key: "runtime-config-key", Request: configuration}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,1,?)`, f.project, string(body)); err != nil {
+		stored, err := reviews.StoredQueueConfiguration(ctx, tx, f.project, string(body), queue)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,1,?)`, f.project, stored); err != nil {
 			return nil, err
 		}
 		if err := core.AppendEvent(ctx, tx, scope, "reviews.configured", f.project, 1, map[string]any{"revision": int64(1), "paused": false}); err != nil {

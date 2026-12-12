@@ -20,18 +20,6 @@ import (
 // not recovered; its findings stay unread and the reason is kept.
 const HostedUnreadReleaseDomain = "review_hosted_unread_releases"
 
-// HostedUnreadReleaseSchemaSQL is the exact retained schema, shared with backup
-// validation.
-func HostedUnreadReleaseSchemaSQL() []string {
-	return []string{
-		`CREATE TABLE review_hosted_unread_releases (attempt_id TEXT PRIMARY KEY REFERENCES review_execution_attempts(id),project_id TEXT NOT NULL REFERENCES projects(id),operation_id TEXT NOT NULL UNIQUE REFERENCES review_operations(id),reason TEXT NOT NULL CHECK(length(CAST(reason AS BLOB)) BETWEEN 1 AND 1024),actor_id TEXT NOT NULL,released_at TEXT NOT NULL)`,
-	}
-}
-
-func hostedUnreadReleaseSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, HostedUnreadReleaseDomain, HostedUnreadReleaseSchemaSQL())
-}
-
 // HostedUnreadReleaseValidSQL is true for a release row r whose operation o is
 // the same project's Hosted operation of attempt r.attempt_id that ended
 // failed / hosted_finished_incomplete, or was recovered after the release.

@@ -54,7 +54,6 @@ func TestHistoryScanCancellationIsUnavailableAndReadOnly(t *testing.T) {
 	bundle := restoreBundle(t, f)
 	before := restoreTree(t, bundle.Path)
 	for _, phase := range []string{
-		"backup.validateSchedulingPhysicalSchema",
 		"reviews.ValidateHistoryReferences",
 	} {
 		for _, operation := range []string{"inspect", "restore"} {

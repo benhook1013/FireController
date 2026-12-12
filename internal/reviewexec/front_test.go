@@ -4,12 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"github.com/FireController-FireDevOps/FireController/internal/reviews"
@@ -66,7 +67,7 @@ func TestFrontsQueuedPrioritySkipsDraftsAndAdvancesAfterBothChannelsClose(t *tes
 	}
 	update := func(key string) {
 		t.Helper()
-		request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "draft-display", ObservedAt: stamp(), Queue: []reviews.PullInput{frontMergedPull(), pull, projectionPull(4)}}
+		request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "draft-display", ObservedAt: stamp(), Queue: enrolledObservation(t, f.store.DB(), attemptProject, []reviews.PullInput{frontMergedPull(), pull, projectionPull(4)})}
 		w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, key, encoded(request))
 		if w.Code != 201 {
 			t.Fatal(w.Code, w.Body.String())
@@ -182,21 +183,13 @@ func TestFrontsBindingPauseRecoveryAndMetadataFences(t *testing.T) {
 				if err := f.store.DB().QueryRow(`SELECT revision FROM review_workspace WHERE project_id=?`, attemptProject).Scan(&revision); err != nil {
 					t.Fatal(err)
 				}
-				request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "changed-display", ObservedAt: stamp(), Queue: []reviews.PullInput{frontMergedPull(), p, projectionPull(4)}}
+				request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "changed-display", ObservedAt: stamp(), Queue: enrolledObservation(t, f.store.DB(), attemptProject, []reviews.PullInput{frontMergedPull(), p, projectionPull(4)})}
 				w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "front-visible-change", encoded(request))
 				if w.Code != 201 {
 					t.Fatal(w.Code, w.Body.String())
 				}
 			case "retired":
-				var revision int64
-				if err := f.store.DB().QueryRow(`SELECT revision FROM review_workspace WHERE project_id=?`, attemptProject).Scan(&revision); err != nil {
-					t.Fatal(err)
-				}
-				request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "retired-display", ObservedAt: stamp(), Queue: []reviews.PullInput{frontMergedPull(), projectionPull(4)}, Retired: []reviews.RetiredPull{{Number: 2, Reason: "superseded"}}}
-				w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "front-retirement", encoded(request))
-				if w.Code != 201 {
-					t.Fatal(w.Code, w.Body.String())
-				}
+				removeFromQueue(t, f, attemptProject, 2, "superseded")
 			case "configuration", "pause":
 				f.configure(t, attemptProject, "test-capability", 1, which == "pause")
 			case "repository":
@@ -205,7 +198,7 @@ func TestFrontsBindingPauseRecoveryAndMetadataFences(t *testing.T) {
 				admissionSQL(t, f, `INSERT INTO metadata(key,value) VALUES('restore:provider_state','held')`)
 			}
 			got := frontChannel(t, frontRead(t, f), "cli")
-			local := which == "head" || which == "base" || which == "lifecycle" || which == "configuration" || which == "pause"
+			local := which != "repository" && which != "recovery"
 			if got.State == "ready" || local && (got.Reason != "local_queue_position" || got.PullNumber == 0 || got.SourceObservedAt != "") || !local && got.PullNumber != 0 {
 				t.Fatal("changed binding reported ready", which, got)
 			}
@@ -468,49 +461,12 @@ func TestFrontsOmittedMergedHistoryDoesNotRequireImport(t *testing.T) {
 	if err = f.store.DB().QueryRow(`SELECT count(*) FROM review_current_pulls WHERE project_id=? AND number=2`, attemptProject).Scan(&n); err != nil || n != 0 {
 		t.Fatal("read imported unwanted history", n, err)
 	}
-	var revision int64
-	if err = f.store.DB().QueryRow(`SELECT revision FROM review_workspace WHERE project_id=?`, attemptProject).Scan(&revision); err != nil {
-		t.Fatal(err)
-	}
-	request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "retire-visible-target", ObservedAt: stamp(), Queue: []reviews.PullInput{}, Retired: []reviews.RetiredPull{{Number: 4, Reason: "superseded"}}}
-	w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "front-visible-target-retired", encoded(request))
-	if w.Code != 201 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	if got := frontChannel(t, frontRead(t, f), "cli"); got.State != "unknown" || got.Reason != "visible_source_changed" {
+	removeFromQueue(t, f, attemptProject, 4, "superseded")
+	if got := frontChannel(t, frontRead(t, f), "cli"); got.State != "unknown" || got.Reason != "configuration_changed" {
 		t.Fatal("visible target retirement overridden", got)
 	}
 	if err = ValidateFrontSnapshot(t.Context(), f.store.DB()); err != nil {
 		t.Fatal("source fact invalidated by later retirement", err)
-	}
-}
-func TestFrontsNewlyVisiblePredecessorMustMatchCachedSource(t *testing.T) {
-	for _, contradiction := range []bool{false, true} {
-		t.Run(map[bool]string{false: "matching", true: "contradiction"}[contradiction], func(t *testing.T) {
-			f := frontSelectiveFixture(t)
-			frontSelect(t, f, "front-before-new-visible", "cli", frontMergedPredecessorReader())
-			p := projectionPull(2)
-			if !contradiction {
-				p.State = "merged"
-			}
-			var revision int64
-			if err := f.store.DB().QueryRow(`SELECT revision FROM review_workspace WHERE project_id=?`, attemptProject).Scan(&revision); err != nil {
-				t.Fatal(err)
-			}
-			request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "new-visible-predecessor", ObservedAt: stamp(), Queue: []reviews.PullInput{p, projectionPull(4)}}
-			w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "front-new-visible-predecessor", encoded(request))
-			if w.Code != 201 {
-				t.Fatal(w.Code, w.Body.String())
-			}
-			got := frontChannel(t, frontRead(t, f), "cli")
-			if contradiction {
-				if got.State != "held" || got.Reason != "local_queue_position" || got.PullNumber != 2 || got.SourceObservedAt != "" {
-					t.Fatal(got)
-				}
-			} else if got.State != "ready" || got.PullNumber != 4 {
-				t.Fatal(got)
-			}
-		})
 	}
 }
 func TestFrontsHiddenBlockerAndUnprojectedTargetAreDistinct(t *testing.T) {

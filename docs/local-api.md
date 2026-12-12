@@ -145,7 +145,7 @@ See [development proof](development.md) for executed checks and unproven boundar
 
 ## Domain schema startup
 
-Jobs and inbox schemas have separate ordered migration versions stored in instance metadata. Startup applies only missing migrations under the same exclusive transaction as their version records and refuses a newer domain version before running its DDL. Failed migrations roll back their schema changes and version updates together. The original unversioned domain tables enter this sequence at version zero using their idempotent initial DDL; this does not validate an arbitrarily modified database. Use a compatible binary for a newer schema rather than deleting version records. Migration checks run before serving requests, never during ordinary reads or writes.
+Each storage domain records its schema version in instance metadata. A new database gets every domain at its baseline version in one step. Startup applies only later steps, each domain in one exclusive transaction with its version record, and refuses a database older than the baseline or newer than the binary. Use a matching binary rather than editing version records. Schema checks run before serving requests, never during ordinary reads or writes.
 
 The [native review workspace](review-workspace.md#administrator-observations) owns observation appends for project writers, and project-scoped queue/PR/run read routes. [Prepared review import](review-import.md#selected-sources-and-destination) adds an explicit project-write preview/apply flow against that same observation transaction. Queue/PR/run reads and import preview read indexed stored evidence; observation and apply are guarded writes. None of these handlers performs provider refresh or job/message effects.
 

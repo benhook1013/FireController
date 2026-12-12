@@ -50,6 +50,12 @@ func historyViewsAttempt(index int) (string, string) {
 	}
 	return source, external
 }
+func historyViewsPull(t *testing.T, tx *sql.Tx, w *historySnapshotWrite, number int64, body []any, position int) {
+	t.Helper()
+	if err := w.pull(t.Context(), tx, number, position, body); err != nil {
+		t.Fatal(err)
+	}
+}
 func historyViewsPullBody(title string, count int) []any {
 	return []any{title, "merged", strings.Repeat("a", 40), "main", strings.Repeat("b", 40), "unknown", "unknown", true, count, count, "[]", "[]", "{}", int64(1)}
 }
@@ -88,8 +94,8 @@ func historyViewsSeed(t *testing.T, f *apiFixture, count int) string {
 	tx := historyWriterTx(t, f)
 	snapshot := historyWriterSnapshot(t, tx, f.project, 1)
 	w := newHistorySnapshotWrite(f.project, 1)
-	historyViewsStage(t, tx, w, historyPullRecord, []any{123}, historyViewsPullBody("Initial retained PR", count), []any{0}, false)
-	historyViewsStage(t, tx, w, historyPullRecord, []any{124}, historyViewsPullBody("Other retained merged PR", 0), []any{1}, false)
+	historyViewsPull(t, tx, w, 123, historyViewsPullBody("Initial retained PR", count), 0)
+	historyViewsPull(t, tx, w, 124, historyViewsPullBody("Other retained merged PR", 0), 1)
 	for i := 0; i < count; i++ {
 		id, source, external := historyViewsRun(f.project, i)
 		version := historyViewsStage(t, tx, w, historyRunRecord, []any{id}, historyViewsRunBody(source, external, i, 0), []any{123, i}, false)
@@ -119,7 +125,7 @@ func historyViewsDigest(t *testing.T, f *apiFixture) [32]byte {
 		tables = append(tables, spec.versions, spec.memberships, spec.current)
 	}
 	for _, table := range tables {
-		rows, err := f.store.DB().QueryContext(t.Context(), "SELECT * FROM "+table+" ORDER BY rowid")
+		rows, err := f.store.DB().QueryContext(t.Context(), "SELECT * FROM "+table)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -192,7 +198,7 @@ func TestHistoryViewsHTTPArchivesAndPinnedPreflight(t *testing.T) {
 	tx := historyWriterTx(t, f)
 	second := historyWriterSnapshot(t, tx, f.project, 2)
 	next := newHistorySnapshotWrite(f.project, 2)
-	historyViewsStage(t, tx, next, historyPullRecord, []any{123}, historyViewsPullBody("Updated current PR", 1), []any{0}, false)
+	historyViewsPull(t, tx, next, 123, historyViewsPullBody("Updated current PR", 1), 0)
 	version := historyViewsStage(t, tx, next, historyRunRecord, []any{id}, historyViewsRunBody(source, external, 0, 1), []any{123, 0}, true)
 	historyViewsFinding(t, tx, f.project, id, version, "New reviewed proof")
 	source, external = historyViewsAttempt(0)
@@ -358,7 +364,7 @@ func TestHistoryViewsHTTPProjectCursorAndReadGuards(t *testing.T) {
 	}
 	foreignSnapshot = "foreign-snapshot"
 	foreign := newHistorySnapshotWrite("history-foreign", 1)
-	historyViewsStage(t, tx, foreign, historyPullRecord, []any{123}, historyViewsPullBody("PRIVATE FOREIGN SENTINEL", 1), []any{0}, false)
+	historyViewsPull(t, tx, foreign, 123, historyViewsPullBody("PRIVATE FOREIGN SENTINEL", 1), 0)
 	foreignID, source, external := historyViewsRun("history-foreign", 0)
 	version := historyViewsStage(t, tx, foreign, historyRunRecord, []any{foreignID}, historyViewsRunBody(source, external, 0, 0), []any{123, 0}, false)
 	historyViewsFinding(t, tx, "history-foreign", foreignID, version, "Foreign proof sentinel")

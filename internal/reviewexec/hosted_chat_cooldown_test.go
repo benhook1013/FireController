@@ -45,7 +45,7 @@ func TestHostedChatCooldownSharedGateRestartExpiryAndScope(t *testing.T) {
 	}
 	// Reopening reconstructs the negative gate from retained facts only.
 	cliAllowanceReopen(t, f)
-	if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB(), 10); err != nil {
+	if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB()); err != nil {
 		t.Fatal("backup validation", err)
 	}
 	check := func(account string, poster, bot reviewprovider.Author, now time.Time) error {

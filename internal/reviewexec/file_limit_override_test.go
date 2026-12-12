@@ -1,13 +1,13 @@
 package reviewexec
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func TestFileLimitOverrideHTTPStrictBooleanAndRetainedChoice(t *testing.T) {
@@ -26,51 +26,6 @@ func fileOverrideEnqueue(t *testing.T, f *attemptFixture, key, channel string, a
 		t.Fatal("receipt")
 	}
 	return r, request
-}
-func TestFileLimitOverrideReplayRestartAndPredecessorUpgrade(t *testing.T) {
-	f := newAttemptFixture(t)
-	f.configure(t, attemptProject, "test-capability", 0, false)
-	scope := f.scope(t, attemptProject, f.writer, false)
-	r, request := fileOverrideEnqueue(t, f, "original", "cli", false)
-	original, err := f.e.Enqueue(t.Context(), scope, "original", request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN override_file_limit`)
-	restorePreCooldownAttemptSchema(t, f)
-	admissionSQL(t, f, `UPDATE metadata SET value='7' WHERE key='schema:review_execution'`)
-	old, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, r.ID)
-	if err != nil || old.OverrideFileLimit {
-		t.Fatal(old, err)
-	}
-	explicitOrderReopen(t, f)
-	replay, err := f.e.Enqueue(t.Context(), scope, "original", request)
-	if err != nil || !bytes.Equal(original, replay) {
-		t.Fatal("old receipt changed", err)
-	}
-	request.OverrideFileLimit = true
-	_, err = f.e.Enqueue(t.Context(), scope, "original", request)
-	attemptCode(t, err, "idempotency_conflict")
-	// The original request proved migration and replay; cancel its undispatched
-	// intent before creating the independent explicit-override request.
-	if _, err := f.e.ControlOperation(t.Context(), scope, "cancel-original-override", r.ID, OperationControl{ExpectedRevision: old.Revision, Action: "cancel"}); err != nil {
-		t.Fatal("failed to cancel original request", err)
-	}
-	r, request = fileOverrideEnqueue(t, f, "explicit", "cli", true)
-	a := f.start(t, attemptProject, r)
-	before := attemptState(t, f, a)
-	explicitOrderReopen(t, f)
-	op, err := f.e.ReadOperation(t.Context(), scope, r.ID)
-	if err != nil || !op.OverrideFileLimit || attemptState(t, f, a) != before {
-		t.Fatal("restart lost override", op, err)
-	}
-	_, err = f.e.Enqueue(t.Context(), scope, "explicit", request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.OverrideFileLimit = false
-	_, err = f.e.Enqueue(t.Context(), scope, "explicit", request)
-	attemptCode(t, err, "idempotency_conflict")
 }
 func TestFileLimitOverrideOnlySkipsProjectCeiling(t *testing.T) {
 	for _, channel := range []string{"cli", "hosted"} {

@@ -19,9 +19,6 @@ type SnapshotReader interface {
 // ValidateSnapshot checks provenance and original native rows, not current
 // equality: normal later edits must remain valid and must survive restore.
 func ValidateSnapshot(ctx context.Context, db SnapshotReader) error {
-	if err := ValidatePhysicalSchema(ctx, db); err != nil {
-		return err
-	}
 	// Only a concrete caller-owned transaction can retain SQL programs.
 	// Other SnapshotReader implementations keep the original path.
 	if tx, ok := db.(*sql.Tx); ok {
@@ -148,22 +145,14 @@ func ValidateSnapshot(ctx context.Context, db SnapshotReader) error {
 			break
 		}
 	}
-	version, err := importVersion(ctx, db)
-	if err != nil {
+	if err := validateMessageSnapshot(ctx, db, state); err != nil {
 		return err
-	}
-	if version == 2 {
-		if err = validateMessageSnapshot(ctx, db, state); err != nil {
-			return err
-		}
 	}
 	// Every retained mapping has already been matched to its exact batch.
 	// Count occupied groups once instead of scanning a project's mappings
 	// from the beginning for each of its revisions.
 	query := `SELECT project_id COLLATE BINARY,import_revision FROM coordination_import_records GROUP BY project_id COLLATE BINARY,import_revision`
-	if version == 2 {
-		query += ` UNION SELECT project_id COLLATE BINARY,import_revision FROM coordination_import_messages GROUP BY project_id COLLATE BINARY,import_revision`
-	}
+	query += ` UNION SELECT project_id COLLATE BINARY,import_revision FROM coordination_import_messages GROUP BY project_id COLLATE BINARY,import_revision`
 	var incomplete bool
 	if err = db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM coordination_import_batches)<>(SELECT count(*) FROM (`+query+`))`).Scan(&incomplete); err != nil {
 		return err

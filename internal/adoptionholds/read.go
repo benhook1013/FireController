@@ -4,10 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
+
 	m "github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
-	"time"
 )
 
 type Query interface {
@@ -59,15 +60,8 @@ func ReadSource(ctx context.Context, q Query, project, namespace string) (m.Sour
 
 func readSourceWithVersion(ctx context.Context, q Query, project, namespace string, schema *string) (m.SourceState, error) {
 	var out m.SourceState
-	version, err := domainVersion(ctx, q)
-	if err != nil {
-		return out, err
-	}
-	if version == "" {
-		return out, core.Fail("not_found", "The retained source is unavailable in this project.", 404)
-	}
 	if schema != nil {
-		*schema = version
+		*schema = "2"
 	}
 	out.ProjectID = project
 	out.Source.Namespace = namespace
@@ -75,7 +69,7 @@ func readSourceWithVersion(ctx context.Context, q Query, project, namespace stri
 		return out, invalid()
 	}
 	var repositoryValue, snapshotValue, revisionValue any
-	err = q.QueryRowContext(ctx, `SELECT repository_id,snapshot_sha256,revision FROM review_adoption_sources WHERE project_id=? AND namespace=?`, project, namespace).Scan(&repositoryValue, &snapshotValue, &revisionValue)
+	err := q.QueryRowContext(ctx, `SELECT repository_id,snapshot_sha256,revision FROM review_adoption_sources WHERE project_id=? AND namespace=?`, project, namespace).Scan(&repositoryValue, &snapshotValue, &revisionValue)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, core.Fail("not_found", "The retained source is unavailable in this project.", 404)
 	}
@@ -326,7 +320,7 @@ func ReadFacts(ctx context.Context, q Query, project string, number int64) (Fact
 }
 
 func readFactsIfPresent(ctx context.Context, q Query, project string, number int64, stopAtFirstOpen bool) (result Facts, resultErr error) {
-	return readFactsInDomain(ctx, q, project, number, stopAtFirstOpen, func() (bool, error) { return domainPresent(ctx, q) })
+	return readFactsInDomain(ctx, q, project, number, stopAtFirstOpen, func() (bool, error) { return true, nil })
 }
 
 func readFactsInDomain(ctx context.Context, q Query, project string, number int64, stopAtFirstOpen bool, domain func() (bool, error)) (result Facts, resultErr error) {
@@ -376,12 +370,9 @@ func OpenInSnapshot(q *sql.Tx, project string) func(context.Context, int64) (boo
 	return func(ctx context.Context, number int64) (bool, error) {
 		facts, err := readFactsInDomain(ctx, q, project, number, true, func() (bool, error) {
 			if !checked {
-				present, schemaErr = domainPresent(ctx, q)
-				if schemaErr == nil && present {
-					// A project with no targets has no per-PR facts to
-					// load or validate in this snapshot.
-					schemaErr = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_adoption_targets WHERE project_id=?)`, project).Scan(&present)
-				}
+				// A project with no targets has no per-PR facts to
+				// load or validate in this snapshot.
+				schemaErr = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_adoption_targets WHERE project_id=?)`, project).Scan(&present)
 				checked = true
 			}
 			return present, schemaErr

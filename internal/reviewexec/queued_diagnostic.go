@@ -69,11 +69,6 @@ func (e *Engine) queuedResponseHeaderBefore(w http.ResponseWriter, r *http.Reque
 		}
 	}
 }
-func (e *Engine) queuedDiagnostic(ctx context.Context, scope core.Scope, id string, revision int64) string {
-	cause, _ := e.queuedDiagnosticDetails(ctx, scope, id, revision)
-	return cause
-}
-
 func (e *Engine) queuedDiagnosticDetails(ctx context.Context, scope core.Scope, id string, revision int64) (string, *queuedReservation) {
 	cause := ""
 	var reservation *queuedReservation
@@ -249,4 +244,9 @@ func (e *Engine) queuedRunResponseHeader(w http.ResponseWriter, r *http.Request,
 		e.queuedResponseHeaderBefore(w, r, scope, o.ID, o.State, o.Channel, o.Revision, responseDeadline)
 		e.deploymentResponseHeader(w)
 	}
+}
+
+func (e *Engine) queuedDiagnostic(ctx context.Context, scope core.Scope, id string, revision int64) string {
+	cause, _ := e.queuedDiagnosticDetails(ctx, scope, id, revision)
+	return cause
 }

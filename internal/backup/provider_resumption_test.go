@@ -46,7 +46,7 @@ func TestProviderResumptionReconcilesAtomicallyAndExactReplayIsHistorical(t *tes
 	}
 	// Revocation and new pending work after release cannot be reversed by retry.
 	s := activationOpen(t, f.dir)
-	e, err := reviewexec.New(s, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}})
+	e, err := reviewexec.New(s, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}

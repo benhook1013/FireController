@@ -6,87 +6,15 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 )
 
 // MaxConnectorProjects bounds the immutable project bindings of one connector.
 const MaxConnectorProjects = 16
 
-// ConnectorCredentialV4SchemaSQL retains the canonical predecessor objects for
-// validating backups produced before multi-project connectors were supported.
-func ConnectorCredentialV4SchemaSQL() []string {
-	return []string{
-		`CREATE TABLE connector_credentials (
-		credential_id TEXT NOT NULL PRIMARY KEY REFERENCES credentials(id),
-		project_id TEXT NOT NULL CHECK(project_id<>''),
-		worker_id TEXT NOT NULL CHECK(worker_id<>''),
-		FOREIGN KEY (credential_id,project_id) REFERENCES grants(credential_id,project_id),
-		FOREIGN KEY (project_id,worker_id) REFERENCES workers(project_id,id)
-	)`,
-		`CREATE TRIGGER connector_binding_update BEFORE UPDATE ON connector_credentials
-	BEGIN SELECT RAISE(ABORT, 'immutable connector binding'); END`,
-		`CREATE TRIGGER connector_binding_delete BEFORE DELETE ON connector_credentials
-	BEGIN SELECT RAISE(ABORT, 'immutable connector binding'); END`,
-		`CREATE TRIGGER connector_binding_insert BEFORE INSERT ON connector_credentials
-	WHEN EXISTS (SELECT 1 FROM connector_credentials WHERE credential_id=NEW.credential_id)
-	OR NEW.worker_id<>'*' AND NOT EXISTS (SELECT 1 FROM workers WHERE project_id=NEW.project_id AND id=NEW.worker_id)
-	OR NOT EXISTS (SELECT 1 FROM credentials WHERE id=NEW.credential_id AND is_admin=0 AND revoked=0)
-	BEGIN SELECT RAISE(ABORT, 'invalid connector binding'); END`,
-	}
-}
-
-// ConnectorCredentialV5SchemaSQL retains the base schema v5/v6 objects (one
-// worker per credential and project) for validating older backups.
-func ConnectorCredentialV5SchemaSQL() []string {
-	objects := ConnectorCredentialV4SchemaSQL()
-	objects[0] = `CREATE TABLE connector_credentials (
-		credential_id TEXT NOT NULL REFERENCES credentials(id),
-		project_id TEXT NOT NULL CHECK(project_id<>''),
-		worker_id TEXT NOT NULL CHECK(worker_id<>''),
-		PRIMARY KEY (credential_id,project_id),
-		FOREIGN KEY (credential_id,project_id) REFERENCES grants(credential_id,project_id),
-		FOREIGN KEY (project_id,worker_id) REFERENCES workers(project_id,id)
-	)`
-	objects[3] = `CREATE TRIGGER connector_binding_insert BEFORE INSERT ON connector_credentials
-	WHEN EXISTS (SELECT 1 FROM connector_credentials WHERE credential_id=NEW.credential_id AND project_id=NEW.project_id)
-	OR (SELECT count(*) FROM connector_credentials WHERE credential_id=NEW.credential_id)>=` + strconv.Itoa(MaxConnectorProjects) + `
-	OR NOT EXISTS (SELECT 1 FROM credentials WHERE id=NEW.credential_id AND is_admin=0 AND revoked=0)
-	BEGIN SELECT RAISE(ABORT, 'invalid connector binding'); END`
-	return objects
-}
-
 // AllWorkers is the worker_id of a binding that may act as every active
 // worker of the project, including workers added later.
 const AllWorkers = "*"
-
-// ConnectorCredentialSchemaSQL returns the canonical base schema v7 objects:
-// one row per worker a connector may act as in a project, or a single
-// AllWorkers row. Every worker is equal; there is no primary worker. Rows may
-// be deleted and inserted to change a grant; they are never updated. Worker
-// rows are checked against active workers when written and when validated,
-// since the AllWorkers row has no worker to reference.
-func ConnectorCredentialSchemaSQL() []string {
-	return []string{
-		`CREATE TABLE connector_credentials (
-		credential_id TEXT NOT NULL REFERENCES credentials(id),
-		project_id TEXT NOT NULL CHECK(project_id<>''),
-		worker_id TEXT NOT NULL CHECK(worker_id<>''),
-		PRIMARY KEY (credential_id,project_id,worker_id),
-		FOREIGN KEY (credential_id,project_id) REFERENCES grants(credential_id,project_id)
-	)`,
-		`CREATE TRIGGER connector_binding_update BEFORE UPDATE ON connector_credentials
-	BEGIN SELECT RAISE(ABORT, 'immutable connector binding'); END`,
-		`CREATE TRIGGER connector_binding_insert BEFORE INSERT ON connector_credentials
-	WHEN EXISTS (SELECT 1 FROM connector_credentials WHERE credential_id=NEW.credential_id AND project_id=NEW.project_id AND (worker_id=NEW.worker_id OR worker_id='*' OR NEW.worker_id='*'))
-	OR (SELECT count(*) FROM connector_credentials WHERE credential_id=NEW.credential_id AND project_id=NEW.project_id)>=` + strconv.Itoa(MaxConnectorWorkers) + `
-	OR NOT EXISTS (SELECT 1 FROM connector_credentials WHERE credential_id=NEW.credential_id AND project_id=NEW.project_id)
-	AND (SELECT count(DISTINCT project_id) FROM connector_credentials WHERE credential_id=NEW.credential_id)>=` + strconv.Itoa(MaxConnectorProjects) + `
-	OR NEW.worker_id<>'*' AND NOT EXISTS (SELECT 1 FROM workers WHERE project_id=NEW.project_id AND id=NEW.worker_id)
-	OR NOT EXISTS (SELECT 1 FROM credentials WHERE id=NEW.credential_id AND is_admin=0 AND revoked=0)
-	BEGIN SELECT RAISE(ABORT, 'invalid connector binding'); END`,
-	}
-}
 
 // BindConnectorCredential lets a connector credential act as one worker in a
 // project; call it once per worker. It is part of the native grant mutation:

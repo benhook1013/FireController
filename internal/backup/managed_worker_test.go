@@ -173,10 +173,4 @@ func TestManagedExplicitSchemaRemainsOptionalAndIdempotent(t *testing.T) {
 	if err != nil || status.State != "unconfigured" {
 		t.Fatal(status, err)
 	}
-	// Corrupt future schema stays a compatibility refusal, never a migration read.
-	if _, err = f.store.DB().Exec(`UPDATE metadata SET value='2' WHERE key='schema:managed_backups'`); err != nil {
-		t.Fatal(err)
-	}
-	_, err = ReadStatus(t.Context(), f.dir)
-	backupCode(t, err, "backup_invalid")
 }

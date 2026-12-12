@@ -10,16 +10,6 @@ import (
 	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
 )
 
-func TestReviewOrderInventoryCurrentSchema(t *testing.T) {
-	f := newRestoreFixture(t)
-	if err := validateReviewOrderPhysicalSchema(t.Context(), f.store.DB(), 8); err != nil {
-		t.Fatal("current review order schema", err)
-	}
-	if err := validateReviewOrderRows(t.Context(), f.store.DB(), 8); err != nil {
-		t.Fatal("current review order rows", err)
-	}
-}
-
 // Keep the retained Hosted request on PR2 intact. Flag round trips use a
 // separately configured synthetic target instead of bypassing duplicate intent.
 func configureReviewOrderTarget(t *testing.T, f *restoreFixture, e *reviewexec.Engine) {
@@ -36,7 +26,7 @@ func reviewOrderFixture(t *testing.T, allow bool) *restoreFixture {
 	if !allow {
 		return f
 	}
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +124,7 @@ func TestReviewOrderInventoryRejectsResealedNullStorage(t *testing.T) {
 
 func TestReviewFileLimitOverrideBackupRoundTripAndInvalidFlags(t *testing.T) {
 	f := reviewOrderFixture(t, false)
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}

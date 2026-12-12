@@ -51,7 +51,7 @@ func TestRestoredPublicProjectionContainsOfflineRefreshAndRecoversOnWrite(t *tes
 	pull.State = "merged"
 	first := projectionPull(1)
 	first.State = "merged"
-	request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "imported-history", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: []reviews.PullInput{first, pull, projectionPull(4)}}
+	request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "imported-history", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: enrolledObservation(t, f.store.DB(), attemptProject, []reviews.PullInput{first, pull, projectionPull(4)})}
 	w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "public-probe-merged", encoded(request))
 	if w.Code != 201 {
 		t.Fatal("authoritative observation", w.Code, w.Body.String())

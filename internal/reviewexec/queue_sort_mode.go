@@ -3,8 +3,9 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"slices"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 // Queue sorting is independent of stacked/independent source admission. Empty

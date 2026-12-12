@@ -76,52 +76,6 @@ func sourceCITestState(t *testing.T, f *attemptFixture) string {
 	return policyState(t, f) + "/" + rows
 }
 
-func TestSourceCIOptionCoalescingFingerprintAndRestartMigration(t *testing.T) {
-	f := newAttemptFixture(t)
-	f.configure(t, attemptProject, "test-capability", 0, false)
-	plain := refreshEnqueue(t, f, "plain", refreshRequest())
-	ci := refreshEnqueue(t, f, "ci", sourceCIRequest())
-	again := refreshEnqueue(t, f, "ci-other-key", sourceCIRequest())
-	if plain.ID == ci.ID || ci != again {
-		t.Fatal("fact sets coalesced incorrectly", plain, ci, again)
-	}
-	body, _ := json.Marshal(refreshRequest())
-	if strings.Contains(string(body), "include_ci") {
-		t.Fatal("false option changed retained request fingerprint", string(body))
-	}
-	_, err := f.e.EnqueueSourceRefresh(t.Context(), f.scope(t, attemptProject, f.writer, false), "plain", sourceCIRequest())
-	attemptCode(t, err, "idempotency_conflict")
-	// Reconstruct the actual prior v1 table shape with retained queued facts. V2
-	// must preserve those rows/receipts while defaulting their new flag to false.
-	admissionSQL(t, f, `DELETE FROM review_source_refreshes WHERE id=?`, ci.ID)
-	admissionSQL(t, f, `DROP INDEX review_source_refresh_coalesce`)
-	admissionSQL(t, f, `DROP INDEX review_source_refresh_ci_latest`)
-	admissionSQL(t, f, `DROP INDEX review_source_refresh_readiness`)
-	admissionSQL(t, f, `ALTER TABLE review_source_refreshes DROP COLUMN include_readiness`)
-	admissionSQL(t, f, `ALTER TABLE review_source_refreshes DROP COLUMN review_state_json`)
-	admissionSQL(t, f, `DROP INDEX review_source_refresh_ci_target`)
-	admissionSQL(t, f, `ALTER TABLE review_source_refreshes DROP COLUMN include_ci`)
-	admissionSQL(t, f, `ALTER TABLE review_source_refreshes DROP COLUMN ci_observation_json`)
-	admissionSQL(t, f, `CREATE INDEX review_source_refresh_coalesce ON review_source_refreshes(project_id,repository_id,pull_number,head_sha,configuration_revision,capability_fingerprint,actor_id,worker_id,state) WHERE state IN ('queued','running')`)
-	admissionSQL(t, f, `UPDATE metadata SET value='1' WHERE key='schema:review_source_refresh'`)
-	if err = EnsureSourceRefreshSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	got := refreshRead(t, f, plain.ID)
-	if got.IncludeCI || got.CI != nil || got.State != "queued" {
-		t.Fatal("migration invented CI", got)
-	}
-	raw, err := f.e.EnqueueSourceRefresh(t.Context(), f.scope(t, attemptProject, f.writer, false), "plain", refreshRequest())
-	if err != nil || !strings.Contains(string(raw), plain.ID) {
-		t.Fatal("migration lost original key", string(raw), err)
-	}
-	assertSourceAssessmentPlan(t, f, sourceCILatestQuery, "")
-	// This separate eligibility check proves the migrated partial index exists
-	// and supports the production predicate, without forcing the runtime planner.
-	partial := strings.Replace(sourceCILatestQuery, "FROM review_source_refreshes", "FROM review_source_refreshes INDEXED BY review_source_refresh_ci_latest", 1)
-	assertSourceAssessmentPlan(t, f, partial, "review_source_refresh_ci_latest")
-}
-
 func assertSourceAssessmentPlan(t *testing.T, f *attemptFixture, query, index string) {
 	t.Helper()
 	rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, attemptProject, 2)

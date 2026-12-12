@@ -3,10 +3,11 @@ package client_test
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
-	domain "github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	domain "github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func TestReviewChannelCountsActualHTTPAndStrictShape(t *testing.T) {

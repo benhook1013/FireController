@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -302,79 +301,6 @@ func TestVerifyActionHostedPostingOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	attemptCode(t, f.e.VerifyAction(t.Context(), attemptProject, a.ID, a.Revision), "review_conflict")
-}
-
-func TestPolicyAdmissionVersionTwoMigrationRetainsUnboundJournal(t *testing.T) {
-	f := newAttemptFixture(t)
-	f.configure(t, attemptProject, "test-capability", 0, false)
-	scope := f.scope(t, attemptProject, f.writer, false)
-	request := Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "cli", HeadSHA: strings.Repeat("a", 40)}
-	body, err := f.e.Enqueue(t.Context(), scope, "pre-policy-key", request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var receipt Receipt
-	if json.Unmarshal(body, &receipt) != nil {
-		t.Fatal("receipt")
-	}
-	before, err := f.e.ReadOperation(t.Context(), scope, receipt.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admissionSQL(t, f, `DROP TABLE review_hosted_preflight`)
-	admissionSQL(t, f, `DROP TABLE review_hosted_allowance_queries`)
-	admissionSQL(t, f, `DROP INDEX review_operations_completed_comparison`)
-	admissionSQL(t, f, `DROP TABLE review_cli_preflight`)
-	admissionSQL(t, f, `DROP INDEX IF EXISTS review_operations_coverage`)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN policy_revision`)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN override_file_limit`)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
-	restorePreCooldownAttemptSchema(t, f)
-	admissionSQL(t, f, `UPDATE metadata SET value='2' WHERE key='schema:review_execution'`)
-	var sequence int
-	var name, path string
-	if err := f.store.DB().QueryRow(`PRAGMA database_list`).Scan(&sequence, &name, &path); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	store, err := core.Open(t.Context(), filepath.Dir(path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	f.store = store
-	if err := EnsureSchema(t.Context(), store); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureSchema(t.Context(), store); err != nil {
-		t.Fatal(err)
-	}
-	f.e, err = New(store, attemptCapabilities)
-	if err != nil {
-		t.Fatal(err)
-	}
-	after, err := f.e.ReadOperation(t.Context(), scope, receipt.ID)
-	before.PolicyRevision = 0
-	if err != nil || !reflect.DeepEqual(before, after) {
-		t.Fatal("policy migration rewrote retained fields", after, err)
-	}
-	replay, err := f.e.Enqueue(t.Context(), scope, "pre-policy-key", request)
-	if err != nil || !bytes.Equal(body, replay) {
-		t.Fatal("migration lost exact receipt", err)
-	}
-	a, err := f.e.StartAttempt(t.Context(), attemptProject, receipt.ID)
-	if err != nil || a.ID != "" {
-		t.Fatal("unbound operation started", a, err)
-	}
-	after, err = f.e.ReadOperation(t.Context(), scope, receipt.ID)
-	if err != nil || after.State != "held" || after.Reason != "policy_unbound" || after.PolicyRevision != 0 {
-		t.Fatal("legacy policy binding did not hold", after, err)
-	}
-	if attemptCount(t, store, `SELECT count(*) FROM review_execution_attempts`) != 0 || attemptCount(t, store, `SELECT count(*) FROM review_execution_reservations`) != 0 {
-		t.Fatal("migration hold created work")
-	}
 }
 
 func TestVerifyActionRejectsAllHeadPendingAndLateCorrection(t *testing.T) {

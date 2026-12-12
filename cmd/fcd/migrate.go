@@ -24,17 +24,16 @@ import (
 	"github.com/FireController-FireDevOps/FireController/internal/tracking"
 )
 
-// ensureDaemonSchemas applies every storage migration the daemon needs, in
-// startup order. The daemon and `fcd migrate` share it so a deploy can rehearse
-// exactly the migrations the new binary will run.
+// ensureDaemonSchemas checks every storage domain and applies any pending
+// schema upgrade, in startup order. The daemon and `fcd migrate` share it so a
+// deploy can rehearse exactly what the new binary will run.
 func ensureDaemonSchemas(ctx context.Context, store *core.Store) error {
 	steps := []func(context.Context, *core.Store) error{
 		jobs.EnsureSchema, projectmap.EnsureSchema, tracking.EnsureSchema, presentation.EnsureSchema,
 		opvars.EnsureSchema, inbox.EnsureSchema, coordimport.EnsureSchema, reviews.EnsureSchema,
 		publicsite.EnsureSchema, reviewexec.EnsureSchema, reviewexec.EnsureEvidenceSchema,
 		reviewexec.EnsureAdjudicationSchema, reviewexec.EnsurePolicySchema,
-		reviews.MigrateQueueMembership, reviews.EnsureActiveQueueProjectionSchema,
-		reviewexec.SeedNotificationFollowers, reviewexec.BackfillInboxAttention, inbox.RetireTerminalPullNotices, backup.EnsureManagedSchema, historycollect.EnsureSchema, instancehealth.EnsureSchema,
+		reviews.EnsureActiveQueueProjectionSchema, inbox.RetireTerminalPullNotices, backup.EnsureManagedSchema, historycollect.EnsureSchema, instancehealth.EnsureSchema,
 		func(ctx context.Context, store *core.Store) error { return store.EnsureOAuthSchema(ctx) },
 		func(ctx context.Context, store *core.Store) error { return store.EnsureConnectorEventsSchema(ctx) },
 	}
@@ -43,7 +42,7 @@ func ensureDaemonSchemas(ctx context.Context, store *core.Store) error {
 			return err
 		}
 	}
-	return store.EnsureIncrementalVacuum(ctx)
+	return nil
 }
 
 // runMigrateCommand migrates a data directory and exits without starting any

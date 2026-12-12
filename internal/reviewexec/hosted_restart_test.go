@@ -81,7 +81,7 @@ func TestHostedRestartUnconfirmedAndCorruptProofStayFailClosed(t *testing.T) {
 		"foreign-target":              `UPDATE review_execution_reservations SET pull_number=4 WHERE attempt_id=?`,
 		"bad-intent":                  `UPDATE review_execution_attempts SET intent='unproven' WHERE id=?`,
 		"bad-current-reason":          `UPDATE review_operations SET reason='unproven' WHERE attempt_id=?`,
-		"invalid-original-config":     `UPDATE review_execution_config SET body_json=body_json||' ' WHERE revision=1 AND project_id=(SELECT project_id FROM review_execution_attempts WHERE id=?)`,
+		"invalid-original-config":     `UPDATE review_execution_config SET body_json=body_json||'x' WHERE revision=1 AND project_id=(SELECT project_id FROM review_execution_attempts WHERE id=?)`,
 		"bad-admission":               `UPDATE review_execution_transitions SET reason='unproven' WHERE attempt_id=? AND revision=2`,
 	}
 	for name, damage := range cases {

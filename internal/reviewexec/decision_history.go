@@ -7,11 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"log/slog"
 	"math"
 	"sync"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 // This is bounded operational telemetry, never admission authority or review evidence.
@@ -167,17 +168,6 @@ func traceDecision(ctx context.Context, number int64, head, outcome, reason stri
 func traceReason(ctx context.Context, reason string) {
 	if t, ok := ctx.Value(decisionTraceKey{}).(*decisionTrace); ok {
 		t.reason = reason
-	}
-}
-func ensureDecisionHistorySchema(ctx context.Context, s *core.Store) error {
-	return s.EnsureSchema(ctx, "review_selection_decision_history", DecisionHistorySchemaStatements())
-}
-
-// DecisionHistorySchemaStatements supplies exact schema definitions to backup validation.
-func DecisionHistorySchemaStatements() []string {
-	return []string{
-		`CREATE TABLE review_selection_decision_history(sequence INTEGER PRIMARY KEY AUTOINCREMENT,project_id TEXT NOT NULL REFERENCES projects(id),channel TEXT NOT NULL CHECK(channel IN ('cli','hosted')),phase TEXT NOT NULL CHECK(phase IN ('selection','automatic_plan')),fingerprint TEXT NOT NULL,body TEXT NOT NULL CHECK(length(CAST(body AS BLOB))<=65536),first_seen_at TEXT NOT NULL,last_seen_at TEXT NOT NULL,occurrences INTEGER NOT NULL CHECK(occurrences>=1))`,
-		`CREATE INDEX review_selection_decision_lane ON review_selection_decision_history(project_id,channel,sequence DESC)`,
 	}
 }
 

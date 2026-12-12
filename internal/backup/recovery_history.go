@@ -4,12 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 const maxRecoveryGenerations = 1000
 const maxRecoveryHistoryBytes = 4096
-const recoveryHistoryDDL = `CREATE TABLE restore_history(instance_id TEXT PRIMARY KEY,body_json TEXT NOT NULL)`
 
 func readRestoreFields(ctx context.Context, db sqlReader) (map[string]string, error) {
 	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(key AS BLOB))<=128 THEN key END,CASE WHEN length(CAST(value AS BLOB))<=4096 THEN value END FROM metadata WHERE key GLOB 'restore:*' LIMIT 11`)
@@ -32,60 +32,11 @@ func readRestoreFields(ctx context.Context, db sqlReader) (map[string]string, er
 	}
 	return fields, nil
 }
-func recoveryHistoryPresent(ctx context.Context, db sqlReader) (bool, error) {
-	var version string
-	err := db.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:recovery_history'`).Scan(&version)
-	var table int
-	if db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='restore_history'`).Scan(&table) != nil {
-		return false, invalid()
-	}
-	if errors.Is(err, sql.ErrNoRows) && table == 0 {
-		return false, nil
-	}
-	if err != nil || version != "1" || table != 1 {
-		return false, invalid()
-	}
-	if err := validateRecoveryHistoryShape(ctx, db); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func recoveryHistoryColumn(col, kind string, notnull, pk, hidden int, defaultValue any) bool {
-	return kind == "TEXT" && defaultValue == nil && hidden == 0 &&
-		(col == "instance_id" && pk == 1 && notnull == 0 || col == "body_json" && pk == 0 && notnull == 1)
-}
-
-// The recovery status/startup boundary validates this optional shape directly,
-// without depending on the full backup schema inventory or recursing into it.
-func validateRecoveryHistoryShape(ctx context.Context, db sqlReader) error {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_xinfo("restore_history")`)
-	if err != nil {
-		return invalid()
-	}
-	seen := map[string]bool{}
-	for rows.Next() {
-		var cid, notnull, pk, hidden int
-		var col, kind string
-		var defaultValue any
-		if rows.Scan(&cid, &col, &kind, &notnull, &defaultValue, &pk, &hidden) != nil || seen[col] || !recoveryHistoryColumn(col, kind, notnull, pk, hidden, defaultValue) {
-			rows.Close()
-			return invalid()
-		}
-		seen[col] = true
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil || len(seen) != 2 {
-		return invalid()
-	}
-	return validateForeignKeys(ctx, db, "restore_history")
-}
 
 // validateRecoveryHistory proves one connected predecessor chain. It never
 // refreshes timestamps, adopts unrelated rows or rewrites retained JSON bytes.
 func validateRecoveryHistory(ctx context.Context, db sqlReader, current RecoveryStatus, sequence int64) error {
-	present, err := recoveryHistoryPresent(ctx, db)
+	present, err := restoreHistoryPresent(ctx, db)
 	if err != nil || !present {
 		return err
 	}
@@ -164,7 +115,7 @@ func validateRecoveryHistory(ctx context.Context, db sqlReader, current Recovery
 // Only Restore calls this inside its copied destination transaction, before
 // replacing current metadata and revoking every credential in the new instance.
 func archiveRecoveryGeneration(ctx context.Context, tx *sql.Tx, current RecoveryStatus) error {
-	present, err := recoveryHistoryPresent(ctx, tx)
+	present, err := restoreHistoryPresent(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -174,10 +125,10 @@ func archiveRecoveryGeneration(ctx context.Context, tx *sql.Tx, current Recovery
 			return invalid()
 		}
 	} else {
-		if _, err = tx.ExecContext(ctx, recoveryHistoryDDL); err != nil {
+		if _, err = tx.ExecContext(ctx, core.RestoreHistorySchema); err != nil {
 			return unavailable()
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('schema:recovery_history','1')`); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES(?,'1')`, "schema:"+core.RestoreHistoryDomain); err != nil {
 			return unavailable()
 		}
 	}
@@ -193,4 +144,22 @@ func archiveRecoveryGeneration(ctx context.Context, tx *sql.Tx, current Recovery
 		return unavailable()
 	}
 	return nil
+}
+
+// restoreHistoryPresent reports whether an earlier restore created the table.
+// validateSchema has already checked its definition and stamp.
+func restoreHistoryPresent(ctx context.Context, db sqlReader) (bool, error) {
+	// The table and its domain stamp appear together at the first restore,
+	// with exactly the shape that restore creates.
+	var stamp, table sql.NullString
+	if db.QueryRowContext(ctx, `SELECT (SELECT value FROM metadata WHERE key='schema:'||?),(SELECT sql FROM sqlite_schema WHERE type='table' AND name='restore_history')`, core.RestoreHistoryDomain).Scan(&stamp, &table) != nil {
+		return false, invalid()
+	}
+	if !stamp.Valid && !table.Valid {
+		return false, nil
+	}
+	if stamp.String != "1" || table.String != core.RestoreHistorySchema {
+		return false, invalid()
+	}
+	return true, nil
 }

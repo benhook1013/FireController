@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 	"math"
 	"net/http"
 	"strconv"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 type ReviewScheduling struct {

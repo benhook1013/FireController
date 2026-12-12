@@ -44,7 +44,7 @@ func (r *selectionInventoryReader) Pull(_ context.Context, _ string, n int64) (r
 }
 func selectionInventoryEngine(t *testing.T, s *core.Store) *reviewexec.Engine {
 	t.Helper()
-	e, err := reviewexec.New(s, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "selection-cli", Provider: "coderabbit", Account: "selection-account", Channels: []string{"cli"}}})
+	e, err := reviewexec.New(s, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "selection-cli", Provider: "coderabbit", Account: "selection-account", Channels: []string{"cli"}}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func selectionInventoryFixture(t *testing.T, state string) (*restoreFixture, str
 	e := selectionInventoryEngine(t, f.store)
 	scope := routePolicyInventoryScope(t, f)
 	one := int64(1)
-	if _, err := e.Configure(t.Context(), scope, "selection-inventory-config", reviewexec.Configuration{ExpectedRevision: &one, CapabilityID: "selection-cli", Mode: "independent", Queue: []int64{4}, Channels: []string{"cli"}}); err != nil {
+	if _, err := e.Configure(t.Context(), scope, "selection-inventory-config", reviewexec.Configuration{ExpectedRevision: &one, CapabilityID: "selection-cli", Mode: "independent", Queue: []int64{2, 4}, Channels: []string{"cli"}}); err != nil {
 		t.Fatal(err)
 	}
 	input := reviewexec.RunRequest{Channel: "cli"}
@@ -205,40 +205,4 @@ func TestSelectionInventoryResealedCorruptionRefused(t *testing.T) {
 			}
 		})
 	}
-}
-func TestSelectionInventorySchemaAndPredecessor(t *testing.T) {
-	for _, query := range []string{
-		`DROP INDEX review_selections_pending_channel`,
-	} {
-		t.Run("corrupt-schema", func(t *testing.T) {
-			f := newRestoreFixture(t)
-			bundle := restoreBundle(t, f)
-			mutateBundleSQL(t, bundle.Path, query)
-			assertCurrentSummaryInventoryRefused(t, bundle, false)
-		})
-	}
-	t.Run("nullable-id", func(t *testing.T) {
-		f := newRestoreFixture(t)
-		bundle := restoreBundle(t, f)
-		var statements []string
-		for _, s := range reviewexec.SelectionSchemaSQL() {
-			statements = append(statements, strings.Replace(s, "id TEXT NOT NULL PRIMARY KEY", "id TEXT PRIMARY KEY", 1))
-		}
-		mutateBundleSQL(t, bundle.Path, "DROP TABLE review_selections;"+strings.Join(statements, ";"))
-		assertCurrentSummaryInventoryRefused(t, bundle, false)
-	})
-	t.Run("absent-optional-domain", func(t *testing.T) {
-		f := newRestoreFixture(t)
-		var count int
-		if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_selections`).Scan(&count); err != nil || count != 0 {
-			t.Fatal("predecessor domain not empty", err)
-		}
-		if _, err := f.store.DB().Exec(`DROP TABLE review_hosted_continuations;DELETE FROM metadata WHERE key='schema:review_hosted_continuations';DROP TABLE review_automatic_selections;DROP TABLE review_pull_scheduling;DROP TABLE review_scheduling;DELETE FROM metadata WHERE key='schema:review_scheduling';DROP TABLE review_selections;DELETE FROM metadata WHERE key='schema:review_selection'`); err != nil {
-			t.Fatal(err)
-		}
-		bundle := restoreBundle(t, f)
-		if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-			t.Fatal(err)
-		}
-	})
 }

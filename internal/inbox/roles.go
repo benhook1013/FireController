@@ -35,15 +35,6 @@ var roleName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 // ValidRoleName reports whether a role name is a lowercase slug.
 func ValidRoleName(name string) bool { return roleName.MatchString(name) }
 
-// RolesSchemaSQL holds the current pointer per role and its append-only
-// history. A NULL worker_id is a vacant role.
-func RolesSchemaSQL() []string {
-	return []string{
-		`CREATE TABLE project_roles (project_id TEXT NOT NULL REFERENCES projects(id),role TEXT NOT NULL CHECK(length(role) BETWEEN 1 AND 63),worker_id TEXT,revision INTEGER NOT NULL CHECK(revision>=1),actor_id TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(project_id,role),FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id))`,
-		`CREATE TABLE project_role_history (sequence INTEGER PRIMARY KEY AUTOINCREMENT,project_id TEXT NOT NULL REFERENCES projects(id),role TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>=1),worker_id TEXT,actor_id TEXT NOT NULL,actor_worker_id TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(project_id,role,revision),FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id))`,
-	}
-}
-
 // Role is one role's current pointer. State is "held", "vacant" or
 // "vacant_holder_retired" (WorkerID still names the retired holder).
 type Role struct {

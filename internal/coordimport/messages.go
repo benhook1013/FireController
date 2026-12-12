@@ -11,11 +11,6 @@ import (
 	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
-const messageSchemaSQL = `CREATE TABLE coordination_import_messages(project_id TEXT NOT NULL,source TEXT NOT NULL,source_key TEXT NOT NULL,message_id TEXT NOT NULL,conversation_id TEXT NOT NULL,reply_message_id TEXT NOT NULL,import_revision INTEGER NOT NULL,item_sha256 TEXT NOT NULL,source_sha256 TEXT NOT NULL,item_json TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(project_id,source,source_key),UNIQUE(project_id,message_id),FOREIGN KEY(project_id,message_id) REFERENCES inbox_messages(project_id,id),FOREIGN KEY(project_id,conversation_id) REFERENCES inbox_conversations(project_id,id),FOREIGN KEY(project_id,import_revision) REFERENCES coordination_import_batches(project_id,revision) DEFERRABLE INITIALLY DEFERRED);`
-
-// MessageSchemaSQL returns the additive v2 table; the v1 schema is unchanged.
-func MessageSchemaSQL() string { return messageSchemaSQL }
-
 type messagePlan struct {
 	item                    inbox.PreparedMessage
 	id, conversation, reply string

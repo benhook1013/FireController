@@ -7,9 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
+
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"github.com/FireController-FireDevOps/FireController/internal/reviews"
-	"slices"
 )
 
 // RecoverInvalidCLIProjection is a trusted in-process reparse boundary, not an

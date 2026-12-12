@@ -205,12 +205,6 @@ func (e *Engine) recordCLIDraftDecision(ctx context.Context, o Operation, reason
 	return err
 }
 
-// historicalCLIDraftOperation identifies an unused preparation detached when
-// GitHub returned the PR to Draft. It supplies attribution for history only.
-func historicalCLIDraftOperation(ctx context.Context, q EvidenceQuery, o Operation, a Attempt) (Operation, bool, error) {
-	return historicalUnusedPreparationOperation(ctx, q, o, a, false)
-}
-
 func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, o Operation, a Attempt, scheduling bool) (Operation, bool, error) {
 	var reason string
 	if err := q.QueryRowContext(ctx, `SELECT reason FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, a.Revision).Scan(&reason); err != nil {
@@ -281,4 +275,10 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 		}
 	}
 	return o, true, nil
+}
+
+// historicalCLIDraftOperation identifies an unused preparation detached when
+// GitHub returned the PR to Draft. It supplies attribution for history only.
+func historicalCLIDraftOperation(ctx context.Context, q EvidenceQuery, o Operation, a Attempt) (Operation, bool, error) {
+	return historicalUnusedPreparationOperation(ctx, q, o, a, false)
 }

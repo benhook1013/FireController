@@ -340,7 +340,7 @@ func seedRecoveryHistoryCapacity(t *testing.T, dir string, count int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = tx.ExecContext(t.Context(), recoveryHistoryDDL+`;INSERT INTO metadata VALUES('schema:recovery_history','1')`); err != nil {
+	if _, err = tx.ExecContext(t.Context(), core.RestoreHistorySchema+`;INSERT INTO metadata VALUES('schema:recovery_history','1')`); err != nil {
 		t.Fatal(err)
 	}
 	ids := make([]string, count+1)

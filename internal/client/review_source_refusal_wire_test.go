@@ -3,13 +3,14 @@ package client_test
 import (
 	"encoding/json"
 	"errors"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func TestMissingParentSourceRefusalWireNegotiatesV4(t *testing.T) {

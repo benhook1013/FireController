@@ -11,10 +11,11 @@ import (
 
 	"crypto/sha256"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )

@@ -3,7 +3,6 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"slices"
 	"testing"
 
@@ -50,10 +49,8 @@ func TestAutomaticSelectionUsesBrowserTopologyForBothChannels(t *testing.T) {
 			if got := frontRead(t, f); !slices.Equal(got.Queue, []int64{6, 2, 4}) {
 				t.Fatal(got)
 			}
-			var stored []int64
-			var raw string
-			if err := f.store.DB().QueryRow(`SELECT json_extract(body_json,'$.queue') FROM review_execution_config WHERE project_id=? ORDER BY revision DESC LIMIT 1`, attemptProject).Scan(&raw); err != nil || json.Unmarshal([]byte(raw), &stored) != nil || !slices.Equal(stored, []int64{2, 4, 6}) {
-				t.Fatal(raw, err)
+			if stored := storedConfigurationQueue(t, f.store.DB(), attemptProject); !slices.Equal(stored, []int64{2, 4, 6}) {
+				t.Fatal(stored)
 			}
 		})
 	}

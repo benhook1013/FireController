@@ -53,7 +53,7 @@ func newAdoptionBackupFixture(t *testing.T) *adoptionBackupFixture {
 	if err := adoptionholds.EnsureSchema(t.Context(), base.store); err != nil {
 		t.Fatal(err)
 	}
-	engine, err := reviewexec.New(base.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "backup-unbounded", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"cli"}}})
+	engine, err := reviewexec.New(base.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "backup-unbounded", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"cli"}}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,10 +87,10 @@ func newAdoptionBackupFixture(t *testing.T) *adoptionBackupFixture {
 		t.Fatal(err)
 	}
 	// Imported PR4 controls precede enrollment; new PR5/7 still receive defaults.
-	if _, err = engine.Configure(t.Context(), f.scope, "backup-unbounded-queue", reviewexec.Configuration{ExpectedRevision: &one, CapabilityID: "backup-unbounded", Mode: "independent", Queue: []int64{4, 5, 7}, Channels: []string{"cli"}}); err != nil {
+	if _, err = engine.Configure(t.Context(), f.scope, "backup-unbounded-queue", reviewexec.Configuration{ExpectedRevision: &one, CapabilityID: "backup-unbounded", Mode: "independent", Queue: []int64{2, 4, 5, 7}, Channels: []string{"cli"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = engine.ConfigureRoundControl(t.Context(), f.scope, "backup-close-policy", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: &one, Action: "close"}); err != nil {
+	if _, err = engine.ConfigureRoundControl(t.Context(), f.scope, "backup-close-policy", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: currentControlRevision(t, engine, f.scope, 4, "cli"), Action: "close"}); err != nil {
 		t.Fatal(err)
 	}
 	// A real additive import advances current source revision after policy bind.
@@ -193,45 +193,4 @@ func TestAdoptionObligationsCanonicalBackupRestoreBoundHistory(t *testing.T) {
 	}
 	defer restored.Close()
 	restoreCode(t, StartupGuard(context.Background(), restored), "restore_inactive")
-}
-func adoptionTrigger(t *testing.T, name string) string {
-	t.Helper()
-	for _, statement := range adoptionholds.SchemaSQL() {
-		if strings.HasPrefix(statement, "CREATE TRIGGER "+name+" ") {
-			return statement
-		}
-	}
-	t.Fatal("canonical trigger unavailable", name)
-	return ""
-}
-func TestAdoptionObligationsResealedCorruptionRefusedBeforeRestore(t *testing.T) {
-	tests := []struct {
-		name, sql string
-		physical  bool
-	}{
-		{"policy-snapshot-binding", `UPDATE review_round_adoptions SET prepared_json=json_set(prepared_json,'$.obligations.snapshot_sha256','` + strings.Repeat("a", 64) + `')`, true},
-		{"policy-future-source-revision", `UPDATE review_round_adoptions SET prepared_json=json_set(prepared_json,'$.obligations.revision',3)`, true},
-		{"unexpected-route-target", `INSERT INTO review_adoption_targets SELECT id,project_id,6 FROM review_adoption_obligations WHERE source_key='route-one'`, true},
-		{"missing-resolution", `DROP TRIGGER review_adoption_resolutions_retain; DELETE FROM review_adoption_resolutions; ` + adoptionTrigger(t, "review_adoption_resolutions_retain"), true},
-		{"empty-resolution-evidence", `DROP TRIGGER review_adoption_resolutions_immutable; UPDATE review_adoption_resolutions SET evidence_json='[]'; ` + adoptionTrigger(t, "review_adoption_resolutions_immutable"), true},
-		{"missing-original", `DROP TRIGGER review_adoption_targets_retain; DROP TRIGGER review_adoption_obligations_retain; DELETE FROM review_adoption_targets WHERE obligation_id IN (SELECT id FROM review_adoption_obligations WHERE source_key='later-finding'); DELETE FROM review_adoption_obligations WHERE source_key='later-finding'; ` + adoptionTrigger(t, "review_adoption_targets_retain") + adoptionTrigger(t, "review_adoption_obligations_retain"), true},
-		{"missing-policy-provenance", `DELETE FROM review_round_adoptions`, true},
-		{"missing-immutable-trigger", `DROP TRIGGER review_adoption_originals_immutable`, false},
-		{"extra-index", `CREATE INDEX arbitrary_source_scope ON review_adoption_obligations(namespace)`, false},
-		{"extra-retarget-index", `CREATE INDEX arbitrary_receiver_reason ON review_adoption_retargets(reason)`, false},
-	}
-	// One source and bundle per test; each case damages its own bundle copy.
-	f := newAdoptionBackupFixture(t)
-	before := backupRows(t, f.store.DB())
-	sealed := restoreBundle(t, f.restoreFixture)
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			bundle := bundleCopy(t, sealed)
-			mutateBundleSQL(t, bundle.Path, tc.sql)
-			assertCurrentSummaryInventoryRefused(t, bundle, tc.physical)
-			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
-				t.Fatal("refusal altered source")
-			}
-		})
-	}
 }

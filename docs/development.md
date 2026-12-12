@@ -8,7 +8,7 @@ The managed client refresh installs `fctl` on the user PATH so shells that provi
 
 ## Build and checks
 
-Use Go 1.27, Node.js 22.22 or newer, Make and a C compiler such as `gcc` on Linux/WSL. `make check` also requires Python 3.9 or newer for source-converter tests and cgo enabled for race tests; CGO-free `make build` needs no C compiler:
+Use Go 1.27, Node.js 22.22 or newer, Make and a C compiler such as `gcc` on Linux/WSL. `make check` also requires Python 3.9 or newer and cgo enabled for race tests; CGO-free `make build` needs no C compiler:
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
@@ -37,7 +37,7 @@ For browser dependency setup, the disposable Ubuntu runner prefers the HTTPS Ubu
 
 `make browser-snapshot` renders one PR queue row for each real row state (queue-state segment, CI and merge pills, lane cards, priority tab, stack waits) from fixed data at a fixed time and compares the visible text with [`webapp/snapshot/review-rows.snap.txt`](../webapp/snapshot/review-rows.snap.txt). `make test-changed` runs it whenever `webapp/` changed, and `make check` and CI's source and browser checks always run it; `make check-predeploy` does not, so it never holds up a deploy. After an intended change to a row, run `make browser-snapshot UPDATE=1` and read the snapshot diff before committing it. Keep one row per state.
 
-On Linux, install the Chromium revision for the pinned Playwright dependency and run `make browser-smoke` for the separate actual embedded-browser lifecycle check. The [packaged smoke guide](../tools/packagedsmoke/README.md#embedded-browser-lifecycle) owns setup, budgets and limitations. Linux CI's packaged qualification job runs `make smoke migration-smoke`, `make offsite-smoke` and `make browser-smoke` after building the service and legacy import utility. Native Windows/macOS CI runs the coordination and upgrade packaged workloads; it does not run the Linux migration or browser targets.
+On Linux, install the Chromium revision for the pinned Playwright dependency and run `make browser-smoke` for the separate actual embedded-browser lifecycle check. The [packaged smoke guide](../tools/packagedsmoke/README.md#embedded-browser-lifecycle) owns setup, budgets and limitations. Linux CI's packaged qualification job runs `make smoke`, `make offsite-smoke` and `make browser-smoke` after building the service. Native Windows/macOS CI runs the coordination and upgrade packaged workloads; it does not run the Linux migration or browser targets.
 
 The optional [CodeRabbit golangci-lint integration](https://docs.coderabbit.ai/tools/golangci-lint) discovers the root [`.golangci.yml`](../.golangci.yml). It retains all 28 documented assertive-profile linters and test analysis while supplying the `packaged_smoke` tag, so the packaged test package can be type-checked without executing its workloads. A repository config replaces the generated provider profile; keep that enabled set explicit. With golangci-lint 2.14.0 and the project Go toolchain, use `golangci-lint config verify` and `golangci-lint run ./tools/packagedsmoke` for focused validation. This optional lint does not replace `make check` or packaged runtime proof; local results do not establish CodeRabbit's exact sandbox invocation or platform coverage.
 
@@ -206,7 +206,7 @@ These small samples use one small checkpoint on one developer machine. They esta
 
 The profile-bound `fc publication read`, `preview`, `apply` and `unpublish` commands configure opt-in anonymous project content under a project-management or instance-administrator profile. The [public website contract](public-site.md#agent-setup-commands) owns the input format, preview hash, exact retry and private/public field boundary. Routine worker commands do not load publication manifests or expose private records to the public site.
 
-`make legacyimport` separately builds the optional source-specific [migration utility](../tools/legacyimport/README.md). Linux CI's `rest` job builds the utility and runs `make migration-smoke` with the built utility and service binaries against a synthetic selected-job import workload. This does not qualify a real historical import or live cutover. The ordinary service build has no runtime dependency on a legacy controller. Native `fc import` setup commands support selected jobs/checkpoints and historical messages; their scope is documented at the [adoption owner](legacy-adoption.md). The separate Python control adapter requires an explicitly provided canonical source frame; `make source-converter-check` covers standalone input/output contracts, with source-helper tests enabled only by an explicit trusted source root.
+Native `fc import` setup commands support selected jobs/checkpoints and historical messages; their scope is documented at the [adoption owner](legacy-adoption.md).
 
 ## Per-PR review round controls
 

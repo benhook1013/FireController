@@ -491,7 +491,11 @@ func TestQueueEditsRelativeOrderPreservesPinnedHistoryAndReplay(t *testing.T) {
 	detail := f.call("GET", detailPath, f.readToken, "", nil).Body.String()
 	positions := func() map[int64]int {
 		t.Helper()
-		rows, err := f.store.DB().Query(`SELECT number,position FROM review_current_pulls WHERE project_id=?`, f.project)
+		// The queue membership version owns order; catalog rows keep their slots.
+		rows, err := f.store.DB().Query(`SELECT q.value,q.key FROM review_workspace w
+ JOIN review_queue_snapshots qs ON qs.project_id=w.project_id AND qs.snapshot_id=w.snapshot_id
+ JOIN review_queue_versions qv ON qv.project_id=qs.project_id AND qv.id=qs.queue_version
+ CROSS JOIN json_each(qv.queue_json) q WHERE w.project_id=?`, f.project)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -561,7 +565,7 @@ func TestQueueEditsRelativeOrderPreservesPinnedHistoryAndReplay(t *testing.T) {
 	if w := queueEditHTTP(f, mixed, "mixed-order"); w.Code != 201 {
 		t.Fatalf("mixed order: %d %s", w.Code, w.Body.String())
 	}
-	if got := positions(); !reflect.DeepEqual(got, map[int64]int{1: 2, 2: 1, 3: 4, 4: 3, 5: 0}) {
+	if got := positions(); !reflect.DeepEqual(got, map[int64]int{5: 0, 1: 1, 4: 2, 3: 3}) { // retired PR 2 leaves the membership
 		t.Fatal(got)
 	}
 	latest := f.call("GET", base+"/queue?limit=100", f.readToken, "", nil)

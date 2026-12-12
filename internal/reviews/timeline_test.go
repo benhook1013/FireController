@@ -99,13 +99,6 @@ func TestTimelineChronologySnapshotAndScope(t *testing.T) {
 	requireImportResponse(t, f.call("GET", base+"12/runs?view=timeline&cursor="+url.QueryEscape(first.Cursor), f.readToken, "", nil), 403, "forbidden")
 }
 
-func findingViewsForTest(findings []Finding) []FindingView {
-	result := make([]FindingView, len(findings))
-	for i, f := range findings {
-		result[i] = FindingView{Finding: f}
-	}
-	return result
-}
 func plainFindingsForTest(findings []FindingView) []Finding {
 	result := make([]Finding, len(findings))
 	for i, f := range findings {

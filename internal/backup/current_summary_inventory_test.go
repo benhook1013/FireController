@@ -1,7 +1,6 @@
 package backup
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -9,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 // Construct a genuine empty predecessor directly from its published physical
@@ -114,41 +115,5 @@ func TestCurrentSummaryInventoryMissingRecentSourceRemainsSupported(t *testing.T
 	}
 	if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
 		t.Fatal("backup validation repaired original source bytes")
-	}
-}
-
-func TestCurrentSummaryInventoryV5CanonicalDerivedSchemaRefused(t *testing.T) {
-	tests := []struct{ name, sql string }{
-		{"missing-table", `DROP TABLE review_current_totals`},
-		{"missing-index", `DROP INDEX review_current_attempt_order_latest`},
-		{"wrong-index-order", `DROP INDEX review_current_attempt_order_latest; CREATE INDEX review_current_attempt_order_latest ON review_current_attempt_order(project_id,pull_number,channel,sort_key,position)`},
-		{"unknown-index", `CREATE INDEX unexpected_current_cache ON review_current_totals(project_id)`},
-	}
-	for _, change := range []struct{ name, table, old, new string }{
-		{"changed-count-check", "review_current_totals", "CHECK(run_count>=0)", "CHECK(run_count>=-1)"},
-		{"changed-delete-action", "review_current_attempt_order", "ON DELETE CASCADE", "ON DELETE NO ACTION"},
-		{"changed-primary-key", "review_current_attempt_order", "PRIMARY KEY(project_id,source,source_attempt_id)", "PRIMARY KEY(project_id,source_attempt_id)"},
-	} {
-		var definition string
-		for _, statement := range reviews.CurrentSummarySchemaSQL() {
-			if strings.HasPrefix(statement, "CREATE TABLE "+change.table+" (") {
-				definition = statement
-			}
-		}
-		altered := strings.Replace(definition, change.old, change.new, 1)
-		if definition == "" || altered == definition {
-			t.Fatal("malformed schema fixture did not alter owner DDL", change.name)
-		}
-		tests = append(tests, struct{ name, sql string }{change.name, `DROP TABLE ` + change.table + `; ` + altered})
-	}
-	// One source and bundle per test; each case damages its own bundle copy.
-	f := historyInventoryAPIFixture(t)
-	sealed := restoreBundle(t, f)
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			bundle := bundleCopy(t, sealed)
-			mutateBundleSQL(t, bundle.Path, tc.sql)
-			assertCurrentSummaryInventoryRefused(t, bundle, false)
-		})
 	}
 }

@@ -1,12 +1,13 @@
 package reviewruntime
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func TestHostedStandingContentMarkerRecoveryAndBlockedDiagnostic(t *testing.T) {

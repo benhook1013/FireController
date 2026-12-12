@@ -16,15 +16,6 @@ import (
 // replace them later; nothing is added automatically. See
 // docs/instance-health.md#watched-branch-ci.
 
-const watchedBranchesV1Table = `CREATE TABLE project_watched_branches(project_id TEXT PRIMARY KEY REFERENCES projects(id),branches_json TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>=1),actor_id TEXT NOT NULL,updated_at TEXT NOT NULL)`
-
-// WatchedBranchesSchemaSQL is the canonical definition for backup inspection.
-func WatchedBranchesSchemaSQL() string { return watchedBranchesV1Table }
-
-func (s *Store) ensureWatchedBranches(ctx context.Context) error {
-	return s.EnsureSchema(ctx, "project_watched_branches", []string{watchedBranchesV1Table})
-}
-
 // MaxWatchedBranches bounds one project's list; each costs a few GitHub
 // reads every health check.
 const MaxWatchedBranches = 10

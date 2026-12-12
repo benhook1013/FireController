@@ -25,7 +25,7 @@ func TestChatCooldownCanonicalBackupRestore(t *testing.T) {
 func testCooldownCanonicalBackupRestore(t *testing.T, chat bool) {
 	t.Helper()
 	f := newRestoreFixture(t)
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func testCooldownCanonicalBackupRestore(t *testing.T, chat bool) {
 	if _, err := e.Advance(t.Context(), f.project, attemptID, 1, "held", reason, ""); err != nil {
 		t.Fatal(err)
 	}
-	e, err = reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"cli", "hosted"}, Fingerprint: strings.Repeat("f", 64)}})
+	e, err = reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"cli", "hosted"}, Fingerprint: strings.Repeat("f", 64)}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func testCooldownCanonicalBackupRestore(t *testing.T, chat bool) {
 			t.Fatal("restored allowance facts changed", table)
 		}
 	}
-	if err := reviewexec.ValidateAllowanceSnapshot(t.Context(), db, 7); err != nil {
+	if err := reviewexec.ValidateAllowanceSnapshot(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{

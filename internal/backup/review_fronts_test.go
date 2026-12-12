@@ -7,7 +7,7 @@ import (
 	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
 )
 
-func TestFrontInventoryRejectsResealedCorruptionAndSupportsPredecessor(t *testing.T) {
+func TestFrontInventoryRejectsResealedCorruption(t *testing.T) {
 	held, _ := selectionInventoryFixture(t, "held")
 	copyBundle := historyInventoryBundleCopies(restoreBundle(t, held))
 	for _, query := range []string{
@@ -20,16 +20,6 @@ func TestFrontInventoryRejectsResealedCorruptionAndSupportsPredecessor(t *testin
 			assertCurrentSummaryInventoryRefused(t, bundle, false)
 		})
 	}
-	t.Run("missing-optional-domain", func(t *testing.T) {
-		f := newRestoreFixture(t)
-		if _, err := f.store.DB().Exec(`DROP TABLE review_front_frames;DELETE FROM metadata WHERE key='schema:review_fronts'`); err != nil {
-			t.Fatal(err)
-		}
-		bundle := restoreBundle(t, f)
-		if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-			t.Fatal("valid predecessor refused", err)
-		}
-	})
 	t.Run("nullable-project-key", func(t *testing.T) {
 		f := newRestoreFixture(t)
 		bundle := restoreBundle(t, f)

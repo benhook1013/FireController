@@ -12,61 +12,6 @@ import (
 
 const maxProjectHandleBytes = 63
 
-var projectHandleSchema = [][]string{{
-	`CREATE TABLE project_handles(project_id TEXT PRIMARY KEY REFERENCES projects(id),handle TEXT NOT NULL UNIQUE CHECK(length(handle) BETWEEN 1 AND 63 AND handle=lower(handle) AND handle NOT GLOB '*[^a-z0-9-]*' AND substr(handle,1,1)<>'-' AND substr(handle,-1,1)<>'-'))`,
-}}
-
-func (s *Store) ensureProjectHandles(ctx context.Context) error {
-	return s.EnsureSchemaWithBackfill(ctx, "project_handles", projectHandleSchema, backfillProjectHandles)
-}
-
-const projectHandleBackfillBatchSize = 128
-
-func backfillProjectHandles(ctx context.Context, conn *sql.Conn) error {
-	type project struct{ id, name string }
-	var lastID string
-	var hasLastID bool
-	for {
-		query := `SELECT id,name FROM projects WHERE NOT EXISTS
-			(SELECT 1 FROM project_handles WHERE project_id=projects.id)`
-		var args []any
-		if hasLastID {
-			query += ` AND id > ?`
-			args = append(args, lastID)
-		}
-		query += ` ORDER BY id LIMIT ?`
-		args = append(args, projectHandleBackfillBatchSize)
-		rows, err := conn.QueryContext(ctx, query, args...)
-		if err != nil {
-			return err
-		}
-		projects := make([]project, 0, projectHandleBackfillBatchSize)
-		for rows.Next() {
-			var value project
-			if err = rows.Scan(&value.id, &value.name); err != nil {
-				rows.Close()
-				return err
-			}
-			projects = append(projects, value)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		for _, value := range projects {
-			if _, err = assignProjectHandle(ctx, conn, value.id, value.name, ""); err != nil {
-				return err
-			}
-		}
-		if len(projects) < projectHandleBackfillBatchSize {
-			return nil
-		}
-		lastID = projects[len(projects)-1].id
-		hasLastID = true
-	}
-}
-
 // ValidProjectHandle is the public syntax shared by project creation and URL
 // consumers. Handles are canonical lowercase ASCII path segments.
 func ValidProjectHandle(value string) bool {

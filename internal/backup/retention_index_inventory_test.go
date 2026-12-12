@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -43,54 +42,33 @@ func assertRetentionIndexInventory(t *testing.T, db *sql.DB, installed bool) {
 	}
 }
 
-func TestRetentionIndexInventoryCurrentAndPredecessor(t *testing.T) {
-	for _, predecessor := range []bool{false, true} {
-		name := "current"
-		if predecessor {
-			name = "pre-index-v13"
+func TestRetentionIndexInventoryCurrent(t *testing.T) {
+	store, dir := historyInventoryFixture(t)
+	assertRetentionIndexInventory(t, store.DB(), true)
+	before := backupRows(t, store.DB())
+	bundle, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	immutable := restoreTree(t, bundle.Path)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(t.TempDir(), "inactive")
+	result, err := Restore(t.Context(), bundle.Path, destination)
+	if err != nil || result.State != "inactive" {
+		t.Fatal(result, err)
+	}
+	for _, root := range []string{bundle.Path, destination} {
+		db, err := openSnapshot(t.Context(), filepath.Join(root, "firecontroller.sqlite"))
+		if err != nil {
+			t.Fatal(err)
 		}
-		t.Run(name, func(t *testing.T) {
-			store, dir := historyInventoryFixture(t)
-			assertRetentionIndexInventory(t, store.DB(), true)
-			if predecessor {
-				// This optional domain only adds indexes: removing all twelve and
-				// its stamp reconstructs the unchanged predecessor data format.
-				var drops []string
-				for _, index := range retentionInventoryIndexNames() {
-					drops = append(drops, "DROP INDEX "+index)
-				}
-				drops = append(drops, `DELETE FROM metadata WHERE key='schema:review_retention_indexes'`)
-				if _, err := store.DB().Exec(strings.Join(drops, ";")); err != nil {
-					t.Fatal(err)
-				}
-			}
-			before := backupRows(t, store.DB())
-			bundle, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			immutable := restoreTree(t, bundle.Path)
-			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-				t.Fatal(err)
-			}
-			destination := filepath.Join(t.TempDir(), "inactive")
-			result, err := Restore(t.Context(), bundle.Path, destination)
-			if err != nil || result.State != "inactive" {
-				t.Fatal(result, err)
-			}
-			for _, root := range []string{bundle.Path, destination} {
-				db, err := openSnapshot(t.Context(), filepath.Join(root, "firecontroller.sqlite"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				assertRetentionIndexInventory(t, db, !predecessor)
-				db.Close()
-			}
-			assertRetentionIndexInventory(t, store.DB(), !predecessor)
-			if !reflect.DeepEqual(before, backupRows(t, store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
-				t.Fatal("backup validation migrated source or bundle")
-			}
-		})
+		assertRetentionIndexInventory(t, db, true)
+		db.Close()
+	}
+	if !reflect.DeepEqual(before, backupRows(t, store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
+		t.Fatal("backup validation changed source or bundle")
 	}
 }
 

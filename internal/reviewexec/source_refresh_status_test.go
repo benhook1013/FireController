@@ -21,7 +21,7 @@ func sourceRefreshStatusFixture(t *testing.T, ci, merge string) *attemptFixture 
 	p.CIState, p.Mergeability = ci, merge
 	p.Runs = []reviews.RunInput{{SourceRunID: "retained-status-run", Channel: "hosted", HeadSHA: p.HeadSHA, Scope: "retained comparison", Outcome: "completed", Attributable: true, Complete: true, Finalized: true, StartedAt: "2026-01-01T00:00:00Z", FinishedAt: "2026-01-01T00:01:00Z", Found: 1, Findings: []reviews.Finding{{SourceFindingID: "retained-status-finding", Title: "Retained finding", Detail: "Retained decision evidence", Severity: "low", Disposition: "rejected"}}}}
 	p.Attempts = []reviews.Attempt{{SourceAttemptID: "retained-status-attempt", Channel: "cli", HeadSHA: p.HeadSHA, State: "prepared"}}
-	r := reviews.ObservationRequest{ExpectedRevision: adjudicationRevision(0), RepositoryID: 801, Source: "imported-history", ObservedAt: "2026-01-01T00:00:00Z", Queue: []reviews.PullInput{projectionPull(4), p}}
+	r := reviews.ObservationRequest{ExpectedRevision: adjudicationRevision(0), RepositoryID: 801, Source: "imported-history", ObservedAt: "2026-01-01T00:00:00Z", Queue: []reviews.PullInput{p, projectionPull(4)}}
 	if w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "status-seed", encoded(r)); w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -32,7 +32,7 @@ func sourceRefreshStatusQueue(t *testing.T, f *attemptFixture) reviews.QueueResp
 	t.Helper()
 	var q reviews.QueueResponse
 	projectionRead(t, f, "/queue", &q)
-	if len(q.Items) != 2 || q.Items[0].Number != 4 || q.Items[1].Number != 2 {
+	if len(q.Items) != 2 || q.Items[0].Number != 2 || q.Items[1].Number != 4 {
 		t.Fatal("queue order changed", q.Items)
 	}
 	return q
@@ -75,11 +75,11 @@ func TestSourceRefreshQueueStatusReadinessKeepsUnknownCIAndRetainedEvidence(t *t
 		t.Fatal("retained readiness changed", got)
 	}
 	after := sourceRefreshStatusQueue(t, f)
-	p := after.Items[1]
+	p := after.Items[0]
 	if p.Mergeability != "mergeable" || p.CIState != "unknown" {
 		t.Fatal("independent status did not reach ordinary queue", p)
 	}
-	old := before.Items[1]
+	old := before.Items[0]
 	if p.RunCount != old.RunCount || p.AttemptCount != old.AttemptCount || !reflect.DeepEqual(p.RunCounts, old.RunCounts) || !reflect.DeepEqual(p.RecentRuns, old.RecentRuns) || !reflect.DeepEqual(p.LatestAttempts, old.LatestAttempts) || projectionDigest(t, f, before.SnapshotID) != history || !reflect.DeepEqual(roundRead(t, f, 2, "cli"), rounds) {
 		t.Fatal("status publication changed retained evidence, counts, history or round controls")
 	}
@@ -102,7 +102,7 @@ func TestSourceRefreshQueueStatusCIStates(t *testing.T) {
 			}}
 			got := sourceRefreshStatusRun(t, f, sourceCIRequest(), reader)
 			want := map[string]string{"satisfied": "success", "failed": "failure", "pending": "pending", "not_required": "not_required", "unproven": "unknown"}[state]
-			p := sourceRefreshStatusQueue(t, f).Items[1]
+			p := sourceRefreshStatusQueue(t, f).Items[0]
 			if got.State != "completed" || got.CI == nil || got.CI.State != state || p.CIState != want || p.Mergeability != "mergeable" {
 				t.Fatal("incorrect CI projection", got, p)
 			}
@@ -127,7 +127,7 @@ func TestSourceRefreshQueueStatusSourceOnlyComparisonAndNullableMergeability(t *
 			}
 			reader := &refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) { return p, nil }}
 			got := sourceRefreshStatusRun(t, f, request, reader)
-			current := sourceRefreshStatusQueue(t, f).Items[1]
+			current := sourceRefreshStatusQueue(t, f).Items[0]
 			if got.State != "completed" || got.CI != nil || got.ReviewState != nil || current.CIState != wantCI || current.Mergeability != wantMerge || current.HeadSHA != p.HeadSHA || current.BaseSHA != p.BaseSHA {
 				t.Fatal("source-only status inherited unsupported credit", got, current)
 			}
@@ -158,7 +158,7 @@ func TestSourceRefreshQueueStatusReadinessFallback(t *testing.T) {
 			if outcome == "unavailable" || outcome == "wrong-comparison" {
 				want = "mergeable"
 			}
-			if p := sourceRefreshStatusQueue(t, f).Items[1]; got.State != "completed" || p.Mergeability != want {
+			if p := sourceRefreshStatusQueue(t, f).Items[0]; got.State != "completed" || p.Mergeability != want {
 				t.Fatal("readiness override or source fallback failed", got, p)
 			}
 		})
@@ -172,7 +172,7 @@ func TestSourceRefreshQueueStatusRejectsStalePublication(t *testing.T) {
 			reader := &sourceCITestReader{refreshTestReader: refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) {
 				if change == "configuration" {
 					// Change only the capability, preserving the selected display order.
-					c := enrollmentConfiguration(1, []int64{4, 2}, []string{"cli", "hosted"})
+					c := enrollmentConfiguration(1, []int64{2, 4}, []string{"cli", "hosted"})
 					c.CapabilityID = "other-account"
 					if _, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "status-capability-change", c); err != nil {
 						t.Fatal(err)
@@ -198,7 +198,7 @@ func TestSourceRefreshQueueStatusRejectsStalePublication(t *testing.T) {
 				return sourceRefreshStatusPull(2), nil
 			}}}
 			got := sourceRefreshStatusRun(t, f, sourceCIRequest(), reader)
-			p := sourceRefreshStatusQueue(t, f).Items[1]
+			p := sourceRefreshStatusQueue(t, f).Items[0]
 			if p.CIState != "unknown" || p.Mergeability != "unknown" || change == "configuration" && (got.State != "held" || got.Reason != "source_configuration_changed") || change != "configuration" && (got.State != "completed" || p.Title != "Concurrent source metadata") || change == "comparison" && p.HeadSHA != strings.Repeat("c", 40) {
 				t.Fatal("stale observation replaced concurrent state", got, p)
 			}

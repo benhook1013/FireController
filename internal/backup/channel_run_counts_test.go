@@ -1,38 +1,10 @@
 package backup
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 )
-
-func TestChannelRunCountsCanonicalSchema(t *testing.T) {
-	store, _ := historyInventoryFixture(t)
-	var actual string
-	if err := store.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name='review_current_totals'`).Scan(&actual); err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range reviews.CurrentSummarySchemaSQL() {
-		if strings.HasPrefix(s, "CREATE TABLE review_current_totals ") && historyDefinitionSQL(s) != historyDefinitionSQL(actual) {
-			t.Fatalf("totals DDL mismatch\nactual %s\nexpected %s", actual, s)
-		}
-	}
-	var version int
-	if err := store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version < 13 {
-		t.Fatal("current reviews schema", version, err)
-	}
-	if err := validateHistoryPhysicalSchema(t.Context(), store.DB(), version, true, true, false); err != nil {
-		t.Fatal("physical", err)
-	}
-	if err := validateHistoryViews(t.Context(), store.DB(), version, false); err != nil {
-		t.Fatal("views", err)
-	}
-	if _, err := validateSchema(t.Context(), store.DB(), false); err != nil {
-		t.Fatal("inventory", err)
-	}
-}
 
 func TestChannelRunCountsCanonicalBackupRestoreAndResealedCorruption(t *testing.T) {
 	f := currentSummaryInventoryFixture(t)

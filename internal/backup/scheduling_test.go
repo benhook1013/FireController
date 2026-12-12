@@ -265,29 +265,6 @@ func TestSchedulingBackupRefusesResealedShapeReferencesAndProvenance(t *testing.
 			}
 		})
 	}
-	// A genuine predecessor may omit the entire optional domain. Startup adds
-	// empty controls only, never inferring enabled automation from old history.
-	old := schedulingBundleCopy(t, bundle.Path)
-	mutateBundleSQL(t, old, `DROP TABLE review_hosted_continuations;DELETE FROM metadata WHERE key='schema:review_hosted_continuations';DROP TABLE review_automatic_selections; DROP TABLE review_pull_scheduling; DROP TABLE review_scheduling; DELETE FROM metadata WHERE key='schema:review_scheduling'`)
-	if _, err := Inspect(t.Context(), old); err != nil {
-		t.Fatal("optional absent domain refused", err)
-	}
-	dest := filepath.Join(t.TempDir(), "old-inactive")
-	if _, err := Restore(t.Context(), old, dest); err != nil {
-		t.Fatal(err)
-	}
-	store, err := core.Open(t.Context(), dest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	if err := reviewexec.EnsureSchema(t.Context(), store); err != nil {
-		t.Fatal(err)
-	}
-	var count int
-	if err := store.DB().QueryRow(`SELECT count(*) FROM review_scheduling`).Scan(&count); err != nil || count != 0 {
-		t.Fatal("old bundle startup enabled automation", count, err)
-	}
 }
 
 func TestSchedulingCLIBackupPreservesOptIn(t *testing.T) {

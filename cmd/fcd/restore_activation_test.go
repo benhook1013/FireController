@@ -246,7 +246,7 @@ func activationWorkRows(t *testing.T, dir string) map[string][]byte {
 	defer db.Close()
 	result := map[string][]byte{}
 	for _, table := range []string{"review_operations", "review_execution_attempts", "review_execution_reservations", "review_execution_transitions", "review_source_refreshes", "review_checkpoint_publications", "review_checkpoint_revisions", "review_checkpoint_intents", "review_execution_evidence"} {
-		rows, err := db.Query("SELECT * FROM " + table + " ORDER BY rowid")
+		rows, err := db.Query("SELECT * FROM " + table)
 		if err != nil {
 			t.Fatal(err)
 		}

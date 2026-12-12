@@ -20,12 +20,6 @@ func TestReviewHistoryRetentionGoldenFloorAndCurrent(t *testing.T) {
 	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.store.EnsureIncrementalVacuum(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`CREATE TABLE review_selection_decision_history(sequence INTEGER PRIMARY KEY,last_seen_at TEXT NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
 
 	pull := nativePull(1)
 	run := nativeRun("native-retention-floor")
@@ -67,7 +61,9 @@ func TestReviewHistoryRetentionGoldenFloorAndCurrent(t *testing.T) {
 	if err != nil || skip {
 		t.Fatal(dry, skip, err)
 	}
-	if dry.Deleted["review_snapshots"] != 1 || dry.Deleted["events"] != 1 || dry.Deleted["review_pull_versions"] == 0 {
+	// A dry run cannot prune active-queue projection links, so it cannot count
+	// the snapshots those links still hold; the real pass removes them.
+	if dry.Deleted["review_pull_versions"] == 0 {
 		t.Fatal("unexpected dry counts", dry.Deleted)
 	}
 	nativeRead(t, f, route(first.ID), &result)
@@ -98,7 +94,10 @@ func TestReviewHistoryRetentionGoldenFloorAndCurrent(t *testing.T) {
 	if err != nil || skip {
 		t.Fatal(actual, skip, err)
 	}
-	for _, table := range []string{"review_pull_memberships", "review_pull_versions", "review_snapshots", "events"} {
+	if actual.Deleted["review_snapshots"]+failed.Deleted["review_snapshots"] != 1 || actual.Deleted["events"]+failed.Deleted["events"] != 1 {
+		t.Fatal("real pass did not remove the aged snapshot and its event", actual.Deleted, failed.Deleted)
+	}
+	for _, table := range []string{"review_pull_memberships", "review_pull_versions"} {
 		if actual.Deleted[table]+failed.Deleted[table] != dry.Deleted[table] {
 			t.Fatalf("%s dry=%d actual=%d interrupted=%d", table, dry.Deleted[table], actual.Deleted[table], failed.Deleted[table])
 		}
@@ -138,12 +137,6 @@ func TestReviewHistoryRetentionGoldenFloorAndCurrent(t *testing.T) {
 func TestReviewHistoryRetentionKeepsNativeAndHostedAuthorityAnchors(t *testing.T) {
 	f := newAPIFixture(t)
 	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.store.EnsureIncrementalVacuum(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`CREATE TABLE review_selection_decision_history(sequence INTEGER PRIMARY KEY,last_seen_at TEXT NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
 

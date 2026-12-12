@@ -2,13 +2,14 @@ package reviewruntime
 
 import (
 	"context"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprocess"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewworkspace"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprocess"
+	"github.com/FireController-FireDevOps/FireController/internal/reviewworkspace"
 )
 
 func TestExpiredCLIWaitDeletionCannotPrepareChangedComparison(t *testing.T) {

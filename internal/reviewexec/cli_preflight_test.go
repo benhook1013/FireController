@@ -71,51 +71,6 @@ func cliAllowanceReopen(t *testing.T, f *attemptFixture) {
 	}
 }
 
-func TestCLIAllowanceVersionThreeMigrationRetainsFactsAndReplayAcrossRestart(t *testing.T) {
-	f, a, input := cliAllowanceFixture(t)
-	journal := attemptState(t, f, a)
-	admissionSQL(t, f, `DROP TABLE review_cli_preflight`)
-	admissionSQL(t, f, `DROP TABLE review_hosted_preflight`)
-	admissionSQL(t, f, `DROP TABLE review_hosted_allowance_queries`)
-	admissionSQL(t, f, `DROP INDEX review_operations_completed_comparison`)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN override_file_limit`)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
-	restorePreCooldownAttemptSchema(t, f)
-	admissionSQL(t, f, `UPDATE metadata SET value='3' WHERE key='schema:review_execution'`)
-	cliAllowanceReopen(t, f)
-	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_execution'`).Scan(&version); err != nil || version != "13" || attemptState(t, f, a) != journal {
-		t.Fatal("migration changed retained journal", version, err)
-	}
-	receipts := attemptCount(t, f.store, `SELECT count(*) FROM receipts`)
-	if err := f.e.RecordCLIAllowance(t.Context(), attemptProject, a.ID, a.Revision, input); err != nil {
-		t.Fatal(err)
-	}
-	record, body := cliAllowanceRead(t, f, a)
-	operation := bindingOperation(t, f, f.scope(t, attemptProject, f.writer, false), a.OperationID)
-	if record.Observation != input || record.ProjectID != attemptProject || record.AttemptID != a.ID || record.AttemptRevision != a.Revision || record.OperationID != a.OperationID || record.ActorID != operation.ActorID || record.WorkerID != operation.WorkerID || record.ConfigurationRevision != operation.ConfigurationRevision || record.PolicyRevision != operation.PolicyRevision || record.CapabilityFingerprint != operation.CapabilityFingerprint || record.Provider != a.Provider || record.Account != a.Account {
-		t.Fatal("allowance lost observed facts or original binding", record)
-	}
-	if attemptState(t, f, a) != journal || attemptCount(t, f.store, `SELECT count(*) FROM receipts`) != receipts {
-		t.Fatal("allowance record admitted/settled attempt or manufactured receipt")
-	}
-	var actor, payload string
-	var revision int64
-	if err := f.store.DB().QueryRow(`SELECT actor_id,payload_json,revision FROM events WHERE event_type='review.cli_preflight' AND resource_id=?`, a.ID).Scan(&actor, &payload, &revision); err != nil || actor != operation.ActorID || revision != 1 || len(payload) > 1024 || !strings.Contains(payload, operation.ID) || !strings.Contains(payload, input.Anchor.CandidateSHA) {
-		t.Fatal("compact allowance event lost original identity", payload, err)
-	}
-	for _, private := range []string{f.writer, f.admin, "bootstrap-admin.token", "executable", "environment"} {
-		if strings.Contains(body, private) || strings.Contains(payload, private) {
-			t.Fatal("allowance included private runtime configuration")
-		}
-	}
-	before := cliAllowanceState(t, f, a)
-	cliAllowanceReopen(t, f)
-	if err := f.e.RecordCLIAllowance(t.Context(), attemptProject, a.ID, a.Revision, input); err != nil || cliAllowanceState(t, f, a) != before || attemptCount(t, f.store, `SELECT count(*) FROM events WHERE event_type='review.cli_preflight'`) != 1 {
-		t.Fatal("restart/replay replaced observation or repeated event", err)
-	}
-}
-
 func TestCLIAllowanceReplayAfterSettlementAccessAndPolicyChanges(t *testing.T) {
 	f, a, input := cliAllowanceFixture(t)
 	if err := f.e.RecordCLIAllowance(t.Context(), attemptProject, a.ID, a.Revision, input); err != nil {

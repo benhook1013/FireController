@@ -70,7 +70,7 @@ func bundleNativeReferences(t *testing.T, f *restoreFixture) (string, string) {
 func bundleNativeReferencesWithCLIRecovery(t *testing.T, f *restoreFixture, recoveryVersion int) (string, string) {
 	t.Helper()
 	ctx := t.Context()
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "bundle-cli", Provider: "coderabbit", Account: "cli-account", Channels: []string{"cli"}}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "bundle-cli", Provider: "coderabbit", Account: "cli-account", Channels: []string{"cli"}}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,9 @@ func bundleNativeReferencesWithCLIRecovery(t *testing.T, f *restoreFixture, reco
 		t.Fatal(err)
 	}
 	previous := int64(1)
-	seedPredecessorExecutionConfiguration(t, f, scope, "bundle-config", reviewexec.Configuration{ExpectedRevision: &previous, CapabilityID: "bundle-cli", Mode: "independent", Queue: []int64{4}, Channels: []string{"cli"}})
+	if _, err := e.Configure(ctx, scope, "bundle-config", reviewexec.Configuration{ExpectedRevision: &previous, CapabilityID: "bundle-cli", Mode: "independent", Queue: []int64{2, 4}, Channels: []string{"cli"}}); err != nil {
+		t.Fatal(err)
+	}
 	raw, err := e.Enqueue(ctx, scope, "bundle-cli-review", reviewexec.Request{ExpectedConfigurationRevision: 2, PullNumber: 4, Channel: "cli", HeadSHA: strings.Repeat("a", 40)})
 	if err != nil {
 		t.Fatal(err)

@@ -14,28 +14,9 @@ import (
 // Domain is the active queue projection schema identity, distinct from the
 // canonical review queue membership domain.
 const Domain = "review_active_queue_projection"
-const activeProjectionStamp = "schema:" + Domain
 
 func historyInconsistent() error {
 	return core.Fail("storage_unavailable", "Retained review history is inconsistent.", 500)
-}
-
-// Enabled gates the active projection on its exact durable schema stamp.
-func Enabled(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}) (bool, error) {
-	var stamp string
-	err := q.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key=?", activeProjectionStamp).Scan(&stamp)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if stamp != "1" {
-		return false, historyInconsistent()
-	}
-	return true, nil
 }
 
 // PruneActiveQueueProjectionBelowFloor detaches inert links and collects
@@ -46,12 +27,8 @@ func PruneActiveQueueProjectionBelowFloor(ctx context.Context, tx *sql.Tx, proje
 	if floor < 1 || budget < 1 || budget > 500 {
 		return 0, historyInconsistent()
 	}
-	enabled, err := Enabled(ctx, tx)
-	if err != nil || !enabled {
-		return 0, err
-	}
 	var text string
-	err = tx.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key=?", core.ReviewHistoryFloorPrefix+project).Scan(&text)
+	err := tx.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key=?", core.ReviewHistoryFloorPrefix+project).Scan(&text)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, historyInconsistent()
 	}
@@ -159,10 +136,6 @@ func activeProjectionDetachPage(ctx context.Context, tx *sql.Tx, project string,
 // snapshot deletion can cascade the link. Its caller independently guards
 // and deletes the snapshot in the same transaction. It uses at most two writes.
 func RemoveActiveQueueProjectionSnapshot(ctx context.Context, tx *sql.Tx, project, snapshot string) (int, error) {
-	enabled, err := Enabled(ctx, tx)
-	if err != nil || !enabled {
-		return 0, err
-	}
 	return removeActiveQueueProjectionSnapshot(ctx, tx, project, snapshot)
 }
 

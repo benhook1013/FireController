@@ -6,9 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func TestStoredUnavailableClassificationPreservesPublicErrors(t *testing.T) {
@@ -112,7 +113,7 @@ func TestHeldAllowanceOnlyMissingPreflightIsCompatible(t *testing.T) {
 	} else {
 		attemptCode(t, err, "storage_unavailable")
 	}
-	if err := ValidateAllowanceSnapshot(ctx, f.store.DB(), 10); err == nil {
+	if err := ValidateAllowanceSnapshot(ctx, f.store.DB()); err == nil {
 		t.Fatal("snapshot validation accepted missing related project")
 	} else {
 		attemptCode(t, err, "storage_unavailable")
@@ -138,7 +139,7 @@ func TestHeldHostedAllowanceMissingQueryIsUnavailable(t *testing.T) {
 	} else {
 		attemptCode(t, err, "storage_unavailable")
 	}
-	if err := ValidateAllowanceSnapshot(ctx, f.store.DB(), 10); err == nil {
+	if err := ValidateAllowanceSnapshot(ctx, f.store.DB()); err == nil {
 		t.Fatal("snapshot validation accepted missing hosted query")
 	} else {
 		attemptCode(t, err, "storage_unavailable")

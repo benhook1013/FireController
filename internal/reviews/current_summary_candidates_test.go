@@ -2,7 +2,6 @@ package reviews
 
 import (
 	"fmt"
-	"reflect"
 	"testing"
 
 	"github.com/FireController-FireDevOps/FireController/internal/publicsite"
@@ -116,85 +115,6 @@ func TestCurrentRunOrderTracksEligibilityReorderAndOmission(t *testing.T) {
 	if err := f.store.DB().QueryRow(`SELECT (SELECT count(*) FROM review_current_run_order WHERE project_id=?),(SELECT count(*) FROM review_runs WHERE project_id=? AND source_run_id IN (?,?))`, f.project, f.project, first.SourceRunID, second.SourceRunID).Scan(&current, &retained); err != nil || current != 0 || retained != 6 {
 		t.Fatal("current omission was not reflected", current, retained, err)
 	}
-}
-
-func TestCurrentRunOrderUpgradeBackfillAndCorruptSourceRollback(t *testing.T) {
-	t.Run("valid v5 upgrade", func(t *testing.T) {
-		f := newAPIFixture(t)
-		pull := nativePull(1)
-		pull.Runs = []RunInput{publicWindowRun(1, "cli", 0), publicWindowRun(1, "hosted", 0)}
-		f.observe(t, reviewRequest(0, []PullInput{pull}), "run-order-upgrade-one")
-		f.observe(t, reviewRequest(1, []PullInput{pull}), "run-order-upgrade-two")
-		manifest := publicsite.Manifest{Reviews: []publicsite.EnrolledReview{{Number: 1}}}
-		beforePublic := publicWindowRead(t, f, manifest)
-		var before PullResponse
-		beforeWire := nativeRead(t, f, "/pulls/1", &before)
-		if _, err := f.store.DB().Exec(`DROP TABLE review_current_run_order`); err != nil {
-			t.Fatal(err)
-		}
-		removeMetadataForPre7Fixture(t, f.store)
-		if _, err := f.store.DB().Exec(`UPDATE metadata SET value='5' WHERE key='schema:reviews'`); err != nil {
-			t.Fatal(err)
-		}
-		if err := EnsureSchema(t.Context(), f.store); err != nil {
-			t.Fatal("v5 current-order migration failed", err)
-		}
-		var version string
-		if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "14" {
-			t.Fatal("new review schema version not installed", version, err)
-		}
-		if err := ValidateCurrentRunOrder(t.Context(), f.store.DB()); err != nil {
-			t.Fatal("backfilled order cache invalid", err)
-		}
-		if got := publicWindowRead(t, f, manifest); !reflect.DeepEqual(got, beforePublic) {
-			t.Fatal("backfill changed public window", got, beforePublic)
-		}
-		if after := nativeRead(t, f, "/pulls/1", &before); string(after) != string(beforeWire) {
-			t.Fatal("backfill changed existing private wire bytes")
-		}
-		digest := historyMigrationDatabaseDigest(t, f)
-		if err := EnsureSchema(t.Context(), f.store); err != nil || historyMigrationDatabaseDigest(t, f) != digest {
-			t.Fatal("current startup repeated cache backfill", err)
-		}
-	})
-
-	t.Run("invalid retained reference rolls migration back", func(t *testing.T) {
-		f := newAPIFixture(t)
-		pull := nativePull(1)
-		pull.Runs = []RunInput{publicWindowRun(1, "cli", 0)}
-		f.observe(t, reviewRequest(0, []PullInput{pull}), "run-order-rollback-one")
-		f.observe(t, reviewRequest(1, []PullInput{pull}), "run-order-rollback-two")
-		if _, err := f.store.DB().Exec(`DROP TABLE review_current_run_order`); err != nil {
-			t.Fatal(err)
-		}
-		removeMetadataForPre7Fixture(t, f.store)
-		if _, err := f.store.DB().Exec(`UPDATE metadata SET value='5' WHERE key='schema:reviews'`); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.store.DB().Exec(`UPDATE review_run_memberships SET end_revision=2 WHERE project_id=? AND id=(SELECT id FROM review_current_runs WHERE project_id=? LIMIT 1) AND start_revision=1`, f.project, f.project); err != nil {
-			t.Fatal("could not stage supported-schema corruption fixture", err)
-		}
-		before := historyMigrationDatabaseDigest(t, f)
-		if err := EnsureSchema(t.Context(), f.store); err == nil {
-			t.Fatal("migration accepted current reference outside its history interval")
-		}
-		if after := historyMigrationDatabaseDigest(t, f); after != before {
-			t.Fatal("failed v6 migration leaked DDL, schema version, or derived changes")
-		}
-		var version string
-		if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "5" {
-			t.Fatal("failed migration advanced schema version", version, err)
-		}
-		if _, err := f.store.DB().Exec(`UPDATE review_run_memberships SET end_revision=NULL WHERE project_id=? AND id=(SELECT id FROM review_current_runs WHERE project_id=? LIMIT 1) AND start_revision=1`, f.project, f.project); err != nil {
-			t.Fatal("could not restore intentionally corrupted fixture", err)
-		}
-		if err := EnsureSchema(t.Context(), f.store); err != nil {
-			t.Fatal("corrected migration retry failed", err)
-		}
-		if err := ValidateCurrentRunOrder(t.Context(), f.store.DB()); err != nil {
-			t.Fatal("retry left invalid current order cache", err)
-		}
-	})
 }
 
 func TestPublicRunOrderFailsClosedOnSelectedCacheMismatch(t *testing.T) {

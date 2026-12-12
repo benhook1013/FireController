@@ -2,9 +2,10 @@ package reviewruntime
 
 import (
 	"context"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func TestHostedSchedulerKeepsAmbiguousOriginalTriggerPendingWithoutLongBackoff(t *testing.T) {

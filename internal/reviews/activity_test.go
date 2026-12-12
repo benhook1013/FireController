@@ -273,7 +273,7 @@ func TestActivityUsesProvenNativeObserverReconciliationNotGuessedImportAliases(t
 	}
 }
 
-func TestActivityIndexMigrationAndScopedSeeks(t *testing.T) {
+func TestActivityIndexScopedSeeks(t *testing.T) {
 	f := newAPIFixture(t)
 	p := nativePull(7)
 	p.Runs = []RunInput{
@@ -284,15 +284,7 @@ func TestActivityIndexMigrationAndScopedSeeks(t *testing.T) {
 		activityTestAttempt("dated", "held", "source_unavailable", "2025-11-02T04:16:00.000000001Z"),
 		{SourceAttemptID: "undated", Channel: "cli", State: "held"},
 	}
-	historyObservationPost(t, f, reviewRequest(0, []PullInput{p}), "activity-index-predecessor")
-	// Only the derived schema is absent on a canonical predecessor.
-	if _, err := f.store.DB().Exec(`DROP TABLE review_activity_current; DROP TABLE review_activity_undated;
- DELETE FROM metadata WHERE key='schema:review_activity_index'`); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{p}), "activity-index")
 	if err := ValidateActivityIndex(t.Context(), f.store.DB()); err != nil {
 		t.Fatal(err)
 	}
@@ -323,9 +315,6 @@ func TestActivityIndexMigrationAndScopedSeeks(t *testing.T) {
 	}
 	if err := ValidateActivityIndex(t.Context(), f.store.DB()); err == nil {
 		t.Fatal("projection accepted an altered original finish")
-	}
-	if err := EnsureSchema(t.Context(), f.store); err == nil {
-		t.Fatal("startup accepted an altered projection")
 	}
 }
 

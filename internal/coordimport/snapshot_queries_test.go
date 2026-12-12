@@ -4,9 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	_ "modernc.org/sqlite"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 func TestSnapshotQueriesProgramsNotValuesAndLifetime(t *testing.T) {

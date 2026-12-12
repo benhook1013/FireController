@@ -69,12 +69,6 @@ func decodeRoundHistory(body string) (RoundControl, bool, error) {
 	return record.Control, true, nil
 }
 
-// initializeRoundControl installs only an absent first rule inside the caller's
-// transaction. Existing explicit/adopted controls and accepted work are untouched.
-func initializeRoundControl(ctx context.Context, tx *sql.Tx, scope core.Scope, pull int64, channel string, minimum, maximum int64) error {
-	return initializeRoundControlQueries(ctx, tx, tx, scope, pull, channel, minimum, maximum)
-}
-
 func initializeRoundControlQueries(ctx context.Context, tx *sql.Tx, q enrollmentQuery, scope core.Scope, pull int64, channel string, minimum, maximum int64) error {
 	if !roundScope(scope.ProjectID, pull, channel) || minimum < 0 || maximum < 1 || maximum > 1000 || minimum > maximum {
 		return invalid()
@@ -164,7 +158,7 @@ AND o.state='failed' AND o.reason=? AND COALESCE(json_extract(s.body_json,'$.fin
 			}
 			for _, id := range ids {
 				var occupied bool
-				if _, err := deriveComparisonProofWithOccupancy(ctx, q, c.ProjectID, id, "2", &occupied); err != nil {
+				if _, err := deriveComparisonProofWithOccupancy(ctx, q, c.ProjectID, id, &occupied); err != nil {
 					return 0, err
 				}
 				if !occupied {
@@ -185,4 +179,10 @@ AND o.state='failed' AND o.reason=? AND COALESCE(json_extract(s.body_json,'$.fin
 // for another completion before the preserved streak may stop discovery again.
 func roundTaperBoundary(bound RoundControl, used int64) bool {
 	return bound.Tapered || used > bound.Used || bound.Revision == 1 && hasRoundOrigin(bound)
+}
+
+// initializeRoundControl installs only an absent first rule inside the caller's
+// transaction. Existing explicit/adopted controls and accepted work are untouched.
+func initializeRoundControl(ctx context.Context, tx *sql.Tx, scope core.Scope, pull int64, channel string, minimum, maximum int64) error {
+	return initializeRoundControlQueries(ctx, tx, tx, scope, pull, channel, minimum, maximum)
 }

@@ -3,9 +3,18 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
-	"reflect"
 	"testing"
 )
+
+func TestUnassignedNativeRouteDoesNotHideUndecidedSibling(t *testing.T) {
+	f, a, id := routeFixture(t, 2)
+	routeCreate(t, f, id, "one-backlog", routeRequest(0, 0, 0))
+	adjudicationComplete(t, f, a)
+	_, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "must-not-finalize", id, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(1)})
+	if err == nil {
+		t.Fatal("unassigned route silently finalized undecided sibling")
+	}
+}
 
 func TestUnassignedNativeRoutePreservesOpenWorkButAllowsSourceProgress(t *testing.T) {
 	f, a, id := routeFixture(t, 1)
@@ -22,7 +31,7 @@ func TestUnassignedNativeRoutePreservesOpenWorkButAllowsSourceProgress(t *testin
 		if err != nil {
 			return err
 		}
-		ready, err := coverageProof(ctx, tx, evidence, state, "cli", false, false)
+		ready, err := coverageProof(ctx, tx, evidence, state, "cli", false)
 		if err != nil {
 			return err
 		}
@@ -78,37 +87,5 @@ func TestUnassignedNativeRoutePreservesOpenWorkButAllowsSourceProgress(t *testin
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestUnassignedRouteV1MigrationPreservesHistoryAndAllowsBacklog(t *testing.T) {
-	f, _, id := routeFixture(t, 2)
-	original := routeCreate(t, f, id, "old-route", routeRequest(0, 0, 4))
-	before := routeRead(t, f, original.ID)
-	routePolicyPreDomain(t, f)
-	if err := f.store.EnsureSchemaWithBackfill(t.Context(), "review_route_policy", [][]string{RoutePolicyV1SchemaSQL()}, backfillRoutePolicyFacts); err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureRoutePolicySchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if after := routeRead(t, f, original.ID); !reflect.DeepEqual(before, after) {
-		t.Fatal("migration rewrote route", after)
-	}
-	routeCreate(t, f, id, "new-backlog", routeRequest(1, 1, 0))
-	if err := ValidateRoutePolicyFacts(t.Context(), f.store.DB()); err != nil {
-		t.Fatal(err)
-	}
-	if count, err := routePending(t, f, 4); err != nil || count != 1 {
-		t.Fatal(count, err)
-	}
-}
-func TestUnassignedNativeRouteDoesNotHideUndecidedSibling(t *testing.T) {
-	f, a, id := routeFixture(t, 2)
-	routeCreate(t, f, id, "one-backlog", routeRequest(0, 0, 0))
-	adjudicationComplete(t, f, a)
-	_, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "must-not-finalize", id, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(1)})
-	if err == nil {
-		t.Fatal("unassigned route silently finalized undecided sibling")
 	}
 }

@@ -6,10 +6,11 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 
 	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
@@ -125,9 +126,11 @@ func TestSchedulingAutomaticDigestIgnoresQueryWording(t *testing.T) {
 func TestSchedulingAutomaticHistoryChurnPreservesFactsAndDedupe(t *testing.T) {
 	f := frontFixture(t)
 	one := int64(1)
-	if _, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "one-target", Configuration{ExpectedRevision: &one, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{2}, Channels: []string{"cli", "hosted"}}); err != nil {
+	if _, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "one-target", Configuration{ExpectedRevision: &one, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{2, 4}, Channels: []string{"cli", "hosted"}}); err != nil {
 		t.Fatal(err)
 	}
+	// PR 4 stays enrolled for its unrelated history but never schedules.
+	schedulingPause(t, f, 4, 0, true)
 	schedulingEnable(t, f, 0, true)
 	schedulingGenerate(t, f, true)
 	selectionNext(t, f, &refreshTestReader{})
@@ -155,7 +158,7 @@ func TestSchedulingAutomaticHistoryChurnPreservesFactsAndDedupe(t *testing.T) {
 		if err := f.store.DB().QueryRow(`SELECT revision FROM review_workspace WHERE project_id=?`, attemptProject).Scan(&revision); err != nil {
 			t.Fatal(err)
 		}
-		request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "unrelated-history", ObservedAt: stamp(), Queue: []reviews.PullInput{frontMergedPull(), target, unrelated}}
+		request := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "unrelated-history", ObservedAt: stamp(), Queue: enrolledObservation(t, f.store.DB(), attemptProject, []reviews.PullInput{frontMergedPull(), target, unrelated})}
 		response := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, key, encoded(request))
 		if response.Code != 201 {
 			t.Fatal("history observation", response.Code, response.Body.String())

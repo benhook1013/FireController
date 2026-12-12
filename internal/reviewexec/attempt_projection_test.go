@@ -31,7 +31,6 @@ func attemptProjectionFixture(t *testing.T, initial bool) *attemptFixture {
 	f.e.Register(mux)
 	reviews.Register(mux, f.store)
 	f.handler = mux
-	f.configure(t, attemptProject, "test-capability", 0, false)
 	if initial {
 		merged := projectionPull(1)
 		merged.State = "merged"
@@ -42,6 +41,9 @@ func attemptProjectionFixture(t *testing.T, initial bool) *attemptFixture {
 			t.Fatal("initial history", w.Code, w.Body.String())
 		}
 	}
+	// Imported history may precede enrollment; once configured, the execution
+	// queue owns membership and observations must keep it unchanged.
+	f.configure(t, attemptProject, "test-capability", 0, false)
 	return f
 }
 

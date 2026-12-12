@@ -245,7 +245,7 @@ func TestPackagedHostedSubmittedSourceRetention(t *testing.T) {
 // Use the real retainer and native APIs for both heads. No cached proof is seeded.
 func packagedCompletionEvidence(t *testing.T, f *restoreFixture, original reviewexec.ReviewEvidence, raw []byte) reviewexec.ReviewEvidence {
 	t.Helper()
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}

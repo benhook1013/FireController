@@ -203,10 +203,7 @@ func readQueueNodes(ctx context.Context, tx *sql.Tx, project, snapshot string) (
 	if err := tx.QueryRowContext(ctx, `SELECT repository_id FROM review_snapshots WHERE project_id=? AND snapshot_id=?`, project, snapshot).Scan(&repository); err != nil {
 		return nil, 0, err
 	}
-	relation, err := QueuePullReadRelation(ctx, tx)
-	if err != nil {
-		return nil, 0, err
-	}
+	relation := queuePullRelation
 	rows, err := tx.QueryContext(ctx, `SELECT p.number,p.position,p.state,p.head_sha,p.base_ref,p.base_sha,p.metadata_json FROM `+relation+` p
 	WHERE p.project_id=? AND p.snapshot_id=? AND NOT EXISTS(
 	SELECT 1 FROM review_retired_pulls r WHERE r.project_id=p.project_id AND r.snapshot_id=p.snapshot_id AND r.number=p.number) ORDER BY p.position`, project, snapshot)
@@ -231,10 +228,6 @@ func readQueueNodes(ctx context.Context, tx *sql.Tx, project, snapshot string) (
 }
 
 func mergedQueueNodes(nodes []queueNode) []queueNode {
-	return mergedQueueNodesMode(nodes, true)
-}
-
-func mergedQueueNodesMode(nodes []queueNode, retainedOrder bool) []queueNode {
 	// Closed PRs finish like merged ones: one history, ordered by when each
 	// left the queue. Reopening makes a PR open again and it rejoins the queue.
 	merged := make([]queueNode, 0)
@@ -255,7 +248,7 @@ func mergedQueueNodesMode(nodes []queueNode, retainedOrder bool) []queueNode {
 		}
 		at, _ := time.Parse(time.RFC3339Nano, af)
 		bt, _ := time.Parse(time.RFC3339Nano, bf)
-		if order := bt.Compare(at); order != 0 || !retainedOrder {
+		if order := bt.Compare(at); order != 0 {
 			return order
 		}
 		return a.position - b.position
@@ -335,14 +328,7 @@ func canonicalReviewSHA(value string) bool {
 	return value != "" && validSHA(value)
 }
 
-func orderedRecentNodes(nodes []queueNode, repository int64, cutoff time.Time) ([]queueNode, map[int64]int64) {
-	return orderedRecentNodesMode(nodes, repository, cutoff, "auto")
-}
 func orderedRecentNodesMode(nodes []queueNode, repository int64, cutoff time.Time, mode string) ([]queueNode, map[int64]int64) {
-	return orderedRecentNodesWithTie(nodes, repository, cutoff, mode, true)
-}
-
-func orderedRecentNodesWithTie(nodes []queueNode, repository int64, cutoff time.Time, mode string, retainedOrder bool) ([]queueNode, map[int64]int64) {
 	if mode == "auto" {
 		// Keep terminal metadata available until active ordering is resolved.
 		// topologyOrders pins terminal slots; the browser separates history below.
@@ -358,7 +344,7 @@ func orderedRecentNodesWithTie(nodes []queueNode, repository int64, cutoff time.
 			other = append(other, n)
 		}
 	}
-	merged := mergedQueueNodesMode(nodes, retainedOrder)
+	merged := mergedQueueNodes(nodes)
 	recent := merged[:0]
 	for i, n := range merged {
 		if len(recent) == recentFinishedLimit {
@@ -393,20 +379,12 @@ func OrderedExecutionQueue(ctx context.Context, tx *sql.Tx, project string, conf
 	if err != nil {
 		return nil, err
 	}
-	canonical, err := QueueMembershipActive(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	selectedFact := " AND v.delivery_selected=1"
-	if canonical {
-		selectedFact = ""
-	}
 	rows, err := tx.QueryContext(ctx, `SELECT q.value,v.state,v.base_ref,v.metadata_json,project.github_repository_id,s.repository_id
 	FROM json_each(?) q CROSS JOIN projects project
 	LEFT JOIN review_current_pulls p ON p.project_id=project.id AND p.number=q.value
 	AND NOT EXISTS(SELECT 1 FROM review_current_retired r WHERE r.project_id=p.project_id AND r.number=p.number)
 	LEFT JOIN review_pull_memberships m ON m.project_id=p.project_id AND m.number=p.number AND m.start_revision=p.start_revision
-	LEFT JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision`+selectedFact+`
+	LEFT JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision
 	LEFT JOIN review_snapshots s ON s.project_id=v.project_id AND s.revision=v.version_revision
 	WHERE project.id=? ORDER BY q.key`, string(selected), project)
 	if err != nil {
@@ -449,4 +427,8 @@ func OrderedExecutionQueue(ctx context.Context, tx *sql.Tx, project string, conf
 		order[i] = n.number
 	}
 	return order, nil
+}
+
+func orderedRecentNodes(nodes []queueNode, repository int64, cutoff time.Time) ([]queueNode, map[int64]int64) {
+	return orderedRecentNodesMode(nodes, repository, cutoff, "auto")
 }

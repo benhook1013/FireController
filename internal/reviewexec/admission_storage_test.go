@@ -135,7 +135,7 @@ func TestFrontOperationalQueryFailureDoesNotBecomeHeld(t *testing.T) {
 	err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 		// Remove the queried table only inside this disposable transaction. The
 		// real evaluator must return the SQL failure, not a nil-error held result.
-		if _, err := tx.ExecContext(ctx, `DROP TABLE metadata`); err != nil {
+		if _, err := tx.ExecContext(ctx, `DROP TABLE review_adoption_obligations`); err != nil {
 			return err
 		}
 		plan := SourcePlan{Repository: reviewprovider.Repository{ID: 801}, Pull: reviewprovider.Pull{RepositoryID: 801, Number: 2, State: "open", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main"}, ParentSHA: strings.Repeat("b", 40)}

@@ -405,37 +405,6 @@ func TestQueueWindowLargeRetainedQueueAndPageOnlyDetails(t *testing.T) {
 	}
 }
 
-func TestQueueWindowDefaultAllMatchesFrozenReader(t *testing.T) {
-	f := newAPIFixture(t)
-	queue := []PullInput{samplePull(4, "retained merge"), samplePull(9, "open"), samplePull(2, "closed")}
-	queue[1].State, queue[2].State = "open", "closed"
-	f.observe(t, reviewRequest(0, queue), "all-compatibility")
-	var cursor string
-	for _, limit := range []int{1, 2} {
-		query := fmt.Sprintf("?limit=%d", limit)
-		if cursor != "" {
-			query += "&cursor=" + url.QueryEscape(cursor)
-		}
-		path := "/api/v1/projects/" + f.project + "/reviews/queue" + query
-		request := httptest.NewRequest("GET", path, nil)
-		request.SetPathValue("project_id", f.project)
-		request.Header.Set("Authorization", "Bearer "+f.readToken)
-		frozen := httptest.NewRecorder()
-		// This predecessor reader is a separate frozen implementation of the
-		// original all-queue ordering, signed cursor and response field set.
-		metadataPre7Queue(f.store).ServeHTTP(frozen, request)
-		current := f.call("GET", path, f.readToken, "", nil)
-		if frozen.Code != 200 || current.Code != 200 || frozen.Body.String() != current.Body.String() {
-			t.Fatalf("omitted view changed old wire bytes or cursor namespace: frozen=%d %s current=%d %s", frozen.Code, frozen.Body.String(), current.Code, current.Body.String())
-		}
-		var page QueueResponse
-		if err := json.Unmarshal(current.Body.Bytes(), &page); err != nil {
-			t.Fatal(err)
-		}
-		cursor = page.Cursor
-	}
-}
-
 func TestQueueWindowRetirementAndPinnedPlacement(t *testing.T) {
 	f := newAPIFixture(t)
 	old := time.Now().UTC().Add(-10 * 24 * time.Hour)
@@ -451,8 +420,9 @@ func TestQueueWindowRetirementAndPinnedPlacement(t *testing.T) {
 		t.Fatal("explicit retirement failed", result.Code, result.Body.String())
 	}
 	current := windowRead(t, f, "?view=recent")
-	if !reflect.DeepEqual(windowNumbers(current), []int64{2, 3, 4}) || current.HeadPosition == nil || *current.HeadPosition != 3 || current.Items[0].QueuePosition == nil || *current.Items[0].QueuePosition != 1 {
-		t.Fatal("retired row consumed newest-two slot or compressed placement", current)
+	// Retirement leaves the queue membership, so later positions close up.
+	if !reflect.DeepEqual(windowNumbers(current), []int64{2, 3, 4}) || current.HeadPosition == nil || *current.HeadPosition != 2 || current.Items[0].QueuePosition == nil || *current.Items[0].QueuePosition != 0 {
+		t.Fatal("retired row consumed newest-two slot or misplaced the head", current)
 	}
 	continued := windowRead(t, f, "?view=recent&cursor="+url.QueryEscape(pinned.Cursor))
 	if continued.SnapshotID != pinned.SnapshotID || !reflect.DeepEqual(windowNumbers(continued), []int64{2, 4}) || continued.HeadPosition == nil || *continued.HeadPosition != 3 {

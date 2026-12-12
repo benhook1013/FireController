@@ -2,9 +2,7 @@ package reviewexec
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"strings"
 
 	"github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
 	"github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
@@ -18,39 +16,8 @@ func ValidateRoundAdoptionSnapshot(ctx context.Context, q EvidenceQuery) error {
 	return validateRoundAdoptions(ctx, q)
 }
 func validateRoundAdoptions(ctx context.Context, q EvidenceQuery) error {
-	var version int
-	err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_round_adoption'`).Scan(&version)
-	if errors.Is(err, sql.ErrNoRows) {
-		var carried bool
-		if err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_round_changes WHERE json_extract(body_json,'$.origin_source') IS NOT NULL)`).Scan(&carried); err != nil {
-			return err
-		}
-		if carried {
-			return roundUnavailable()
-		}
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if version != 1 {
-		return roundUnavailable()
-	}
-	var definition string
-	if err = q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='table' AND name='review_round_adoptions'`).Scan(&definition); err != nil {
-		return err
-	}
-	if strings.TrimSuffix(strings.TrimSpace(definition), ";") != strings.TrimSuffix(strings.TrimSpace(RoundAdoptionSchemaSQL()[0]), ";") {
-		return roundUnavailable()
-	}
-	var objects int
-	if err = q.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE tbl_name='review_round_adoptions' AND sql IS NOT NULL`).Scan(&objects); err != nil {
-		return err
-	}
-	if objects != 1 {
-		return roundUnavailable()
-	}
 	var bad bool
+	var err error
 	if err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_round_adoptions WHERE typeof(project_id)!='text' OR project_id='' OR length(CAST(project_id AS BLOB))>128 OR typeof(pull_number)!='integer' OR typeof(channel)!='text' OR length(CAST(channel AS BLOB))>128 OR typeof(grant_revision)!='integer' OR typeof(epoch)!='integer' OR typeof(source)!='text' OR length(CAST(source AS BLOB))>200 OR typeof(source_key)!='text' OR length(CAST(source_key AS BLOB))>200 OR typeof(source_sha256)!='text' OR length(CAST(source_sha256 AS BLOB))!=64 OR typeof(prepared_json)!='text' OR length(CAST(prepared_json AS BLOB))>16384)`).Scan(&bad); err != nil {
 		return err
 	}

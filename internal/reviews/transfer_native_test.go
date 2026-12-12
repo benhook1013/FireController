@@ -174,8 +174,8 @@ func TestTransferNativeRetainedExactBodiesSurviveOmission(t *testing.T) {
 	// Even an exact retained display replay must refuse when an actual local
 	// authority table owns its identity; equality does not authorize import.
 	for _, ddl := range []string{
-		`CREATE TABLE review_execution_evidence(id TEXT PRIMARY KEY,project_id TEXT NOT NULL)`,
-		`CREATE TABLE review_execution_attempts(id TEXT PRIMARY KEY,project_id TEXT NOT NULL)`,
+		`DROP TABLE IF EXISTS review_execution_evidence; CREATE TABLE review_execution_evidence(id TEXT PRIMARY KEY,project_id TEXT NOT NULL)`,
+		`DROP TABLE IF EXISTS review_execution_attempts; CREATE TABLE review_execution_attempts(id TEXT PRIMARY KEY,project_id TEXT NOT NULL)`,
 	} {
 		if _, err := tx.Exec(ddl); err != nil {
 			t.Fatal(err)
@@ -209,9 +209,9 @@ func TestTransferNativeLocalAuthorityCollisionsAndProjectScope(t *testing.T) {
 	f := newHistoryWriterFixture(t)
 	tx := historyWriterTx(t, f)
 	for _, ddl := range []string{
-		`CREATE TABLE review_execution_evidence(id TEXT PRIMARY KEY,project_id TEXT NOT NULL)`,
-		`CREATE TABLE review_execution_attempts(id TEXT PRIMARY KEY,project_id TEXT NOT NULL,state TEXT NOT NULL)`,
-		`CREATE TABLE review_operations(id TEXT PRIMARY KEY,project_id TEXT NOT NULL,attempt_id TEXT NOT NULL,state TEXT NOT NULL)`,
+		`DROP TABLE IF EXISTS review_execution_evidence; CREATE TABLE review_execution_evidence(id TEXT PRIMARY KEY,project_id TEXT NOT NULL)`,
+		`DROP TABLE IF EXISTS review_execution_attempts; CREATE TABLE review_execution_attempts(id TEXT PRIMARY KEY,project_id TEXT NOT NULL,state TEXT NOT NULL)`,
+		`DROP TABLE IF EXISTS review_operations; CREATE TABLE review_operations(id TEXT PRIMARY KEY,project_id TEXT NOT NULL,attempt_id TEXT NOT NULL,state TEXT NOT NULL)`,
 	} {
 		if _, err := tx.Exec(ddl); err != nil {
 			t.Fatal(err)
@@ -265,10 +265,10 @@ func TestTransferNativeMalformedAuthorityFailsClosed(t *testing.T) {
 		object, ddl string
 		run         bool
 	}{
-		{"evidence-missing-project", `CREATE TABLE review_execution_evidence(id TEXT PRIMARY KEY)`, true},
-		{"evidence-view", `CREATE VIEW review_execution_evidence AS SELECT 'x' AS id,'x' AS project_id`, true},
-		{"attempt-missing-id", `CREATE TABLE review_execution_attempts(project_id TEXT NOT NULL)`, false},
-		{"operation-missing-pointer", `CREATE TABLE review_operations(id TEXT PRIMARY KEY,project_id TEXT NOT NULL)`, false},
+		{"evidence-missing-project", `DROP TABLE IF EXISTS review_execution_evidence; CREATE TABLE review_execution_evidence(id TEXT PRIMARY KEY)`, true},
+		{"evidence-view", `DROP TABLE review_execution_evidence; CREATE VIEW review_execution_evidence AS SELECT 'x' AS id,'x' AS project_id`, true},
+		{"attempt-missing-id", `DROP TABLE IF EXISTS review_execution_attempts; CREATE TABLE review_execution_attempts(project_id TEXT NOT NULL)`, false},
+		{"operation-missing-pointer", `DROP TABLE IF EXISTS review_operations; CREATE TABLE review_operations(id TEXT PRIMARY KEY,project_id TEXT NOT NULL)`, false},
 	} {
 		t.Run(fixture.object, func(t *testing.T) {
 			f := newHistoryWriterFixture(t)

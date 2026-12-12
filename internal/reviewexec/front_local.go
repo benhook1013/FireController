@@ -30,10 +30,7 @@ func localFrontFallback(value FrontChannel) bool {
 }
 
 func readLocalFrontPulls(ctx context.Context, tx *sql.Tx, project, snapshot string, queue []int64) (map[int64]localFrontPull, error) {
-	relation, err := reviews.QueuePullReadRelation(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
+	relation := reviews.QueuePullRelation
 	rows, err := tx.QueryContext(ctx, `SELECT p.number,p.state,p.head_sha,p.base_sha,p.base_ref,json_type(p.metadata_json,'$.is_draft') IS 'true' FROM `+relation+` p
  WHERE p.project_id=? AND p.snapshot_id=? AND p.number IN (SELECT value FROM json_each(?))
  AND EXISTS(SELECT 1 FROM review_snapshots s JOIN projects project ON project.id=s.project_id WHERE s.project_id=p.project_id AND s.snapshot_id=p.snapshot_id AND s.repository_id=project.github_repository_id)

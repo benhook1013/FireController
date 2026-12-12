@@ -173,10 +173,6 @@ const unansweredHostedReplyAge = 7 * 24 * time.Hour
 // it, by checking CodeRabbit and requesting the review again; a newer request,
 // a new head or closing the PR clears it.
 func unansweredHostedPulls(ctx context.Context, tx *sql.Tx, since time.Time) ([]BlockedPull, error) {
-	present, err := hostedReplyWaitsPresent(ctx, tx)
-	if err != nil || !present {
-		return nil, err
-	}
 	cutoff := since.Add(-unansweredHostedReplyAge).UTC().Format(time.RFC3339Nano)
 	rows, err := tx.QueryContext(ctx, `SELECT o.project_id,p.name,o.pull_number,o.head_sha FROM review_operations o JOIN projects p ON p.id=o.project_id
  JOIN review_hosted_reply_waits w ON w.operation_id=o.id

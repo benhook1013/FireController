@@ -9,14 +9,6 @@ import (
 	"unicode/utf8"
 )
 
-const workerRetirementsV1Table = `CREATE TABLE worker_retirements(project_id TEXT NOT NULL REFERENCES projects(id),worker_id TEXT NOT NULL,retired_at TEXT NOT NULL,actor_id TEXT NOT NULL,PRIMARY KEY(project_id,worker_id),FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id))`
-
-func (s *Store) ensureWorkerRetirements(ctx context.Context) error {
-	return s.EnsureSchemaWithCompatibility(ctx, "worker_retirements", [][]string{{
-		workerRetirementsV1Table,
-	}}, checkAdministrationVersions, nil)
-}
-
 // CheckActiveWorker is for new coordination targets. CheckWorker and ordinary
 // authorization intentionally retain access to historical worker identities.
 func CheckActiveWorker(ctx context.Context, tx *sql.Tx, projectID, workerID string) error {

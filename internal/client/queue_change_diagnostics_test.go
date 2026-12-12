@@ -2,11 +2,12 @@ package client_test
 
 import (
 	"errors"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func TestQueueChangeRefusalHasActionableCause(t *testing.T) {

@@ -2,12 +2,13 @@ package cli_test
 
 import (
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func TestReviewOperationStatusCLIPublicCompactAndDiagnosticViews(t *testing.T) {

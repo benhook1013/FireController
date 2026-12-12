@@ -16,19 +16,6 @@ const HostedCaptureReleaseDomain = "review_hosted_capture_releases"
 // short window after its evidence was recorded.
 const HostedCaptureReleaseGrace = 72 * time.Hour
 
-// HostedCaptureReleaseSchemaSQL is the exact retained schema, shared with backup
-// validation. A release always names an existing observation row; the row and
-// its metadata stay, only the capture file is removed.
-func HostedCaptureReleaseSchemaSQL() []string {
-	return []string{
-		`CREATE TABLE review_hosted_capture_releases (attempt_id TEXT NOT NULL,capture_sha256 TEXT NOT NULL,released_at TEXT NOT NULL,PRIMARY KEY(attempt_id,capture_sha256),FOREIGN KEY(attempt_id,capture_sha256) REFERENCES review_hosted_observations(attempt_id,capture_sha256))`,
-	}
-}
-
-func hostedCaptureReleaseSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, HostedCaptureReleaseDomain, HostedCaptureReleaseSchemaSQL())
-}
-
 // ReleasedHostedCapture identifies one capture file that is no longer retained.
 type ReleasedHostedCapture struct {
 	AttemptID     string

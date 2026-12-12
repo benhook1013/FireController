@@ -30,41 +30,12 @@ func inboxDefinition(sql string) string {
 
 // ValidateSnapshot checks retained origin/receipt/conversation authority without
 // migrating old bundles or manufacturing delivery events for imported workers.
-func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
+func ValidateSnapshot(ctx context.Context, q queryer) error {
 	invalid := func() error {
 		return core.Fail("storage_unavailable", "Stored inbox origins or conversation references are unavailable.", 500)
 	}
-	if version < 1 || version > 6 {
+	if err := validateOutboxProjection(ctx, q); err != nil {
 		return invalid()
-	}
-	if version >= 2 {
-		var ddl string
-		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='table' AND name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(SchemaSQL(version)[1]) {
-			return invalid()
-		}
-	}
-	if version >= 3 {
-		var ddl string
-		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_sender_page' AND tbl_name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(senderPageIndexSQL) {
-			return invalid()
-		}
-	}
-	if version >= 4 {
-		if err := validateOutboxProjection(ctx, q); err != nil {
-			return invalid()
-		}
-	}
-	if version >= 5 {
-		var ddl string
-		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_conversation_roots' AND tbl_name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(rootCountIndexSQL) {
-			return invalid()
-		}
-	}
-	if version >= 6 {
-		var ddl string
-		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_recipient_worker_page' AND tbl_name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(recipientWorkerPageIndexSQL) {
-			return invalid()
-		}
 	}
 
 	// Check canonical JSON before asking SQLite to compare members. The
@@ -73,10 +44,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	if err := validateRetainedInboxEventJSON(ctx, q); err != nil {
 		return invalid()
 	}
-	origin := "'worker'"
-	if version >= 2 {
-		origin = "m.origin_kind"
-	}
+	origin := "m.origin_kind"
 	// The feed selects events by a retained recipient, even in Inbox 1.
 	// Recipient-less legacy worker events are intentionally not replayable.
 	query := `SELECT EXISTS(SELECT 1 FROM inbox_conversations c LEFT JOIN inbox_messages r ON r.project_id=c.project_id AND r.id=c.root_message_id WHERE r.id IS NULL OR r.conversation_id<>c.id OR r.reply_to_message_id IS NOT NULL)
@@ -105,12 +73,11 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	if err := q.QueryRowContext(ctx, query).Scan(&bad); err != nil || bad {
 		return invalid()
 	}
-	if version >= 2 {
-		// Controller-origin messages and explicit origin markers first
-		// appeared in Inbox 2. Their own proof is additional to worker replay.
-		// Retained handling events imply monotonic receipt flags. Do not
-		// demand new handling history for imported worker receipts.
-		err := q.QueryRowContext(ctx, `WITH sent AS MATERIALIZED (
+	// Controller-origin messages and explicit origin markers first
+	// appeared in Inbox 2. Their own proof is additional to worker replay.
+	// Retained handling events imply monotonic receipt flags. Do not
+	// demand new handling history for imported worker receipts.
+	err := q.QueryRowContext(ctx, `WITH sent AS MATERIALIZED (
  SELECT e.project_id,e.resource_id,count(*) AS total,
  sum(CASE WHEN e.actor_id<>'' AND json_extract(e.payload_json,'$.origin_kind')='controller' AND json_extract(e.payload_json,'$.sender_worker_id')='' AND json_extract(e.payload_json,'$.recipient_worker_id')=m.recipient_worker_id AND json_extract(e.payload_json,'$.conversation_id')=m.conversation_id THEN 1 ELSE 0 END) AS valid
  FROM events e CROSS JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
@@ -132,9 +99,8 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
   WHERE e.event_type IN ('message.seen','message.acknowledged') AND m.origin_kind='controller'
   AND (r.revision<e.revision OR r.seen IS NOT 1 OR (e.event_type='message.acknowledged' AND r.acknowledged IS NOT 1)))
  OR EXISTS(SELECT 1 FROM inbox_messages x CROSS JOIN inbox_messages p ON p.project_id=x.project_id AND p.id=x.reply_to_message_id WHERE p.origin_kind='controller')`).Scan(&bad)
-		if err != nil || bad {
-			return invalid()
-		}
+	if err != nil || bad {
+		return invalid()
 	}
 	return nil
 }

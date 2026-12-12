@@ -1,8 +1,9 @@
 package reviewexec
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func TestOperationTimingReportsFinishRetentionAndSettlementWithoutClockAssumptions(t *testing.T) {

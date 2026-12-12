@@ -3,43 +3,14 @@ package backup
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 
 	"github.com/FireController-FireDevOps/FireController/internal/core"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
-func validateQueueMembershipSchema(ctx context.Context, db sqlReader, versions map[string]int) (bool, error) {
-	var marker string
-	err := db.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='review_queue_membership:active'").Scan(&marker)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) || err == nil && marker != "1" {
-		return false, invalid()
-	}
-	active := err == nil
-	if err = validateLegacyQueuePositions(ctx, db, active); err != nil {
-		return false, classifySnapshotCheck(ctx)
-	}
-	if versions["review_queue_membership"] == 0 {
-		if active {
-			return false, invalid()
-		}
-		return false, nil
-	}
-	if versions["reviews"] < 14 || active != (versions["review_queue_membership"] == 2) {
-		return false, invalid()
-	}
-	err = validateDomainPhysicalSchema(ctx, db, reviews.QueueMembershipSchemaSQL(), "review_queue_versions", "review_queue_snapshots")
-	return active, err
-}
-
-func validateLegacyQueuePositions(ctx context.Context, db sqlReader, active bool) error {
+func validateLegacyQueuePositions(ctx context.Context, db sqlReader) error {
 	const prefix = "review_queue_membership:legacy_positions:"
-	if !active {
-		return checkQueueMembershipInvariant(ctx, db, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key GLOB '`+prefix+`*')`)
-	}
 	return checkQueueMembershipInvariant(ctx, db, `SELECT EXISTS(
  SELECT 1 FROM metadata m LEFT JOIN review_workspace w ON m.key='`+prefix+`'||w.project_id
  WHERE m.key GLOB '`+prefix+`*' AND (
@@ -47,16 +18,8 @@ func validateLegacyQueuePositions(ctx context.Context, db sqlReader, active bool
  OR CAST(CAST(m.value AS INTEGER) AS TEXT)<>m.value))`)
 }
 
-func validateQueueMembershipContent(ctx context.Context, db sqlReader, hasExecution bool) error {
-	active, err := reviews.QueueMembershipActive(ctx, db)
-	if err != nil {
-		return err
-	}
-	if !active {
-		// Installing the schema and switching storage are separate operations.
-		// A snapshot captured between them still owns the entire legacy queue.
-		return checkQueueMembershipInvariant(ctx, db, `SELECT EXISTS(SELECT 1 FROM review_queue_versions UNION ALL SELECT 1 FROM review_queue_snapshots)`)
-	}
+func validateQueueMembershipContent(ctx context.Context, db sqlReader) error {
+	var err error
 	if err = validateQueueVersionBodies(ctx, db); err != nil {
 		return err
 	}
@@ -65,23 +28,21 @@ func validateQueueMembershipContent(ctx context.Context, db sqlReader, hasExecut
  SELECT 1 FROM review_queue_snapshots q WHERE q.project_id=s.project_id AND q.snapshot_id=s.snapshot_id))`); err != nil {
 		return err
 	}
-	if hasExecution {
-		if err = checkQueueMembershipInvariant(ctx, db, `SELECT EXISTS(
+	if err = checkQueueMembershipInvariant(ctx, db, `SELECT EXISTS(
  SELECT 1 FROM review_execution_config c WHERE CASE WHEN typeof(c.body_json)='text' AND json_valid(c.body_json) THEN
  json_type(c.body_json) IS NOT 'object' OR json_type(c.body_json,'$.queue') IS NOT 'text'
  OR (SELECT count(*) FROM json_each(c.body_json) WHERE key='queue')<>1
  OR NOT EXISTS(SELECT 1 FROM review_queue_versions q WHERE q.project_id=c.project_id AND q.id=json_extract(c.body_json,'$.queue'))
  ELSE 1 END)`); err != nil {
-			return err
-		}
-		if err = checkQueueMembershipInvariant(ctx, db, `SELECT EXISTS(
+		return err
+	}
+	if err = checkQueueMembershipInvariant(ctx, db, `SELECT EXISTS(
  SELECT 1 FROM review_workspace w
  JOIN review_execution_config c ON c.project_id=w.project_id
   AND c.revision=(SELECT max(latest.revision) FROM review_execution_config latest WHERE latest.project_id=w.project_id)
  JOIN review_queue_snapshots q ON q.project_id=w.project_id AND q.snapshot_id=w.snapshot_id
  WHERE q.queue_version<>json_extract(c.body_json,'$.queue'))`); err != nil {
-			return err
-		}
+		return err
 	}
 	return checkQueueMembershipInvariant(ctx, db, invalidHistoricalQueueMember)
 }

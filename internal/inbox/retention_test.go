@@ -42,7 +42,7 @@ func TestPruneAcknowledgedConversationsDeletesOnlyFullyAcknowledged(t *testing.T
 	if page := f.inbox(f.a, f.clientA, f.recipient, ""); len(page.Items) != 1 || page.Items[0].ID != open.ID {
 		t.Fatal("open message lost", page)
 	}
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 6); err != nil {
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB()); err != nil {
 		t.Fatal("pruned inbox fails snapshot validation", err)
 	}
 }

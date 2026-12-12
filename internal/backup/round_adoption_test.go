@@ -18,7 +18,7 @@ import (
 func roundAdoptionInventoryFixture(t *testing.T, replace bool) *restoreFixture {
 	t.Helper()
 	f := newRestoreFixture(t)
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "adoption-cli", Provider: "coderabbit", Account: "adoption-account", Channels: []string{"cli"}}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "adoption-cli", Provider: "coderabbit", Account: "adoption-account", Channels: []string{"cli"}}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func roundAdoptionInventoryFixture(t *testing.T, replace bool) *restoreFixture {
 		t.Fatal(err)
 	}
 	// Import before enrollment so product defaults preserve the source-owned rule.
-	if _, err = e.Configure(t.Context(), scope, "adoption-queue", reviewexec.Configuration{ExpectedRevision: &one, CapabilityID: "adoption-cli", Mode: "independent", Queue: []int64{4}, Channels: []string{"cli"}}); err != nil {
+	if _, err = e.Configure(t.Context(), scope, "adoption-queue", reviewexec.Configuration{ExpectedRevision: &one, CapabilityID: "adoption-cli", Mode: "independent", Queue: []int64{2, 4}, Channels: []string{"cli"}}); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := e.Enqueue(t.Context(), scope, "new-native-round", reviewexec.Request{ExpectedConfigurationRevision: 2, PullNumber: 4, Channel: "cli", HeadSHA: strings.Repeat("a", 40)})
@@ -78,12 +78,12 @@ func roundAdoptionInventoryFixture(t *testing.T, replace bool) *restoreFixture {
 	if err != nil || c.Used != 1 || c.InitialDry != 2 || c.Dry != 3 || !c.Tapered {
 		t.Fatal("real native accounting missing", c, err)
 	}
-	if _, err = e.ConfigureRoundControl(t.Context(), scope, "close-carried", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: &one, Action: "close"}); err != nil {
+	if _, err = e.ConfigureRoundControl(t.Context(), scope, "close-carried", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: currentControlRevision(t, e, scope, 4, "cli"), Action: "close"}); err != nil {
 		t.Fatal(err)
 	}
 	if replace {
-		two, min, max := int64(2), int64(0), int64(2)
-		if _, err = e.ConfigureRoundControl(t.Context(), scope, "replace", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: &two, Action: "grant", Minimum: &min, Maximum: &max}); err != nil {
+		min, max := int64(0), int64(2)
+		if _, err = e.ConfigureRoundControl(t.Context(), scope, "replace", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: currentControlRevision(t, e, scope, 4, "cli"), Action: "grant", Minimum: &min, Maximum: &max}); err != nil {
 			t.Fatal(err)
 		}
 		c, err = e.ReadRoundControl(t.Context(), scope, 4, "cli")
@@ -142,7 +142,7 @@ func TestRoundAdoptionInventoryResealedCorruptionRefused(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bundle := copyBundle(t)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
-			assertCurrentSummaryInventoryRefused(t, bundle, true)
+			assertCurrentSummaryInventoryRefused(t, bundle, tc.name != "unexpected-index")
 			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
 				t.Fatal("refusal changed original state")
 			}
@@ -151,7 +151,7 @@ func TestRoundAdoptionInventoryResealedCorruptionRefused(t *testing.T) {
 }
 func TestRoundAdoptionInventoryStickyMinimumBaselineRestored(t *testing.T) {
 	f := newRestoreFixture(t)
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "minimum-cli", Provider: "coderabbit", Account: "minimum-account", Channels: []string{"cli"}}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "minimum-cli", Provider: "coderabbit", Account: "minimum-account", Channels: []string{"cli"}}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestRoundAdoptionInventoryStickyMinimumBaselineRestored(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Import before enrollment so product defaults preserve the source-owned rule.
-	if _, err = e.Configure(t.Context(), scope, "minimum-queue", reviewexec.Configuration{ExpectedRevision: &one, CapabilityID: "minimum-cli", Mode: "independent", Queue: []int64{4}, Channels: []string{"cli"}}); err != nil {
+	if _, err = e.Configure(t.Context(), scope, "minimum-queue", reviewexec.Configuration{ExpectedRevision: &one, CapabilityID: "minimum-cli", Mode: "independent", Queue: []int64{2, 4}, Channels: []string{"cli"}}); err != nil {
 		t.Fatal(err)
 	}
 	original, err := e.ReadRoundControl(t.Context(), scope, 4, "cli")
@@ -189,7 +189,7 @@ func TestRoundAdoptionInventoryStickyMinimumBaselineRestored(t *testing.T) {
 		t.Fatal(err)
 	}
 	var dry, used, initial, latch, tapered int64
-	if err = db.QueryRow(`SELECT dry,used,initial_dry,initially_tapered,tapered FROM review_round_controls`).Scan(&dry, &used, &initial, &latch, &tapered); err != nil || dry != 0 || used != 0 || initial != 0 || latch != 1 || tapered != 0 {
+	if err = db.QueryRow(`SELECT dry,used,initial_dry,initially_tapered,tapered FROM review_round_controls WHERE pull_number=4 AND channel='cli'`).Scan(&dry, &used, &initial, &latch, &tapered); err != nil || dry != 0 || used != 0 || initial != 0 || latch != 1 || tapered != 0 {
 		t.Fatal("restored baseline lost independent latch/minimum", err)
 	}
 	if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {

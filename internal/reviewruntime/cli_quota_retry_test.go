@@ -108,7 +108,7 @@ func TestCLIQuotaRetryRequalifiesOriginalComparisonBeforeAnotherUsageCheck(t *te
 			if _, err = f.engine.Advance(t.Context(), f.project, admitted.ID, admitted.Revision, result.State, result.Reason, ""); err != nil {
 				t.Fatal(err)
 			}
-			if err := reviewexec.ValidateAllowanceSnapshot(t.Context(), f.store.DB(), 10); err != nil {
+			if err := reviewexec.ValidateAllowanceSnapshot(t.Context(), f.store.DB()); err != nil {
 				t.Fatal("completed retry damaged original quota evidence", err)
 			}
 		})

@@ -2,19 +2,17 @@ package reviewexec
 
 import (
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func invalidProjectionFixture(t *testing.T) (*attemptFixture, Attempt, ReviewEvidence, ReviewEvidenceInput) {
 	t.Helper()
 	f, a, in := evidenceFixture(t, "cli", true)
 	if err := EnsureAdjudicationSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureCheckpointSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
 	if err := reviews.EnsureSchema(t.Context(), f.store); err != nil {

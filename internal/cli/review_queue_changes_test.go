@@ -2,14 +2,15 @@ package cli_test
 
 import (
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/cli"
-	"github.com/FireController-FireDevOps/FireController/internal/client"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/cli"
+	"github.com/FireController-FireDevOps/FireController/internal/client"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func TestQueueChangeCLIOrdinaryWriterAndLocalValidation(t *testing.T) {

@@ -10,98 +10,16 @@ import (
 	"unicode/utf8"
 
 	"github.com/FireController-FireDevOps/FireController/internal/core"
-	"github.com/FireController-FireDevOps/FireController/internal/jobs"
 )
 
-// Frozen declarations from core/project_handles.go and jobs/schema.go. Like
-// the existing inventory, inspection never installs or rewrites these tables.
-const projectHandleDDL = `CREATE TABLE project_handles(project_id TEXT PRIMARY KEY REFERENCES projects(id),handle TEXT NOT NULL UNIQUE CHECK(length(handle) BETWEEN 1 AND 63 AND handle=lower(handle) AND handle NOT GLOB '*[^a-z0-9-]*' AND substr(handle,1,1)<>'-' AND substr(handle,-1,1)<>'-'))`
-const jobSummaryDDL = `CREATE TABLE job_summaries (
- project_id TEXT NOT NULL,
- job_id TEXT NOT NULL,
- revision INTEGER NOT NULL CHECK (revision >= 1),
- job_revision INTEGER NOT NULL CHECK (job_revision >= 1),
- title TEXT NOT NULL,
- body TEXT NOT NULL,
- actor_id TEXT NOT NULL,
- worker_id TEXT NOT NULL,
- created_at TEXT NOT NULL,
- PRIMARY KEY (project_id,job_id),
- FOREIGN KEY (project_id,job_id) REFERENCES jobs(project_id,id) ON DELETE CASCADE
-)`
-const jobSummaryHistoryDDL = `CREATE TABLE job_summary_history (
- project_id TEXT NOT NULL,
- job_id TEXT NOT NULL,
- revision INTEGER NOT NULL CHECK (revision >= 1),
- job_revision INTEGER NOT NULL CHECK (job_revision >= 1),
- title TEXT NOT NULL,
- body TEXT NOT NULL,
- actor_id TEXT NOT NULL,
- worker_id TEXT NOT NULL,
- created_at TEXT NOT NULL,
- PRIMARY KEY (project_id,job_id,revision),
- FOREIGN KEY (project_id,job_id) REFERENCES jobs(project_id,id) ON DELETE CASCADE
-)`
-
-func validateSharedProjectPhysicalSchema(ctx context.Context, db sqlReader, versions map[string]int) error {
-	mismatch := func() error {
-		if ctx.Err() != nil {
-			return unavailable()
-		}
-		return invalid()
+func validateSharedProjectRows(ctx context.Context, db sqlReader) error {
+	if err := validateProjectHandleRows(ctx, db); err != nil {
+		return err
 	}
-
-	definitions := map[string]string{}
-	if versions["project_handles"] > 0 {
-		definitions["project_handles"] = projectHandleDDL
-	}
-	if versions["jobs"] > 0 {
-		if err := jobs.ValidateHistorySnapshot(ctx, db); err != nil {
-			return mismatch()
-		}
-	}
-	if versions["jobs"] >= 7 {
-		definitions["job_summaries"] = jobSummaryDDL
-		definitions["job_summary_history"] = jobSummaryHistoryDDL
-	}
-	if len(definitions) == 0 {
-		return nil
-	}
-	// No user-defined indexes belong to these three canonical tables. Table SQL
-	// binds their exact checks, keys, affinity, collation and foreign-key actions.
-	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=4096 THEN sql ELSE NULL END FROM sqlite_schema WHERE tbl_name IN ('project_handles','job_summaries','job_summary_history') AND (type='table' OR (type='index' AND sql IS NOT NULL)) LIMIT 4`)
-	if err != nil {
-		return mismatch()
-	}
-	defer rows.Close()
-	seen := map[string]bool{}
-	for rows.Next() {
-		var kind, name string
-		var definition sql.NullString
-		if rows.Scan(&kind, &name, &definition) != nil || kind != "table" || !definition.Valid || seen[name] || definitions[name] == "" || historyDefinitionSQL(definition.String) != definitions[name] {
-			return mismatch()
-		}
-		seen[name] = true
-	}
-	if rows.Err() != nil || len(seen) != len(definitions) {
-		return mismatch()
-	}
-	return nil
+	return validateJobSummaryRows(ctx, db)
 }
 
-func validateSharedProjectRows(ctx context.Context, db sqlReader, versions map[string]int) error {
-	if versions["project_handles"] > 0 {
-		if err := validateProjectHandleRows(ctx, db, versions["public_site"] > 0); err != nil {
-			return err
-		}
-	}
-	if versions["jobs"] >= 7 {
-		return validateJobSummaryRows(ctx, db)
-	}
-	return nil
-}
-
-func validateProjectHandleRows(ctx context.Context, db sqlReader, publications bool) error {
+func validateProjectHandleRows(ctx context.Context, db sqlReader) error {
 	var bad int
 	err := db.QueryRowContext(ctx, `SELECT 1 FROM projects p LEFT JOIN project_handles h ON h.project_id=p.id WHERE h.project_id IS NULL LIMIT 1`).Scan(&bad)
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -130,11 +48,9 @@ func validateProjectHandleRows(ctx context.Context, db sqlReader, publications b
 	}
 	// The DDL's unique BINARY key prevents duplicate handles. Its relation to a
 	// separately published slug is also part of the shared address namespace.
-	if publications {
-		err = db.QueryRowContext(ctx, `SELECT 1 FROM project_handles h JOIN project_publications p ON p.slug=h.handle WHERE p.project_id<>h.project_id LIMIT 1`).Scan(&bad)
-		if !errors.Is(err, sql.ErrNoRows) {
-			return invalid()
-		}
+	err = db.QueryRowContext(ctx, `SELECT 1 FROM project_handles h JOIN project_publications p ON p.slug=h.handle WHERE p.project_id<>h.project_id LIMIT 1`).Scan(&bad)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return invalid()
 	}
 	return nil
 }

@@ -1,22 +1,16 @@
 package jobs_test
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"math"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/FireController-FireDevOps/FireController/internal/core"
-	"github.com/FireController-FireDevOps/FireController/internal/jobs"
-	"github.com/FireController-FireDevOps/FireController/internal/server"
 )
 
 type primaryValue struct {
@@ -363,60 +357,6 @@ func TestPrimaryFocusRaceRollbackAndExhaustion(t *testing.T) {
 	primaryError(t, a.call("PATCH", jobPath, token, "overflow-transfer", map[string]any{"expected_revision": 1, "worker_id": other}), 409, "primary_job_revision_exhausted")
 	if !reflect.DeepEqual(before, primaryCounts(t, a)) || a.call("GET", jobPath, token, "", nil).Body.String() != originalJob {
 		t.Fatal("overflow changed job/focus/receipt/event")
-	}
-}
-
-func TestPrimaryFocusRestartAndJobsThreeMigration(t *testing.T) {
-	a, p, token, w, _, j1, _ := primaryFixture(t)
-	path := primaryPath(p, w)
-	jobPath := "/api/v1/projects/" + p + "/jobs/" + j1
-	standing := a.call("GET", jobPath, token, "", nil).Body.String()
-	history := a.call("GET", jobPath+"/history", token, "", nil).Body.String()
-	if _, err := a.store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE worker_launches; DROP TABLE IF EXISTS worker_host_wake_claims; DROP TABLE IF EXISTS worker_wake_locations; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE worker_primary_job_history;DROP TABLE worker_primary_jobs;UPDATE metadata SET value='3' WHERE key='schema:jobs'`); err != nil {
-		t.Fatal(err)
-	}
-	var dbfile string
-	if err := a.store.DB().QueryRow(`SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&dbfile); err != nil {
-		t.Fatal(err)
-	}
-	reopen := func() {
-		if err := a.store.Close(); err != nil {
-			t.Fatal(err)
-		}
-		s, err := core.Open(context.Background(), filepath.Dir(dbfile))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { s.Close() })
-		if err = jobs.EnsureSchema(t.Context(), s); err != nil {
-			t.Fatal(err)
-		}
-		a.store = s
-		a.mux = server.New(s)
-		jobs.Register(a.mux, s)
-	}
-	reopen()
-	if primaryRead(t, a, path, token).Revision != 0 {
-		t.Fatal("migration invented focus")
-	}
-	if a.call("GET", jobPath, token, "", nil).Body.String() != standing || a.call("GET", jobPath+"/history", token, "", nil).Body.String() != history {
-		t.Fatal("jobs3 migration rewrote standing state")
-	}
-	original := a.call("PUT", path, token, "restart-key", primaryRequest(0, j1))
-	progressOK(t, original, 200)
-	want := a.call("GET", path+"/history", token, "", nil).Body.String()
-	before := primaryCounts(t, a)
-	reopen()
-	if v := primaryRead(t, a, path, token); v.JobID != j1 || v.Revision != 1 {
-		t.Fatal(v)
-	}
-	if a.call("GET", path+"/history", token, "", nil).Body.String() != want {
-		t.Fatal("history lost on restart")
-	}
-	replay := a.call("PUT", path, token, "restart-key", primaryRequest(0, j1))
-	progressOK(t, replay, 200)
-	if replay.Body.String() != original.Body.String() || !reflect.DeepEqual(before, primaryCounts(t, a)) {
-		t.Fatal("restart replay changed ledger")
 	}
 }
 

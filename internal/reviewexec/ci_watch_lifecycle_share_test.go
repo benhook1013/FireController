@@ -2,10 +2,11 @@ package reviewexec
 
 import (
 	"context"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func sharedLifecycleFixture(t *testing.T) (*attemptFixture, *lifecycleSchedule, *ciWatchReader, *lifecycleTarget) {

@@ -2,8 +2,9 @@ package offsite
 
 import (
 	"errors"
-	"golang.org/x/sys/unix"
 	"math"
+
+	"golang.org/x/sys/unix"
 )
 
 func availableBytes(path string) (uint64, error) {

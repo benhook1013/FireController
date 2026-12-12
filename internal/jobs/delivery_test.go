@@ -318,7 +318,7 @@ func TestDeliveryPreservesAPIAcceptedControlCharactersInNamesAndTitles(t *testin
 					t.Helper()
 					snapshot := map[string]string{}
 					for _, table := range []string{"workers", "jobs", "job_history", "events", "receipts"} {
-						rows, err := a.store.DB().Query(`SELECT * FROM ` + table + ` ORDER BY rowid`)
+						rows, err := a.store.DB().Query(`SELECT * FROM ` + table)
 						if err != nil {
 							t.Fatal(err)
 						}

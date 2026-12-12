@@ -26,15 +26,6 @@ type ReviewApplicability struct {
 	RecordedAt string               `json:"recorded_at"`
 }
 
-func ApplicabilitySchemaSQL() []string {
-	return []string{
-		`CREATE TABLE review_applicability(id TEXT PRIMARY KEY NOT NULL,project_id TEXT NOT NULL REFERENCES projects(id),evidence_id TEXT NOT NULL REFERENCES review_execution_evidence(id),repository_id INTEGER NOT NULL,pull_number INTEGER NOT NULL,channel TEXT NOT NULL,candidate_sha TEXT NOT NULL,base_sha TEXT NOT NULL,parent_sha TEXT NOT NULL,parent_pull_number INTEGER NOT NULL,base_ref TEXT NOT NULL,body_json TEXT NOT NULL);`,
-		`CREATE INDEX review_applicability_target ON review_applicability(project_id,pull_number,channel,repository_id,candidate_sha,base_sha,parent_sha,parent_pull_number,base_ref,evidence_id);`,
-		`CREATE TRIGGER review_applicability_retain BEFORE DELETE ON review_applicability BEGIN SELECT RAISE(ABORT,'retain review applicability'); END;`,
-		`CREATE TRIGGER review_applicability_immutable BEFORE UPDATE ON review_applicability BEGIN SELECT RAISE(ABORT,'retain original review applicability'); END;`,
-	}
-}
-
 func validApplicability(p ReviewApplicability) bool {
 	t := p.Trees
 	at, err := time.Parse(time.RFC3339Nano, p.RecordedAt)

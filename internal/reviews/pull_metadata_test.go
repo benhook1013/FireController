@@ -1,8 +1,6 @@
 package reviews
 
 import (
-	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,8 +8,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func metadataRead(t *testing.T, f *apiFixture, number int64, snapshot string) PullResponse {
@@ -117,85 +113,6 @@ func TestPullMetadataHTTPInvalidAndIsolation(t *testing.T) {
 		t.Fatal("cross-project read admitted", w.Code)
 	}
 }
-func TestPullMetadataSchema6UpgradePreservesIdentityAndOldFacts(t *testing.T) {
-	f := newAPIFixtureWithSchema(t, func(ctx context.Context, s *core.Store) error {
-		m := append(reviewSchemaMigrations(), historyMigrationSQL(), CurrentSummarySchemaSQLV8(), CurrentRunOrderSchemaSQL())
-		return s.EnsureSchemaWithBackfill(ctx, "reviews", m, backfillCurrentReviewIndexes)
-	})
-	var instance, signing string
-	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='instance_id'`).Scan(&instance)
-	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='signing_key'`).Scan(&signing)
-	// Genuine predecessor physical row, not a version-number relabel of a new schema.
-	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO review_snapshots VALUES(?, 'metadata-v6',1,701,'old-import','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',?)`, f.project, strings.Repeat("a", 64))
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO review_pull_versions VALUES(?,1,1,'Before metadata','merged',?,'main',?,'success','unknown',1,0,0,'[]','[]')`, f.project, strings.Repeat("a", 40), strings.Repeat("b", 40))
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO review_pull_memberships VALUES(?,1,1,NULL,1,0)`, f.project)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO review_current_pulls VALUES(?,1,1,0)`, f.project)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO review_workspace VALUES(?,1,'metadata-v6')`, f.project)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO review_current_totals VALUES(?,1,0,0,0)`, f.project)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	before := metadataLegacyRows(t, f)
-	if err := EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	var frontiers int
-	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_hosted_discovery_state`).Scan(&frontiers); err != nil || frontiers != 0 {
-		t.Fatal("migration fabricated discovery state", frontiers, err)
-	}
-	got := metadataRead(t, f, 1, "metadata-v6")
-	if got.Pull.Title != "Before metadata" || got.Pull.Diff != nil || got.Pull.IsDraft != nil || got.Pull.MergedAt != "" {
-		t.Fatal("old facts fabricated or changed")
-	}
-	var nextInstance, nextSigning, version string
-	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='instance_id'`).Scan(&nextInstance)
-	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='signing_key'`).Scan(&nextSigning)
-	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version)
-	if version != "14" || instance != nextInstance || signing != nextSigning {
-		t.Fatal("migration changed identity/version")
-	}
-	if after := metadataLegacyRows(t, f); !reflect.DeepEqual(before, after) {
-		t.Fatal("schema7 migration changed old logical facts or identity/grants/receipts/events")
-	}
-	var preferences int
-	var preferenceVersion string
-	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_pr_followers`).Scan(&preferences); err != nil || preferences != 0 {
-		t.Fatal("new preference domain inferred historical followers", preferences, err)
-	}
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_notifications'`).Scan(&preferenceVersion); err != nil || preferenceVersion != "1" {
-		t.Fatal("independent preference schema not installed", preferenceVersion, err)
-	}
-	var metadata string
-	f.store.DB().QueryRow(`SELECT metadata_json FROM review_pull_versions`).Scan(&metadata)
-	if metadata != "{}" {
-		t.Fatal("old metadata not unknown")
-	}
-	after := historyMigrationDatabaseDigest(t, f)
-	if err := EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if after != historyMigrationDatabaseDigest(t, f) {
-		t.Fatal("second startup changed data")
-	}
-}
-
 func TestPullMetadataQueueEditAndAdditivePreserve(t *testing.T) {
 	f := newAPIFixture(t)
 	p := nativePull(1)
@@ -228,97 +145,6 @@ func TestPullMetadataQueueEditAndAdditivePreserve(t *testing.T) {
 	if moved.Pull.Diff != nil || moved.Pull.IsDraft != nil || moved.Pull.MergedAt != "" {
 		t.Fatal("metadata followed old head")
 	}
-}
-
-// Compare every pre-existing logical table, omitting only the authorized schema
-// markers, new metadata column and separately asserted empty preference domain;
-// no historical body or operational row may change.
-func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
-	t.Helper()
-	names, err := f.store.DB().Query(`SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('review_hosted_discovery_state','review_pr_followers','review_activity_current','review_activity_undated') ORDER BY name`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var tables []string
-	for names.Next() {
-		var name string
-		if err = names.Scan(&name); err != nil {
-			t.Fatal(err)
-		}
-		tables = append(tables, name)
-	}
-	if err = names.Err(); err != nil {
-		t.Fatal(err)
-	}
-	names.Close()
-	// The activity index is new derived state, not retained history. Verify
-	// the exact projection separately whenever the schema has been installed.
-	var activitySchema int
-	if err := f.store.DB().QueryRow(`SELECT EXISTS(SELECT 1 FROM metadata WHERE key=?)`, "schema:"+ActivityIndexDomain).Scan(&activitySchema); err != nil {
-		t.Fatal(err)
-	}
-	if activitySchema == 1 {
-		if err := ValidateActivityIndex(t.Context(), f.store.DB()); err != nil {
-			t.Fatal("migration produced an invalid review activity index", err)
-		}
-	}
-	result := map[string]string{}
-	split := false
-	for _, table := range tables {
-		split = split || table == "review_finding_texts"
-	}
-	for _, table := range tables {
-		if table == "review_finding_texts" {
-			continue // Compared through the logical finding rows below.
-		}
-		query := `SELECT * FROM "` + table + `" ORDER BY rowid`
-		if table == "review_finding_versions" && split {
-			// The text split is physical only: compare each version's full logical value.
-			query = `SELECT f.project_id,f.run_id,f.run_version_revision,f.pull_number,f.position,f.source_finding_id,t.title,t.detail,t.severity,f.disposition,f.decision_reason,f.actor,f.decided_at,f.fix_sha,f.proof_note,f.resolved_at,f.route_json,f.operational_proof_json FROM review_finding_versions f` + historyFindingTextJoin + ` ORDER BY f.project_id,f.run_id,f.run_version_revision,f.position`
-		} else if table == "review_finding_versions" {
-			query = `SELECT * FROM review_finding_versions ORDER BY project_id,run_id,run_version_revision,position`
-		}
-		rows, err := f.store.DB().Query(query)
-		if err != nil {
-			t.Fatal(err)
-		}
-		columns, err := rows.Columns()
-		if err != nil {
-			t.Fatal(err)
-		}
-		var retained [][]any
-		for rows.Next() {
-			values := make([]any, len(columns))
-			targets := make([]any, len(columns))
-			for i := range values {
-				targets[i] = &values[i]
-			}
-			if err = rows.Scan(targets...); err != nil {
-				t.Fatal(err)
-			}
-			if table == "metadata" && (values[0] == "schema:reviews" || values[0] == "schema:review_notifications" || values[0] == "schema:review_retention_indexes" || values[0] == "schema:review_hosted_request_times" || values[0] == "schema:"+ActivityIndexDomain) {
-				continue
-			}
-			var old []any
-			for i, column := range columns {
-				if !(table == "review_finding_versions" && column == "operational_proof_json" && values[i] == "null") && column != "metadata_json" && column != "delivery_selected" && !(table == "review_current_totals" && oneOf(column, "hosted_run_count", "cli_run_count", "subagent_run_count", "manual_run_count")) {
-					old = append(old, values[i])
-				}
-			}
-			retained = append(retained, old)
-		}
-		if err = rows.Err(); err != nil {
-			t.Fatal(err)
-		}
-		rows.Close()
-		// An empty request-time table adds no historical evidence. Include it
-		// if migration unexpectedly writes timestamps into it.
-		if table == "review_hosted_request_times" && len(retained) == 0 {
-			continue
-		}
-		result[table] = mustJSON(retained)
-	}
-	return result
 }
 
 // Native publication is an independent metadata writer from administrator transfer and queue edits.

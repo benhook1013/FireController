@@ -3,9 +3,10 @@ package reviewexec
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"os"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 func TestOptionalRetainedCLICaptureRecovery(t *testing.T) {

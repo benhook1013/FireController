@@ -29,7 +29,7 @@ func TestControllerInboxBackupRetainsOriginsPreferencesAndInactiveRestore(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.store.DB().Exec(`INSERT INTO review_pr_followers(project_id,pull_number,worker_id,mode,revision,updated_at) VALUES(?,2,?,'muted',3,'2026-11-02T00:00:00Z')`, f.project, f.worker); err != nil {
+	if _, err = f.store.DB().Exec(`INSERT INTO review_pr_followers(project_id,pull_number,worker_id,mode,revision,updated_at) VALUES(?,2,?,'muted',3,'2026-11-02T00:00:00Z') ON CONFLICT DO UPDATE SET mode=excluded.mode,revision=excluded.revision,updated_at=excluded.updated_at`, f.project, f.worker); err != nil {
 		t.Fatal(err)
 	}
 	bundle := restoreBundle(t, f)
@@ -79,11 +79,7 @@ func TestControllerInboxBackupRetainsOriginsPreferencesAndInactiveRestore(t *tes
 	}
 }
 
-const removeInboxAttentionObservationIndex = `DROP INDEX inbox_attention_observed_snapshot;`
-
-const removeInboxAttentionProjection = removeInboxAttentionObservationIndex + `DROP TABLE inbox_attention; DELETE FROM metadata WHERE key='schema:inbox_attention';`
-
-func TestInboxBackupPreservesReceiptProjectionAndOptionalAbsence(t *testing.T) {
+func TestInboxBackupPreservesReceiptProjection(t *testing.T) {
 	f := newRestoreFixture(t)
 	message := f.request(t, "POST", "/api/v1/projects/"+f.project+"/messages", map[string]any{"recipient_worker_id": f.worker, "body": "Message retained for acknowledgement"})
 	f.request(t, "POST", "/api/v1/projects/"+f.project+"/messages/"+message["id"].(string)+"/ack", map[string]any{})
@@ -100,16 +96,6 @@ func TestInboxBackupPreservesReceiptProjectionAndOptionalAbsence(t *testing.T) {
 	if got := generationRead(t, newDst, query); !reflect.DeepEqual(got, expected) {
 		t.Fatal("inactive Inbox v6 changed the retained projection", got)
 	}
-	t.Run("restore without the optional attention projection", func(t *testing.T) {
-		predecessor := restoreModifiedBundle(t, bundle, removeInboxAttentionProjection)
-		dst := filepath.Join(t.TempDir(), "inactive-before-attention")
-		if _, err := Restore(t.Context(), predecessor, dst); err != nil {
-			t.Fatal("restore current inbox without attention projection", err)
-		}
-		if objects := generationRead(t, dst, `SELECT name FROM sqlite_schema WHERE name='inbox_attention'`); len(objects) != 0 {
-			t.Fatal("inactive restore installed attention projection", objects)
-		}
-	})
 	t.Run("refuse missing or changed v6 worker inbox index", func(t *testing.T) {
 		for _, ddl := range []string{"", `CREATE INDEX inbox_recipient_worker_page ON inbox_messages(project_id,recipient_worker_id,sequence)`} {
 			modified := restoreModifiedBundle(t, bundle, `DROP INDEX inbox_recipient_worker_page;`+ddl)

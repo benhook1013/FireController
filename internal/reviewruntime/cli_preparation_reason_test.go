@@ -225,7 +225,7 @@ func TestCLIDriverRealUsageHoldSettlesSupervisorWithoutReview(t *testing.T) {
 				if operation.Wait == nil || operation.Wait.RetryNotBefore == "" || operation.Wait.Paused || operation.AttemptID != "" {
 					t.Fatal("exhaustion lost durable wait", operation)
 				}
-				if err := reviewexec.ValidateAllowanceSnapshot(t.Context(), f.store.DB(), 10); err != nil {
+				if err := reviewexec.ValidateAllowanceSnapshot(t.Context(), f.store.DB()); err != nil {
 					t.Fatal("quota waiting invalidates retained history", err)
 				}
 			} else if operation.Allowance != nil {

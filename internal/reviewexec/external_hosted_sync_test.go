@@ -329,11 +329,7 @@ func TestExternalHostedSyncPositiveInventoryAndRetirementDuringRead(t *testing.T
 			r.snapshot.ReviewComments = []reviewprovider.ReviewComment{{ID: 501, ReviewID: 401, Author: r.TrustedHostedActor(), HeadSHA: strings.Repeat("a", 40), OriginalHeadSHA: strings.Repeat("a", 40), Path: "synthetic.go", CreatedAt: at, UpdatedAt: at, Body: "_⚠️ Potential issue_ | _🟠 Major_\n\n**Independent finding.**\n\nExact original detail.\n\n<!-- cr-comment:v1:111111111111111111111111 -->"}}
 			if retire {
 				r.observe = func(context.Context) (reviewprovider.HostedPublicationSnapshot, error) {
-					prev := int64(1)
-					w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/queue/edits", f.admin, "retire-in-archive", encoded(reviews.QueueEditRequest{ExpectedRevision: &prev, RepositoryID: 801, Source: "fixture", Queue: []reviews.QueuePullInput{}, Retired: []reviews.RetiredPull{{Number: 2, Reason: "superseded"}}}))
-					if w.Code != 201 {
-						t.Fatal(w.Code, w.Body.String())
-					}
+					removeFromQueue(t, f, attemptProject, 2, "superseded")
 					return r.snapshot, nil
 				}
 			}

@@ -218,14 +218,14 @@ func TestRestoredProviderWorkRefusalAtomicAndAbsentDomains(t *testing.T) {
 			t.Fatal(summary, err)
 		}
 	})
-	for _, kind := range []string{"reservation", "operation-link", "transition-external", "operation-time", "configuration", "old-schema", "unknown-operation", "unknown-attempt", "unknown-source", "anchor-json"} {
+	for _, kind := range []string{"reservation", "operation-link", "transition-external", "operation-time", "configuration", "unknown-operation", "unknown-attempt", "unknown-source", "anchor-json"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newAttemptFixture(t)
 			f.configure(t, attemptProject, "test-capability", 0, false)
 			first := f.enqueue(t, attemptProject, "queued-first", "hosted", 4, 1)
 			a := f.start(t, attemptProject, f.enqueue(t, attemptProject, "preparing", "cli", 2, 1))
 			restoredHeld(t, f)
-			queries := map[string]string{"reservation": `UPDATE review_execution_reservations SET pull_number=4`, "operation-link": `UPDATE review_operations SET attempt_id='foreign' WHERE attempt_id<>''`, "transition-external": `UPDATE review_execution_transitions SET external_id='foreign'`, "operation-time": `UPDATE review_operations SET updated_at='invalid' WHERE attempt_id<>''`, "configuration": `UPDATE review_execution_config SET body_json='{}'`, "old-schema": `UPDATE metadata SET value='5' WHERE key='schema:review_execution'`, "unknown-operation": `UPDATE review_operations SET state='future_queued' WHERE attempt_id=''`, "unknown-attempt": `UPDATE review_execution_attempts SET state='future_active'`, "unknown-source": `INSERT INTO review_source_refreshes(id,project_id,repository_id,actor_id,worker_id,configuration_revision,capability_id,capability_fingerprint,pull_number,head_sha,state,revision,reason,created_at,updated_at,observation_json) SELECT 'review_refresh_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',project_id,801,actor_id,worker_id,configuration_revision,'test-capability',capability_fingerprint,pull_number,head_sha,'future_running',1,'',created_at,updated_at,'null' FROM review_operations LIMIT 1`, "anchor-json": `UPDATE review_execution_attempts SET anchor_json=' null '`}
+			queries := map[string]string{"reservation": `UPDATE review_execution_reservations SET pull_number=4`, "operation-link": `UPDATE review_operations SET attempt_id='foreign' WHERE attempt_id<>''`, "transition-external": `UPDATE review_execution_transitions SET external_id='foreign'`, "operation-time": `UPDATE review_operations SET updated_at='invalid' WHERE attempt_id<>''`, "configuration": `UPDATE review_execution_config SET body_json='{}'`, "unknown-operation": `UPDATE review_operations SET state='future_queued' WHERE attempt_id=''`, "unknown-attempt": `UPDATE review_execution_attempts SET state='future_active'`, "unknown-source": `INSERT INTO review_source_refreshes(id,project_id,repository_id,actor_id,worker_id,configuration_revision,capability_id,capability_fingerprint,pull_number,head_sha,state,revision,reason,created_at,updated_at,observation_json) SELECT 'review_refresh_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',project_id,801,actor_id,worker_id,configuration_revision,'test-capability',capability_fingerprint,pull_number,head_sha,'future_running',1,'',created_at,updated_at,'null' FROM review_operations LIMIT 1`, "anchor-json": `UPDATE review_execution_attempts SET anchor_json=' null '`}
 			if _, err := f.store.DB().Exec(queries[kind]); err != nil {
 				t.Fatal(err)
 			}
@@ -235,9 +235,6 @@ func TestRestoredProviderWorkRefusalAtomicAndAbsentDomains(t *testing.T) {
 			_, err := restoredCall(t, f, time.Now())
 			if err == nil {
 				t.Fatal("corrupt state accepted")
-			}
-			if kind == "old-schema" {
-				attemptCode(t, err, "restore_reconciliation_schema")
 			}
 			if attemptState(t, f, a) != before || attemptCount(t, f.store, `SELECT count(*) FROM events`) != events || restoredSQL(t, f, `SELECT state FROM review_operations WHERE id=?`, first.ID) != queuedState || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_config`) != 1 {
 				t.Fatal("transaction failed to roll back")

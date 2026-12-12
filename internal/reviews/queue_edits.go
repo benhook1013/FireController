@@ -225,11 +225,7 @@ func publishQueueEditMode(ctx context.Context, tx *sql.Tx, scope core.Scope, req
 		return Receipt{}, core.Fail("revision_exhausted", "The review workspace revision cannot advance further.", http.StatusConflict)
 	}
 	write := newHistorySnapshotWrite(scope.ProjectID, revision+1)
-	canonical, err := write.useCanonicalQueue(ctx, tx)
-	if err != nil {
-		return Receipt{}, err
-	}
-	if canonical && !execution {
+	if !execution {
 		version, err := currentExecutionQueueVersion(ctx, tx, scope.ProjectID)
 		if err != nil {
 			return Receipt{}, err
@@ -308,9 +304,7 @@ func publishQueueEditMode(ctx context.Context, tx *sql.Tx, scope core.Scope, req
 		}
 	}
 	order := req.Order
-	if canonical {
-		order = nil
-	}
+	order = nil
 	positions := make([]int, 0, len(order))
 	// Resolve only the bounded selection after metadata upserts. Publish each
 	// pull once so its new body and position share one historical membership.

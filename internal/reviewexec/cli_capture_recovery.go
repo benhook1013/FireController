@@ -4,8 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"slices"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 // PendingCLICaptureRecovery selects one issued CLI attempt whose raw artifact

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"strings"
 	"testing"
 )
 
@@ -32,18 +31,6 @@ func retainHistoricalRoundTaper(t *testing.T, f *attemptFixture, pull int64, cha
 			return err
 		}
 		return storeRoundRecord(ctx, tx, c)
-	})
-}
-
-func retainRoundV4Changes(t *testing.T, f *attemptFixture) {
-	t.Helper()
-	roundHook(t, f, func(ctx context.Context, tx *sql.Tx) error {
-		for _, q := range []string{`PRAGMA defer_foreign_keys=ON`, `DROP TABLE review_round_external_members`, `DROP TABLE review_round_external_credits`, `CREATE TEMP TABLE fixture_round_changes AS SELECT * FROM review_round_changes`, `DROP TABLE review_round_changes`, RoundSchemaV4SQL()[1], `INSERT INTO review_round_changes SELECT * FROM temp.fixture_round_changes`, `DROP TABLE temp.fixture_round_changes`} {
-			if _, err := tx.ExecContext(ctx, q); err != nil {
-				return err
-			}
-		}
-		return nil
 	})
 }
 
@@ -163,46 +150,6 @@ func TestRoundTaperRejectsMalformedUnconfiguredAndAtomicFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	setRoundTaper(t, f, 2, "cli", 1, 1, "retry")
-	adoptionValid(t, f)
-}
-
-func TestRoundTaperV4UpgradeAndFailurePreserveAuthority(t *testing.T) {
-	f := adoptionFixture(t)
-	adoptRound(t, f, adoptionPrepared(), "old-adoption")
-	a, id := roundCapture(t, f, 0, false)
-	roundFinalize(t, f, a, id, 0, false)
-	retainRoundV4Changes(t, f)
-	if _, err := f.store.DB().Exec(`UPDATE metadata SET value='4' WHERE key='schema:review_rounds'`); err != nil {
-		t.Fatal(err)
-	}
-	adoptionValid(t, f)
-	before := roundTables(t, f)
-	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_round5 BEFORE UPDATE OF value ON metadata WHEN NEW.key='schema:review_rounds' AND NEW.value='5' BEGIN SELECT RAISE(ABORT,'fixture'); END`); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureRoundSchema(t.Context(), f.store); err == nil {
-		t.Fatal("injected upgrade succeeded")
-	}
-	var v, ddl string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_rounds'`).Scan(&v); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.store.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name='review_round_changes'`).Scan(&ddl); err != nil {
-		t.Fatal(err)
-	}
-	if before != roundTables(t, f) || v != "4" || strings.TrimSuffix(ddl, ";") != strings.TrimSuffix(RoundSchemaV4SQL()[1], ";") {
-		t.Fatal("failed migration changed retained schema or records")
-	}
-	if _, err := f.store.DB().Exec(`DROP TRIGGER fail_round5`); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureRoundSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if before != roundTables(t, f) {
-		t.Fatal("upgrade changed historical authority")
-	}
-	setRoundTaper(t, f, 2, "cli", 1, 2, "after-upgrade")
 	adoptionValid(t, f)
 }
 

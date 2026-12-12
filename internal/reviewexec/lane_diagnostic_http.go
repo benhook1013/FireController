@@ -1,8 +1,9 @@
 package reviewexec
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"net/http"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func (e *Engine) readLaneDiagnosticHTTP(w http.ResponseWriter, r *http.Request) {

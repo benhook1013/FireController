@@ -3,10 +3,11 @@ package reviewprovider
 import (
 	"context"
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 const metadataPairFields = `title number state merged headRefOid headRefName headRepository{fullDatabaseId nameWithOwner defaultBranchRef{name}} baseRefOid baseRefName baseRepository{fullDatabaseId nameWithOwner defaultBranchRef{name}} changedFiles additions deletions isDraft mergedAt closedAt mergeable mergeStateStatus autoMergeRequest{enabledAt mergeMethod enabledBy{login}}`

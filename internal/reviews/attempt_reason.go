@@ -16,13 +16,6 @@ func ValidAttemptReason(state, reason string) bool {
 	return reason == "" || oneOf(state, "held", "uncertain", "rate_limited", "failed") && attemptReasonCode.MatchString(reason)
 }
 
-func attemptReasonMigrationSQL() []string {
-	return []string{
-		`ALTER TABLE review_attempt_versions ADD COLUMN reason TEXT NOT NULL DEFAULT '' CHECK (length(CAST(reason AS BLOB)) <= 128)`,
-		`DROP VIEW review_attempts`, HistoryReadViewSQLV10()["review_attempts"],
-	}
-}
-
 // ValidateAttemptReasonsHistory includes older, nonwinning immutable versions.
 func ValidateAttemptReasonsHistory(ctx context.Context, q HistoryQuery) error {
 	rows, err := q.QueryContext(ctx, `SELECT state,CASE WHEN length(CAST(reason AS BLOB))<=128 THEN reason END FROM review_attempt_versions`)

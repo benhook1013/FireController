@@ -65,7 +65,7 @@ func TestReadFactsPreservesOperationalErrors(t *testing.T) {
 			}
 		}
 	}
-	for _, stage := range []string{"schema:review_adoption_obligations", "SELECT id,project_id,namespace", "SELECT repository_id", "SELECT github_repository_id", "SELECT revision,reason"} {
+	for _, stage := range []string{"SELECT id,project_id,namespace", "SELECT repository_id", "SELECT github_repository_id", "SELECT revision,reason"} {
 		t.Run(stage, func(t *testing.T) {
 			q := obligationQueryFailure{Query: f.store.DB(), match: stage, row: true}
 			_, err := h.ReadFacts(t.Context(), q, "project_one", 3251)
@@ -126,9 +126,6 @@ func TestReadFactsStoredValueCorruptionRemainsProtective(t *testing.T) {
 		{"blob-source-key", `DROP TRIGGER review_adoption_originals_immutable; UPDATE review_adoption_obligations SET source_key=CAST(source_key AS BLOB)`, nil},
 		{"oversized-original", `DROP TRIGGER review_adoption_originals_immutable; UPDATE review_adoption_obligations SET original_json=?`, []any{strings.Repeat("x", 65537)}},
 		{"nonnumeric-source-epoch", `UPDATE review_adoption_sources SET revision='broken'`, nil},
-		{"nonnumeric-domain-version", `UPDATE metadata SET value='broken' WHERE key='schema:review_adoption_obligations'`, nil},
-		{"missing-domain-table", `ALTER TABLE review_adoption_retargets RENAME TO missing_adoption_retargets`, nil},
-		{"noncanonical-domain-version", `UPDATE metadata SET value='01' WHERE key='schema:review_adoption_obligations'`, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := fresh(t)
@@ -145,8 +142,7 @@ func TestReadFactsStoredValueCorruptionRemainsProtective(t *testing.T) {
 			if !errors.As(err, &failure) || failure.Code != "storage_unavailable" {
 				t.Fatal("malformed stored value escaped protective classification", err)
 			}
-			wantLocal := !strings.Contains(tc.name, "domain")
-			if h.IsProjectStateError(err) != wantLocal {
+			if !h.IsProjectStateError(err) {
 				t.Fatal("project corruption and shared schema failure were conflated", err)
 			}
 		})

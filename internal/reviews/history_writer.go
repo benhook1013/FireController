@@ -43,37 +43,16 @@ type historySnapshotWrite struct {
 	reads             *historyReads
 	// Initial transfer proves current and historical rows absent in this transaction.
 	pristineTransfer bool
-	queueSchemaKnown bool
-	queueActive      bool
 	queueOverride    []int64
 	queueCandidates  map[int64]workspaceQueueCandidate
 	queueRetired     map[int64]bool
 }
 
 func newHistorySnapshotWrite(project string, revision int64) *historySnapshotWrite {
-	return &historySnapshotWrite{project: project, revision: revision, pending: map[string]historyCurrentChange{}}
-}
-
-func (w *historySnapshotWrite) useCanonicalQueue(ctx context.Context, tx *sql.Tx) (bool, error) {
-	if !w.queueSchemaKnown {
-		active, err := workspaceUsesCanonicalQueue(ctx, w.historyRead(tx))
-		if err != nil {
-			return false, err
-		}
-		w.queueSchemaKnown, w.queueActive = true, active
-		if active {
-			w.queueCandidates = make(map[int64]workspaceQueueCandidate)
-			w.queueRetired = make(map[int64]bool)
-		}
-	}
-	return w.queueActive, nil
+	return &historySnapshotWrite{project: project, revision: revision, pending: map[string]historyCurrentChange{}, queueCandidates: map[int64]workspaceQueueCandidate{}, queueRetired: map[int64]bool{}}
 }
 
 func (w *historySnapshotWrite) linkQueue(ctx context.Context, tx *sql.Tx, snapshot string, previousRevision int64) error {
-	active, err := w.useCanonicalQueue(ctx, tx)
-	if err != nil || !active {
-		return err
-	}
 	version, err := currentExecutionQueueVersion(ctx, w.historyRead(tx), w.project)
 	if err != nil {
 		return err
@@ -446,14 +425,8 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 	if err := w.linkQueue(ctx, tx, snapshot, previousRevision); err != nil {
 		return err
 	}
-	enabled, err := activeQueueProjectionEnabled(ctx, tx)
-	if err != nil {
+	if err := stageActiveQueueProjectionFromWriter(ctx, tx, w, snapshot, previousRevision); err != nil {
 		return err
-	}
-	if enabled {
-		if err := stageActiveQueueProjectionFromWriter(ctx, tx, w, snapshot, previousRevision); err != nil {
-			return err
-		}
 	}
 	return w.installCurrentSummaries(ctx, tx, totals)
 }

@@ -405,18 +405,12 @@ func admitObservation(ctx context.Context, tx *sql.Tx, projectID string, req Obs
 	if err != nil {
 		return 0, err
 	}
-	active, err := QueueMembershipActive(ctx, tx)
+	version, err := currentExecutionQueueVersion(ctx, tx, projectID)
 	if err != nil {
 		return 0, err
 	}
-	if active {
-		version, err := currentExecutionQueueVersion(ctx, tx, projectID)
-		if err != nil {
-			return 0, err
-		}
-		if version != "" && !slices.Equal(previousPulls, observationQueue(req.Queue)) {
-			return 0, executionOwnsQueue()
-		}
+	if version != "" && currentSnapshot != "" && !slices.Equal(previousPulls, observationQueue(req.Queue)) {
+		return 0, executionOwnsQueue()
 	}
 	if err := validateRetirements(previousPulls, previouslyRetired, req.Queue, req.Retired); err != nil {
 		return 0, err
@@ -467,10 +461,7 @@ func queueNumbersForSnapshot(ctx context.Context, tx *sql.Tx, projectID, snapsho
 	if snapshotID == "" {
 		return []int64{}, retired, nil
 	}
-	relation, err := QueuePullReadRelation(ctx, tx)
-	if err != nil {
-		return nil, nil, err
-	}
+	relation := queuePullRelation
 	rows, err := tx.QueryContext(ctx, `SELECT number,0 FROM (SELECT number FROM `+relation+` WHERE project_id=? AND snapshot_id=? ORDER BY position)
  UNION ALL SELECT number,1 FROM review_retired_pulls WHERE project_id=? AND snapshot_id=?`, projectID, snapshotID, projectID, snapshotID)
 	if err != nil {

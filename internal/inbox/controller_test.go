@@ -5,12 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -112,198 +109,11 @@ func TestControllerInboxDurableDedupeOriginProjectionAndOneWay(t *testing.T) {
 	if delivery.Code != 200 || !strings.Contains(delivery.Body.String(), `"acknowledged":true`) {
 		t.Fatal(delivery.Code, delivery.Body.String())
 	}
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 4); err != nil {
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB()); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestControllerInboxMigrationPreservesRowsReceiptsAndSequence(t *testing.T) {
-	for _, mode := range []string{"none", "empty_high", "sparse", "bad_reference", "bad_root_reference", "bad_reply_reference"} {
-		t.Run(mode, func(t *testing.T) {
-			store, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "state"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer store.Close()
-			if err = store.EnsureSchema(t.Context(), "inbox", inbox.SchemaSQL(1)); err != nil {
-				t.Fatal(err)
-			}
-			_, err = store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('p','Project',1,'example/project');INSERT INTO workers(project_id,id,name) VALUES('p','s','Sender'),('p','r','Recipient')`)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if mode != "none" {
-				err = store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-					_, err := tx.Exec(`INSERT INTO inbox_conversations VALUES('p','c','m');INSERT INTO inbox_messages(sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,body,created_at) VALUES(41,'p','m','c','s','r','retained','2026-11-02T00:00:00Z');INSERT INTO inbox_recipient_state VALUES('p','m','r',1,1,3);UPDATE sqlite_sequence SET seq=99 WHERE name='inbox_messages'`)
-					return err
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if mode == "empty_high" {
-					err = store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-						_, err := tx.ExecContext(ctx, `PRAGMA defer_foreign_keys=ON;DELETE FROM inbox_recipient_state;DELETE FROM inbox_conversations;DELETE FROM inbox_messages`)
-						return err
-					})
-					if err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			var repair string
-			if strings.HasPrefix(mode, "bad_") {
-				conn, err := store.DB().Conn(t.Context())
-				if err != nil {
-					t.Fatal(err)
-				}
-				corrupt := `UPDATE inbox_messages SET recipient_worker_id='missing'`
-				repair = `UPDATE inbox_messages SET recipient_worker_id='r'`
-				child, parent := "inbox_messages", "workers"
-				if mode == "bad_root_reference" {
-					corrupt = `UPDATE inbox_conversations SET root_message_id='missing'`
-					repair = `UPDATE inbox_conversations SET root_message_id='m'`
-					child, parent = "inbox_conversations", "inbox_messages"
-				} else if mode == "bad_reply_reference" {
-					corrupt = `UPDATE inbox_messages SET reply_to_message_id='missing'`
-					repair = `UPDATE inbox_messages SET reply_to_message_id=NULL`
-					child, parent = "inbox_messages", "inbox_messages"
-				}
-				_, err = conn.ExecContext(t.Context(), `PRAGMA foreign_keys=OFF;`+corrupt+`;PRAGMA foreign_keys=ON`)
-				if err == nil {
-					var broken bool
-					err = conn.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check WHERE "table"=? AND parent=?)`, child, parent).Scan(&broken)
-					if err == nil && !broken {
-						err = fmt.Errorf("fixture has no broken reference from %s to %s", child, parent)
-					}
-				}
-				_ = conn.Close()
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			before := controllerRows(t, store.DB(), `SELECT sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at FROM inbox_messages`)
-			conversations := controllerRows(t, store.DB(), `SELECT * FROM inbox_conversations`)
-			states := controllerRows(t, store.DB(), `SELECT * FROM inbox_recipient_state`)
-			seq := controllerRows(t, store.DB(), `SELECT seq FROM sqlite_sequence WHERE name='inbox_messages'`)
-			err = inbox.EnsureSchema(t.Context(), store)
-			if strings.HasPrefix(mode, "bad_") {
-				var failure *core.Error
-				if !errors.As(err, &failure) || failure.Code != "storage_unavailable" {
-					t.Fatalf("migration did not reject inconsistent old references: %v", err)
-				}
-				if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "1" {
-					t.Fatal("failed conversion advanced metadata", got)
-				}
-			} else if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(before, controllerRows(t, store.DB(), `SELECT sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at FROM inbox_messages`)) || !reflect.DeepEqual(conversations, controllerRows(t, store.DB(), `SELECT * FROM inbox_conversations`)) || !reflect.DeepEqual(states, controllerRows(t, store.DB(), `SELECT * FROM inbox_recipient_state`)) || !reflect.DeepEqual(seq, controllerRows(t, store.DB(), `SELECT seq FROM sqlite_sequence WHERE name='inbox_messages'`)) {
-				t.Fatal("migration changed retained data/receipts/sequence")
-			}
-			if got := controllerRows(t, store.DB(), `SELECT name FROM sqlite_schema WHERE name LIKE 'inbox_migration_%'`); len(got) != 0 {
-				t.Fatal("migration leaked intermediate schema objects", got)
-			}
-			if repair != "" {
-				// The public classification intentionally hides driver
-				// details. Correct only the proven bad reference and
-				// show the same migration now completes.
-				if _, err := store.DB().ExecContext(t.Context(), repair); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err = inbox.EnsureSchema(t.Context(), store); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
-func TestControllerInboxMigrationRetainsPopulatedReplyGraph(t *testing.T) {
-	store, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	if err = store.EnsureSchema(t.Context(), "inbox", inbox.SchemaSQL(1)); err != nil {
-		t.Fatal(err)
-	}
-	_, err = store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('p','Project',1,'example/project');
-INSERT INTO workers(project_id,id,name) VALUES('p','s','Sender'),('p','r','Recipient');
-CREATE INDEX fixture_root_fk ON inbox_conversations(project_id,root_message_id);
-CREATE INDEX fixture_reply_fk ON inbox_messages(project_id,reply_to_message_id)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Keep several thousand conversations and replies in one project. Without
-	// bounded child-key lookups, the DROP/rebuild scans that entire project for
-	// each message and can exhaust the ordinary startup migration budget.
-	// Synthetic population is not an ordinary background mutation: its 6000
-	// inserts can exceed that API's two-second budget under the race detector.
-	// Keep fixture construction separate from the unchanged migration deadline.
-	tx, err := store.DB().BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	_, err = tx.ExecContext(t.Context(), `
-WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<3000)
-INSERT INTO inbox_conversations SELECT 'p',printf('c%05d',x),printf('m%05d',2*x-1) FROM n;
-WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<3000)
-INSERT INTO inbox_messages(sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,body,created_at)
-SELECT 2*x-1,'p',printf('m%05d',2*x-1),printf('c%05d',x),'s','r','retained root','2026-11-02T00:00:00Z' FROM n;
-WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<3000)
-INSERT INTO inbox_messages(sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at)
-SELECT 2*x,'p',printf('m%05d',2*x),printf('c%05d',x),'r','s',printf('m%05d',2*x-1),'retained reply','2026-11-02T00:00:01Z' FROM n;
-INSERT INTO inbox_recipient_state SELECT project_id,id,recipient_worker_id,1,1,3 FROM inbox_messages;
-UPDATE sqlite_sequence SET seq=10000 WHERE name='inbox_messages';
-INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json)
-SELECT value,'principal','p','message.send','r','retained-key','retained-fingerprint','{"id":"m00001"}' FROM metadata WHERE key='instance_id';
-INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
-VALUES('p','message.sent','m00001',1,'principal','{"id":"m00001"}','2026-11-02T00:00:00Z')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = store.DB().Exec(`DROP INDEX fixture_root_fk;DROP INDEX fixture_reply_fk`); err != nil {
-		t.Fatal(err)
-	}
-	queries := []string{
-		`SELECT sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at FROM inbox_messages ORDER BY sequence`,
-		`SELECT * FROM inbox_conversations ORDER BY project_id,id`,
-		`SELECT * FROM inbox_recipient_state ORDER BY project_id,message_id,worker_id`,
-		`SELECT * FROM receipts`, `SELECT * FROM events`,
-		`SELECT seq FROM sqlite_sequence WHERE name='inbox_messages'`,
-	}
-	before := make([][][]any, len(queries))
-	for i, query := range queries {
-		before[i] = controllerRows(t, store.DB(), query)
-	}
-	if len(before[0]) != 6000 {
-		t.Fatal("populated fixture incomplete", len(before[0]))
-	}
-	if err = inbox.EnsureSchema(t.Context(), store); err != nil {
-		t.Fatal(err)
-	}
-	for i, query := range queries {
-		if !reflect.DeepEqual(before[i], controllerRows(t, store.DB(), query)) {
-			t.Fatal("migration changed retained graph, receipts, events or sequence", query)
-		}
-	}
-	if got := controllerRows(t, store.DB(), `PRAGMA foreign_key_check`); len(got) != 0 {
-		t.Fatal("migrated graph has invalid references", got)
-	}
-	if got := controllerRows(t, store.DB(), `SELECT name FROM sqlite_schema WHERE name LIKE 'inbox_migration_%'`); len(got) != 0 {
-		t.Fatal("migration leaked intermediate schema objects", got)
-	}
-	if err = inbox.ValidateSnapshot(t.Context(), store.DB(), 4); err != nil {
-		t.Fatal(err)
-	}
-	if err = inbox.EnsureSchema(t.Context(), store); err != nil {
-		t.Fatal(err)
-	}
-}
 func controllerRows(t *testing.T, db *sql.DB, q string) [][]any {
 	t.Helper()
 	rows, err := db.Query(q)
@@ -439,46 +249,5 @@ func TestControllerInboxRollbackChangedKeyAndRetiredRecipient(t *testing.T) {
 	}
 	if got := countSent(); got != before+1 {
 		t.Fatalf("successful retry should add exactly one event: %d != %d", got, before+1)
-	}
-}
-
-func TestInboxSenderIndexMigrationAndSnapshot(t *testing.T) {
-	store, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	if err := store.EnsureSchema(t.Context(), "inbox", inbox.SchemaSQL(1), []string{
-		"DROP TABLE inbox_messages", inbox.SchemaSQL(2)[1], inbox.SchemaSQL(2)[3], inbox.SchemaSQL(2)[4],
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 2); err != nil {
-		t.Fatal("original v2 snapshot", err)
-	}
-	if err := inbox.EnsureSchema(t.Context(), store); err != nil {
-		t.Fatal("migrate v2 to v5", err)
-	}
-	if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "6" {
-		t.Fatal("missing v5 metadata", got)
-	}
-	var id, parent, unused int
-	var plan string
-	if err := store.DB().QueryRow(`EXPLAIN QUERY PLAN SELECT sequence,id FROM inbox_messages WHERE project_id=? AND sender_worker_id=? AND sequence<? ORDER BY sequence DESC LIMIT 20`, "p", "s", 100).Scan(&id, &parent, &unused, &plan); err != nil || !strings.Contains(plan, "USING INDEX inbox_sender_page") {
-		t.Fatalf("outbox lookup misses sender index: %q (%v)", plan, err)
-	}
-	if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 5); err != nil {
-		t.Fatal("canonical v5 snapshot", err)
-	}
-	for _, ddl := range []string{
-		"DROP INDEX inbox_sender_page",
-		"CREATE INDEX inbox_sender_page ON inbox_messages(project_id,recipient_worker_id,sequence)",
-	} {
-		if _, err := store.DB().Exec(ddl); err != nil {
-			t.Fatal(err)
-		}
-		if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 5); err == nil {
-			t.Fatalf("accepted a noncanonical v5 after %q", ddl)
-		}
 	}
 }

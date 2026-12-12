@@ -50,6 +50,7 @@ func TestSourceMetadataForExecutionQueuePastLegacyLimit(t *testing.T) {
 		queue[i] = int64(i + 1)
 		observations[i] = SourceStatus{Pull: sourcePull(queue[i], "Observed title")}
 	}
+	storeSortingConfiguration(t, f, 1, `{"queue":[]}`, queue)
 	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 		_, err := PublishExecutionQueue(ctx, tx, scope, nil, queue, 0)
 		return err

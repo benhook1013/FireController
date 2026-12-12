@@ -60,7 +60,7 @@ When capture verification is still outstanding after a Hosted review slot is rel
 
 A review result keeps its evidence identity. The controller retires evidence notices for terminal PRs only after exact finalized adjudication accounts for every finding and each locally accepted finding has its required fix proof. A verified active route satisfies the source notice’s handoff. Work on that finding stays visible on the receiving PR or in project route attention, including explicit unassigned routes. Missing or invalid route proof keeps the source notice pending. Later adjudication or route changes re-evaluate that evidence. A PR merge or finalization by itself does not clear pending source findings, fixes or route obligations. When a PR is verified merged or closed, its stopped-request, automatic-stop and Hosted capture notices retire from pending attention (they describe review work on an open PR); evidence notices keep the rule above, the merge/close notice itself stays, and history keeps every message. Startup applies this once to PRs already merged or closed.
 
-The startup backfill recognizes previous notice formats by the original per-recipient delivery key and matching retained review identity. Unknown or unprovable notices stay visible. It processes the backlog in small restartable batches, writes only the attention projection and does not send new notices. Backup inspection validates the projection's Controller-only ownership and restores it with the original inbox.
+Backup inspection validates the attention projection's Controller-only ownership and restores it with the original inbox.
 
 ## Optional preference controls
 

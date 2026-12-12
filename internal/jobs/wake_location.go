@@ -31,20 +31,6 @@ type wakeLocationClaim struct {
 	HostWake bool   `json:"host_wake,omitempty"`
 }
 
-const wakeLocationSchemaSQL = `CREATE TABLE worker_wake_locations (
- project_id TEXT NOT NULL,
- worker_id TEXT NOT NULL,
- revision INTEGER NOT NULL CHECK (revision >= 1),
- kind TEXT NOT NULL CHECK (kind IN ('codex','claude','routine')),
- host TEXT NOT NULL,
- target TEXT NOT NULL,
- actor_id TEXT NOT NULL,
- actor_worker_id TEXT NOT NULL,
- claimed_at TEXT NOT NULL,
- PRIMARY KEY (project_id,worker_id),
- FOREIGN KEY (project_id,worker_id) REFERENCES workers(project_id,id)
-);`
-
 // HostWakeClaimSchemaSQL is the canonical v13 opt-in table. Existing workers are not enrolled on
 // upgrade. The event sequence is the claim generation and its replay floor.
 const HostWakeClaimSchemaSQL = `CREATE TABLE worker_host_wake_claims (

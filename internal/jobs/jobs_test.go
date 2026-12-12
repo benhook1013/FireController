@@ -440,7 +440,7 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 		names.Close()
 		for _, table := range tables {
 			h.Write([]byte(table + "\n"))
-			rows, err := a.store.DB().Query(`SELECT * FROM "` + table + `" ORDER BY rowid`)
+			rows, err := a.store.DB().Query(`SELECT * FROM "` + table + `"`)
 			if err != nil {
 				t.Fatal(err)
 			}

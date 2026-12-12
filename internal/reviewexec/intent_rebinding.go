@@ -33,33 +33,8 @@ func IntentRebindingSchemaStatements() []string {
 	}
 }
 
-func ensureIntentRebindingSchema(ctx context.Context, s *core.Store) error {
-	return s.EnsureSchema(ctx, "review_intent_rebindings", IntentRebindingSchemaStatements())
-}
-
 func readIntentLineage(ctx context.Context, q EvidenceQuery, project, successor string) (*IntentLineage, error) {
-	var domain string
-	err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_intent_rebindings'`).Scan(&domain)
-	if errors.Is(err, sql.ErrNoRows) {
-		var table bool
-		if err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_intent_rebindings')`).Scan(&table); err != nil {
-			return nil, err
-		}
-		var markerColumn bool
-		if err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_operations') WHERE name='intent_predecessor_id')`).Scan(&markerColumn); err != nil {
-			return nil, err
-		}
-		if table || markerColumn {
-			return nil, waitUnavailable()
-		}
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if domain != "1" {
-		return nil, waitUnavailable()
-	}
+	var err error
 	var marker sql.NullString
 	if err = q.QueryRowContext(ctx, `SELECT intent_predecessor_id FROM review_operations WHERE project_id=? AND id=?`, project, successor).Scan(&marker); err != nil {
 		return nil, err
@@ -192,31 +167,6 @@ func intentWaitElapsed(ctx context.Context, q EvidenceQuery, o Operation, now ti
 		return false, waitUnavailable()
 	}
 	return !now.Before(due), nil
-}
-
-// rebindQueuedIntent atomically retires one proven-unused generation and creates
-// its replacement. Its caller supplies fresh trusted source reads, never a user
-// supplied SHA update. Failure rolls back retirement, accounting and successor.
-func (e *Engine) rebindQueuedIntent(ctx context.Context, expected Operation, source SourceObservation) (Operation, error) {
-	var result Operation
-	if !validSourceObservation(source) || source.PullNumber != expected.PullNumber {
-		return result, invalid()
-	}
-	observed, ok := attemptRecordedTime(source.ObservedAt)
-	now := e.sampleExecutionTime()
-	if !ok || observed.After(now) || now.Sub(observed) > time.Minute {
-		return result, sourceHold("observation_incomplete")
-	}
-	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		result, err = e.rebindQueuedIntentTx(ctx, tx, expected, source)
-		return err
-	})
-	if err == nil {
-		e.notifyOperation(expected.ID)
-		e.notifyOperation(result.ID)
-	}
-	return result, err
 }
 
 func (e *Engine) rebindQueuedIntentTx(ctx context.Context, tx *sql.Tx, expected Operation, source SourceObservation) (Operation, error) {
@@ -577,4 +527,29 @@ func (e *Engine) recordedIntentReplacement(ctx context.Context, operation Operat
 		return err
 	})
 	return result, err == nil
+}
+
+// rebindQueuedIntent atomically retires one proven-unused generation and creates
+// its replacement. Its caller supplies fresh trusted source reads, never a user
+// supplied SHA update. Failure rolls back retirement, accounting and successor.
+func (e *Engine) rebindQueuedIntent(ctx context.Context, expected Operation, source SourceObservation) (Operation, error) {
+	var result Operation
+	if !validSourceObservation(source) || source.PullNumber != expected.PullNumber {
+		return result, invalid()
+	}
+	observed, ok := attemptRecordedTime(source.ObservedAt)
+	now := e.sampleExecutionTime()
+	if !ok || observed.After(now) || now.Sub(observed) > time.Minute {
+		return result, sourceHold("observation_incomplete")
+	}
+	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		result, err = e.rebindQueuedIntentTx(ctx, tx, expected, source)
+		return err
+	})
+	if err == nil {
+		e.notifyOperation(expected.ID)
+		e.notifyOperation(result.ID)
+	}
+	return result, err
 }

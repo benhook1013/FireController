@@ -67,7 +67,7 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 			healthyOld, healthyFloor, healthyCurrent := core.NewID("review_snapshot"), core.NewID("review_snapshot"), core.NewID("review_snapshot")
 			put("INSERT INTO review_snapshots VALUES('p-z',?,1,1,'fixture',?,?,printf('%064d',1)),('p-z',?,2,1,'fixture',?,?,printf('%064d',2)),('p-z',?,3,1,'fixture',?,?,printf('%064d',3))", healthyOld, old, old, healthyFloor, old, old, healthyCurrent, now, now)
 			put("INSERT INTO review_workspace VALUES('p-z',3,?)", healthyCurrent)
-			put("CREATE TABLE IF NOT EXISTS review_selection_decision_history(sequence INTEGER PRIMARY KEY,last_seen_at TEXT NOT NULL)")
+			put("DROP TABLE IF EXISTS review_selection_decision_history; CREATE TABLE review_selection_decision_history(sequence INTEGER PRIMARY KEY,last_seen_at TEXT NOT NULL)")
 			put("INSERT INTO review_selection_decision_history(sequence,last_seen_at) VALUES(99,?)", old)
 			const priorReport = `{"previous":true}`
 			if tc.failRecord {

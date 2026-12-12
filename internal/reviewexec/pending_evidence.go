@@ -103,7 +103,7 @@ func (e *Engine) readPendingEvidence(ctx context.Context, scope core.Scope, id s
 					}
 					partialSettled = usablePartialOperation(original)
 				}
-				ready, err := coverageProof(ctx, tx, evidence, state, op.Channel, false, partialSettled)
+				ready, err := coverageProof(ctx, tx, evidence, state, op.Channel, partialSettled)
 				if err != nil {
 					return err
 				}

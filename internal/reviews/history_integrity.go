@@ -87,10 +87,6 @@ func historyIntervalOverlapQuery(table string, keys []string) string {
 ) WHERE ordinal>1 AND (previous_end IS NULL OR start_revision<previous_end) LIMIT 1`
 }
 
-func historyOwnerCoverageQuery(table string) string {
-	return historyOwnerCoverageQueryAtFloor(table, "0")
-}
-
 func historyOwnerCoverageQueryAtFloor(table, floor string) string {
 	return `WITH parents AS (
  SELECT m.*,` + floor + ` AS floor FROM review_pull_memberships m
@@ -111,4 +107,8 @@ func historyOwnerCoverageQueryAtFloor(table, floor string) string {
  FROM boundaries WINDOW scope AS (PARTITION BY project_id,pull_number ORDER BY revision ROWS UNBOUNDED PRECEDING)
 )
 SELECT 1 FROM visibility WHERE children>0 AND parents=0 LIMIT 1`
+}
+
+func historyOwnerCoverageQuery(table string) string {
+	return historyOwnerCoverageQueryAtFloor(table, "0")
 }

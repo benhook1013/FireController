@@ -380,7 +380,7 @@ func TestFaultStopAlertsOnlyForRealFaults(t *testing.T) {
 	worker := f.create("/api/v1/projects/"+f.home+"/workers", map[string]any{"name": "Reviewer"})
 	now := time.Now().UTC()
 	at := func(d time.Duration) string { return now.Add(-d).Format(time.RFC3339Nano) }
-	if _, err := f.store.DB().Exec(`INSERT INTO review_execution_config(project_id,revision,body_json) VALUES (?,1,'{}')`, f.home); err != nil {
+	if err := seedExecutionConfig(t.Context(), f.store.DB(), f.home); err != nil {
 		t.Fatal(err)
 	}
 	insert := func(id string, pull int64, state, reason, updated string) {
@@ -437,7 +437,7 @@ func TestStuckHostedActiveAlertsAfterAnHour(t *testing.T) {
 	f := setup(t)
 	worker := f.create("/api/v1/projects/"+f.home+"/workers", map[string]any{"name": "Reviewer"})
 	now := time.Now().UTC()
-	if _, err := f.store.DB().Exec(`INSERT INTO review_execution_config(project_id,revision,body_json) VALUES (?,1,'{}')`, f.home); err != nil {
+	if err := seedExecutionConfig(t.Context(), f.store.DB(), f.home); err != nil {
 		t.Fatal(err)
 	}
 	insert := func(id, channel string, age time.Duration) {
@@ -590,6 +590,9 @@ func TestReviewIdleMonitorOwnsExistingScheduleAndClears(t *testing.T) {
 				return err
 			}
 			if initialize {
+				if err := seedExecutionConfig(ctx, tx, scope.ProjectID, 7, 8); err != nil {
+					return err
+				}
 				if _, err := reviews.PublishExecutionQueue(ctx, tx, scope, nil, []int64{7, 8}, 0); err != nil {
 					return err
 				}
@@ -793,6 +796,9 @@ func TestUnownedWaitsGoStraightToStuckWork(t *testing.T) {
 		if err := tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, f.other).Scan(&repo); err != nil {
 			return err
 		}
+		if err := seedExecutionConfig(ctx, tx, scope.ProjectID, 7); err != nil {
+			return err
+		}
 		if _, err := reviews.PublishExecutionQueue(ctx, tx, scope, nil, []int64{7}, 0); err != nil {
 			return err
 		}
@@ -855,7 +861,7 @@ func TestStaleExplicitRequestTellsItsRequesterOnce(t *testing.T) {
 	requester := f.create("/api/v1/projects/"+f.other+"/workers", map[string]any{"name": "Requester"})
 	start := time.Now().UTC()
 	now := start
-	if _, err := f.store.DB().Exec(`INSERT INTO review_execution_config(project_id,revision,body_json) VALUES (?,1,'{}')`, f.other); err != nil {
+	if err := seedExecutionConfig(t.Context(), f.store.DB(), f.other); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.store.DB().Exec(`INSERT INTO review_operations (id,project_id,actor_id,worker_id,configuration_revision,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,capability_fingerprint,policy_revision) VALUES ('op-stale',?,'',?,1,9,'hosted',?,'held',2,'target_changed','',?,?,'',1)`,
@@ -882,4 +888,24 @@ func TestStaleExplicitRequestTellsItsRequesterOnce(t *testing.T) {
 	if count(requester, "ask again for the current head") != 1 || count(requester, "reminder") != 0 || count(f.operator, "review_blocked") != 0 {
 		t.Fatal("stale request must reach its requester exactly once", pending(t, f.store, requester), pending(t, f.store, f.operator))
 	}
+}
+
+type configWriter interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+// seedExecutionConfig stores a minimal execution configuration with the queue
+// as the product writes it: a reference to its retained membership version.
+func seedExecutionConfig(ctx context.Context, db configWriter, project string, queue ...int64) error {
+	if queue == nil {
+		queue = []int64{}
+	}
+	body, err := reviews.StoredQueueConfiguration(ctx, db, project, `{}`, queue)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES (?,1,?)`, project, body)
+	return err
 }

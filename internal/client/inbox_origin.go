@@ -2,6 +2,7 @@ package client
 
 import (
 	"encoding/json"
+
 	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 

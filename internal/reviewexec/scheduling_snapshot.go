@@ -10,23 +10,9 @@ import (
 
 // ValidateSchedulingSnapshot checks retained control/attribution, not current
 // authority: revoked credentials and retired authors remain valid history.
-// Accept the original Hosted-only domain and the additive CLI setting.
 func ValidateSchedulingSnapshot(ctx context.Context, tx *sql.Tx) error {
-	var version string
-	if err := tx.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_scheduling'`).Scan(&version); err != nil {
-		return err
-	}
-	cli := "0"
-	channels := "'hosted'"
-	switch version {
-	case "1":
-		// Version one predates automatic CLI scheduling.
-	case "2":
-		cli = "automatic_cli"
-		channels = "'hosted','cli'"
-	default:
-		return schedulingUnavailable()
-	}
+	cli := "automatic_cli"
+	channels := "'hosted','cli'"
 	rows, err := tx.QueryContext(ctx, `SELECT project_id,revision,automatic_hosted,`+cli+`,actor_id,worker_id,credential_id,updated_at FROM review_scheduling`)
 	if err != nil {
 		return err

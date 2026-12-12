@@ -4,17 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"github.com/FireController-FireDevOps/FireController/internal/inbox"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func publishCaptureAttentionFixture(t *testing.T, f *fixture, recipient, operation, kind string, duplicate bool) string {
@@ -122,112 +118,6 @@ func TestCaptureNoticeReplacesOnlyItsExactGenericStop(t *testing.T) {
 				t.Fatal("supersession modified generic receipt", seen, acknowledged, err)
 			}
 		})
-	}
-}
-
-func seedCaptureReleaseFixture(t *testing.T, f *fixture, matchingTransition bool) string {
-	t.Helper()
-	operation, attempt := core.NewID("review_operation"), core.NewID("review_attempt")
-	const at = "2026-12-01T00:00:00Z"
-	reason := reviewexec.HostedFinishedIncompleteReason
-	transition := reason
-	if !matchingTransition {
-		transition = "other_terminal_reason"
-	}
-	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO review_operations(id,project_id,actor_id,worker_id,configuration_revision,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at)
- VALUES(?,?,'service-test','',1,2,'hosted',printf('%040d',1),'failed',3,?,?,?,?)`, operation, f.a, reason, attempt, at, at); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO review_execution_attempts(id,operation_id,project_id,provider,account,state,revision,anchor_json,intent,external_id)
- VALUES(?,?,?,'coderabbit','test','failed',3,'{}','original-intent','101')`, attempt, operation, f.a); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO review_execution_transitions(attempt_id,revision,state,reason,external_id,created_at)
- VALUES(?,3,'failed',?,'101',?)`, attempt, transition, at)
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return operation
-}
-
-func TestBackfillCaptureDuplicateResumesWithoutChangingLedger(t *testing.T) {
-	f := setup(t)
-	ctx := t.Context()
-	if err := reviews.EnsureSchema(ctx, f.store); err != nil {
-		t.Fatal(err)
-	}
-	if err := reviewexec.EnsureSchema(ctx, f.store); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,1,'{}')`, f.a); err != nil {
-		t.Fatal(err)
-	}
-	exact, other := seedCaptureReleaseFixture(t, f, true), seedCaptureReleaseFixture(t, f, true)
-	unproven := seedCaptureReleaseFixture(t, f, false)
-	capture := publishCaptureAttentionFixture(t, f, f.recipient, exact, inbox.AttentionCapture, false)
-	stop := publishCaptureAttentionFixture(t, f, f.recipient, exact, inbox.AttentionStop, false)
-	publishCaptureAttentionFixture(t, f, f.sender, other, inbox.AttentionCapture, false)
-	otherStop := publishCaptureAttentionFixture(t, f, f.recipient, other, inbox.AttentionStop, false)
-	publishCaptureAttentionFixture(t, f, f.recipient, unproven, inbox.AttentionCapture, false)
-	unprovenStop := publishCaptureAttentionFixture(t, f, f.recipient, unproven, inbox.AttentionStop, false)
-	w := f.request(http.MethodPost, f.path(f.a, "messages"), f.clientA, f.sender, "capture-projection-direct", map[string]any{
-		"recipient_worker_id": f.recipient,
-		"body":                "Direct request about the same PR.",
-	})
-	var direct struct {
-		ID string `json:"id"`
-	}
-	decode(t, w, http.StatusCreated, &direct)
-
-	// Cross the migration's batch boundary without filling the measured worker's inbox.
-	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		for i := range 128 {
-			operation := core.NewID("review_operation")
-			if _, err := inbox.PublishControllerAttention(ctx, tx, core.Scope{ProjectID: f.a, PrincipalID: "service-test"}, fmt.Sprintf("unrelated-capture-%d", i), f.sender, "Unrelated", inbox.Attention{
-				PullNumber: 55, Lane: "hosted", Kind: inbox.AttentionCapture, OperationID: operation,
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	const checkpoint = "inbox_attention:capture_duplicate_v2"
-	const ledger = `SELECT m.id,m.body,s.seen,s.acknowledged,s.revision FROM inbox_messages m
- JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id ORDER BY m.sequence`
-	before := controllerRows(t, f.store.DB(), ledger)
-	if _, err := f.store.DB().Exec(`CREATE TRIGGER stop_duplicate_capture_finish BEFORE UPDATE ON metadata
- WHEN NEW.key='inbox_attention:capture_duplicate_v2' AND NEW.value='done' BEGIN SELECT RAISE(ABORT,'synthetic interrupted migration'); END`); err != nil {
-		t.Fatal(err)
-	}
-	if err := reviewexec.BackfillCaptureAttention(ctx, f.store); err == nil {
-		t.Fatal("interrupted migration returned success")
-	}
-	var cursor string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key=?`, checkpoint).Scan(&cursor); err != nil || cursor == "" || cursor == "done" {
-		t.Fatal("first batch cursor was not retained", cursor, err)
-	}
-	if _, err := f.store.DB().Exec(`DROP TRIGGER stop_duplicate_capture_finish`); err != nil {
-		t.Fatal(err)
-	}
-	if err := reviewexec.BackfillCaptureAttention(ctx, f.store); err != nil {
-		t.Fatal(err)
-	}
-	if err := reviewexec.BackfillCaptureAttention(ctx, f.store); err != nil {
-		t.Fatal("repeat migration failed", err)
-	}
-	pending := captureAttentionIDs(t, f, true)
-	if slices.Contains(pending, stop) || !slices.Contains(pending, capture) ||
-		!slices.Contains(pending, otherStop) || !slices.Contains(pending, unprovenStop) || !slices.Contains(pending, direct.ID) {
-		t.Fatal("migration disturbed unrelated or unresolved messages", pending)
-	}
-	if !reflect.DeepEqual(before, controllerRows(t, f.store.DB(), ledger)) {
-		t.Fatal("migration changed durable history or receipts")
 	}
 }
 

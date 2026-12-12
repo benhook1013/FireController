@@ -163,42 +163,6 @@ func TestPRFollowingExplicitEnrollmentAndRequestAreAtomic(t *testing.T) {
 	}
 }
 
-func TestPRFollowingAutomaticAuthorizerExcludedAndManualSeedRunsOnce(t *testing.T) {
-	f := schedulingFixture(t)
-	if err := reviews.EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	var err error
-	f.e, err = New(f.store, attemptCapabilities, WithNativeProjection())
-	if err != nil {
-		t.Fatal(err)
-	}
-	schedulingEnable(t, f, 0, true)
-	schedulingGenerate(t, f, true)
-	selectionNext(t, f, &refreshTestReader{})
-	if followingPreference(t, f, "selection-worker", 2).Mode != "none" {
-		t.Fatal("project scheduling authorizer became a PR follower")
-	}
-	// Model a real pre-feature manual request, without the new explicit-work hook.
-	f.e.publishQueue = nil
-	if _, err := f.e.Enqueue(t.Context(), selectionScope(t, f, attemptProject, f.writer, "write"), "old-manual", Request{ExpectedConfigurationRevision: 1, PullNumber: 4, Channel: "hosted", HeadSHA: strings.Repeat("a", 40)}); err != nil {
-		t.Fatal(err)
-	}
-	if err := SeedNotificationFollowers(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if followingPreference(t, f, "selection-worker", 2).Mode != "none" || followingPreference(t, f, "selection-worker", 4).Mode != "auto" {
-		t.Fatal("seed inferred automatic ownership or lost manual participation")
-	}
-	admissionSQL(t, f, `DELETE FROM review_pr_followers WHERE project_id=?`, attemptProject)
-	if err := SeedNotificationFollowers(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if followingPreference(t, f, "selection-worker", 4).Mode != "none" {
-		t.Fatal("seed repeated on restart")
-	}
-}
-
 func TestPRFollowingAdjudicationFinalizationAndFixUseTheirActingWorkers(t *testing.T) {
 	f, a, evidence := projectionFixture(t)
 	for _, worker := range []string{"decider", "finalizer", "fixer", "confirmer"} {
@@ -298,16 +262,5 @@ func TestPRFollowingVerifiedSelectionClosureNotifiesBeforeLifecycleAndDoesNotRep
 				t.Fatal("repeated selection/lifecycle observation duplicated notice", n)
 			}
 		})
-	}
-}
-
-func TestPRFollowingSeedRejectsMalformedMarkerWithoutChangingPreferences(t *testing.T) {
-	f := followingFixture(t)
-	admissionSQL(t, f, `INSERT INTO metadata(key,value) VALUES('review_notifications:manual_seed_v1','0')`)
-	if err := SeedNotificationFollowers(t.Context(), f.store); err == nil {
-		t.Fatal("malformed marker silently suppressed participant seed")
-	}
-	if attemptCount(t, f.store, `SELECT count(*) FROM review_pr_followers`) != 0 {
-		t.Fatal("invalid marker changed preferences")
 	}
 }

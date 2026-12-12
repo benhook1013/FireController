@@ -1,11 +1,8 @@
 package inbox_test
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/inbox"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -145,123 +142,4 @@ func TestOutgoingReadAuthorizationAdmissionAndMissingReceiptRefusal(t *testing.T
 	}
 	decode(t, f.request(http.MethodDelete, f.path(f.a, "credentials/"+f.credentialA), f.admin, "", "outbox-revoke", nil), http.StatusOK, nil)
 	errorCode(t, f.request(http.MethodGet, f.path(f.a, "outbox/"+f.sender), f.clientA, "", "", nil), http.StatusUnauthorized, "unauthorized")
-}
-
-func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
-	f := setup(t)
-	// Seed through ordinary entry points with the exact predecessor layout.
-	for _, ddl := range []string{
-		"DROP INDEX inbox_conversation_roots",
-		"DROP INDEX inbox_recipient_worker_page", "DROP TRIGGER inbox_outbox_receipt_insert", "DROP TRIGGER inbox_outbox_receipt_update", "DROP TRIGGER inbox_outbox_receipt_delete",
-		"DROP INDEX inbox_sender_unread_page", "DROP INDEX inbox_sender_unacknowledged_page", "ALTER TABLE inbox_messages DROP COLUMN outbox_state",
-		"UPDATE metadata SET value='3' WHERE key='schema:inbox'",
-	} {
-		if _, err := f.store.DB().Exec(ddl); err != nil {
-			t.Fatal(err)
-		}
-	}
-	first := f.send(f.a, f.clientA, f.sender, f.recipient, "first pending", "", "")
-	finished := f.send(f.a, f.clientA, f.sender, f.recipient, "handled", "", "")
-	f.transition(f.a, f.clientA, f.recipient, finished.ID, "ack", "")
-	last := f.send(f.a, f.clientA, f.sender, f.recipient, "remaining pending", "", "")
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 3); err != nil {
-		t.Fatal("exact predecessor", err)
-	}
-	path := f.path(f.a, "outbox/"+f.sender)
-	req := httptest.NewRequest(http.MethodGet, path, nil)
-	req.SetPathValue("project_id", f.a)
-	req.Header.Set("Authorization", "Bearer "+f.readonly)
-	scope, err := f.store.Scope(req, "read")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var seq int64
-	if err := f.store.DB().QueryRow(`SELECT m.sequence FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id WHERE m.project_id=? AND m.sender_worker_id=? AND m.origin_kind='worker' AND COALESCE(s.acknowledged,0)=0 ORDER BY m.sequence ASC LIMIT 1`, f.a, f.sender).Scan(&seq); err != nil {
-		t.Fatal(err)
-	}
-	cursor := f.store.Cursor(scope, "outbox:"+f.sender+":unread=false:unacknowledged=true", strconv.FormatInt(seq, 10))
-	if err := f.store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	f.open()
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 6); err != nil {
-		t.Fatal("migrated snapshot", err)
-	}
-	for _, spec := range []struct {
-		unread, pending bool
-		index           string
-	}{
-		{true, false, "inbox_sender_unread_page"},
-		{false, true, "inbox_sender_unacknowledged_page"},
-	} {
-		for _, order := range []struct{ op, direction string }{{">", "ASC"}, {"<", "DESC"}} {
-			query, args := inbox.OutboxPageSQLForTest(t.Context(), f.a, f.sender, spec.unread, spec.pending, order.op == "<", 1, seq)
-			rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var plan string
-			var sequenceSeek bool
-			for rows.Next() {
-				var id, parent, spare int
-				var detail string
-				if err = rows.Scan(&id, &parent, &spare, &detail); err != nil {
-					rows.Close()
-					t.Fatal(err)
-				}
-				plan += detail + "\n"
-				if strings.HasPrefix(detail, "SEARCH m ") && strings.Contains(detail, "USING INDEX "+spec.index+" (") &&
-					strings.Contains(detail, "project_id=?") && strings.Contains(detail, "sender_worker_id=?") &&
-					strings.Contains(detail, "sequence"+order.op+"?") {
-					sequenceSeek = true
-				}
-			}
-			if err = rows.Err(); err != nil {
-				rows.Close()
-				t.Fatal(err)
-			}
-			if err = rows.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if !sequenceSeek || strings.Contains(plan, "TEMP B-TREE") {
-				t.Fatalf("filtered %s plan does not seek the sparse %s index: %s", order.direction, spec.index, plan)
-			}
-		}
-	}
-
-	page := outbox(t, f, f.sender, "?limit=1&unacknowledged=true&cursor="+url.QueryEscape(cursor))
-	if len(page.Items) != 1 || page.Items[0].ID != last.ID || page.HasMore {
-		t.Fatal(page)
-	}
-	for _, msg := range []string{first.ID, last.ID} {
-		f.transition(f.a, f.clientA, f.recipient, msg, "ack", "")
-	}
-	page = outbox(t, f, f.sender, "?limit=1&unacknowledged=true")
-	if len(page.Items) != 0 || page.HasMore {
-		t.Fatal(page)
-	}
-	if _, err := f.store.DB().Exec("DELETE FROM inbox_recipient_state WHERE project_id=? AND message_id=?", f.a, finished.ID); err != nil {
-		t.Fatal(err)
-	}
-	for _, filter := range []string{"unread=true", "unacknowledged=true"} {
-		errorCode(t, f.request(http.MethodGet, path+"?"+filter, f.readonly, "", "", nil), http.StatusInternalServerError, "storage_unavailable")
-	}
-}
-
-func TestOutboxStartupRejectsHiddenPendingProjection(t *testing.T) {
-	f := setup(t)
-	ctx := t.Context()
-	pending := f.send(f.a, f.clientA, f.sender, f.recipient, "pending", "", "")
-	if _, err := f.store.DB().ExecContext(ctx, "UPDATE inbox_messages SET outbox_state=3 WHERE project_id=? AND id=?", f.a, pending.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := inbox.EnsureSchema(ctx, f.store); err == nil {
-		t.Fatal("current-version startup accepted a stale projection hiding a pending message")
-	}
-	if _, err := f.store.DB().ExecContext(ctx, "UPDATE inbox_messages SET outbox_state=1 WHERE project_id=? AND id=?", f.a, pending.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := inbox.EnsureSchema(ctx, f.store); err != nil {
-		t.Fatal("valid projection was rejected:", err)
-	}
 }

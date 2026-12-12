@@ -7,9 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"slices"
 	"strconv"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"github.com/FireController-FireDevOps/FireController/internal/strictjson"

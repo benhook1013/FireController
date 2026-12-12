@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/FireController-FireDevOps/FireController/internal/reviewexec"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func newConfigurationCompatibilityFixture(t *testing.T) *hostedDriverFixture {
@@ -39,8 +40,11 @@ func TestNativeDriversPrepareOriginalConfigurationAcrossSuffixCleanup(t *testing
 				}
 				var original reviewexec.Configuration
 				var body string
-				if err := f.store.DB().QueryRow(`SELECT body_json FROM review_execution_config WHERE project_id=? AND revision=1`, f.project).Scan(&body); err != nil || json.Unmarshal([]byte(body), &original) != nil {
+				if err := f.store.DB().QueryRow(`SELECT body_json FROM review_execution_config WHERE project_id=? AND revision=1`, f.project).Scan(&body); err != nil {
 					t.Fatal("original configuration unavailable", err)
+				}
+				if body, err = reviews.ResolveQueueConfiguration(t.Context(), f.store.DB(), f.project, body); err != nil || json.Unmarshal([]byte(body), &original) != nil {
+					t.Fatal("original configuration unresolvable", err)
 				}
 				change := func(revision int64, queue []int64, key string) {
 					t.Helper()

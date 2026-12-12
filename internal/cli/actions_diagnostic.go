@@ -1,9 +1,10 @@
 package cli
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"strconv"
 	"strings"
+
+	"github.com/FireController-FireDevOps/FireController/internal/client"
 )
 
 func parseActionsDiagnostic(args []string) (*client.ActionsDiagnosticOptions, bool) {

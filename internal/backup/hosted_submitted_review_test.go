@@ -172,13 +172,8 @@ func TestHostedSubmittedReviewCanonicalBackupInactiveRestoreAndMixedShapeRefusal
 	// reseal the manifest: rejection must not merely detect stale hashes. Keep
 	// the exact invalidation trigger so physical schema/FK validation still pass.
 	var trigger string
-	for _, statement := range reviewexec.ComparisonSchemaSQL() {
-		if strings.HasPrefix(statement, "CREATE TRIGGER review_comparison_dirty_review_execution_evidence_update ") {
-			trigger = statement
-		}
-	}
-	if trigger == "" {
-		t.Fatal("canonical evidence invalidation guard missing")
+	if err := f.store.DB().QueryRow(`SELECT sql FROM sqlite_master WHERE type='trigger' AND name='review_comparison_dirty_review_execution_evidence_update'`).Scan(&trigger); err != nil {
+		t.Fatal("canonical evidence invalidation guard missing", err)
 	}
 	evidence.Capture.Hosted.PublicationID = "11111111-1111-4111-8111-111111111111"
 	capture, err := json.Marshal(evidence.Capture)
@@ -201,7 +196,7 @@ UPDATE review_execution_evidence SET body_json=?,fingerprint=? WHERE id=?;
 	for _, artifact := range m.Artifacts {
 		refs[artifact.Path] = artifact
 	}
-	if err := validateEvidenceReferences(t.Context(), db, refs, captureReleases{}, 6); err == nil {
+	if err := validateEvidenceReferences(t.Context(), db, refs, captureReleases{}); err == nil {
 		db.Close()
 		t.Fatal("mixed-shape fixture passed immutable capture validation")
 	}

@@ -190,9 +190,6 @@ func TestDecisionHistoryBackwardClockStartsNewInterval(t *testing.T) {
 func TestDecisionHistoryExactFractionCutoffForReadAndPrune(t *testing.T) {
 	f := newAttemptFixture(t)
 	ctx := t.Context()
-	if err := f.store.EnsureSchema(ctx, "review_selection_decision_history", DecisionHistorySchemaStatements()); err != nil {
-		t.Fatal(err)
-	}
 	scope := f.scope(t, attemptProject, f.writer, false)
 	cutoff := time.Date(2026, 11, 1, 12, 0, 0, 100000000, time.UTC)
 	now := cutoff.Add(decisionHistoryDays * 24 * time.Hour)

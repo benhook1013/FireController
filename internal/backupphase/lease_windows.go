@@ -2,8 +2,9 @@ package backupphase
 
 import (
 	"errors"
-	"golang.org/x/sys/windows"
 	"os"
+
+	"golang.org/x/sys/windows"
 )
 
 func tryLock(f *os.File) error {

@@ -2,9 +2,10 @@ package adoptionholds
 
 import (
 	"encoding/json"
+	"regexp"
+
 	m "github.com/FireController-FireDevOps/FireController/internal/adoptionholdsmodel"
 	"github.com/FireController-FireDevOps/FireController/internal/core"
-	"regexp"
 )
 
 var identifier = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)

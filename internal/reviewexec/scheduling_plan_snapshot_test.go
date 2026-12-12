@@ -5,9 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"reflect"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func TestAutomaticPlanErrorReasonsAreLocalAndSanitized(t *testing.T) {

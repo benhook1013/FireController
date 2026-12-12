@@ -23,15 +23,11 @@ type snapshotMeta struct {
 	RecordedAt string `json:"recorded_at"`
 }
 
-// QueuePullReadRelation returns a repository-owned SQL relation for snapshot
-// members. Callers continue to bind project/snapshot predicates as arguments.
-func QueuePullReadRelation(ctx context.Context, q HistoryQuery) (string, error) {
-	active, err := QueueMembershipActive(ctx, q)
-	if active {
-		return "review_queue_pulls", err
-	}
-	return "(SELECT * FROM review_pulls WHERE delivery_selected=1)", err
-}
+// QueuePullRelation is the SQL relation for snapshot queue members. Callers
+// bind project/snapshot predicates as arguments.
+const QueuePullRelation = "review_queue_pulls"
+
+const queuePullRelation = QueuePullRelation
 
 func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -132,10 +128,7 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 					return err
 				}
 			}
-			relation, err := QueuePullReadRelation(ctx, tx)
-			if err != nil {
-				return err
-			}
+			relation := queuePullRelation
 			rows, err := tx.QueryContext(ctx, `SELECT p.number,p.title,p.state,p.head_sha,p.base_ref,p.base_sha,p.ci_state,p.mergeability,p.complete,p.run_count,p.attempt_count,p.recent_runs_json,p.latest_attempts_json,p.metadata_json,p.position
 				FROM `+relation+` p WHERE p.project_id=? AND p.snapshot_id=? AND p.position>? AND NOT EXISTS (
 					SELECT 1 FROM review_retired_pulls retired WHERE retired.project_id=p.project_id AND retired.snapshot_id=p.snapshot_id AND retired.number=p.number

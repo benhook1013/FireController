@@ -33,25 +33,6 @@ func transientAutomaticSourceHold(r Run) bool {
 	return slices.Contains(automaticSourceHoldReasons[:], r.Reason)
 }
 
-// retryAutomaticSourceTx only requeues a previously accepted read-only intent.
-// It is called after the normal coordinator's restore, authorizer, pause and
-// active-operation checks, and only for an already suppressed semantic basis.
-// No operation, attempt, grant or new selection is created here.
-func (e *Engine) retryAutomaticSourceTx(ctx context.Context, tx *sql.Tx, project, basis string, schedulingRevision int64, now time.Time) (bool, error) {
-	return e.retryAutomaticSourceChannelTx(ctx, tx, project, basis, schedulingRevision, now, "hosted")
-}
-
-func (e *Engine) retryAutomaticSourceChannelTx(ctx context.Context, tx *sql.Tx, project, basis string, schedulingRevision int64, now time.Time, channel string) (bool, error) {
-	r, err := e.automaticSourceRetryCandidate(ctx, tx, project, basis, schedulingRevision, now, channel)
-	if err != nil || r == nil {
-		return false, err
-	}
-	if err = updateRunAt(ctx, tx, *r, "queued", "", "", now); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 // This read-only check is shared by preflight and writer revalidation.
 func (e *Engine) automaticSourceRetryCandidate(ctx context.Context, tx *sql.Tx, project, basis string, schedulingRevision int64, now time.Time, channel string) (*Run, error) {
 	if !validChannel(channel) {
@@ -224,4 +205,23 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
 	var superseded bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections WHERE project_id=? AND channel=? AND id<>? AND julianday(created_at)>=julianday(?)) OR EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel=? AND julianday(created_at)>=julianday(?)) OR EXISTS(SELECT 1 FROM events e JOIN review_selections s ON s.project_id=e.project_id AND s.id=e.resource_id WHERE e.project_id=? AND e.sequence>? AND e.event_type='review.selection_requested' AND s.channel=?) OR EXISTS(SELECT 1 FROM events e JOIN review_operations o ON o.project_id=e.project_id AND o.id=e.resource_id WHERE e.project_id=? AND e.sequence>? AND e.event_type='review.requested' AND o.channel=?)`, r.ProjectID, r.Channel, r.ID, r.CreatedAt, r.ProjectID, r.Channel, r.CreatedAt, r.ProjectID, accepted, r.Channel, r.ProjectID, accepted, r.Channel).Scan(&superseded)
 	return superseded, err
+}
+
+func (e *Engine) retryAutomaticSourceChannelTx(ctx context.Context, tx *sql.Tx, project, basis string, schedulingRevision int64, now time.Time, channel string) (bool, error) {
+	r, err := e.automaticSourceRetryCandidate(ctx, tx, project, basis, schedulingRevision, now, channel)
+	if err != nil || r == nil {
+		return false, err
+	}
+	if err = updateRunAt(ctx, tx, *r, "queued", "", "", now); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// retryAutomaticSourceTx only requeues a previously accepted read-only intent.
+// It is called after the normal coordinator's restore, authorizer, pause and
+// active-operation checks, and only for an already suppressed semantic basis.
+// No operation, attempt, grant or new selection is created here.
+func (e *Engine) retryAutomaticSourceTx(ctx context.Context, tx *sql.Tx, project, basis string, schedulingRevision int64, now time.Time) (bool, error) {
+	return e.retryAutomaticSourceChannelTx(ctx, tx, project, basis, schedulingRevision, now, "hosted")
 }

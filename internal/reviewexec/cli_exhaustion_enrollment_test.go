@@ -6,7 +6,7 @@ import (
 )
 
 func TestCLIExhaustionRetainsOriginalFactsAcrossNeighborEnrollment(t *testing.T) {
-	for _, mode := range []string{"exhausted", "positive", "mode_changed", "paused", "removed", "positive_mode_changed", "positive_paused", "positive_removed"} {
+	for _, mode := range []string{"exhausted", "positive", "mode_changed", "paused", "positive_mode_changed", "positive_paused"} {
 		t.Run(mode, func(t *testing.T) {
 			f, a, input := cliAllowanceFixture(t)
 			previous := int64(1)
@@ -16,9 +16,6 @@ func TestCLIExhaustionRetainsOriginalFactsAcrossNeighborEnrollment(t *testing.T)
 			}
 			if strings.TrimPrefix(mode, "positive_") == "paused" {
 				configuration.Paused = true
-			}
-			if strings.TrimPrefix(mode, "positive_") == "removed" {
-				configuration.Queue = []int64{4, 6}
 			}
 			if _, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "enroll-neighbor", configuration); err != nil {
 				t.Fatal(err)

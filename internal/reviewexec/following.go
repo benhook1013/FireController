@@ -139,32 +139,6 @@ func (e *Engine) registerFollowingHTTP(mux apiroutes.Registrar) {
 	}
 }
 
-// SeedNotificationFollowers runs once after selection/scheduling schemas exist.
-// Only recorded manual request workers are recoverable; principal identities
-// and automatic project authorizers never supply inferred participants.
-func SeedNotificationFollowers(ctx context.Context, store *core.Store) error {
-	return store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var seeded string
-		err := tx.QueryRowContext(ctx, `SELECT CASE WHEN typeof(value)='text' AND value='1' THEN value END FROM metadata WHERE key='review_notifications:manual_seed_v1'`).Scan(&seeded)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return core.Fail("schema_invalid", "The PR notification seed marker is invalid.", 500)
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO review_pr_followers(project_id,pull_number,worker_id,mode,revision,updated_at)
- SELECT DISTINCT o.project_id,o.pull_number,o.worker_id,'auto',1,? FROM review_operations o JOIN workers w ON w.project_id=o.project_id AND w.id=o.worker_id
- WHERE o.worker_id<>'' AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=o.project_id AND r.worker_id=o.worker_id)
- AND NOT EXISTS(SELECT 1 FROM review_selections s JOIN review_automatic_selections a ON a.project_id=s.project_id AND a.selection_id=s.id WHERE s.project_id=o.project_id AND s.operation_id=o.id)
- ON CONFLICT(project_id,pull_number,worker_id) DO NOTHING`, stamp())
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('review_notifications:manual_seed_v1','1')`)
-		return err
-	})
-}
-
 func (e *Engine) followExplicitWork(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64) error {
 	if e.publishQueue == nil {
 		return nil

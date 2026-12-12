@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/FireController-FireDevOps/FireController/internal/core"
-	"github.com/FireController-FireDevOps/FireController/internal/jobs"
 )
 
 func bindingCapability() Capability {
@@ -183,116 +181,6 @@ func TestCapabilityMalformedPrivateFingerprintsAreRejected(t *testing.T) {
 	if attemptCount(t, f.store, `SELECT count(*) FROM review_operations`) != 0 || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_config`) != 0 {
 		t.Fatal("rejected operator configuration created domain state")
 	}
-}
-
-func TestCapabilitySchemaUpgradeRetainsUnboundOperationsAndReplay(t *testing.T) {
-	f := newAttemptFixture(t)
-	if err := jobs.EnsureSchema(context.Background(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	bindEngine(t, f, bindingCapability())
-	f.configure(t, attemptProject, "test-capability", 0, false)
-	if _, err := f.store.DB().Exec(`INSERT INTO workers(project_id,id,name) VALUES(?,'retained-worker','Builder')`, attemptProject); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`INSERT INTO jobs(project_id,id,title,brief,worker_id,status,revision,created_at,updated_at) VALUES(?,'retained-job','Retained title','Retained exact brief','retained-worker','active',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`, attemptProject); err != nil {
-		t.Fatal(err)
-	}
-	scope := f.scope(t, attemptProject, f.writer, false)
-	scope.WorkerID = "retained-worker"
-	oldReceipt, original := bindingEnqueue(t, f, scope, "legacy-queued-key")
-	before := bindingOperation(t, f, scope, oldReceipt.ID)
-	instance := f.store.InstanceID()
-	// Reconstruct the actual version1 table shape only in this owned fixture.
-	if _, err := f.store.DB().Exec(`DROP TABLE review_hosted_preflight`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`DROP TABLE review_hosted_allowance_queries`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`DROP INDEX review_operations_completed_comparison`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`DROP TABLE review_cli_preflight`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS review_operations_coverage`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`ALTER TABLE review_operations DROP COLUMN override_file_limit`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`ALTER TABLE review_operations DROP COLUMN allow_out_of_order`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`ALTER TABLE review_operations DROP COLUMN policy_revision`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`ALTER TABLE review_operations DROP COLUMN capability_fingerprint`); err != nil {
-		t.Fatal(err)
-	}
-	restorePreCooldownAttemptSchema(t, f)
-	if _, err := f.store.DB().Exec(`UPDATE metadata SET value='1' WHERE key='schema:review_execution'`); err != nil {
-		t.Fatal(err)
-	}
-	var sequence int
-	var name, database string
-	if err := f.store.DB().QueryRow(`PRAGMA database_list`).Scan(&sequence, &name, &database); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := core.Open(context.Background(), filepath.Dir(database))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = reopened.Close() })
-	f.store = reopened
-	if reopened.InstanceID() != instance {
-		t.Fatal("upgrade changed instance")
-	}
-	if err := EnsureSchema(context.Background(), reopened); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureSchema(context.Background(), reopened); err != nil {
-		t.Fatal("second startup was not idempotent", err)
-	}
-	bindEngine(t, f, bindingCapability())
-	var version, title, brief, worker string
-	if err := reopened.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_execution'`).Scan(&version); err != nil || version != "13" {
-		t.Fatal("migration did not advance only the domain version", err)
-	}
-	if err := reopened.DB().QueryRow(`SELECT title,brief,worker_id FROM jobs WHERE id='retained-job'`).Scan(&title, &brief, &worker); err != nil || title != "Retained title" || brief != "Retained exact brief" || worker != "retained-worker" {
-		t.Fatal("upgrade changed unrelated project data", err)
-	}
-	upgraded := bindingOperation(t, f, scope, oldReceipt.ID)
-	before.CapabilityFingerprint = ""
-	before.PolicyRevision = 0
-	if !reflect.DeepEqual(before, upgraded) {
-		t.Fatal("upgrade rewrote operation instead of leaving an explicitly unbound assertion", upgraded)
-	}
-	_, replay := bindingEnqueue(t, f, scope, "legacy-queued-key")
-	if !bytes.Equal(original, replay) {
-		t.Fatal("upgrade lost exact request receipt")
-	}
-	a, err := f.e.StartAttempt(context.Background(), attemptProject, oldReceipt.ID)
-	if err != nil || a.ID != "" {
-		t.Fatal("old unbound operation rebound automatically", err)
-	}
-	held := bindingOperation(t, f, scope, oldReceipt.ID)
-	if held.State != "held" || held.Reason != "capability_changed" || held.CapabilityFingerprint != "" {
-		t.Fatal("old unbound request did not hold", held)
-	}
-	_, replay = bindingEnqueue(t, f, scope, "legacy-queued-key")
-	if !bytes.Equal(original, replay) || attemptCount(t, reopened, `SELECT count(*) FROM review_execution_attempts`) != 0 || attemptCount(t, reopened, `SELECT count(*) FROM review_execution_reservations`) != 0 {
-		t.Fatal("legacy replay created work or reserved an action")
-	}
-	fresh, _ := bindingEnqueue(t, f, scope, "explicit-post-upgrade-intent")
-	if bindingOperation(t, f, scope, fresh.ID).CapabilityFingerprint == "" {
-		t.Fatal("new request remained unbound after migration")
-	}
-	f.start(t, attemptProject, fresh)
 }
 
 func TestMatchesCapabilityUsesExactCanonicalOperatorBinding(t *testing.T) {

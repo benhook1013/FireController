@@ -210,31 +210,6 @@ func TestHistoryCollectionBundlePreservesCapturedPagesAndPendingCheckpoint(t *te
 	}
 }
 
-func TestHistoryCollectionBundlePredecessorRemainsOptional(t *testing.T) {
-	f := newRestoreFixture(t)
-	bundle := restoreBundle(t, f)
-	before := restoreTree(t, bundle.Path)
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(t.TempDir(), "restored-predecessor")
-	if _, err := Restore(t.Context(), bundle.Path, target); err != nil {
-		t.Fatal(err)
-	}
-	db, err := openSnapshot(t.Context(), filepath.Join(target, "firecontroller.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var count int
-	if err = db.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name LIKE 'history_collection%'`).Scan(&count); err != nil || count != 0 {
-		t.Fatal("predecessor restore installed collection schema")
-	}
-	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
-		t.Fatal("predecessor inspection changed source bundle")
-	}
-}
-
 func TestHistoryCollectionBundleRejectsResealedCorruptionBeforeDestinationWrites(t *testing.T) {
 	f, _, captured, _ := historyCollectionRestoreFixture(t)
 	copyBundle := historyInventoryBundleCopies(restoreBundle(t, f))

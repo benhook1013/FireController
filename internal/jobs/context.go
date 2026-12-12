@@ -1,10 +1,11 @@
 package jobs
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 const maxJobContext = 1 << 20

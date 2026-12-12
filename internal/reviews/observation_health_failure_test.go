@@ -66,7 +66,7 @@ func TestQueueObservationHealthFailurePreservesSnapshot(t *testing.T) {
 			req := httptest.NewRequest("GET", base+"&include_observation=true", nil).WithContext(ctx)
 			req.Header.Set("Authorization", "Bearer "+f.readToken)
 			got := httptest.NewRecorder()
-			metadataFixtureReaders(f.store, mux).ServeHTTP(got, req)
+			mux.ServeHTTP(got, req)
 			if got.Code != tc.status || called != 1 {
 				t.Fatal(got.Code, called, got.Body.String())
 			}

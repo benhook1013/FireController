@@ -231,7 +231,7 @@ func TestPendingHostedRecoveryRejectsDuplicateAndMalformedRetainedCandidates(t *
 			a = pendingRecoveryAdvance(t, f, a, "uncertain", "interrupted", "")
 			switch damage {
 			case "configuration":
-				admissionSQL(t, f, `UPDATE review_execution_config SET body_json=body_json||' ' WHERE project_id=? AND revision=1`, attemptProject)
+				admissionSQL(t, f, `UPDATE review_execution_config SET body_json=body_json||'x' WHERE project_id=? AND revision=1`, attemptProject)
 			case "attempt-revision":
 				admissionSQL(t, f, `UPDATE review_execution_attempts SET revision=1 WHERE id=?`, a.ID)
 			}

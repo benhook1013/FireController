@@ -26,18 +26,6 @@ type roleBrief struct {
 	UpdatedAt string `json:"updated_at,omitempty"`
 }
 
-const roleBriefSchemaSQL = `CREATE TABLE worker_role_briefs (
- project_id TEXT NOT NULL,
- worker_id TEXT NOT NULL,
- revision INTEGER NOT NULL CHECK (revision >= 1),
- body TEXT NOT NULL,
- actor_id TEXT NOT NULL,
- actor_worker_id TEXT NOT NULL,
- updated_at TEXT NOT NULL,
- PRIMARY KEY (project_id,worker_id),
- FOREIGN KEY (project_id,worker_id) REFERENCES workers(project_id,id)
-);`
-
 func validRoleBrief(body string) bool {
 	return len(body) <= MaxRoleBriefBytes && utf8.ValidString(body) && strings.IndexFunc(body, func(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' }) < 0
 }

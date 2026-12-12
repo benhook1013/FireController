@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
@@ -237,17 +238,10 @@ func readHeldAllowance(ctx context.Context, q EvidenceQuery, o Operation) (*Allo
 
 // ValidateAllowanceSnapshot checks retained facts without applying ingestion
 // freshness. It opens no connection, filesystem artifact or provider request.
-func ValidateAllowanceSnapshot(ctx context.Context, q EvidenceQuery, executionVersion int) error {
+func ValidateAllowanceSnapshot(ctx context.Context, q EvidenceQuery) error {
 	q, closeQueries := snapshotQueries(q)
 	defer closeQueries()
-	tables := []string{}
-	if executionVersion >= 4 {
-		tables = append(tables, "review_cli_preflight")
-	}
-	if executionVersion >= 6 {
-		tables = append(tables, "review_hosted_preflight")
-	}
-	for _, table := range tables {
+	for _, table := range []string{"review_cli_preflight", "review_hosted_preflight"} {
 		rows, err := q.QueryContext(ctx, `SELECT p.project_id,p.attempt_id FROM `+table+` p
 			LEFT JOIN review_execution_attempts a ON a.id=p.attempt_id
 			ORDER BY p.project_id,a.operation_id,p.attempt_id`)

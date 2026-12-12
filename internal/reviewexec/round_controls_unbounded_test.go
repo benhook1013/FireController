@@ -137,33 +137,3 @@ func TestRoundUnboundedIntegerCapacityAndPhysicalChecks(t *testing.T) {
 	}
 	adoptionValid(t, f)
 }
-func TestRoundV2MigrationPreservesFiniteHistoryAndPredecessorDeclarations(t *testing.T) {
-	f := adoptionFixture(t)
-	adoptRound(t, f, adoptionPrepared(), "finite-v2")
-	a, id := roundCapture(t, f, 0, false)
-	roundFinalize(t, f, a, id, 0, false)
-	original := roundRead(t, f, 2, "cli")
-	var body string
-	if err := f.store.DB().QueryRow(`SELECT body_json FROM review_round_changes`).Scan(&body); err != nil {
-		t.Fatal(err)
-	}
-	retainRoundV4Changes(t, f)
-	statements := []string{`ALTER TABLE review_round_controls RENAME TO fixture_v3_controls`, RoundSchemaV2SQL()[0], `INSERT INTO review_round_controls(` + roundColumnsV2 + `) SELECT ` + roundColumnsV2 + ` FROM fixture_v3_controls`, `DROP TABLE fixture_v3_controls`, `ALTER TABLE review_round_completions RENAME TO fixture_v3_completions`, RoundSchemaV2SQL()[4], `INSERT INTO review_round_completions SELECT * FROM fixture_v3_completions`, `DROP TABLE fixture_v3_completions`, `UPDATE metadata SET value='2' WHERE key='schema:review_rounds'`}
-	for _, s := range statements {
-		if _, err := f.store.DB().Exec(s); err != nil {
-			t.Fatal(err)
-		}
-	}
-	adoptionValid(t, f)
-	if err := EnsureRoundSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if after := roundRead(t, f, 2, "cli"); after != original {
-		t.Fatal("migration rewrote finite policy/progress", after)
-	}
-	var afterBody string
-	if err := f.store.DB().QueryRow(`SELECT body_json FROM review_round_changes`).Scan(&afterBody); err != nil || afterBody != body {
-		t.Fatal("migration rewrote canonical history", err)
-	}
-	adoptionValid(t, f)
-}

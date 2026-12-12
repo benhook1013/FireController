@@ -1,9 +1,10 @@
 package reviewexec
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func TestAttemptProjectionReasonRetainsOnlySafeDiagnosticStates(t *testing.T) {

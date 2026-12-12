@@ -2,7 +2,6 @@ package reviews
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"reflect"
@@ -92,40 +91,6 @@ func TestAttemptReasonRefusesMalformedInputAndRetainedValues(t *testing.T) {
 	}
 	if w := f.call(http.MethodGet, "/api/v1/projects/"+f.project+"/reviews/pulls/1/attempts", f.readToken, "", nil); w.Code != 500 {
 		t.Fatal("unsafe retained archive read", w.Code)
-	}
-}
-
-func TestAttemptReasonPopulatedSchema7UpgradeKeepsOldWire(t *testing.T) {
-	f := newAPIFixture(t)
-	p := nativePull(1)
-	p.Attempts = []Attempt{nativeAttempt("schema-seven-old", "uncertain"), nativeAttempt("schema-seven-new", "held")}
-	p.Attempts[1].StartedAt = "2026-01-01T00:01:00Z"
-	snapshot := f.observe(t, reviewRequest(0, []PullInput{p}), "schema-seven")["id"].(string)
-	routes := []string{"/pulls/1", "/pulls/1/attempts?snapshot=" + snapshot}
-	before := make([][]byte, len(routes))
-	for i, path := range routes {
-		before[i] = []byte(historyMigrationRead(t, f, path).Body)
-	}
-	// Capture retained wire before reconstructing the genuine old physical schema.
-	removeReasonForPre8Fixture(t, f.store)
-	if _, err := f.store.DB().Exec(`UPDATE metadata SET value='7' WHERE key='schema:reviews'`); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	for i, path := range routes {
-		if after := []byte(historyMigrationRead(t, f, path).Body); !bytes.Equal(before[i], after) {
-			t.Fatal("upgrade changed old HTTP wire", path)
-		}
-	}
-	var known int
-	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_attempt_versions WHERE reason=''`).Scan(&known); err != nil || known != 2 {
-		t.Fatal("old absence not retained", known, err)
-	}
-	after := historyMigrationDatabaseDigest(t, f)
-	if err := EnsureSchema(context.Background(), f.store); err != nil || after != historyMigrationDatabaseDigest(t, f) {
-		t.Fatal("current restart changed data", err)
 	}
 }
 

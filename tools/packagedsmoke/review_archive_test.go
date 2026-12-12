@@ -567,18 +567,10 @@ func seedPackagedReviewArchive(t *testing.T, ctx context.Context, data, project,
 	if err = reviews.ValidateCurrentRunOrder(ctx, tx); err != nil {
 		t.Fatal("synthetic archive current run order disagrees with retained references")
 	}
-	// These rows bypass the history writer, so retire the derived activity
-	// index: the next startup rebuilds and validates it from them, exactly as
-	// when a retained database first gains that index.
-	for _, definition := range reviews.ActivityIndexSchemaSQL() {
-		if parts := strings.Fields(definition); strings.EqualFold(parts[1], "TABLE") {
-			if _, err = tx.ExecContext(ctx, "DROP TABLE "+parts[2]); err != nil {
-				t.Fatal("synthetic archive activity index could not be retired")
-			}
-		}
-	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM metadata WHERE key=?`, "schema:"+reviews.ActivityIndexDomain); err != nil {
-		t.Fatal("synthetic archive activity index version could not be retired")
+	// These rows bypass the history writer, so derive the activity index
+	// from them before the daemon reads it.
+	if err = reviews.RebuildActivityIndex(ctx, tx); err != nil {
+		t.Fatal("synthetic archive activity index could not be rebuilt")
 	}
 	if err = tx.Commit(); err != nil {
 		t.Fatalf("synthetic archive transaction failed: %v", err)

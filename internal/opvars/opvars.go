@@ -26,17 +26,7 @@ import (
 // value of a variable is its highest retained revision; a NULL value records
 // an unset. Instance-wide rows use the empty project identity.
 func EnsureSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, "operator_variables", []string{
-		`CREATE TABLE operator_variable_history (
- project_id TEXT NOT NULL,
- key TEXT NOT NULL,
- revision INTEGER NOT NULL CHECK(revision>=1),
- value TEXT,
- actor_id TEXT NOT NULL,
- created_at TEXT NOT NULL,
- PRIMARY KEY(project_id,key,revision)
- );`,
-	})
+	return store.EnsureSchema(ctx, "operator_variables")
 }
 
 // Variable is one effective value after resolving a project override over the

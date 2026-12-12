@@ -378,12 +378,6 @@ func pruneUnusedQueueVersions(ctx context.Context, p *pass, refs historyReferenc
 	if !slices.ContainsFunc(refs["review_snapshots"], ownedQueueSnapshotLink) {
 		return nil
 	}
-	var active bool
-	err := p.store.DB().QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM metadata WHERE key='review_queue_membership:active' AND value='1')`).Scan(&active)
-	if err != nil || !active {
-		return err
-	}
 	// Execution revisions retain their exact order even after the associated
 	// workspace snapshots age out. Dry-run counts only versions already unused.
 	return p.delete(ctx, "review_queue_versions", `review_queue_versions.project_id=? AND NOT EXISTS(

@@ -41,8 +41,8 @@ func TestValidationDiagnosticsCreationAndInspection(t *testing.T) {
 	check := func() {
 		t.Helper()
 		records := validationRecords(t, b)
-		if len(records) != 42 {
-			t.Fatalf("expected bounded 21 phases, got %d records", len(records))
+		if len(records) != 44 {
+			t.Fatalf("expected bounded 22 phases, got %d records", len(records))
 		}
 		seen := map[any]bool{}
 		for i := 0; i < len(records); i += 2 {

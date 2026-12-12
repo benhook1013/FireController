@@ -2,12 +2,13 @@ package backup
 
 import (
 	"context"
-	"github.com/FireController-FireDevOps/FireController/internal/backupphase"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/backupphase"
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func TestManagedPhaseLeaseBlocksGrowthAndReleases(t *testing.T) {

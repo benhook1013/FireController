@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
 	"github.com/FireController-FireDevOps/FireController/internal/adoptionholds"
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
@@ -19,12 +20,6 @@ type evaluatedFront struct {
 
 func (f evaluatedFront) holdsPull(number int64) bool {
 	return number != 0 && f.state == "held" && f.plan != nil && f.plan.Pull.Number == number
-}
-
-func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan, policy Policy) (evaluatedFront, error) {
-	return e.evaluateFrontPlanWithObligations(ctx, q, r, repo, plan, policy, func(ctx context.Context, number int64) error {
-		return requireSourceObligationsClear(ctx, q, r.ProjectID, number)
-	})
 }
 
 func (e *Engine) evaluateFrontPlanWithObligations(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan, policy Policy, requireClear func(context.Context, int64) error) (evaluatedFront, error) {
@@ -233,4 +228,10 @@ func (e *Engine) runFront(ctx context.Context, q *sql.Tx, r Run, repo int64, pre
 		return 0, "", nil
 	}
 	return 0, result.reason, nil
+}
+
+func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan, policy Policy) (evaluatedFront, error) {
+	return e.evaluateFrontPlanWithObligations(ctx, q, r, repo, plan, policy, func(ctx context.Context, number int64) error {
+		return requireSourceObligationsClear(ctx, q, r.ProjectID, number)
+	})
 }

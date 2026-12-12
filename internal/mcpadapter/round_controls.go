@@ -2,9 +2,10 @@ package mcpadapter
 
 import (
 	"encoding/json"
+	"math"
+
 	"github.com/FireController-FireDevOps/FireController/internal/client"
 	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
-	"math"
 )
 
 func roundControlArguments(name string, data json.RawMessage) (arguments, error) {

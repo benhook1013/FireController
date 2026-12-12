@@ -2,10 +2,11 @@ package client
 
 import (
 	"context"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 // ReviewFindingRoute is receiver state attached to a stored source finding.

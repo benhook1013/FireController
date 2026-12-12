@@ -6,12 +6,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
@@ -268,48 +269,6 @@ func TestExternalHostedRollbackMissingRetiredAndConcurrentNative(t *testing.T) {
 		t.Fatal("corrupt frontier accepted")
 	}
 }
-func TestExternalHostedSchemaNineMigrationAndIdentityIndex(t *testing.T) {
-	f := newAPIFixture(t)
-	historyObservationPost(t, f, reviewRequest(0, []PullInput{mixedChannelPull()}), "external-old-nine")
-	before := channelCountsPull(t, f, "")
-	removeDeliverySelectionForLegacyFixture(t, f.store)
-	if _, err := f.store.DB().Exec(`DROP INDEX review_run_versions_external_source; DROP TABLE review_hosted_discovery_state; UPDATE metadata SET value='9' WHERE key='schema:reviews'`); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(before, channelCountsPull(t, f, "")) {
-		t.Fatal("v9 migration altered current snapshot")
-	}
-	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "14" {
-		t.Fatal(version, err)
-	}
-	externalInit(t, f)
-	beforeDigest := historyMigrationDatabaseDigest(t, f)
-	if err := EnsureSchema(t.Context(), f.store); err != nil || beforeDigest != historyMigrationDatabaseDigest(t, f) {
-		t.Fatal("startup advanced frontier", err)
-	}
-	rows, err := f.store.DB().Query(`EXPLAIN QUERY PLAN SELECT pull_number,channel,head_sha FROM review_run_versions INDEXED BY review_run_versions_external_source WHERE project_id=? AND source_run_id=? LIMIT 1`, f.project, "run:00000000-0000-0000-0000-000000000001")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var plan string
-	for rows.Next() {
-		var a, b, c int
-		var detail string
-		if err = rows.Scan(&a, &b, &c, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan += detail
-	}
-	if rows.Err() != nil || !strings.Contains(plan, "SEARCH review_run_versions USING INDEX review_run_versions_external_source (project_id=? AND source_run_id=?)") {
-		t.Fatal(plan, rows.Err())
-	}
-}
-
 func TestExternalHostedConflictingRetainedIdentityAndEncodedBound(t *testing.T) {
 	f := newAPIFixture(t)
 	p := nativePull(1)
@@ -491,22 +450,10 @@ func TestPendingExternalHostedRetainsOriginalCaptureAcrossSettlementHistory(t *t
 }
 
 func TestExternalHostedFinalizedRunAcceptedMixedProof(t *testing.T) {
-	for _, scenario := range []struct {
-		name          string
-		legacy        bool
-		missingColumn bool
-	}{
-		{name: "current mixed proof"},
-		{name: "version twelve", legacy: true, missingColumn: true},
-		{name: "current missing proof column", missingColumn: true},
-	} {
-		t.Run(scenario.name, func(t *testing.T) {
-			checkExternalHostedFinalizedRunProof(t, scenario.legacy, scenario.missingColumn)
-		})
-	}
+	checkExternalHostedFinalizedRunProof(t)
 }
 
-func checkExternalHostedFinalizedRunProof(t *testing.T, legacy, missingColumn bool) {
+func checkExternalHostedFinalizedRunProof(t *testing.T) {
 	t.Helper()
 	f := newAPIFixture(t)
 	historyObservationPost(t, f, reviewRequest(0, []PullInput{nativePull(1)}), "external-replay-initial")
@@ -527,11 +474,7 @@ func checkExternalHostedFinalizedRunProof(t *testing.T, legacy, missingColumn bo
 			DecisionReason: "Fixture settled", Actor: scope.PrincipalID, DecidedAt: run.FinishedAt})
 	}
 	updates[1].FixSHA, updates[1].ProofNote, updates[1].ResolvedAt = strings.Repeat("a", 40), "Synthetic commit proof", run.FinishedAt
-	if missingColumn {
-		updates[0].FixSHA, updates[0].ProofNote, updates[0].ResolvedAt = updates[1].FixSHA, updates[1].ProofNote, updates[1].ResolvedAt
-	} else {
-		updates[0].OperationalProof = &OperationalProof{Note: note, Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(note))), ActorID: scope.PrincipalID, RecordedAt: run.FinishedAt}
-	}
+	updates[0].OperationalProof = &OperationalProof{Note: note, Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(note))), ActorID: scope.PrincipalID, RecordedAt: run.FinishedAt}
 	updates[2].Disposition = "rejected"
 	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 		return FinalizeExternalHostedRun(ctx, tx, scope, NativeAdjudication{SourceRunID: run.SourceRunID,
@@ -540,26 +483,9 @@ func checkExternalHostedFinalizedRunProof(t *testing.T, legacy, missingColumn bo
 		t.Fatal(err)
 	}
 	id := ExternalHostedRunID(f.project, run.SourceRunID)
-	if missingColumn {
-		removeOperationalProofForLegacyFixture(t, f.store)
-	}
-	if legacy {
-		if _, err := f.store.DB().Exec(`UPDATE metadata SET value='12' WHERE key='schema:reviews'`); err != nil {
-			t.Fatal(err)
-		}
-	}
 	got, err := ExternalHostedFinalizedRunAccepted(t.Context(), f.store.DB(), f.project, 1, id)
-	if missingColumn && !legacy {
-		if err == nil {
-			t.Fatal("maintenance replay accepted a damaged current schema")
-		}
-		return
-	}
 	if err != nil || got != 2 {
 		t.Fatalf("mixed settlement replay: accepted=%d, err=%v; want 2", got, err)
-	}
-	if legacy {
-		return
 	}
 	if _, err := f.store.DB().Exec(`UPDATE review_finding_versions
 		SET operational_proof_json=json_set(operational_proof_json,'$.digest','invalid digest')

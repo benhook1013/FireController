@@ -2,9 +2,10 @@ package reviewexec
 
 import (
 	"context"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"net/http"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func (e *Engine) actionsRunDiagnosticHTTP(w http.ResponseWriter, r *http.Request) {

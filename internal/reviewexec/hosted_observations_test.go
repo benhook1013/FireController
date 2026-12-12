@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -272,44 +271,6 @@ func TestHostedObservationsCorruptionFailsClosed(t *testing.T) {
 				t.Fatal("corrupt reference escaped or read mutated state")
 			}
 		})
-	}
-}
-
-func TestHostedObservationSchemaTwoMigrationPreservesFinalEvidenceAndReplay(t *testing.T) {
-	f, a, input := evidenceFixture(t, "cli", true)
-	receipt, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, a.ID, input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	before := evidenceState(t, f, a)
-	admissionSQL(t, f, `DROP TABLE review_cli_evidence_recovery`)
-	admissionSQL(t, f, `DROP TABLE review_activity_evidence`)
-	admissionSQL(t, f, `DROP TABLE review_hosted_observations`)
-	admissionSQL(t, f, `DROP INDEX review_evidence_hosted_publication`)
-	admissionSQL(t, f, `DROP INDEX review_evidence_hosted_run`)
-	admissionSQL(t, f, `UPDATE metadata SET value='2' WHERE key='schema:review_evidence'`)
-	cliAllowanceReopen(t, f)
-	if err := EnsureEvidenceSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureEvidenceSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_evidence'`).Scan(&version); err != nil || version != "6" || evidenceState(t, f, a) != before {
-		t.Fatal("migration changed retained evidence", version, err)
-	}
-	replay, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, a.ID, input)
-	if err != nil || replay != receipt {
-		t.Fatal("migration broke final evidence replay", err)
-	}
-	// The new empty recovery read does not invent rows for historical CLI captures.
-	records, err := f.e.ReadHostedObservations(t.Context(), attemptProject, a.ID)
-	if err != nil || !reflect.DeepEqual(records, []HostedObservation{}) {
-		t.Fatal("migration invented hosted history", records, err)
-	}
-	if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_evidence`) != 1 {
-		t.Fatal("historical final evidence lost")
 	}
 }
 

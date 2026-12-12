@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprocess"
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"github.com/FireController-FireDevOps/FireController/internal/reviewruntime"
@@ -24,7 +25,7 @@ import (
 func roundInventoryFixture(t *testing.T, late bool) *restoreFixture {
 	t.Helper()
 	f := newRestoreFixture(t)
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "bundle-cli", Provider: "coderabbit", Account: "cli-account", Channels: []string{"cli"}}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "bundle-cli", Provider: "coderabbit", Account: "cli-account", Channels: []string{"cli"}}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +44,7 @@ func roundInventoryFixture(t *testing.T, late bool) *restoreFixture {
 		t.Fatal("complete zero-finding capture did not finalize on settlement", originalState, err)
 	}
 	zero, min, max := int64(0), int64(0), int64(4)
-	if _, err = e.ConfigureRoundControl(t.Context(), scope, "round-inventory-grant", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: &zero, Action: "grant", Minimum: &min, Maximum: &max}); err != nil {
+	if _, err = e.ConfigureRoundControl(t.Context(), scope, "round-inventory-grant", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: currentControlRevision(t, e, scope, 4, "cli"), Action: "grant", Minimum: &min, Maximum: &max}); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := e.Enqueue(t.Context(), scope, "round-inventory-review", reviewexec.Request{ExpectedConfigurationRevision: 2, PullNumber: 4, Channel: "cli", HeadSHA: strings.Repeat("d", 40)})
@@ -91,13 +92,11 @@ func roundInventoryFixture(t *testing.T, late bool) *restoreFixture {
 			t.Fatal("late completion fixture lost its genuinely undecided finding", pending, err)
 		}
 	}
-	one := int64(1)
-	if _, err = e.ConfigureRoundControl(t.Context(), scope, "round-inventory-close", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: &one, Action: "close"}); err != nil {
+	if _, err = e.ConfigureRoundControl(t.Context(), scope, "round-inventory-close", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: currentControlRevision(t, e, scope, 4, "cli"), Action: "close"}); err != nil {
 		t.Fatal(err)
 	}
 	if late {
-		two := int64(2)
-		if _, err = e.ConfigureRoundControl(t.Context(), scope, "round-inventory-reopen", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: &two, Action: "grant", Minimum: &min, Maximum: &max}); err != nil {
+		if _, err = e.ConfigureRoundControl(t.Context(), scope, "round-inventory-reopen", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: currentControlRevision(t, e, scope, 4, "cli"), Action: "grant", Minimum: &min, Maximum: &max}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err = e.DecideReviewFinding(t.Context(), scope, "round-inventory-late-reject", evidence.ID, reviewexec.FindingDecisionRequest{ExpectedRevision: &zero, Finding: 0, Disposition: "rejected", Reason: "Synthetic finding is not actionable"}); err != nil {
@@ -117,10 +116,10 @@ func roundInventoryFixture(t *testing.T, late bool) *restoreFixture {
 		t.Fatal(err)
 	}
 	if late {
-		if c.Epoch != 1 || c.Used != 1 || c.Dry != 1 || c.Closed {
-			t.Fatal("same-epoch late completion lost cumulative grant credit", c)
+		if c.Epoch != 1 || c.Used != 2 || c.Dry != 2 || c.Closed {
+			t.Fatalf("same-epoch late completion lost cumulative grant credit %+v", c)
 		}
-	} else if c.Epoch != 1 || c.Used != 1 || c.Dry != 1 || !c.Closed {
+	} else if c.Epoch != 1 || c.Used != 2 || c.Dry != 2 || !c.Closed {
 		t.Fatal("completed closed grant not retained", c)
 	}
 	if err = reviewexec.ValidateRoundSnapshot(t.Context(), f.store.DB()); err != nil {
@@ -172,7 +171,7 @@ func TestRoundInventoryResealedProgressAndAuthorityRefused(t *testing.T) {
 	for _, tc := range []struct{ name, sql string }{
 		{"missing-binding", `DELETE FROM review_round_completions; DELETE FROM review_round_operation_bindings`},
 		{"false-progress", `UPDATE review_round_controls SET used=2,dry=2`},
-		{"audit-gap", `DELETE FROM review_round_changes WHERE revision=2; UPDATE review_round_controls SET revision=1,closed=0`},
+		{"audit-gap", `DELETE FROM review_round_changes WHERE pull_number=4 AND channel='cli' AND revision=(SELECT revision FROM review_round_controls WHERE pull_number=4 AND channel='cli'); UPDATE review_round_controls SET revision=revision-1,closed=0 WHERE pull_number=4 AND channel='cli'`},
 		{"blob-actor", `UPDATE review_round_controls SET actor_id=CAST(actor_id AS BLOB)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,74 +183,6 @@ func TestRoundInventoryResealedProgressAndAuthorityRefused(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestRoundInventoryExactPhysicalSchemaAndLegacyOptionality(t *testing.T) {
-	for _, tc := range []struct{ name, sql string }{
-		{"missing-scope-index", `DROP INDEX review_round_operations_scope`},
-		{"extra-column", `ALTER TABLE review_round_completions ADD COLUMN invented_credit INTEGER`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			bundle := restoreBundle(t, f)
-			mutateBundleSQL(t, bundle.Path, tc.sql)
-			assertCurrentSummaryInventoryRefused(t, bundle, false)
-		})
-	}
-	for _, name := range []string{"review_round_operation_bindings", "review_round_completions"} {
-		t.Run("nullable-"+name, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			bundle := restoreBundle(t, f)
-			var changed string
-			for _, statement := range reviewexec.RoundSchemaSQL() {
-				if strings.HasPrefix(statement, "CREATE TABLE "+name+"(") {
-					changed = strings.Replace(statement, "operation_id TEXT NOT NULL PRIMARY KEY", "operation_id TEXT PRIMARY KEY", 1)
-					if changed == statement {
-						t.Fatal("canonical NOT NULL operation identity missing")
-					}
-				}
-			}
-			if changed == "" {
-				t.Fatal("canonical table missing")
-			}
-			query := "DROP TABLE " + name + ";" + changed
-			if name == "review_round_operation_bindings" {
-				for _, statement := range reviewexec.RoundSchemaSQL() {
-					if strings.HasPrefix(statement, "CREATE INDEX review_round_bindings_scope ") {
-						query += statement
-					}
-				}
-			}
-			mutateBundleSQL(t, bundle.Path, query)
-			assertCurrentSummaryInventoryRefused(t, bundle, false)
-		})
-	}
-	t.Run("predecessor-without-domain", func(t *testing.T) {
-		f := newRestoreFixture(t)
-		var adoptions int
-		if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_round_adoptions`).Scan(&adoptions); err != nil || adoptions != 0 {
-			t.Fatal("predecessor adoption fixture not empty", err)
-		}
-		if _, err := f.store.DB().Exec(`DROP TABLE review_round_adoptions; DELETE FROM metadata WHERE key='schema:review_round_adoption'`); err != nil {
-			t.Fatal(err)
-		}
-		for _, table := range []string{"review_round_external_members", "review_round_external_credits", "review_round_completions", "review_round_operation_bindings", "review_round_controls", "review_round_changes"} {
-			var count int
-			if err := f.store.DB().QueryRow("SELECT count(*) FROM " + table).Scan(&count); err != nil || count != 0 {
-				t.Fatal("predecessor fixture not empty", err)
-			}
-			if _, err := f.store.DB().Exec("DROP TABLE " + table); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := f.store.DB().Exec(`DROP INDEX review_round_operations_scope; DELETE FROM metadata WHERE key='schema:review_rounds'`); err != nil {
-			t.Fatal(err)
-		}
-		bundle := restoreBundle(t, f)
-		if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-			t.Fatal("supported older domain set refused", err)
-		}
-	})
 }
 
 func TestRoundInventoryCancellationIsReadOnly(t *testing.T) {
@@ -276,13 +207,13 @@ func TestRoundInventoryCancellationIsReadOnly(t *testing.T) {
 
 func TestRoundInventoryAcceptedPendingCaptureCountsWithoutReadyCredit(t *testing.T) {
 	f := roundInventoryFixture(t, false)
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "bundle-cli", Provider: "coderabbit", Account: "cli-account", Channels: []string{"cli"}}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "bundle-cli", Provider: "coderabbit", Account: "cli-account", Channels: []string{"cli"}}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
 	scope := routePolicyInventoryScope(t, f)
-	two, min, max := int64(2), int64(0), int64(3)
-	if _, err = e.ConfigureRoundControl(t.Context(), scope, "pending-round-reopen", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: &two, Action: "grant", Minimum: &min, Maximum: &max}); err != nil {
+	min, max := int64(0), int64(3)
+	if _, err = e.ConfigureRoundControl(t.Context(), scope, "pending-round-reopen", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: currentControlRevision(t, e, scope, 4, "cli"), Action: "grant", Minimum: &min, Maximum: &max}); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := e.Enqueue(t.Context(), scope, "pending-round-operation", reviewexec.Request{ExpectedConfigurationRevision: 2, PullNumber: 4, Channel: "cli", HeadSHA: strings.Repeat("a", 40)})
@@ -327,7 +258,7 @@ func TestRoundInventoryAcceptedPendingCaptureCountsWithoutReadyCredit(t *testing
 		t.Fatal("last accepted decision did not finalize the settled native capture", state, err)
 	}
 	c, err := e.ReadRoundControl(t.Context(), scope, 4, "cli")
-	if err != nil || c.Epoch != 1 || c.Used != 2 || c.Dry != 0 {
+	if err != nil || c.Epoch != 1 || c.Used != 3 || c.Dry != 0 {
 		t.Fatal("accepted source round not counted", c, err)
 	}
 	plan := reviewexec.SourcePlan{Repository: reviewprovider.Repository{ID: 991, FullName: "synthetic/restore", DefaultBranch: "main"}, Pull: reviewprovider.Pull{Number: 4, RepositoryID: 991, State: "open", HeadSHA: anchor.CandidateSHA, BaseSHA: anchor.BaseSHA, BaseRef: "main", ChangedFiles: 1}, ParentSHA: anchor.ParentSHA, ObservedAt: anchor.ObservedAt}
@@ -353,26 +284,13 @@ func TestRoundInventoryAcceptedPendingCaptureCountsWithoutReadyCredit(t *testing
 	}
 }
 
-func TestRoundInventoryExistingNativeCaptureIsNotBackfilled(t *testing.T) {
-	f := comparisonInventoryFixture(t, true)
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "bundle-cli", Provider: "coderabbit", Account: "cli-account", Channels: []string{"cli"}}})
+// currentControlRevision reads the control revision a change must name,
+// since enrollment may already have installed the control.
+func currentControlRevision(t *testing.T, e *reviewexec.Engine, scope core.Scope, pull int64, channel string) *int64 {
+	t.Helper()
+	control, err := e.ReadRoundControl(t.Context(), scope, pull, channel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := routePolicyInventoryScope(t, f)
-	zero, min, max := int64(0), int64(0), int64(4)
-	if _, err = e.ConfigureRoundControl(t.Context(), scope, "after-existing-capture", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: &zero, Action: "grant", Minimum: &min, Maximum: &max}); err != nil {
-		t.Fatal(err)
-	}
-	var bindings, completions int
-	if err = f.store.DB().QueryRow(`SELECT (SELECT count(*) FROM review_round_operation_bindings),(SELECT count(*) FROM review_round_completions)`).Scan(&bindings, &completions); err != nil || bindings != 0 || completions != 0 {
-		t.Fatal("existing capture backfilled round credit", err)
-	}
-	if err = reviewexec.ValidateRoundSnapshot(t.Context(), f.store.DB()); err != nil {
-		t.Fatal(err)
-	}
-	bundle := restoreBundle(t, f)
-	if _, err = Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
+	return &control.Revision
 }

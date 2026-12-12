@@ -31,19 +31,9 @@ const (
 	oauthHashMarker   = "oauth:"
 )
 
-func OAuthSchemaSQL() []string {
-	return []string{
-		`CREATE TABLE oauth_clients(client_id TEXT PRIMARY KEY,secret_sha256 TEXT NOT NULL,auth_method TEXT NOT NULL CHECK(auth_method IN('none','client_secret_post','client_secret_basic')),client_name TEXT NOT NULL,redirect_uris_json TEXT NOT NULL,created_at TEXT NOT NULL)`,
-		`CREATE TABLE oauth_grants(id TEXT PRIMARY KEY,client_id TEXT NOT NULL REFERENCES oauth_clients(client_id),credential_id TEXT NOT NULL UNIQUE REFERENCES credentials(id),refresh_sha256 TEXT NOT NULL UNIQUE,previous_refresh_sha256 TEXT NOT NULL,rotated_at TEXT NOT NULL,refresh_expires_at TEXT NOT NULL,created_at TEXT NOT NULL,last_used_at TEXT NOT NULL,revoked INTEGER NOT NULL CHECK(revoked IN(0,1)))`,
-		`CREATE INDEX oauth_grants_previous ON oauth_grants(previous_refresh_sha256)`,
-		`CREATE TABLE oauth_access_tokens(token_sha256 TEXT PRIMARY KEY,grant_id TEXT NOT NULL REFERENCES oauth_grants(id),expires_at TEXT NOT NULL)`,
-		`CREATE INDEX oauth_access_expiry ON oauth_access_tokens(expires_at)`,
-	}
-}
-
 // EnsureOAuthSchema installs the OAuth tables used by remote MCP sign-in.
 func (s *Store) EnsureOAuthSchema(ctx context.Context) error {
-	return s.EnsureSchema(ctx, "oauth", OAuthSchemaSQL())
+	return s.EnsureSchema(ctx, "oauth")
 }
 
 // bearerHash keeps static credentials on their unchanged digest lookup and

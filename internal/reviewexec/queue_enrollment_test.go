@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -13,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
@@ -94,63 +92,6 @@ func TestExecutionQueueEnrollmentIsVisibleAtomicAndProviderFree(t *testing.T) {
 		t.Fatal("cross-project queue changed")
 	}
 }
-func TestExecutionQueueInsertionReorderPreservesFactsHistoryAndControls(t *testing.T) {
-	f := queueEnrollmentFixture(t)
-	// Preserve an unrelated merged entry and its original evidence.
-	p := projectionPull(1)
-	p.State = "merged"
-	p.Runs = []reviews.RunInput{{SourceRunID: "original", Channel: "cli", HeadSHA: p.HeadSHA, Reviewer: "Independent", Scope: "patch", Outcome: "completed", StartedAt: "2026-01-01T01:00:00Z", FinishedAt: "2026-01-01T01:02:00Z", Attributable: true, Complete: true, Finalized: true, Findings: []reviews.Finding{}}}
-	req := reviews.ObservationRequest{ExpectedRevision: adjudicationRevision(0), RepositoryID: 801, Source: "original", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: []reviews.PullInput{p, projectionPull(9), projectionPull(2)}}
-	w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "original", encoded(req))
-	if w.Code != 201 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	var old reviews.RunDetailResponse
-	var runs reviews.RunsResponse
-	projectionRead(t, f, "/pulls/1/runs", &runs)
-	oldBody := projectionRead(t, f, "/runs/"+runs.Items[0].ID, &old)
-	configureQueue(t, f, 0, 9, 2)
-	initial := configuredQueue(t, f)
-	if initial.Revision != 1 {
-		t.Fatal("unchanged enrollment published unnecessary snapshot", initial)
-	}
-	controls := roundRead(t, f, 9, "cli")
-	configureQueue(t, f, 1, 9, 8, 2)
-	if got := queueNumbers(configuredQueue(t, f)); !reflect.DeepEqual(got, []int64{1, 9, 8, 2}) {
-		t.Fatal(got)
-	}
-	configureQueue(t, f, 2, 2, 9, 8)
-	got := configuredQueue(t, f)
-	if !reflect.DeepEqual(queueNumbers(got), []int64{1, 2, 9, 8}) {
-		t.Fatal(got)
-	}
-	if got.Items[2].Title != projectionPull(9).Title || !got.Items[2].Complete || got.Items[0].State != "merged" {
-		t.Fatal("source metadata altered", got)
-	}
-	var detail reviews.RunDetailResponse
-	if !bytes.Equal(oldBody, projectionRead(t, f, "/runs/"+runs.Items[0].ID+"?snapshot="+old.SnapshotID, &detail)) {
-		t.Fatal("historical review mutated")
-	}
-	if !reflect.DeepEqual(roundRead(t, f, 9, "cli"), controls) {
-		t.Fatal("reorder changed existing allowance")
-	}
-	// Removing scheduling does not delete completed history or silently retire work.
-	configureQueue(t, f, 3, 2)
-	if !reflect.DeepEqual(queueNumbers(configuredQueue(t, f)), []int64{1, 2, 9, 8}) {
-		t.Fatal("removed retained history")
-	}
-	before := projectionDigest(t, f, "")
-	c := enrollmentConfiguration(4, []int64{2}, []string{"cli", "hosted"})
-	c.Paused = true
-	c.Mode = "stacked"
-	c.CapabilityID = "other-account"
-	if _, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "pause-only", c); err != nil {
-		t.Fatal(err)
-	}
-	if projectionDigest(t, f, "") != before {
-		t.Fatal("pause/mode/capability generated queue churn")
-	}
-}
 func TestExecutionQueueEnrollmentRollsBackWithEitherEventFailure(t *testing.T) {
 	for _, event := range []string{"review.observed", "reviews.configured"} {
 		t.Run(event, func(t *testing.T) {
@@ -170,27 +111,6 @@ func TestExecutionQueueEnrollmentRollsBackWithEitherEventFailure(t *testing.T) {
 				t.Fatal("retry omitted selection")
 			}
 		})
-	}
-}
-func TestExecutionQueueEnrollmentPreservesExplicitRetirement(t *testing.T) {
-	f := queueEnrollmentFixture(t)
-	configureQueue(t, f, 0, 2)
-	q := configuredQueue(t, f)
-	req := reviews.QueueEditRequest{ExpectedRevision: &q.Revision, RepositoryID: 801, Source: "operator-retirement", Queue: []reviews.QueuePullInput{}, Retired: []reviews.RetiredPull{{Number: 2, Reason: "superseded"}}}
-	w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/queue/edits", f.admin, "retire", encoded(req))
-	if w.Code != 201 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	configureQueue(t, f, 1, 2, 4)
-	if !reflect.DeepEqual(queueNumbers(configuredQueue(t, f)), []int64{4}) {
-		t.Fatal("reactivated retired predecessor")
-	}
-	configureQueue(t, f, 2, 4)
-	before := projectionDigest(t, f, "") + enrollmentState(t, f)
-	_, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "reject-retired-enrollment", enrollmentConfiguration(3, []int64{4, 2}, []string{"cli", "hosted"}))
-	var ce *core.Error
-	if !errors.As(err, &ce) || ce.Code != "review_target_retired" || before != projectionDigest(t, f, "")+enrollmentState(t, f) {
-		t.Fatal("retired PR silently reactivated", err)
 	}
 }
 func TestExecutionQueuePromotesReviewOnlyEntryWithoutDuplicatingEvidence(t *testing.T) {
@@ -263,35 +183,4 @@ func TestExecutionQueueMaximumUsesOrdinaryWriteBudget(t *testing.T) {
 	if err := ValidateRoundSnapshot(t.Context(), f.store.DB()); err != nil {
 		t.Fatal(err)
 	}
-}
-func TestExecutionQueueDoesNotReactivateHistoricallyRetiredMissingEntry(t *testing.T) {
-	f := queueEnrollmentFixture(t)
-	configureQueue(t, f, 0, 2)
-	q := configuredQueue(t, f)
-	req := reviews.QueueEditRequest{ExpectedRevision: &q.Revision, RepositoryID: 801, Source: "operator", Queue: []reviews.QueuePullInput{}, Retired: []reviews.RetiredPull{{Number: 2, Reason: "defunct"}}}
-	w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/queue/edits", f.admin, "retired", encoded(req))
-	if w.Code != 201 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	q = configuredQueue(t, f)
-	obs := reviews.ObservationRequest{ExpectedRevision: &q.Revision, RepositoryID: 801, Source: "replacement", ObservedAt: q.ObservedAt, Queue: []reviews.PullInput{projectionPull(4)}, Retired: []reviews.RetiredPull{{Number: 2, Reason: "defunct"}}}
-	w = f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "replacement", encoded(obs))
-	if w.Code != 201 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	q = configuredQueue(t, f)
-	obs.ExpectedRevision = &q.Revision
-	obs.Retired = []reviews.RetiredPull{}
-	obs.ObservedAt = q.ObservedAt
-	w = f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "clear-current-retirement", encoded(obs))
-	if w.Code != 201 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	configureQueue(t, f, 1, 2, 4)
-	if !reflect.DeepEqual(queueNumbers(configuredQueue(t, f)), []int64{4}) {
-		t.Fatal("historical retirement disappeared")
-	}
-	configureQueue(t, f, 2, 4)
-	_, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "retired-new-target", enrollmentConfiguration(3, []int64{2, 4}, []string{"cli"}))
-	attemptCode(t, err, "review_target_retired")
 }

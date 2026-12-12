@@ -85,9 +85,6 @@ func TestJobHistoryIntegratedRetentionInspectAndInactiveRestore(t *testing.T) {
 	}
 	for _, offset := range []int{0, 1} {
 		if offset == 1 {
-			if err := f.store.EnsureIncrementalVacuum(ctx); err != nil {
-				t.Fatal(err)
-			}
 		}
 		config := retention.Config{
 			Interval: retention.DefaultInterval, JobHistory: retention.DefaultHistory, DryRun: offset == 0,

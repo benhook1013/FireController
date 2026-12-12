@@ -8,18 +8,6 @@ import (
 	"time"
 )
 
-func HostedRequestTimeSchemaSQL() []string {
-	return []string{`CREATE TABLE review_hosted_request_times (
- project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
- run_id TEXT NOT NULL,
- pull_number INTEGER NOT NULL CHECK(pull_number>0),
- head_sha TEXT NOT NULL,
- source_run_id TEXT NOT NULL,
- requested_at TEXT NOT NULL,
- PRIMARY KEY(project_id,run_id)
-)`}
-}
-
 type requestTimeViewKey struct{}
 
 func displayTiming(r *http.Request) bool {

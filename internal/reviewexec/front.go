@@ -303,10 +303,7 @@ func frontVisibleMatches(ctx context.Context, tx *sql.Tx, project, snapshot stri
 	if retired {
 		return false, nil, nil
 	}
-	relation, err := reviews.QueuePullReadRelation(ctx, tx)
-	if err != nil {
-		return false, nil, err
-	}
+	relation := reviews.QueuePullRelation
 	rows, err := tx.QueryContext(ctx, `SELECT number,state,head_sha,base_sha,base_ref FROM `+relation+` WHERE project_id=? AND snapshot_id=? AND number IN (SELECT value FROM json_each(?))`, project, snapshot, encoded(pulls))
 	if err != nil {
 		return false, nil, err

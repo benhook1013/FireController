@@ -5,57 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
-
-// removeFindingTextsForLegacyFixture rebuilds the version-thirteen copied-text
-// finding table from the split representation.
-func removeFindingTextsForLegacyFixture(t *testing.T, store *core.Store) {
-	t.Helper()
-	var split int
-	if err := store.DB().QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='review_finding_texts'").Scan(&split); err != nil {
-		t.Fatal(err)
-	}
-	if split == 0 {
-		return
-	}
-	var legacy string
-	for _, statement := range HistorySchemaSQLV13() {
-		if strings.HasPrefix(statement, "CREATE TABLE review_finding_versions ") {
-			legacy = statement
-		}
-	}
-	for _, statement := range []string{`DROP VIEW review_findings`, `ALTER TABLE review_finding_versions RENAME TO split_review_finding_versions`, legacy,
-		`INSERT INTO review_finding_versions(project_id,run_id,run_version_revision,pull_number,position,source_finding_id,title,detail,severity,disposition,decision_reason,actor,decided_at,fix_sha,proof_note,resolved_at,route_json,operational_proof_json)
- SELECT f.project_id,f.run_id,f.run_version_revision,f.pull_number,f.position,f.source_finding_id,t.title,t.detail,t.severity,f.disposition,f.decision_reason,f.actor,f.decided_at,f.fix_sha,f.proof_note,f.resolved_at,f.route_json,f.operational_proof_json
- FROM split_review_finding_versions f JOIN review_finding_texts t ON t.project_id=f.project_id AND t.run_id=f.run_id AND t.source_finding_id=f.source_finding_id AND t.text_revision=f.text_revision ORDER BY f.rowid`,
-		`DROP TABLE split_review_finding_versions`, `DROP TABLE review_finding_texts`, HistoryReadViewSQLV13()["review_findings"]} {
-		if _, err := store.DB().Exec(statement); err != nil {
-			t.Fatal("finding text legacy fixture", err)
-		}
-	}
-}
-
-func removeOperationalProofForLegacyFixture(t *testing.T, store *core.Store) {
-	t.Helper()
-	removeFindingTextsForLegacyFixture(t, store)
-	for _, statement := range []string{`DROP VIEW review_findings`, `ALTER TABLE review_finding_versions DROP COLUMN operational_proof_json`, HistoryReadViewSQLV12()["review_findings"]} {
-		if _, err := store.DB().Exec(statement); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-func removeDeliverySelectionForLegacyFixture(t *testing.T, store *core.Store) {
-	t.Helper()
-	removeOperationalProofForLegacyFixture(t, store)
-	for _, statement := range []string{`DROP VIEW review_pulls`, `ALTER TABLE review_pull_versions DROP COLUMN delivery_selected`, HistoryReadViewSQLV10()["review_pulls"]} {
-		if _, err := store.DB().Exec(statement); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
 
 func TestSubagentFirstUseRetainedOutsideDeliveryAndLaterEnrollment(t *testing.T) {
 	for _, fresh := range []bool{false, true} {
@@ -102,7 +52,7 @@ func TestSubagentFirstUseRetainedOutsideDeliveryAndLaterEnrollment(t *testing.T)
 			// Parent current metadata is honestly unknown, rather than the reviewed head.
 			var selected int
 			var head, prState string
-			if err := f.store.DB().QueryRow(`SELECT delivery_selected,head_sha,state FROM review_pull_versions WHERE project_id=? AND number=99`, f.project).Scan(&selected, &head, &prState); err != nil || selected != 0 || head != "" || prState != "unknown" {
+			if err := f.store.DB().QueryRow(`SELECT EXISTS(SELECT 1 FROM review_workspace w JOIN review_queue_snapshots qs ON qs.project_id=w.project_id AND qs.snapshot_id=w.snapshot_id JOIN review_queue_versions qv ON qv.project_id=qs.project_id AND qv.id=qs.queue_version CROSS JOIN json_each(qv.queue_json) q WHERE w.project_id=review_pull_versions.project_id AND q.value=review_pull_versions.number),head_sha,state FROM review_pull_versions WHERE project_id=? AND number=99`, f.project).Scan(&selected, &head, &prState); err != nil || selected != 0 || head != "" || prState != "unknown" {
 				t.Fatal("invented source facts", err, selected, head, prState)
 			}
 			update := SubagentUpdateRequest{ExpectedRevision: &state.Revision, Decisions: []SubagentDecisionInput{{Finding: 0, Disposition: "accepted", Reason: "verified"}}, Finalize: true}
@@ -137,7 +87,7 @@ func TestSubagentFirstUseRetainedOutsideDeliveryAndLaterEnrollment(t *testing.T)
 				t.Fatal("enrollment changed retained review")
 			}
 			var visible int
-			if err := f.store.DB().QueryRow(`SELECT v.delivery_selected FROM review_current_pulls c JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision WHERE c.project_id=? AND c.number=99`, f.project).Scan(&visible); err != nil || visible != 1 {
+			if err := f.store.DB().QueryRow(`SELECT EXISTS(SELECT 1 FROM review_workspace w JOIN review_queue_snapshots qs ON qs.project_id=w.project_id AND qs.snapshot_id=w.snapshot_id JOIN review_queue_versions qv ON qv.project_id=qs.project_id AND qv.id=qs.queue_version CROSS JOIN json_each(qv.queue_json) q WHERE w.project_id=v.project_id AND q.value=v.number) FROM review_current_pulls c JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision WHERE c.project_id=? AND c.number=99`, f.project).Scan(&visible); err != nil || visible != 1 {
 				t.Fatal("not enrolled", visible, err)
 			}
 		})

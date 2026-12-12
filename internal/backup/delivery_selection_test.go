@@ -37,7 +37,10 @@ func TestReviewOnlyIdentityBackupRestorePreservesSelectionAndEvidence(t *testing
 		}
 	}
 	var selected int
-	if err := db.QueryRow(`SELECT delivery_selected FROM review_pull_versions WHERE project_id=? AND number=99`, f.project).Scan(&selected); err != nil || selected != 0 {
+	if err := db.QueryRow(`SELECT count(*) FROM review_workspace w
+ JOIN review_queue_snapshots s ON s.project_id=w.project_id AND s.snapshot_id=w.snapshot_id
+ JOIN review_queue_versions v ON v.project_id=s.project_id AND v.id=s.queue_version, json_each(v.queue_json) j
+ WHERE w.project_id=? AND j.value=99`, f.project).Scan(&selected); err != nil || selected != 0 {
 		t.Fatal("restored review was enrolled", selected, err)
 	}
 }

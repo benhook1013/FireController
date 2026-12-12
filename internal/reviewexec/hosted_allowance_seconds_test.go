@@ -64,7 +64,7 @@ func TestHostedAllowanceSecondsRetainScheduleRestartAndRejectMalformed(t *testin
 			if original.Wait == nil || original.Wait.RetryNotBefore != in.Observation.RetryNotBefore.Format(time.RFC3339Nano) {
 				t.Fatal("seconds deadline lost", original)
 			}
-			if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB(), 9); err != nil {
+			if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB()); err != nil {
 				t.Fatal("retained seconds snapshot", err)
 			}
 			cliAllowanceReopen(t, f)

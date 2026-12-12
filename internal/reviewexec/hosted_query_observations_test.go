@@ -3,11 +3,12 @@ package reviewexec
 import (
 	"errors"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 
 	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )

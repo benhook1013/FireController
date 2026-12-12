@@ -245,11 +245,7 @@ func TestLifecycleSyncAccountCooldownAndConfigurationRetirementHolds(t *testing.
 		t.Fatal(target, err)
 	}
 	// Retirement after pinning must prevent both I/O and implicit reactivation.
-	previous := int64(1)
-	w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/queue/edits", f.admin, "retire-observed", encoded(reviews.QueueEditRequest{ExpectedRevision: &previous, RepositoryID: 801, Source: "fixture", Queue: []reviews.QueuePullInput{}, Retired: []reviews.RetiredPull{{Number: 2, Reason: "superseded"}}}))
-	if w.Code != 201 {
-		t.Fatal(w.Code, w.Body.String())
-	}
+	removeFromQueue(t, f, attemptProject, 2, "superseded")
 	before := r.calls.Load()
 	if err = f.e.observeLifecycle(t.Context(), *target, s); err != nil {
 		t.Fatal(err)

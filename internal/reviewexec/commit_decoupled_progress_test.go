@@ -133,9 +133,6 @@ func TestCommitDecoupledProgressPendingDominatesReadyAcrossMovement(t *testing.T
 		t.Run(mode, func(t *testing.T) {
 			f, ready, readyID, current := coverageFixture(t, 0, false)
 			coverageFinalize(t, f, ready, readyID, 0)
-			if err := EnsureRoundSchema(t.Context(), f.store); err != nil {
-				t.Fatal(err)
-			}
 			var unfinished Attempt
 			var unfinishedID string
 			if mode == "missing_same_head_result" {

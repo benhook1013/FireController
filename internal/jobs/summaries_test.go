@@ -1,7 +1,6 @@
 package jobs_test
 
 import (
-	"context"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -170,27 +169,5 @@ func TestSummaryAuthorizationValidationCASAndRollback(t *testing.T) {
 		if err := a.store.DB().QueryRow(`SELECT count(*) FROM ` + table).Scan(&got); err != nil || got != want {
 			t.Fatal(table, got, want, err)
 		}
-	}
-}
-
-func TestSummarySchemaUpgradeConservesPrivateRows(t *testing.T) {
-	a, _, token, _, base := progressFixture(t)
-	before := a.call("GET", base, token, "", nil).Body.String()
-	history := a.call("GET", base+"/history", token, "", nil).Body.String()
-	if _, err := a.store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE worker_launches; DROP TABLE IF EXISTS worker_host_wake_claims; DROP TABLE IF EXISTS worker_wake_locations; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history;DROP TABLE job_summaries;UPDATE metadata SET value='6' WHERE key='schema:jobs'`); err != nil {
-		t.Fatal(err)
-	}
-	if err := jobs.EnsureSchema(context.Background(), a.store); err != nil {
-		t.Fatal(err)
-	}
-	if a.call("GET", base, token, "", nil).Body.String() != before || a.call("GET", base+"/history", token, "", nil).Body.String() != history {
-		t.Fatal("schema7 rewrote private data")
-	}
-	if s := summaryRead(t, a, base, token); s.Revision != 0 || s.Title != "" || s.Body != "" {
-		t.Fatal(s)
-	}
-	var version string
-	if err := a.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil || version != "14" {
-		t.Fatal(version, err)
 	}
 }

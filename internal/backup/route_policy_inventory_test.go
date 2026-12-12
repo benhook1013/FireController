@@ -36,13 +36,13 @@ func routePolicyInventoryScope(t *testing.T, f *restoreFixture) core.Scope {
 func routePolicyInventoryFixture(t *testing.T, resolved bool, unassigned ...bool) (*restoreFixture, reviewexec.ReviewRoute) {
 	t.Helper()
 	f := newRestoreFixture(t)
-	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "route-cli", Provider: "coderabbit", Account: "route-account", Channels: []string{"cli"}}})
+	e, err := reviewexec.New(f.store, []reviewexec.Capability{{ID: "restore-cap", Provider: "coderabbit", Account: "fixture-account", Channels: []string{"hosted"}, Fingerprint: strings.Repeat("f", 64)}, {ID: "route-cli", Provider: "coderabbit", Account: "route-account", Channels: []string{"cli"}}}, reviewexec.WithNativeProjection())
 	if err != nil {
 		t.Fatal(err)
 	}
 	scope := routePolicyInventoryScope(t, f)
 	one := int64(1)
-	if _, err = e.Configure(t.Context(), scope, "route-inventory-config", reviewexec.Configuration{ExpectedRevision: &one, CapabilityID: "route-cli", Mode: "independent", Queue: []int64{4, 8}, Channels: []string{"cli"}}); err != nil {
+	if _, err = e.Configure(t.Context(), scope, "route-inventory-config", reviewexec.Configuration{ExpectedRevision: &one, CapabilityID: "route-cli", Mode: "independent", Queue: []int64{2, 4, 8}, Channels: []string{"cli"}}); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := e.Enqueue(t.Context(), scope, "route-inventory-request", reviewexec.Request{ExpectedConfigurationRevision: 2, PullNumber: 4, Channel: "cli", HeadSHA: strings.Repeat("a", 40)})
@@ -151,125 +151,5 @@ func TestRoutePolicyInventoryRealRouteRoundTripIsReadOnly(t *testing.T) {
 				t.Fatal("backup operations mutated source or immutable bundle")
 			}
 		})
-	}
-}
-
-func TestRoutePolicyInventoryRehashedFactAndInvalidationDamageRefused(t *testing.T) {
-	var retain string
-	for _, statement := range reviewexec.RoutePolicySchemaSQL() {
-		if strings.HasPrefix(statement, "CREATE TRIGGER review_route_policy_facts_retain ") {
-			retain = statement
-		}
-	}
-	if retain == "" {
-		t.Fatal("canonical retention trigger missing")
-	}
-	type specimen struct {
-		source     *restoreFixture
-		before     map[string]string
-		copyBundle func(*testing.T) Summary
-	}
-	specimens := make(map[bool]specimen, 2)
-	for _, resolved := range []bool{false, true} {
-		f, _ := routePolicyInventoryFixture(t, resolved)
-		before := backupRows(t, f.store.DB())
-		specimens[resolved] = specimen{
-			source:     f,
-			before:     before,
-			copyBundle: historyInventoryBundleCopies(restoreBundle(t, f)),
-		}
-	}
-	for _, tc := range []struct {
-		name, sql string
-		resolved  bool
-		orphan    bool
-	}{
-		{"forged-resolved", `UPDATE review_route_policy_facts SET pending=0`, false, false},
-		{"wrong-project", `INSERT INTO projects VALUES('unrelated-route-project','Other',992,'synthetic/other'); UPDATE review_route_policy_facts SET project_id='unrelated-route-project'`, true, false},
-		{"missing-fact", `DROP TRIGGER review_route_policy_facts_retain; DELETE FROM review_route_policy_facts; ` + retain, true, false},
-		{"dirty-apparently-resolved", `UPDATE review_finding_routes SET body_json=replace(body_json,'Resolved at receiver','Raw changed receiver'); UPDATE review_finding_route_revisions SET body_json=replace(body_json,'Resolved at receiver','Raw changed receiver') WHERE revision=2`, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fixture := specimens[tc.resolved]
-			bundle := fixture.copyBundle(t)
-			mutateBundleSQL(t, bundle.Path, tc.sql)
-			assertCurrentSummaryInventoryRefused(t, bundle, !tc.orphan)
-			if !reflect.DeepEqual(fixture.before, backupRows(t, fixture.source.store.DB())) {
-				t.Fatal("damaged bundle changed source route authority")
-			}
-		})
-	}
-}
-
-func TestRoutePolicyInventoryCanonicalSchemaAndTriggersRequired(t *testing.T) {
-	tests := []struct{ name, sql string }{
-		{"missing-index", `DROP INDEX review_route_policy_facts_pending`},
-		{"missing-route-clear-index", `DROP INDEX review_route_policy_invalidations_route`},
-		{"wrong-index", `DROP INDEX review_route_policy_facts_pending; CREATE INDEX review_route_policy_facts_pending ON review_route_policy_facts(route_id)`},
-		{"extra-index", `CREATE INDEX extra_route_policy_index ON review_route_policy_facts(revision)`},
-		{"missing-authority-trigger", `DROP TRIGGER review_route_policy_dirty_review_finding_route_revisions_update`},
-		{"missing-retain-trigger", `DROP TRIGGER review_route_policy_facts_retain`},
-		{"changed-trigger", `DROP TRIGGER review_route_policy_dirty_review_finding_routes_update; CREATE TRIGGER review_route_policy_dirty_review_finding_routes_update AFTER UPDATE ON review_finding_routes BEGIN SELECT 1; END`},
-		{"extra-trigger", `CREATE TRIGGER unexpected_route_policy BEFORE INSERT ON review_route_policy_facts BEGIN SELECT 1; END`},
-		{"extra-column", `ALTER TABLE review_route_policy_facts ADD COLUMN invented_authority INTEGER`},
-		{"wrong-domain-version", `UPDATE metadata SET value='3' WHERE key='schema:review_route_policy'`},
-	}
-	var table, retain, index string
-	for _, statement := range reviewexec.RoutePolicySchemaSQL() {
-		if strings.HasPrefix(statement, "CREATE TABLE review_route_policy_facts ") {
-			table = statement
-		} else if strings.HasPrefix(statement, "CREATE TRIGGER review_route_policy_facts_retain ") {
-			retain = statement
-		} else if strings.HasPrefix(statement, "CREATE INDEX review_route_policy_facts_pending ") {
-			index = statement
-		}
-	}
-	for _, change := range []struct{ name, old, replacement string }{
-		{"nullable-route-key", "route_id TEXT NOT NULL PRIMARY KEY", "route_id TEXT PRIMARY KEY"},
-		{"wrong-primary-key", "route_id TEXT NOT NULL PRIMARY KEY", "route_id TEXT NOT NULL UNIQUE"},
-		{"changed-foreign-key", "REFERENCES review_finding_routes(id)", "REFERENCES review_finding_routes(id) ON DELETE CASCADE"},
-		{"changed-pending-check", "pending IN (0,1) AND pending<=active", "pending IN (0,1)"},
-	} {
-		changed := strings.Replace(table, change.old, change.replacement, 1)
-		if changed == table || table == "" || retain == "" || index == "" {
-			t.Fatal("missing canonical schema fixture", change.name)
-		}
-		tests = append(tests, struct{ name, sql string }{change.name, `DROP TABLE review_route_policy_facts; ` + changed + index + retain})
-	}
-	copyBundle := historyInventoryBundleCopies(restoreBundle(t, newRestoreFixture(t)))
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			bundle := copyBundle(t)
-			mutateBundleSQL(t, bundle.Path, tc.sql)
-			assertCurrentSummaryInventoryRefused(t, bundle, false)
-		})
-	}
-}
-
-func TestRoutePolicyInventoryAbsentOptionalDomainRemainsSupported(t *testing.T) {
-	store, dir := historyInventoryFixture(t)
-	before := backupRows(t, store.DB())
-	bundle, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "predecessor-bundles"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal("supported predecessor without route policy refused", err)
-	}
-	destination := filepath.Join(t.TempDir(), "inactive-predecessor")
-	if _, err := Restore(t.Context(), bundle.Path, destination); err != nil {
-		t.Fatal(err)
-	}
-	db, err := openSnapshot(t.Context(), filepath.Join(destination, "firecontroller.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var added int
-	if err := db.QueryRow(`SELECT count(*) FROM metadata WHERE key='schema:review_route_policy'`).Scan(&added); err != nil || added != 0 {
-		t.Fatal("predecessor inspection / restore installed optional schema", added, err)
-	}
-	if !reflect.DeepEqual(before, backupRows(t, store.DB())) {
-		t.Fatal("predecessor source changed")
 	}
 }

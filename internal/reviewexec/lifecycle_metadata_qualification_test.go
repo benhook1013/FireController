@@ -2,9 +2,10 @@ package reviewexec
 
 import (
 	"context"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
 )
 
 type metadataQualificationReader struct {

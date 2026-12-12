@@ -18,30 +18,8 @@ import (
 
 const ConnectorEventsDomain = "connector_events"
 
-func ConnectorEventsSchemaSQL() []string {
-	return []string{`CREATE TABLE connector_event_subscriptions(
- id TEXT PRIMARY KEY,
- credential_id TEXT NOT NULL REFERENCES credentials(id),
- project_id TEXT NOT NULL,
- worker_id TEXT NOT NULL,
- event_name TEXT NOT NULL,
- arguments_json TEXT NOT NULL,
- callback_url TEXT NOT NULL,
- secret TEXT NOT NULL,
- previous_secret TEXT NOT NULL,
- rotated_at TEXT NOT NULL,
- expires_at TEXT NOT NULL,
- after_sequence INTEGER NOT NULL CHECK (after_sequence >= 0),
- created_at TEXT NOT NULL,
- updated_at TEXT NOT NULL,
- FOREIGN KEY (project_id,worker_id) REFERENCES workers(project_id,id)
-)`,
-		`CREATE INDEX connector_event_subscriptions_credential ON connector_event_subscriptions(credential_id)`,
-	}
-}
-
 func (s *Store) EnsureConnectorEventsSchema(ctx context.Context) error {
-	return s.EnsureSchema(ctx, ConnectorEventsDomain, ConnectorEventsSchemaSQL())
+	return s.EnsureSchema(ctx, ConnectorEventsDomain)
 }
 
 // ConnectorEventSubscription is one stored subscription. ExpiresAt zero means

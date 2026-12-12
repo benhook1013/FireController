@@ -5,12 +5,13 @@ package reviewexec
 import (
 	"context"
 	"fmt"
-	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
-	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/reviewprovider"
+	"github.com/FireController-FireDevOps/FireController/internal/reviews"
 )
 
 func TestLifecycleSuiteQualificationUsesActualCredentialAndReservation(t *testing.T) {

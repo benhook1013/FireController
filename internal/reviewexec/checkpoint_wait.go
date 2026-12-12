@@ -2,8 +2,9 @@ package reviewexec
 
 import (
 	"context"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 type checkpointWaiter struct {

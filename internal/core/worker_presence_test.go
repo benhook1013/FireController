@@ -105,7 +105,7 @@ func presenceDurableHash(t *testing.T, s *Store) [32]byte {
 	}
 	rows.Close()
 	for _, name := range names {
-		rows, err := s.DB().Query(`SELECT * FROM "` + name + `" ORDER BY rowid`)
+		rows, err := s.DB().Query(`SELECT * FROM "` + name + `"`)
 		if err != nil {
 			t.Fatal(err)
 		}

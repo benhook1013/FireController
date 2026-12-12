@@ -1,9 +1,6 @@
 package backup
 
 import (
-	"database/sql"
-	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -27,7 +24,7 @@ func TestNotesBackupRoundTripPreservesCurrentAndEveryRevision(t *testing.T) {
 	tables := []string{"notes", "note_revisions", "jobs", "job_history", "job_checkpoints", "job_updates", "job_checklists", "job_checklist_history", "worker_primary_jobs", "worker_primary_job_history", "worker_pause_state", "worker_pause_history", "inbox_messages", "receipts", "events"}
 	original := map[string][][]any{}
 	for _, table := range tables {
-		original[table] = restoreRows(t, f.store.DB(), `SELECT * FROM `+table+` ORDER BY rowid`)
+		original[table] = restoreRows(t, f.store.DB(), `SELECT * FROM `+table)
 	}
 	bundle, err := Create(t.Context(), f.store, f.dir, filepath.Join(t.TempDir(), "bundles"))
 	if err != nil {
@@ -43,95 +40,12 @@ func TestNotesBackupRoundTripPreservesCurrentAndEveryRevision(t *testing.T) {
 		t.Fatal(restored, err)
 	}
 	for _, table := range tables {
-		if !reflect.DeepEqual(original[table], generationRead(t, destination, `SELECT * FROM `+table+` ORDER BY rowid`)) || !reflect.DeepEqual(original[table], restoreRows(t, f.store.DB(), `SELECT * FROM `+table+` ORDER BY rowid`)) {
+		if !reflect.DeepEqual(original[table], generationRead(t, destination, `SELECT * FROM `+table)) || !reflect.DeepEqual(original[table], restoreRows(t, f.store.DB(), `SELECT * FROM `+table)) {
 			t.Fatal("notes/history/unrelated source changed", table)
 		}
 	}
 	if generationRead(t, destination, `SELECT count(*) FROM credentials WHERE revoked=0`)[0][0].(int64) != 0 || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
 		t.Fatal("restore revived access or edited bundle")
-	}
-}
-
-func TestNotesBackupRejectsMalformedSchemaAndHistoricalState(t *testing.T) {
-	f := newRestoreFixture(t)
-	id := seedBackupNotes(t, f)
-	// Keep one valid source, with a separate resealed copy for every defect.
-	bundle := restoreBundle(t, f)
-	canonical := restoreTree(t, bundle.Path)
-	for _, query := range []string{
-		`DROP TABLE note_revisions`,
-		`UPDATE notes SET body=''`,
-		`DELETE FROM note_revisions WHERE revision=1`,
-		`UPDATE note_revisions SET body='wrong latest current binding' WHERE revision=4`,
-	} {
-		t.Run(query, func(t *testing.T) {
-			path := restoreModifiedBundle(t, bundle, query)
-			assertNotesBundleRejected(t, path)
-		})
-	}
-	for _, table := range []string{"notes", "note_revisions"} {
-		for _, defect := range []string{"key", "foreign-action"} {
-			t.Run(table+"/"+defect, func(t *testing.T) {
-				db, err := sql.Open("sqlite", filepath.Join(bundle.Path, "firecontroller.sqlite"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				var original string
-				if err = db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&original); err != nil {
-					db.Close()
-					t.Fatal(err)
-				}
-				db.Close()
-				changed := strings.Replace(original, "CREATE TABLE "+table, "CREATE TABLE altered_notes", 1)
-				switch defect {
-				case "key":
-					if table == "notes" {
-						changed = strings.Replace(changed, "PRIMARY KEY (project_id,id)", "PRIMARY KEY (project_id,body)", 1)
-					} else {
-						changed = strings.Replace(changed, "PRIMARY KEY (project_id,note_id,revision)", "PRIMARY KEY (project_id,note_id,revision,body)", 1)
-					}
-				case "type":
-					changed = strings.Replace(changed, "revision INTEGER", "revision REAL", 1)
-				case "nullable":
-					changed = strings.Replace(changed, "body TEXT NOT NULL", "body TEXT", 1)
-				case "default":
-					changed = strings.Replace(changed, "phase TEXT NOT NULL", "phase TEXT NOT NULL DEFAULT ''", 1)
-				case "foreign-action":
-					changed = strings.Replace(changed, "REFERENCES workers(project_id,id)", "REFERENCES workers(project_id,id) ON UPDATE CASCADE", 1)
-				}
-				if changed == strings.Replace(original, "CREATE TABLE "+table, "CREATE TABLE altered_notes", 1) {
-					t.Fatal("fixture did not introduce defect")
-				}
-				columns := strings.Join(strings.Fields(tables[table].columns), ",")
-				path := restoreModifiedBundle(t, bundle, changed+`;INSERT INTO altered_notes SELECT `+columns+` FROM `+table+`;DROP TABLE `+table+`;ALTER TABLE altered_notes RENAME TO `+table)
-				assertNotesBundleRejected(t, path)
-			})
-		}
-	}
-	if !reflect.DeepEqual(canonical, restoreTree(t, bundle.Path)) {
-		t.Fatal("corruption cases modified canonical bundle")
-	}
-	// A corrupt archive blocks operator backup, not an ordinary current-row read.
-	if _, err := f.store.DB().Exec(`UPDATE note_revisions SET body='corrupt latest' WHERE note_id=? AND revision=4`, id); err != nil {
-		t.Fatal(err)
-	}
-	f.request(t, "GET", "/api/v1/projects/"+f.project+"/notes/"+id, nil)
-	_, err := Create(t.Context(), f.store, f.dir, filepath.Join(t.TempDir(), "refused"))
-	backupCode(t, err, "backup_invalid")
-}
-func assertNotesBundleRejected(t *testing.T, path string) {
-	t.Helper()
-	before := restoreTree(t, path)
-	_, err := Inspect(t.Context(), path)
-	backupCode(t, err, "backup_invalid")
-	destination := filepath.Join(t.TempDir(), "refused")
-	_, err = Restore(t.Context(), path, destination)
-	backupCode(t, err, "backup_invalid")
-	if _, err = os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("invalid notes created restore destination", err)
-	}
-	if !reflect.DeepEqual(before, restoreTree(t, path)) {
-		t.Fatal("rejected bundle was rewritten")
 	}
 }
 

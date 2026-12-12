@@ -453,10 +453,6 @@ func retrySourceRefreshLocal(ctx context.Context, local func() error) error {
 	}
 }
 
-func (e *Engine) sourceRefreshLoop(ctx context.Context, readers map[string]TargetReader) error {
-	return e.sourceRefreshLoopScheduled(ctx, readers, newSourceRefreshSchedule())
-}
-
 func (e *Engine) sourceRefreshLoopScheduled(ctx context.Context, readers map[string]TargetReader, schedule *sourceRefreshSchedule) error {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -494,10 +490,6 @@ func (e *Engine) sourceRefreshLoopScheduled(ctx context.Context, readers map[str
 		}
 	}
 }
-func (e *Engine) refreshNext(ctx context.Context, readers map[string]TargetReader) (bool, error) {
-	return e.refreshNextScheduled(ctx, readers, newSourceRefreshSchedule())
-}
-
 func (e *Engine) refreshNextScheduled(ctx context.Context, readers map[string]TargetReader, schedule *sourceRefreshSchedule) (bool, error) {
 	var selected *sourceRefresh
 	var configuration Configuration
@@ -872,4 +864,12 @@ func (e *Engine) WaitSourceRefresh(ctx context.Context, scope core.Scope, id str
 		case <-waiter.changed:
 		}
 	}
+}
+
+func (e *Engine) refreshNext(ctx context.Context, readers map[string]TargetReader) (bool, error) {
+	return e.refreshNextScheduled(ctx, readers, newSourceRefreshSchedule())
+}
+
+func (e *Engine) sourceRefreshLoop(ctx context.Context, readers map[string]TargetReader) error {
+	return e.sourceRefreshLoopScheduled(ctx, readers, newSourceRefreshSchedule())
 }

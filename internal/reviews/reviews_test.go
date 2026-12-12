@@ -36,13 +36,6 @@ func newTemplateAPIFixture(t *testing.T) *apiFixture {
 	return seedAPIFixture(t, store, dir)
 }
 
-func newLegacyAPIFixture(t *testing.T) *apiFixture {
-	t.Helper()
-	return newAPIFixtureWithSchema(t, func(ctx context.Context, store *core.Store) error {
-		return store.EnsureSchema(ctx, "reviews", reviewSchemaMigrations()...)
-	})
-}
-
 func newAPIFixtureWithSchema(t *testing.T, install func(context.Context, *core.Store) error) *apiFixture {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "private")
@@ -94,7 +87,7 @@ func (f *apiFixture) call(method, path, token, key string, body any) *httptest.R
 		r.Header.Set("Idempotency-Key", key)
 	}
 	w := httptest.NewRecorder()
-	metadataFixtureReaders(f.store, f.mux).ServeHTTP(w, r)
+	f.mux.ServeHTTP(w, r)
 	return w
 }
 

@@ -34,7 +34,7 @@ func RefreshEvidenceAttention(ctx context.Context, tx *sql.Tx, project, evidence
 		return nil
 	}
 	if err != nil {
-		return attentionWriteError(ctx, tx, err)
+		return err
 	}
 	return refreshEvidenceAttention(ctx, tx, project, pull, evidence)
 }
@@ -54,7 +54,7 @@ func refreshEvidenceAttention(ctx context.Context, tx *sql.Tx, project string, p
 	}
 	rows, err := tx.QueryContext(ctx, query+` GROUP BY evidence_id`, args...)
 	if err != nil {
-		return attentionWriteError(ctx, tx, err)
+		return err
 	}
 	type notice struct {
 		id       string

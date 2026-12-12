@@ -2,7 +2,7 @@
 
 ## Recovery reader support floor
 
-The current backup and recovery reader accepts base schema 7 and, for installed domains, the physical layouts present at 00:00 UTC on December 9, 2026, plus recognized later layouts. Jobs schema 12 and instance health schema 3 are the oldest supported layouts for those installed domains. Optional domains may be absent where the owning contract permits it. Backup creation, inspection, and inactive restore check the floor before accepting a database. Use the matching recovery executable retained with an older generation to inspect and restore that bundle. Keep the matching executable available for recovery before retiring a reader.
+Backup creation, inspection and inactive restore accept only a database whose schema is exactly the current baseline: every table, index, view and trigger with the same SQL, every domain at its baseline version, and base schema 7. A restored database may also hold the `restore_history` table its restore created. Use the executable that made an older bundle to inspect and restore it.
 
 ## Implementation status
 

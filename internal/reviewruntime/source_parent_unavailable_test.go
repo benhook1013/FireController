@@ -2,10 +2,11 @@ package reviewruntime
 
 import (
 	"errors"
-	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
 func TestAncestorUnavailableParentRetainsCheckedChildBranch(t *testing.T) {

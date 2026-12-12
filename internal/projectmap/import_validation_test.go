@@ -1,7 +1,6 @@
 package projectmap_test
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -223,38 +222,6 @@ func TestMapImportHTTPPreviewHashBindsInstanceAlone(t *testing.T) {
 	current := f.previewImport(prior.Document)
 	if receipt := f.applyImport(current, "matching-instance-preview"); receipt.Revision != 1 || receipt.Created != 1 {
 		t.Fatal(receipt)
-	}
-}
-
-func TestMapImportMigratesActualVersionOneWithoutChangingExistingMap(t *testing.T) {
-	f := setupWithMapSchema(t, func(ctx context.Context, s *core.Store) error {
-		return s.EnsureSchema(ctx, "project_map", preSectionMigrations[:1]...)
-	})
-	created := f.create("before-upgrade", workstream())
-	before := f.read(created.ID)
-	if err := f.validate(); err != nil {
-		t.Fatal("v1 snapshot invalid", err)
-	}
-	if err := projectmap.EnsureSchema(context.Background(), f.store); err != nil {
-		t.Fatal(err)
-	}
-	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "7" {
-		t.Fatal("migration version", version, err)
-	}
-	if !reflect.DeepEqual(before, f.read(created.ID)) {
-		t.Fatal("v1 migration changed map data")
-	}
-	receipt := f.create("before-upgrade", workstream())
-	if receipt != created {
-		t.Fatal("migration lost old receipt")
-	}
-	if err := f.validate(); err != nil {
-		t.Fatal(err)
-	}
-	f.applyImport(f.previewImport(importDocument()), "after-upgrade")
-	if err := f.validate(); err != nil {
-		t.Fatal("new v2 source invalid", err)
 	}
 }
 

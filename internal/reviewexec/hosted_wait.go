@@ -93,13 +93,6 @@ func waitDependencyError(err error) error {
 }
 
 func readOperationWait(ctx context.Context, q EvidenceQuery, o Operation) (*OperationWait, error) {
-	var version string
-	if err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_execution'`).Scan(&version); err != nil {
-		return nil, err
-	}
-	if version != "9" && version != "10" && version != "11" && version != "12" && version != "13" {
-		return nil, nil
-	}
 	var result OperationWait
 	var baseline sql.NullString
 	var paused int64

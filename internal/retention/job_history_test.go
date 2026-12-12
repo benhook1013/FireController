@@ -49,7 +49,7 @@ func TestJobHistoryEligibility(t *testing.T) {
 			if spec.table == "job_progress_history" {
 				columns += ", sequence INTEGER PRIMARY KEY"
 			}
-			if _, err := db.Exec("CREATE TABLE " + spec.table + "(" + columns + ")"); err != nil {
+			if _, err := db.Exec("DROP TABLE IF EXISTS " + spec.table + "; CREATE TABLE " + spec.table + "(" + columns + ")"); err != nil {
 				t.Fatal(err)
 			}
 			put := func(project, owner string, revision int, at time.Time) {
@@ -130,7 +130,7 @@ func TestJobHistoryEligibility(t *testing.T) {
 // batch boundary; live schema and restore compatibility are tested separately.
 func installProgressRetentionTestIndexes(t *testing.T, db *sql.DB) {
 	t.Helper()
-	for _, ddl := range []string{jobs.ProgressSchemaSQL()[2], jobs.ProgressRetentionIndexSQL} {
+	for _, ddl := range []string{`CREATE INDEX job_progress_history_project_job_sequence ON job_progress_history(project_id,job_id,sequence DESC)`, jobs.ProgressRetentionIndexSQL} {
 		if _, err := db.Exec(ddl); err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +153,7 @@ func TestJobHistoryPassDryRunAndIdempotence(t *testing.T) {
 			columns += ", sequence INTEGER PRIMARY KEY"
 		}
 		db := store.DB()
-		if _, err := db.ExecContext(ctx, "CREATE TABLE "+spec.table+"("+columns+")"); err != nil {
+		if _, err := db.ExecContext(ctx, "DROP TABLE IF EXISTS "+spec.table+"; CREATE TABLE "+spec.table+"("+columns+")"); err != nil {
 			t.Fatal(err)
 		}
 		if spec.table == "job_progress_history" {
@@ -203,7 +203,7 @@ func TestJobSummaryRetentionKeepsEnabledPublicationSelectionOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec(`CREATE TABLE project_publications(project_id TEXT PRIMARY KEY,enabled INTEGER,manifest_json TEXT)`)
+	exec(`DROP TABLE IF EXISTS project_publications; CREATE TABLE project_publications(project_id TEXT PRIMARY KEY,enabled INTEGER,manifest_json TEXT)`)
 	exec(`INSERT INTO project_publications VALUES
 		('one',1,'{"job_refs":[{"key":"approved","job_id":"selected","summary_revision":2}]}'),
 		('off',0,'{"job_refs":[{"key":"approved","job_id":"selected","summary_revision":2}]}')`)
@@ -213,7 +213,7 @@ func TestJobSummaryRetentionKeepsEnabledPublicationSelectionOnly(t *testing.T) {
 		if spec.table == "job_progress_history" {
 			columns += ", sequence INTEGER PRIMARY KEY"
 		}
-		exec("CREATE TABLE " + spec.table + "(" + columns + ")")
+		exec("DROP TABLE IF EXISTS " + spec.table + "; CREATE TABLE " + spec.table + "(" + columns + ")")
 	}
 	installProgressRetentionTestIndexes(t, s.DB())
 	for _, owner := range [][2]string{{"one", "selected"}, {"one", "other"}, {"off", "selected"}, {"other", "selected"}} {
@@ -257,7 +257,7 @@ func TestJobHistoryProgressPageSpendsBoundOnExaminedRows(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec("CREATE TABLE job_progress_history(sequence INTEGER PRIMARY KEY, project_id TEXT, job_id TEXT, job_revision INTEGER, created_at TEXT)")
+	exec("DROP TABLE IF EXISTS job_progress_history; CREATE TABLE job_progress_history(sequence INTEGER PRIMARY KEY, project_id TEXT, job_id TEXT, job_revision INTEGER, created_at TEXT)")
 	installProgressRetentionTestIndexes(t, db)
 	cutoff := time.Date(2026, 10, 20, 12, 8, 9, 500, time.UTC)
 	old := stamp(cutoff.Add(-time.Nanosecond))

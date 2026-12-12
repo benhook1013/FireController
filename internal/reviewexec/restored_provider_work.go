@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"math"
-	"slices"
 	"time"
 
 	"github.com/FireController-FireDevOps/FireController/internal/core"
@@ -26,9 +25,6 @@ const restoredWorkLimit = 10000
 
 func restoredWorkInvalid() error {
 	return core.Fail("restore_reconciliation_invalid", "Retained provider work is inconsistent; no provider release was authorized.", 409)
-}
-func restoredWorkSchema() error {
-	return core.Fail("restore_reconciliation_schema", "Start the current daemon with providers held to migrate retained work, then stop it and retry reconciliation.", 409)
 }
 
 // AbandonRestoredProviderWork participates in the caller's offline transaction.
@@ -54,75 +50,32 @@ func AbandonRestoredProviderWork(ctx context.Context, tx *sql.Tx, instanceID str
 			return result, restoredWorkInvalid()
 		}
 	}
-	execution, err := restoredDomain(ctx, tx, "review_execution", "review_operations", "9", "10", "11", "12", "13")
-	if err != nil {
-		return result, err
-	}
-	source, err := restoredDomain(ctx, tx, "review_source_refresh", "review_source_refreshes", "3")
-	if err != nil {
-		return result, err
-	}
-	checkpoint, err := restoredDomain(ctx, tx, "review_checkpoint_publication", "review_checkpoint_publications", "1")
-	if err != nil {
-		return result, err
-	}
-	if (source || checkpoint) && !execution {
-		return result, restoredWorkSchema()
-	}
-	// Present domains must already have the current read/write shape. An offline
-	// release never attempts a schema migration or creates a missing companion.
-	checks := []struct {
-		enabled bool
-		query   string
-	}{
-		{execution, `SELECT o.capability_fingerprint,o.policy_revision,o.allow_out_of_order,o.override_file_limit,a.anchor_json,r.action_class,t.external_id,c.body_json,q.body_json,w.baseline_attempt_id,w.retry_not_before,w.paused FROM review_operations o,review_execution_attempts a,review_execution_reservations r,review_execution_transitions t,review_execution_config c,review_hosted_allowance_queries q,review_operation_waits w LIMIT 0`},
-		{source, `SELECT ` + refreshMetadataColumns + `,ci_observation_json,review_state_json FROM review_source_refreshes LIMIT 0`},
-		{checkpoint, `SELECT p.body_json,r.body_json,i.body_json FROM review_checkpoint_publications p,review_checkpoint_revisions r,review_checkpoint_intents i LIMIT 0`},
-	}
-	for _, check := range checks {
-		if check.enabled {
-			rows, err := tx.QueryContext(ctx, check.query)
-			if err != nil {
-				return result, restoredWorkSchema()
-			}
-			if err = rows.Close(); err != nil {
-				return result, restoredWorkSchema()
-			}
-		}
-	}
-
-	guards := []struct {
-		enabled bool
-		query   string
-	}{
-		{execution, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE typeof(allow_out_of_order)!='integer' OR allow_out_of_order NOT IN (0,1) OR typeof(override_file_limit)!='integer' OR override_file_limit NOT IN (0,1))`},
-		{execution, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE state NOT IN ('queued','preparing','posting','active','uncertain','held','failed','completed','cancelled','rate_limited')) OR EXISTS(SELECT 1 FROM review_execution_attempts WHERE state NOT IN ('preparing','posting','active','uncertain','held','failed','completed','cancelled','rate_limited'))`},
-		{source, `SELECT EXISTS(SELECT 1 FROM review_source_refreshes WHERE state NOT IN ('queued','running','completed','held'))`},
+	guards := []string{
+		`SELECT EXISTS(SELECT 1 FROM review_operations WHERE typeof(allow_out_of_order)!='integer' OR allow_out_of_order NOT IN (0,1) OR typeof(override_file_limit)!='integer' OR override_file_limit NOT IN (0,1))`,
+		`SELECT EXISTS(SELECT 1 FROM review_operations WHERE state NOT IN ('queued','preparing','posting','active','uncertain','held','failed','completed','cancelled','rate_limited')) OR EXISTS(SELECT 1 FROM review_execution_attempts WHERE state NOT IN ('preparing','posting','active','uncertain','held','failed','completed','cancelled','rate_limited'))`,
+		`SELECT EXISTS(SELECT 1 FROM review_source_refreshes WHERE state NOT IN ('queued','running','completed','held'))`,
 	}
 	for _, guard := range guards {
-		if guard.enabled {
-			var invalid bool
-			if err := tx.QueryRowContext(ctx, guard.query).Scan(&invalid); err != nil || invalid {
-				return result, restoredWorkInvalid()
-			}
+		var invalid bool
+		if err := tx.QueryRowContext(ctx, guard).Scan(&invalid); err != nil || invalid {
+			return result, restoredWorkInvalid()
 		}
 	}
 
-	if execution {
-		if err := ValidateSourceRetriesSnapshot(ctx, tx); err != nil {
-			return result, restoredWorkInvalid()
-		}
-		if err := ValidateOperationWaitsSnapshot(ctx, tx); err != nil {
-			return result, restoredWorkInvalid()
-		}
-		if err = abandonRestoredAttempts(ctx, tx, at, &result); err == nil {
-			err = pauseRestoredConfigurations(ctx, tx, &result)
-		}
+	if err := ValidateSourceRetriesSnapshot(ctx, tx); err != nil {
+		return result, restoredWorkInvalid()
 	}
-	if err == nil && source {
+	if err := ValidateOperationWaitsSnapshot(ctx, tx); err != nil {
+		return result, restoredWorkInvalid()
+	}
+	err = abandonRestoredAttempts(ctx, tx, at, &result)
+	if err == nil {
+		err = pauseRestoredConfigurations(ctx, tx, &result)
+	}
+	if err == nil {
 		err = abandonRestoredSources(ctx, tx, at, &result)
 	}
-	if err == nil && checkpoint {
+	if err == nil {
 		err = abandonRestoredPublications(ctx, tx, at, &result)
 	}
 	if err != nil {
@@ -133,22 +86,6 @@ func AbandonRestoredProviderWork(ctx context.Context, tx *sql.Tx, instanceID str
 		return RestoredWorkSummary{}, restoredWorkInvalid()
 	}
 	return result, nil
-}
-
-func restoredDomain(ctx context.Context, tx *sql.Tx, domain, table string, versions ...string) (bool, error) {
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`, table).Scan(&exists); err != nil {
-		return false, restoredWorkInvalid()
-	}
-	var v string
-	err := tx.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key=?`, "schema:"+domain).Scan(&v)
-	if !exists && errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil || !exists || !slices.Contains(versions, v) {
-		return false, restoredWorkSchema()
-	}
-	return true, nil
 }
 
 type restoredIdentity struct{ project, id string }

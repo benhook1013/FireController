@@ -146,7 +146,7 @@ func TestHostedPendingSettlementRejectsUnprovenBinding(t *testing.T) {
 		{"incomplete-observation", `UPDATE review_hosted_observations SET body_json=json_set(body_json,'$.input.capture_bytes',0) WHERE attempt_id=?`, `UPDATE review_hosted_observations SET body_json=? WHERE attempt_id=?`, []any{a.ID}, []any{originalObservation, a.ID}},
 		{"reservation-account", `UPDATE review_execution_reservations SET account='foreign_account' WHERE attempt_id=?`, `UPDATE review_execution_reservations SET account=? WHERE attempt_id=?`, []any{a.ID}, []any{a.Account, a.ID}},
 		{"reservation-target", `UPDATE review_execution_reservations SET pull_number=4 WHERE attempt_id=?`, `UPDATE review_execution_reservations SET pull_number=2 WHERE attempt_id=?`, []any{a.ID}, []any{a.ID}},
-		{"invalid-original-config", `UPDATE review_execution_config SET body_json=body_json||' ' WHERE project_id=? AND revision=1`, `UPDATE review_execution_config SET body_json=rtrim(body_json) WHERE project_id=? AND revision=1`, []any{attemptProject}, []any{attemptProject}},
+		{"invalid-original-config", `UPDATE review_execution_config SET body_json=body_json||'x' WHERE project_id=? AND revision=1`, `UPDATE review_execution_config SET body_json=rtrim(body_json,'x') WHERE project_id=? AND revision=1`, []any{attemptProject}, []any{attemptProject}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			admissionSQL(t, f, tc.mutate, tc.args...)

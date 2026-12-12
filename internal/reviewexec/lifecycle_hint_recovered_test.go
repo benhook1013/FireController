@@ -1,8 +1,9 @@
 package reviewexec
 
 import (
-	"github.com/FireController-FireDevOps/FireController/internal/githubhook"
 	"testing"
+
+	"github.com/FireController-FireDevOps/FireController/internal/githubhook"
 )
 
 func TestLifecycleExistingHintSurvivesOrdinarySchedulingCapacity(t *testing.T) {

@@ -178,7 +178,7 @@ jobs:
       - run: npm --prefix webapp ci --ignore-scripts --no-audit --no-fund
       - name: Vet all Go packages
         run: make vet
-      - run: make workflow-check ci-selection-check fmt-check docs-check source-converter-check browser-check browser-snapshot browser-build
+      - run: make workflow-check ci-selection-check fmt-check docs-check browser-check browser-snapshot browser-build
       - name: Check the embedded browser build and its untracked output
         env:
           FC_REQUIRE_BROWSER_BUILD: "1"
@@ -257,14 +257,14 @@ jobs:
           cache-dependency-path: webapp/package-lock.json
       - run: npm --prefix webapp ci --ignore-scripts --no-audit --no-fund
       - name: Build packaged binaries
-        run: make build legacyimport
+        run: make build
       - name: Check ordinary-runtime limits
         run: make test-budgets
       - name: Check tagged provider-publication integration
         timeout-minutes: 10
         run: make test-cohort-integration
-      - name: Smoke packaged binaries and legacy adoption
-        run: make smoke migration-smoke
+      - name: Smoke packaged binaries
+        run: make smoke
       - name: Install pinned optional backup transport
         timeout-minutes: 2
         run: python3 -I tools/install/qualified_rclone.py "$RUNNER_TEMP/rclone"
@@ -406,11 +406,7 @@ jobs:
         env:
           FC_SMOKE_BIN_DIR: ${{ runner.temp }}/firecontroller-native-bin
         run: go test -v -tags=packaged_smoke -run '^TestPackagedSmoke$' -count=1 -timeout=60s ./tools/packagedsmoke
-      - name: Smoke native upgrade binaries
-        timeout-minutes: 2
-        env:
-          FC_SMOKE_BIN_DIR: ${{ runner.temp }}/firecontroller-native-bin
-        run: go test -v -tags=packaged_smoke -run '^TestPackagedUpgradeSmoke$' -count=1 -timeout=60s ./tools/packagedsmoke
+
 
       - name: Package tested native clients
         run: python3 tools/release/package-clients.py "$FC_SMOKE_BIN_DIR" "$(go env GOOS)-$(go env GOARCH)" "$RUNNER_TEMP/client-release" "$GITHUB_SHA"

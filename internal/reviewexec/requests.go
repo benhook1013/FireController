@@ -105,22 +105,16 @@ func (e *Engine) Configure(ctx context.Context, scope core.Scope, key string, c 
 		if revision != *c.ExpectedRevision {
 			return nil, conflict()
 		}
-		canonical, err := reviews.QueueMembershipActive(ctx, tx)
-		if err != nil {
-			return nil, err
-		}
-		if canonical {
-			var operation string
-			err = tx.QueryRowContext(ctx, `SELECT o.id FROM json_each(?2) old
+		var operation string
+		err := tx.QueryRowContext(ctx, `SELECT o.id FROM json_each(?2) old
  JOIN review_operations o ON o.project_id=?1 AND o.pull_number=old.value
  WHERE o.state NOT IN ('completed','held','failed','cancelled','rate_limited')
  AND old.value NOT IN (SELECT value FROM json_each(?3)) ORDER BY o.created_at,o.id LIMIT 1`, scope.ProjectID, encoded(previous.Queue), encoded(c.Queue)).Scan(&operation)
-			if err == nil {
-				return nil, queueOperationPending(operation)
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return nil, err
-			}
+		if err == nil {
+			return nil, queueOperationPending(operation)
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
 		}
 		return e.persistConfiguration(ctx, tx, scope, previous, c, revision, 0, nil)
 	})
@@ -173,11 +167,7 @@ func (e *Engine) persistConfiguration(ctx context.Context, tx *sql.Tx, scope cor
 		}
 	}
 	projectionChanged := false
-	canonical, err := reviews.QueueMembershipActive(ctx, tx)
-	if err != nil {
-		return Receipt{}, err
-	}
-	written := canonical && (order == nil || !slices.Equal(previous.Queue, c.Queue))
+	written := (order == nil || !slices.Equal(previous.Queue, c.Queue))
 	if written {
 		if err := insertExecutionConfiguration(ctx, tx, scope.ProjectID, revision+1, c); err != nil {
 			return Receipt{}, err
@@ -185,9 +175,6 @@ func (e *Engine) persistConfiguration(ctx context.Context, tx *sql.Tx, scope cor
 	}
 	if e.publishQueue != nil {
 		publishedQueue := c.Queue
-		if order != nil && !canonical {
-			publishedQueue = order
-		}
 		projectionChanged, err = e.publishQueue(ctx, tx, scope, previous.Queue, publishedQueue, restore)
 		if err != nil {
 			return Receipt{}, err
@@ -325,12 +312,8 @@ func (e *Engine) enqueueRequestTx(ctx context.Context, tx *sql.Tx, scope core.Sc
 		// Adopt reply-pending holds now: the periodic adoption can lag a new
 		// request by a minute, which let FireMUD #3445 post a second allowance
 		// query per head (8 Dec 2026) and burn chat allowance.
-		if present, err := hostedReplyWaitsPresent(ctx, tx); err != nil {
+		if err := e.adoptHostedReplyWaits(ctx, tx, e.sampleExecutionTime().UTC()); err != nil {
 			return Receipt{}, err
-		} else if present {
-			if err := e.adoptHostedReplyWaits(ctx, tx, e.sampleExecutionTime().UTC()); err != nil {
-				return Receipt{}, err
-			}
 		}
 		if err := requireNoHostedReplyWait(ctx, tx, scope.ProjectID, r.PullNumber, r.HeadSHA); err != nil {
 			return Receipt{}, err
@@ -436,37 +419,18 @@ func readOperationBase(ctx context.Context, tx EvidenceQuery, project, id string
 // Capacity reads the operation binding without loading its wait projection.
 func readOperationIdentity(ctx context.Context, tx EvidenceQuery, project, id string) (Operation, error) {
 	var o Operation
-	orderColumn, limitColumn, err := operationFlagColumns(ctx, tx)
-	if err != nil {
-		return o, err
-	}
-	err = tx.QueryRowContext(ctx, `SELECT id,project_id,actor_id,worker_id,configuration_revision,policy_revision,capability_fingerprint,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,`+orderColumn+`,`+limitColumn+` FROM review_operations WHERE project_id=? AND id=?`, project, id).Scan(operationValue(&o.ID), operationValue(&o.ProjectID), operationValue(&o.ActorID), operationValue(&o.WorkerID), operationValue(&o.ConfigurationRevision), operationValue(&o.PolicyRevision), operationValue(&o.CapabilityFingerprint), operationValue(&o.PullNumber), operationValue(&o.Channel), operationValue(&o.HeadSHA), operationValue(&o.State), operationValue(&o.Revision), operationValue(&o.Reason), operationValue(&o.AttemptID), operationValue(&o.CreatedAt), operationValue(&o.UpdatedAt), operationValue(&o.AllowOutOfOrder), operationValue(&o.OverrideFileLimit))
+	err := tx.QueryRowContext(ctx, `SELECT id,project_id,actor_id,worker_id,configuration_revision,policy_revision,capability_fingerprint,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,`+operationOrderColumn+`,`+operationLimitColumn+` FROM review_operations WHERE project_id=? AND id=?`, project, id).Scan(operationValue(&o.ID), operationValue(&o.ProjectID), operationValue(&o.ActorID), operationValue(&o.WorkerID), operationValue(&o.ConfigurationRevision), operationValue(&o.PolicyRevision), operationValue(&o.CapabilityFingerprint), operationValue(&o.PullNumber), operationValue(&o.Channel), operationValue(&o.HeadSHA), operationValue(&o.State), operationValue(&o.Revision), operationValue(&o.Reason), operationValue(&o.AttemptID), operationValue(&o.CreatedAt), operationValue(&o.UpdatedAt), operationValue(&o.AllowOutOfOrder), operationValue(&o.OverrideFileLimit))
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, core.Fail("not_found", "The review operation is unavailable in this project.", 404)
 	}
 	return o, err
 }
 
-// Older retained snapshots supply false only for flags introduced after their
-// declared version. Missing or malformed current columns fail the operation read.
-func operationFlagColumns(ctx context.Context, q EvidenceQuery) (string, string, error) {
-	var version string
-	if err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_execution'`).Scan(&version); err != nil {
-		return "", "", err
-	}
-	const order = `CASE WHEN typeof(allow_out_of_order)='integer' AND allow_out_of_order IN (0,1) THEN allow_out_of_order END`
-	const limit = `CASE WHEN typeof(override_file_limit)='integer' AND override_file_limit IN (0,1) THEN override_file_limit END`
-	switch version {
-	case "1", "2", "3", "4", "5", "6":
-		return "0", "0", nil
-	case "7":
-		return order, "0", nil
-	case "8", "9", "10", "11", "12", "13":
-		return order, limit, nil
-	default:
-		return "", "", adjudicationStorageError()
-	}
-}
+// Malformed flag values fail the operation read.
+const (
+	operationOrderColumn = `CASE WHEN typeof(allow_out_of_order)='integer' AND allow_out_of_order IN (0,1) THEN allow_out_of_order END`
+	operationLimitColumn = `CASE WHEN typeof(override_file_limit)='integer' AND override_file_limit IN (0,1) THEN override_file_limit END`
+)
 
 func (e *Engine) ReadOperation(ctx context.Context, scope core.Scope, id string) (Operation, error) {
 	return e.readOperationProjection(ctx, scope, id, false)

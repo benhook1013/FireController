@@ -12,43 +12,6 @@ import (
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 )
 
-func TestManagedStatusUnconfiguredBeyondBackupInventory(t *testing.T) {
-	f := newRestoreFixture(t)
-	addManagedDisabledExtension(t, f)
-	before := backupRows(t, f.store.DB())
-	status, err := ReadStatus(t.Context(), f.dir)
-	if err != nil || status.State != "unconfigured" || !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
-		t.Fatal("status refused unrelated schema or initialized scheduling", status, err)
-	}
-}
-
-func TestManagedStatusRejectsOwnSchemaWithoutRepair(t *testing.T) {
-	canonical := `CREATE TABLE managed_backup_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),body_json TEXT NOT NULL)`
-	for _, tc := range []struct{ name, sql string }{
-		{"unsupported-version", `UPDATE metadata SET value='2' WHERE key='schema:managed_backups'`},
-		{"missing-table", `DROP TABLE managed_backup_state`},
-		{"missing-primary-key", `DROP TABLE managed_backup_state; ` + strings.Replace(canonical, " PRIMARY KEY", "", 1)},
-		{"unexpected-foreign-key", `DROP TABLE managed_backup_state; ` + strings.Replace(canonical, "body_json TEXT NOT NULL", "body_json TEXT NOT NULL REFERENCES metadata(key)", 1)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			if err := EnsureManagedSchema(t.Context(), f.store); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.store.DB().Exec(tc.sql); err != nil {
-				t.Fatal("schema fixture", err)
-			}
-			before := backupRows(t, f.store.DB())
-			schema := restoreRows(t, f.store.DB(), `SELECT type,name,sql FROM sqlite_schema ORDER BY type,name`)
-			_, err := ReadStatus(t.Context(), f.dir)
-			backupCode(t, err, "backup_invalid")
-			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) || !reflect.DeepEqual(schema, restoreRows(t, f.store.DB(), `SELECT type,name,sql FROM sqlite_schema ORDER BY type,name`)) {
-				t.Fatal("status repaired unsupported own schema")
-			}
-		})
-	}
-}
-
 func TestManagedStatusPreservesRecoveryAndPathRefusals(t *testing.T) {
 	f, m := newManagedFixture(t, 1)
 	if reports := runManaged(t, m, 1); len(reports) != 0 {

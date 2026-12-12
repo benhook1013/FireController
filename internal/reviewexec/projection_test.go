@@ -244,13 +244,11 @@ func TestCLIProjectionAdjudicationPreservesFrozenSourceAndHistory(t *testing.T) 
 	}
 	var queue reviews.QueueResponse
 	projectionRead(t, f, "/queue", &queue)
-	if len(queue.Items) != 2 || queue.Revision != detail.Revision || queue.SnapshotID != detail.SnapshotID || queue.ObservedAt != oldPull.ObservedAt {
+	// Only enrolled PRs are queued; imported merged history stays readable by number.
+	if len(queue.Items) != 1 || queue.Revision != detail.Revision || queue.SnapshotID != detail.SnapshotID || queue.ObservedAt != oldPull.ObservedAt {
 		t.Fatal("queue did not retain current snapshot and conservative observation", queue)
 	}
 	for _, item := range queue.Items {
-		if item.Number == 1 && !reflect.DeepEqual(item, oldMerged.Pull) {
-			t.Fatal("queue changed imported merged history")
-		}
 		if item.Number == 2 && (len(item.RecentRuns) != 1 || !reflect.DeepEqual(item.RecentRuns[0], detail.Run)) {
 			t.Fatal("compact queue summary differs from authoritative projected detail", item)
 		}

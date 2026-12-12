@@ -12,7 +12,7 @@ import (
 func TestFrontsLocalPositionsIgnoreHiddenMergedHistory(t *testing.T) {
 	f := frontFixture(t)
 	one := int64(1)
-	_, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "local-three", Configuration{ExpectedRevision: &one, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{2, 4, 6}, Channels: []string{"cli", "hosted"}})
+	_, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "local-three", Configuration{ExpectedRevision: &one, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{2, 4, 6, 9, 10}, Channels: []string{"cli", "hosted"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func TestFrontsLocalPositionsIgnoreHiddenMergedHistory(t *testing.T) {
 	if err := f.store.DB().QueryRow(`SELECT revision FROM review_workspace WHERE project_id=?`, attemptProject).Scan(&workspaceRevision); err != nil {
 		t.Fatal(err)
 	}
-	request := reviews.ObservationRequest{ExpectedRevision: &workspaceRevision, RepositoryID: 801, Source: "local-history-window", ObservedAt: stamp(), Queue: []reviews.PullInput{frontMergedPull(), old, projectionPull(4), projectionPull(6), recent, latest}}
+	request := reviews.ObservationRequest{ExpectedRevision: &workspaceRevision, RepositoryID: 801, Source: "local-history-window", ObservedAt: stamp(), Queue: enrolledObservation(t, f.store.DB(), attemptProject, []reviews.PullInput{frontMergedPull(), old, projectionPull(4), projectionPull(6), recent, latest})}
 	response := f.request(http.MethodPost, "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "local-history-window", encoded(request))
 	if response.Code != http.StatusCreated {
 		t.Fatal(response.Code, response.Body.String())
@@ -59,7 +59,7 @@ func TestFrontsLocalPositionsIgnoreHiddenMergedHistory(t *testing.T) {
 }
 
 func TestFrontsLocalPositionsStopAtMissingOrUnknownPredecessor(t *testing.T) {
-	for _, state := range []string{"missing", "unknown", "retired"} {
+	for _, state := range []string{"missing", "unknown"} {
 		t.Run(state, func(t *testing.T) {
 			f := frontFixture(t)
 			if state == "missing" {
@@ -71,19 +71,8 @@ func TestFrontsLocalPositionsStopAtMissingOrUnknownPredecessor(t *testing.T) {
 			case "unknown":
 				p := projectionPull(2)
 				p.State = "unknown"
-				one := int64(1)
-				r := reviews.ObservationRequest{ExpectedRevision: &one, RepositoryID: 801, Source: "unknown-local-prefix", ObservedAt: stamp(), Queue: []reviews.PullInput{frontMergedPull(), p, projectionPull(4)}}
+				r := reviews.ObservationRequest{ExpectedRevision: workspaceRevision(t, f.store.DB(), attemptProject), RepositoryID: 801, Source: "unknown-local-prefix", ObservedAt: stamp(), Queue: enrolledObservation(t, f.store.DB(), attemptProject, []reviews.PullInput{frontMergedPull(), p, projectionPull(4)})}
 				w := f.request(http.MethodPost, "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "unknown-local-prefix", encoded(r))
-				if w.Code != http.StatusCreated {
-					t.Fatal(w.Code, w.Body.String())
-				}
-			case "retired":
-				var revision int64
-				if err := f.store.DB().QueryRow(`SELECT revision FROM review_workspace WHERE project_id=?`, attemptProject).Scan(&revision); err != nil {
-					t.Fatal(err)
-				}
-				r := reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "retired-local-prefix", ObservedAt: stamp(), Retired: []reviews.RetiredPull{{Number: 2, Reason: "superseded"}}, Queue: []reviews.PullInput{frontMergedPull(), projectionPull(4)}}
-				w := f.request(http.MethodPost, "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "retired-local-prefix", encoded(r))
 				if w.Code != http.StatusCreated {
 					t.Fatal(w.Code, w.Body.String())
 				}

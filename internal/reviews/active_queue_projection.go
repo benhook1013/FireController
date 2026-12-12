@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strings"
 
 	"github.com/FireController-FireDevOps/FireController/internal/core"
 	"github.com/FireController-FireDevOps/FireController/internal/reviewqueueprojection"
@@ -16,7 +15,6 @@ import (
 
 // ActiveQueueProjectionDomain owns the derived sparse active-page ordering.
 const ActiveQueueProjectionDomain = reviewqueueprojection.Domain
-const activeProjectionCanonicalStamp = "review_queue_membership:active"
 const activeProjectionLegacyPrefix = "review_queue_membership:legacy_positions:"
 
 type activeQueueProjectionWriter interface {
@@ -24,65 +22,16 @@ type activeQueueProjectionWriter interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-func activeQueueProjectionEnabled(ctx context.Context, q HistoryQuery) (bool, error) {
-	return reviewqueueprojection.Enabled(ctx, q)
-}
-
-func activeQueueProjectionCanonical(ctx context.Context, q HistoryQuery) (bool, error) {
-	var canonical bool
-	err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM metadata WHERE key=? AND value='1')", activeProjectionCanonicalStamp).Scan(&canonical)
-	return canonical, err
-}
-
 // EnsureActiveQueueProjectionSchema backfills after the owner selects and
 // validates the final queue-membership representation. Install only together
 // with authenticated inventory and atomic history-floor pruning.
 func EnsureActiveQueueProjectionSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchemaWithCompatibility(ctx, ActiveQueueProjectionDomain, [][]string{activeQueueProjectionDDL},
-		func(ctx context.Context, conn *sql.Conn, version int) error {
-			return ValidateActiveQueueProjectionLayout(ctx, conn, version != 0)
-		}, func(ctx context.Context, conn *sql.Conn) error {
-			canonical, err := activeQueueProjectionCanonical(ctx, conn)
-			if err != nil {
-				return err
-			}
-			return walkReadableProjectionSnapshots(ctx, conn, func(project, snapshot string) error {
-				return stageActiveQueueProjectionMode(ctx, conn, project, snapshot, canonical)
-			})
-		})
+	return store.EnsureSchema(ctx, ActiveQueueProjectionDomain)
 }
 
-var activeQueueProjectionDDL = []string{
-	`CREATE TABLE review_active_queue_versions (
- project_id TEXT NOT NULL REFERENCES projects(id),
- id TEXT NOT NULL CHECK(length(id)=64),
- member_count INTEGER NOT NULL CHECK(member_count>=0),
- gc_pending INTEGER NOT NULL DEFAULT 0 CHECK(gc_pending IN (0,1)),
- PRIMARY KEY(project_id,id)
-) WITHOUT ROWID`,
-	`CREATE TABLE review_active_queue_positions (
- project_id TEXT NOT NULL,
- version_id TEXT NOT NULL,
- position INTEGER NOT NULL CHECK(position>=0),
- number INTEGER NOT NULL CHECK(number>0 AND number<=2147483647),
- PRIMARY KEY(project_id,version_id,position),
- UNIQUE(project_id,version_id,number),
- FOREIGN KEY(project_id,version_id) REFERENCES review_active_queue_versions(project_id,id) ON DELETE CASCADE
-) WITHOUT ROWID`,
-	`CREATE TABLE review_active_queue_snapshots (
- project_id TEXT NOT NULL,
- snapshot_id TEXT NOT NULL,
- version_id TEXT NOT NULL,
- PRIMARY KEY(project_id,snapshot_id),
- FOREIGN KEY(project_id,snapshot_id) REFERENCES review_snapshots(project_id,snapshot_id) ON DELETE CASCADE,
- FOREIGN KEY(project_id,version_id) REFERENCES review_active_queue_versions(project_id,id)
-) WITHOUT ROWID`,
-	`CREATE INDEX review_active_queue_snapshot_versions ON review_active_queue_snapshots(project_id,version_id)`,
-	`CREATE INDEX review_active_queue_gc_versions ON review_active_queue_versions(project_id,gc_pending,id)`,
-}
-
-const activeQueueProjectionHistoricalPairs = `SELECT p.position,p.number FROM review_pulls p
- WHERE p.project_id=?1 AND p.snapshot_id=?2 AND p.state='open' AND p.delivery_selected=1 AND NOT EXISTS (
+// The authenticated, transactional projection owns queue rank.
+const activeQueueProjectionPairs = `SELECT p.position,p.number FROM review_queue_pulls p
+ WHERE p.project_id=?1 AND p.snapshot_id=?2 AND p.state='open' AND NOT EXISTS (
  SELECT 1 FROM review_retired_pulls r WHERE (r.project_id,r.snapshot_id,r.number)=(p.project_id,p.snapshot_id,p.number)
  ) ORDER BY p.position`
 
@@ -94,19 +43,11 @@ type activeQueuePair struct {
 // Retain and link in the same transaction as the workspace writer. The exact
 // historical read also serves backfill; it never occurs in the page handler.
 func stageActiveQueueProjection(ctx context.Context, tx activeQueueProjectionWriter, project, snapshot string) error {
-	canonical, err := activeQueueProjectionCanonical(ctx, tx)
-	if err != nil {
-		return err
-	}
-	return stageActiveQueueProjectionMode(ctx, tx, project, snapshot, canonical)
+	return stageActiveQueueProjectionMode(ctx, tx, project, snapshot)
 }
 
-func stageActiveQueueProjectionMode(ctx context.Context, tx activeQueueProjectionWriter, project, snapshot string, canonical bool) error {
-	eligible := activeQueueProjectionHistoricalPairs
-	if canonical {
-		eligible = activeQueueProjectionCanonicalPairs
-	}
-	pairs, err := readActiveQueuePairs(ctx, tx, eligible, project, snapshot)
+func stageActiveQueueProjectionMode(ctx context.Context, tx activeQueueProjectionWriter, project, snapshot string) error {
+	pairs, err := readActiveQueuePairs(ctx, tx, activeQueueProjectionPairs, project, snapshot)
 	if err != nil {
 		return err
 	}
@@ -220,30 +161,21 @@ const activeQueueProjectionRead = `SELECT position,number FROM review_active_que
 // Exact historical fact read for a single returned pair. Check the immediate
 // interval seek winner rather than walking older membership versions or
 // falling back to workspace current. No valid row means disagreement.
-const activeQueueProjectionFact = `SELECT v.number,v.title,v.head_sha,v.base_ref,v.ci_state,v.mergeability,m.position,v.run_count
+// Source facts carry no rank: the projection owns it. Snapshots before the
+// legacy-position cutoff (?5) still require their retained catalog placement.
+const activeQueueProjectionFact = `SELECT v.number,v.title,v.head_sha,v.base_ref,v.ci_state,v.mergeability,?4,v.run_count
  FROM review_pull_memberships m JOIN review_pull_versions v
  ON (v.project_id,v.number,v.version_revision)=(m.project_id,m.number,m.version_revision)
  WHERE m.project_id=?1 AND m.number=?2 AND m.start_revision=(
   SELECT i.start_revision FROM review_pull_memberships i WHERE (i.project_id,i.number)=(?1,?2)
     AND i.start_revision<=?3 ORDER BY i.start_revision DESC LIMIT 1)
- AND (m.end_revision IS NULL OR m.end_revision>?3) AND m.position=?4
- AND v.state='open' AND v.delivery_selected=1 AND NOT EXISTS (
+ AND (m.end_revision IS NULL OR m.end_revision>?3) AND (NOT ?5 OR m.position=?4)
+ AND v.state='open' AND NOT EXISTS (
   SELECT 1 FROM review_retired_memberships r WHERE r.project_id=?1 AND r.number=?2 AND r.start_revision=(
     SELECT j.start_revision FROM review_retired_memberships j WHERE (j.project_id,j.number)=(?1,?2)
       AND j.start_revision<=?3 ORDER BY j.start_revision DESC LIMIT 1)
    AND (r.end_revision IS NULL OR r.end_revision>?3)
  )`
-
-// Canonical source facts do not contain a delivery-selection bit. The
-// authenticated, transactional projection owns canonical rank; the selected
-// exact fact and retirement loser checks remain independent. Legacy
-// canonical snapshots still require their old retained catalog placement.
-var activeQueueProjectionCanonicalFact = strings.Replace(strings.Replace(activeQueueProjectionFact,
-	"v.mergeability,m.position,v.run_count", "v.mergeability,?4,v.run_count", 1),
-	`AND m.position=?4
- AND v.state='open' AND v.delivery_selected=1`,
-	`AND (NOT ?5 OR m.position=?4)
- AND v.state='open'`, 1)
 
 func activeQueueProjectedItems(ctx context.Context, tx *sql.Tx, project string, snapshot snapshotMeta, position, limit int) ([]ActiveQueueItem, bool, error) {
 	var version string
@@ -264,27 +196,18 @@ func activeQueueProjectedItems(ctx context.Context, tx *sql.Tx, project string, 
 	if count < len(pairs) || position == -1 && len(pairs) < min(count, limit+1) {
 		return nil, false, historyInconsistent()
 	}
-	canonical, err := activeQueueProjectionCanonical(ctx, tx)
+	var legacyPositions bool
+	err = tx.QueryRowContext(ctx, "SELECT ?1<=COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?2),0)", snapshot.Revision, activeProjectionLegacyPrefix+project).Scan(&legacyPositions)
 	if err != nil {
 		return nil, false, err
-	}
-	fact := activeQueueProjectionFact
-	var legacyPositions bool
-	if canonical {
-		fact = activeQueueProjectionCanonicalFact
-		err = tx.QueryRowContext(ctx, "SELECT ?1<=COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?2),0)", snapshot.Revision, activeProjectionLegacyPrefix+project).Scan(&legacyPositions)
-		if err != nil {
-			return nil, false, err
-		}
 	}
 	items := make([]ActiveQueueItem, 0, min(limit, len(pairs)))
 	// Validate the lookahead as well: it is the sole authority for HasMore.
 	for _, pair := range pairs {
 		args := []any{project, pair.Number, snapshot.Revision, pair.Position}
-		if canonical {
-			args = append(args, legacyPositions)
-		}
-		row := tx.QueryRowContext(ctx, fact, args...)
+		args = append(args, legacyPositions)
+
+		row := tx.QueryRowContext(ctx, activeQueueProjectionFact, args...)
 		item, err := scanActiveQueueItem(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, false, historyInconsistent()
@@ -299,20 +222,10 @@ func activeQueueProjectedItems(ctx context.Context, tx *sql.Tx, project string, 
 	return items, len(pairs) > limit, nil
 }
 
-// Small isolated lifecycle tests use a complete GC statement only for proof
-// fixture setup. Retention always uses the explicitly bounded API above.
-const activeQueueProjectionGC = `DELETE FROM review_active_queue_versions
- WHERE project_id=?1 AND id=?2 AND NOT EXISTS (
- SELECT 1 FROM review_active_queue_snapshots WHERE project_id=?1 AND version_id=?2)`
-
 // Called after installing current references and queue membership in the same transaction. Presence of changed pull/retirement membership is conservative:
 // a fact-only pull update may be rechecked, but unrelated writes are not.
 func stageActiveQueueProjectionFromWriter(ctx context.Context, tx *sql.Tx, w *historySnapshotWrite, snapshot string, previousRevision int64) error {
-	canonical, err := activeQueueProjectionCanonical(ctx, tx)
-	if err != nil {
-		return err
-	}
-	if canonical && previousRevision > 0 {
+	if previousRevision > 0 {
 		// A saved canonical order can change without a pull-fact delta. Crossing
 		// the legacy cursor cutoff also changes ranks in a fact-only snapshot.
 		var same bool
@@ -329,7 +242,7 @@ func stageActiveQueueProjectionFromWriter(ctx context.Context, tx *sql.Tx, w *hi
 			return err
 		}
 		if !same {
-			return stageActiveQueueProjectionMode(ctx, tx, w.project, snapshot, true)
+			return stageActiveQueueProjectionMode(ctx, tx, w.project, snapshot)
 		}
 	}
 
@@ -363,7 +276,7 @@ func stageActiveQueueProjectionFromWriter(ctx context.Context, tx *sql.Tx, w *hi
 // Exact snapshot correspondence for an independently authenticated database
 // image. It deliberately detects omissions as well as forged included rows.
 // Authentication and schema recognition remain the responsibility of backup.
-func validateActiveQueueProjectionSnapshot(ctx context.Context, tx HistoryQuery, project, snapshot string, canonical bool) error {
+func validateActiveQueueProjectionSnapshot(ctx context.Context, tx HistoryQuery, project, snapshot string) error {
 	var id string
 	var count int
 	err := tx.QueryRowContext(ctx, `SELECT v.id,v.member_count FROM review_active_queue_snapshots link
@@ -375,13 +288,7 @@ func validateActiveQueueProjectionSnapshot(ctx context.Context, tx HistoryQuery,
 	if err != nil {
 		return err
 	}
-	eligible := activeQueueProjectionHistoricalPairs
-	if canonical {
-		// Valid only after the caller has independently verified the canonical
-		// queue membership schema, content and legacy position cutoff.
-		eligible = activeQueueProjectionCanonicalPairs
-	}
-	expected, err := readActiveQueuePairs(ctx, tx, eligible, project, snapshot)
+	expected, err := readActiveQueuePairs(ctx, tx, activeQueueProjectionPairs, project, snapshot)
 	if err != nil {
 		return err
 	}
@@ -406,42 +313,10 @@ func validateActiveQueueProjectionSnapshot(ctx context.Context, tx HistoryQuery,
 	return nil
 }
 
-// Canonical develop's view owns the legacy-position cutoff and normal rank;
-// only use it on a physically validated canonical queue membership layout.
-var activeQueueProjectionCanonicalPairs = strings.Replace(strings.Replace(
-	activeQueueProjectionHistoricalPairs, "FROM review_pulls p", "FROM review_queue_pulls p", 1),
-	" AND p.delivery_selected=1", "", 1)
-
-// The signed inventory owner must authenticate the envelope, validate exact
-// domain stamps and require ordinary foreign_key_check before this helper.
-// Predecessors must not carry a partially installed projection.
-func ValidateActiveQueueProjectionLayout(ctx context.Context, q HistoryQuery, present bool) error {
-	keys := [][2]string{{"table", "review_active_queue_versions"},
-		{"table", "review_active_queue_positions"}, {"table", "review_active_queue_snapshots"},
-		{"index", "review_active_queue_snapshot_versions"}, {"index", "review_active_queue_gc_versions"}}
-	for i, key := range keys {
-		var kind, statement string
-		err := q.QueryRowContext(ctx, "SELECT type,sql FROM sqlite_schema WHERE name=?", key[1]).Scan(&kind, &statement)
-		if err == sql.ErrNoRows && !present {
-			continue
-		}
-		if err == sql.ErrNoRows {
-			return historyInconsistent()
-		}
-		if err != nil {
-			return err
-		}
-		if !present || kind != key[0] || reviewSchemaDefinition(statement) != reviewSchemaDefinition(activeQueueProjectionDDL[i]) {
-			return historyInconsistent()
-		}
-	}
-	return nil
-}
-
 // Verify the complete authenticated image in bounded keyset batches without
 // holding an open rows handle across the individual snapshot checks. New
 // signed images cannot omit links or retain unreachable eligibility versions.
-func ValidateActiveQueueProjectionImage(ctx context.Context, q HistoryQuery, canonical bool) error {
+func ValidateActiveQueueProjectionImage(ctx context.Context, q HistoryQuery) error {
 	var invalid int
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(
   SELECT 1 FROM review_active_queue_versions v
@@ -461,7 +336,7 @@ func ValidateActiveQueueProjectionImage(ctx context.Context, q HistoryQuery, can
 		return err
 	}
 	return walkReadableProjectionSnapshots(ctx, q, func(project, snapshot string) error {
-		return validateActiveQueueProjectionSnapshot(ctx, q, project, snapshot, canonical)
+		return validateActiveQueueProjectionSnapshot(ctx, q, project, snapshot)
 	})
 }
 
@@ -551,45 +426,6 @@ func validateActiveQueueVersionDigest(ctx context.Context, q HistoryQuery, proje
 	return nil
 }
 
-func walkReadableProjectionSnapshots(ctx context.Context, q HistoryQuery, fn func(project, snapshot string) error) error {
-	type pointer struct{ project, id string }
-	var after pointer
-	for {
-		rows, err := q.QueryContext(ctx, `SELECT project_id,snapshot_id FROM review_snapshots
-		 WHERE (project_id,snapshot_id)>(?,?)
- AND revision>=COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='`+core.ReviewHistoryFloorPrefix+`'||review_snapshots.project_id),0)
- ORDER BY project_id,snapshot_id LIMIT 32`, after.project, after.id)
-		if err != nil {
-			return err
-		}
-		batch := make([]pointer, 0, 32)
-		for rows.Next() {
-			var p pointer
-			if err := rows.Scan(&p.project, &p.id); err != nil {
-				rows.Close()
-				return err
-			}
-			batch = append(batch, p)
-		}
-		err = rows.Err()
-		if closeErr := rows.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			return err
-		}
-		if len(batch) == 0 {
-			return nil
-		}
-		for _, p := range batch {
-			if err := fn(p.project, p.id); err != nil {
-				return err
-			}
-		}
-		after = batch[len(batch)-1]
-	}
-}
-
 // ActiveQueueBackupDerivationWindow bounds how many of each project's newest
 // readable snapshots a backup re-derives from canonical history.
 const ActiveQueueBackupDerivationWindow = 64
@@ -602,7 +438,7 @@ const ActiveQueueBackupDerivationWindow = 64
 // version's positions hash to its id and member count. Only the re-derivation
 // against history is limited to each project's newest snapshots. The
 // projection is derived data that the backfill can rebuild from history.
-func ValidateActiveQueueProjectionBackup(ctx context.Context, q HistoryQuery, canonical bool) error {
+func ValidateActiveQueueProjectionBackup(ctx context.Context, q HistoryQuery) error {
 	var invalid int
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(
   SELECT 1 FROM review_active_queue_versions v
@@ -680,9 +516,48 @@ func ValidateActiveQueueProjectionBackup(ctx context.Context, q HistoryQuery, ca
 		return err
 	}
 	for _, p := range recent {
-		if err := validateActiveQueueProjectionSnapshot(ctx, q, p.project, p.id, canonical); err != nil {
+		if err := validateActiveQueueProjectionSnapshot(ctx, q, p.project, p.id); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func walkReadableProjectionSnapshots(ctx context.Context, q HistoryQuery, fn func(project, snapshot string) error) error {
+	type pointer struct{ project, id string }
+	var after pointer
+	for {
+		rows, err := q.QueryContext(ctx, `SELECT project_id,snapshot_id FROM review_snapshots
+		 WHERE (project_id,snapshot_id)>(?,?)
+ AND revision>=COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='`+core.ReviewHistoryFloorPrefix+`'||review_snapshots.project_id),0)
+ ORDER BY project_id,snapshot_id LIMIT 32`, after.project, after.id)
+		if err != nil {
+			return err
+		}
+		batch := make([]pointer, 0, 32)
+		for rows.Next() {
+			var p pointer
+			if err := rows.Scan(&p.project, &p.id); err != nil {
+				rows.Close()
+				return err
+			}
+			batch = append(batch, p)
+		}
+		err = rows.Err()
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		for _, p := range batch {
+			if err := fn(p.project, p.id); err != nil {
+				return err
+			}
+		}
+		after = batch[len(batch)-1]
+	}
 }

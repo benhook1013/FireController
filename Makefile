@@ -28,7 +28,7 @@ ORDINARY_BUDGET_TESTS := $(REVIEW_TRANSFER_BUDGET_TEST)|$(REVIEW_OBSERVATION_BUD
 COHORT_INTEGRATION_TESTS := TestLifecycleBatchedCohortDoesNotCreditLateWatch|TestLifecycleBatchedCohortStopsPartnerAfterProviderLimit|TestLifecycleCohortRealProviderPublication|TestLifecycleMetadataPairActualProviderPublication|TestLifecycleMetadataQualificationActualProvider|TestLifecycleRequiredCIBatchActualPublication|TestLifecycleSuiteQualificationLimitPreservesCooldownAndEvidence|TestLifecycleSuiteQualificationUsesActualCredentialAndReservation
 ACTIONLINT ?= $(GO) run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
-.PHONY: check check-steps check-predeploy check-predeploy-steps test-predeploy test-changed workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-types browser-check browser-build smoke browser-smoke browser-snapshot legacyimport migration-smoke source-converter-check offsite-smoke
+.PHONY: check check-steps check-predeploy check-predeploy-steps test-predeploy test-changed workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-types browser-check browser-build smoke browser-smoke browser-snapshot offsite-smoke
 
 # Heavy local gates queue behind one machine-wide lock; see tools/ci/README.md#machine-lock.
 MACHINE_LOCK := python3 tools/ci/machine_lock.py run --
@@ -36,7 +36,7 @@ MACHINE_LOCK := python3 tools/ci/machine_lock.py run --
 check:
 	$(MACHINE_LOCK) $(MAKE) check-steps
 
-check-steps: workflow-check ci-selection-check browser-check browser-snapshot fmt-check test docs-check source-converter-check
+check-steps: workflow-check ci-selection-check browser-check browser-snapshot fmt-check test docs-check
 
 # Lighter local gate before a deploy, run once on the integrated tree: race on the
 # packages changed since RACE_BASE except their slow tests, every other test without
@@ -44,7 +44,7 @@ check-steps: workflow-check ci-selection-check browser-check browser-snapshot fm
 check-predeploy:
 	$(MACHINE_LOCK) $(MAKE) check-predeploy-steps
 
-check-predeploy-steps: workflow-check ci-selection-check browser-check fmt-check test-predeploy docs-check source-converter-check
+check-predeploy-steps: workflow-check ci-selection-check browser-check fmt-check test-predeploy docs-check
 
 # actionlint v1.7.12 lacks GitHub concurrency.queue (upstream #657).
 # CI selection validates workflow supersession and the publication lock; every other lint error remains fatal.
@@ -112,14 +112,6 @@ build: browser-build
 	CGO_ENABLED=0 $(GO) build -trimpath -o bin/fcd ./cmd/fcd
 	CGO_ENABLED=0 $(GO) build -trimpath -o bin/fcmcp ./cmd/fcmcp
 
-# Optional source-specific migration utility; not part of the service build.
-legacyimport:
-	CGO_ENABLED=0 $(GO) build -trimpath -o bin/legacyimport ./tools/legacyimport
-
-# Requires make build and make legacyimport; never rebuild during the workload.
-migration-smoke:
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedOperationalAdoptionSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-
 docs-check:
 	npm run docs:check
 
@@ -151,7 +143,6 @@ offsite-smoke:
 smoke:
 	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedUncertainUsageRecovery$$' -count=1 -timeout=60s ./tools/packagedsmoke
 	$(GO) test -v -vet=all -tags=packaged_smoke -run '^TestPackagedSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-	$(GO) test -tags=packaged_smoke -run '^TestPackagedUpgradeSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
 	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedRemoteMCP$$' -count=1 -timeout=60s ./tools/packagedsmoke
 
 # Requires built fcd and the browser installed for webapp's pinned Playwright.
@@ -161,7 +152,3 @@ browser-smoke:
 	$(GO) test -tags=packaged_smoke -run '^TestPackagedPublicBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
 	$(GO) test -v -tags=packaged_smoke -run '^TestPackagedSessionFailureBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
 	$(GO) test -tags=packaged_smoke -run '^TestPackagedBusyMergedHeadBrowserSmoke$$' -count=1 -timeout=60s ./tools/packagedsmoke
-
-# Optional source adapters: no installed source root is discovered by tests.
-source-converter-check:
-	python3 -m unittest discover -s tools/legacyimport -p 'test_*.py'

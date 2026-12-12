@@ -3,10 +3,11 @@ package reviewprovider
 import (
 	"context"
 	"encoding/json"
-	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/FireController-FireDevOps/FireController/internal/strictjson"
 )
 
 // This count-only seam batches only one count witness phase.

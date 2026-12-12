@@ -61,19 +61,6 @@ type HostedReplyCheck struct {
 	Query       HostedAllowanceQuery
 }
 
-// HostedReplyWaitSchemaSQL is the exact retained schema, shared with backup validation.
-func HostedReplyWaitSchemaSQL() []string {
-	return []string{
-		`CREATE TABLE review_hosted_reply_waits (operation_id TEXT PRIMARY KEY REFERENCES review_operations(id),project_id TEXT NOT NULL,attempt_id TEXT NOT NULL,pull_number INTEGER NOT NULL,head_sha TEXT NOT NULL,capability_fingerprint TEXT NOT NULL,generation INTEGER NOT NULL CHECK(generation>=0),state TEXT NOT NULL CHECK(state IN ('waiting','replied','expired','abandoned','superseded')),checks INTEGER NOT NULL CHECK(checks>=0),next_check_at TEXT NOT NULL,deadline_at TEXT NOT NULL,replacement_operation_id TEXT NOT NULL DEFAULT '',outcome TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL)`,
-		`CREATE INDEX review_hosted_reply_waits_pull ON review_hosted_reply_waits(project_id,pull_number,state)`,
-		`CREATE INDEX review_hosted_reply_waits_replacement ON review_hosted_reply_waits(replacement_operation_id)`,
-	}
-}
-
-func hostedReplyWaitSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, "review_hosted_reply_waits", HostedReplyWaitSchemaSQL())
-}
-
 func replyWaitTime(value string) time.Time {
 	at, _ := time.Parse(time.RFC3339Nano, value)
 	return at
@@ -413,12 +400,8 @@ func (e *Engine) hostedReplyScope(ctx context.Context, tx *sql.Tx, o Operation) 
 // allowance query while this PR's earlier query still awaits CodeRabbit on the
 // same head. A different head supersedes the wait.
 func requireNoHostedReplyWait(ctx context.Context, tx *sql.Tx, project string, pull int64, head string) error {
-	present, err := hostedReplyWaitsPresent(ctx, tx)
-	if err != nil || !present {
-		return err
-	}
 	var operation, waitHead, next, deadline string
-	err = tx.QueryRowContext(ctx, `SELECT operation_id,head_sha,next_check_at,deadline_at FROM review_hosted_reply_waits WHERE project_id=? AND pull_number=? AND state='waiting' ORDER BY operation_id LIMIT 1`, project, pull).Scan(&operation, &waitHead, &next, &deadline)
+	err := tx.QueryRowContext(ctx, `SELECT operation_id,head_sha,next_check_at,deadline_at FROM review_hosted_reply_waits WHERE project_id=? AND pull_number=? AND state='waiting' ORDER BY operation_id LIMIT 1`, project, pull).Scan(&operation, &waitHead, &next, &deadline)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -430,15 +413,6 @@ func requireNoHostedReplyWait(ctx context.Context, tx *sql.Tx, project string, p
 	}
 	return &core.Error{Code: "hosted_allowance_reply_waiting", Message: "This PR's earlier CodeRabbit allowance query is still waiting for a reply. FireController rechecks it automatically and files the review when CodeRabbit answers; no new query is posted.", Status: 409,
 		Details: map[string]string{"operation_id": operation, "next_check_at": next, "deadline_at": deadline}}
-}
-
-func hostedReplyWaitsPresent(ctx context.Context, q EvidenceQuery) (bool, error) {
-	var version string
-	err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_hosted_reply_waits'`).Scan(&version)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
 }
 
 // abandonHostedReplyWait ends a waiting recheck at an agent's request so a
@@ -466,12 +440,8 @@ func (e *Engine) abandonHostedReplyWait(ctx context.Context, tx *sql.Tx, scope c
 
 // readHostedReplyWait returns the latest wait for this lane, if any.
 func readChannelHostedReplyWait(ctx context.Context, tx *sql.Tx, project string, pull int64) (*HostedReplyWait, error) {
-	present, err := hostedReplyWaitsPresent(ctx, tx)
-	if err != nil || !present {
-		return nil, err
-	}
 	var w HostedReplyWait
-	err = tx.QueryRowContext(ctx, `SELECT w.operation_id,w.attempt_id,w.state,w.checks,w.next_check_at,w.deadline_at,w.replacement_operation_id,w.outcome FROM review_hosted_reply_waits w JOIN review_operations o ON o.id=w.operation_id
+	err := tx.QueryRowContext(ctx, `SELECT w.operation_id,w.attempt_id,w.state,w.checks,w.next_check_at,w.deadline_at,w.replacement_operation_id,w.outcome FROM review_hosted_reply_waits w JOIN review_operations o ON o.id=w.operation_id
  WHERE w.project_id=? AND w.pull_number=? AND NOT EXISTS(SELECT 1 FROM review_operations n WHERE n.project_id=o.project_id AND n.pull_number=o.pull_number AND n.channel='hosted' AND n.id<>o.id AND n.created_at>o.created_at)
  ORDER BY o.created_at DESC,o.id DESC LIMIT 1`, project, pull).Scan(&w.OperationID, &w.AttemptID, &w.State, &w.Checks, &w.NextCheckAt, &w.DeadlineAt, &w.ReplacementOperationID, &w.Outcome)
 	if errors.Is(err, sql.ErrNoRows) {

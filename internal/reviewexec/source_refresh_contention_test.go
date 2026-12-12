@@ -127,7 +127,7 @@ func TestSourceRefreshContentionCompletionRechecksCurrentBinding(t *testing.T) {
 					c.CapabilityID = "test-capability"
 					c.Paused = true
 				}
-				if _, err := tx.ExecContext(t.Context(), `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,2,?)`, attemptProject, encoded(c)); err != nil {
+				if err := insertExecutionConfiguration(t.Context(), tx, attemptProject, 2, c); err != nil {
 					t.Fatal(err)
 				}
 			}
