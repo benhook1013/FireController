@@ -55,6 +55,32 @@ func validSelectionDecision(d SelectionDecision) bool {
 	return true
 }
 
+// Retain legacy offsets and fractional precision; the SQL age key needs
+// the fixed-width whole-seconds prefix.
+func decisionHistoryTime(value string) (time.Time, bool) {
+	at, err := time.Parse(time.RFC3339Nano, value)
+	const wholeSeconds = "2006-01-02T15:04:05"
+	_, offset := at.Zone()
+	return at, err == nil && len(value) > len(wholeSeconds) &&
+		value[:len(wholeSeconds)] == at.Format(wholeSeconds) &&
+		offset > -15*60*60 && offset < 15*60*60
+}
+
+// The live history and retained snapshot must agree on the exact body and
+// on the canonical timestamp format understood by the SQL age key.
+func validatedSelectionDecision(phase, fingerprint, body, first, last string, count int64) (SelectionDecision, bool) {
+	var d SelectionDecision
+	sum := sha256.Sum256([]byte(body))
+	ft, firstOK := decisionHistoryTime(first)
+	lt, lastOK := decisionHistoryTime(last)
+	if len(body) > 65536 || json.Unmarshal([]byte(body), &d) != nil || !validSelectionDecision(d) ||
+		phase != d.Phase || fingerprint != hex.EncodeToString(sum[:]) || !firstOK || !lastOK || lt.Before(ft) || count < 1 {
+		return SelectionDecision{}, false
+	}
+	d.FirstSeenAt, d.LastSeenAt, d.Occurrences = first, last, count
+	return d, true
+}
+
 func ValidateDecisionHistorySnapshot(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT phase,fingerprint,CASE WHEN length(CAST(body AS BLOB))<=65536 THEN body END,first_seen_at,last_seen_at,occurrences FROM review_selection_decision_history`)
 	if err != nil {
@@ -67,11 +93,7 @@ func ValidateDecisionHistorySnapshot(ctx context.Context, tx *sql.Tx) error {
 		if err = rows.Scan(&phase, &fingerprint, &body, &first, &last, &count); err != nil {
 			return err
 		}
-		var d SelectionDecision
-		sum := sha256.Sum256([]byte(body))
-		ft, fe := time.Parse(time.RFC3339Nano, first)
-		lt, le := time.Parse(time.RFC3339Nano, last)
-		if json.Unmarshal([]byte(body), &d) != nil || !validSelectionDecision(d) || phase != d.Phase || fingerprint != hex.EncodeToString(sum[:]) || fe != nil || le != nil || lt.Before(ft) || count < 1 {
+		if _, ok := validatedSelectionDecision(phase, fingerprint, body, first, last, count); !ok {
 			return invalid()
 		}
 	}

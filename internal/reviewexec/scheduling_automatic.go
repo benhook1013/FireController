@@ -297,13 +297,9 @@ func automaticDependencies(ctx context.Context, tx *sql.Tx, project string, pull
 
 func automaticDependenciesChannel(ctx context.Context, tx *sql.Tx, project string, pull int64, channel string) ([]any, error) {
 	out := []any{}
-	frame, found, err := automaticDependencyFrame(ctx, tx, project, channel)
+	byNumber, found, err := automaticDependencyFrame(ctx, tx, project, channel)
 	if err != nil || !found {
 		return out, err
-	}
-	byNumber := make(map[int64]frontPull, len(frame.prefix))
-	for _, p := range frame.prefix {
-		byNumber[p.Number] = p
 	}
 	current, found := byNumber[pull]
 	if !found {
@@ -360,7 +356,7 @@ func automaticPlanningBasisChannel(ctx context.Context, tx *sql.Tx, project stri
 	// This context never escapes this plan or its transaction. Writer admission
 	// constructs and validates a new frame when it repeats the plan.
 	if readErr == nil {
-		ctx = context.WithValue(ctx, automaticFrameKey{}, automaticFrameSnapshot{project, channel, frame, found, nil})
+		ctx = context.WithValue(ctx, automaticFrameKey{}, automaticFrameSnapshot{project, channel, indexAutomaticDependencyFrame(frame), found, nil})
 	}
 	if readErr == nil && found {
 		for _, p := range frame.plans() {

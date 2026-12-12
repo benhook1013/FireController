@@ -220,7 +220,9 @@ func TestDecisionHistoryExactFractionCutoffForReadAndPrune(t *testing.T) {
 	cutoff := time.Date(2026, 11, 1, 12, 0, 0, 100000000, time.UTC)
 	now := cutoff.Add(decisionHistoryDays * 24 * time.Hour)
 	for i, at := range []string{"2026-11-01T12:00:00.099999999Z", "2026-11-01T12:00:00.1Z", "2026-11-01T13:00:00.11+01:00", "2026-11-01T12:00:00.11Z"} {
-		if _, err := f.store.DB().ExecContext(ctx, `INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,?,?,?,?,?,?,1)`, scope.ProjectID, "hosted", "automatic_plan", fmt.Sprint(i), `{"phase":"automatic_plan","outcome":"unavailable","candidates":[]}`, at, at); err != nil {
+		body := encoded(SelectionDecision{Phase: "automatic_plan", Outcome: "unavailable", Reason: fmt.Sprintf("fixture_%d", i), Candidates: []SelectionCandidateDecision{}})
+		sum := sha256.Sum256([]byte(body))
+		if _, err := f.store.DB().ExecContext(ctx, `INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,?,?,?,?,?,?,1)`, scope.ProjectID, "hosted", "automatic_plan", hex.EncodeToString(sum[:]), body, at, at); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -234,12 +236,12 @@ func TestDecisionHistoryExactFractionCutoffForReadAndPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	var retained string
-	if err := f.store.DB().QueryRowContext(ctx, `SELECT group_concat(fingerprint, ',') FROM (
-		SELECT fingerprint FROM review_selection_decision_history
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT group_concat(last_seen_at, ',') FROM (
+		SELECT last_seen_at FROM review_selection_decision_history
 		WHERE project_id=? AND channel='hosted' AND last_seen_at!=?
-		ORDER BY fingerprint
-	)`, scope.ProjectID, now.Format(time.RFC3339Nano)).Scan(&retained); err != nil || retained != "1,2,3" {
-		t.Fatalf("chronological pruning kept fingerprints %q, want 1,2,3 (%v)", retained, err)
+		ORDER BY sequence
+	)`, scope.ProjectID, now.Format(time.RFC3339Nano)).Scan(&retained); err != nil || retained != "2026-11-01T12:00:00.1Z,2026-11-01T13:00:00.11+01:00,2026-11-01T12:00:00.11Z" {
+		t.Fatalf("chronological pruning kept unexpected timestamps %q (%v)", retained, err)
 	}
 }
 

@@ -557,7 +557,11 @@ func (e *Engine) runNext(ctx context.Context, readers map[string]TargetReader) (
 	}
 	if readErr != nil {
 		if automaticProjectRefused(readErr) {
-			return true, e.holdRetainedFront(ctx, r)
+			err := e.holdRetainedFront(ctx, r)
+			if err == nil {
+				e.notifyOperation(r.ID)
+			}
+			return true, err
 		}
 		var failure *core.Error
 		if errors.As(readErr, &failure) && failure.Code == "local_read_unavailable" {

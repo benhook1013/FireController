@@ -117,7 +117,7 @@ func readIntentLineage(ctx context.Context, q EvidenceQuery, project, successor 
 		return nil, waitUnavailable()
 	}
 	// Derive inherited negative budgets from retained predecessor facts. A copied
-	// lineage value cannot lower a retry floor or reset provider probe backoff.
+	// lineage value cannot change a retry floor or reset provider probe backoff.
 	var exhausted, retries int
 	if err = q.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT 1 FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id AND t.revision=a.revision WHERE a.operation_id=? AND t.reason='allowance_exhausted' LIMIT 3)`, v.PredecessorID).Scan(&exhausted); err != nil {
 		return nil, err
@@ -135,15 +135,25 @@ func readIntentLineage(ctx context.Context, q EvidenceQuery, project, successor 
 	if err = q.QueryRowContext(ctx, `SELECT COALESCE((SELECT retry_not_before FROM review_source_retries WHERE operation_id=? ORDER BY sequence DESC LIMIT 1),'')`, v.PredecessorID).Scan(&sourceFloor); err != nil {
 		return nil, err
 	}
+	var expectedFloor time.Time
 	for _, floor := range []string{parentFloor, retainedFloor, sourceFloor} {
 		if floor == "" {
 			continue
 		}
 		due, valid := attemptRecordedTime(floor)
-		actual, actualValid := attemptRecordedTime(v.NotBefore)
-		if !valid || !actualValid || actual.Before(due) {
+		if !valid {
 			return nil, waitUnavailable()
 		}
+		if due.After(expectedFloor) {
+			expectedFloor = due
+		}
+	}
+	expected := ""
+	if !expectedFloor.IsZero() {
+		expected = expectedFloor.UTC().Format(time.RFC3339Nano)
+	}
+	if v.NotBefore != expected {
+		return nil, waitUnavailable()
 	}
 	return &v, nil
 }

@@ -12,16 +12,28 @@ import (
 type automaticFrameKey struct{}
 type automaticFrameSnapshot struct {
 	project, channel string
-	frame            frontFrame
+	byNumber         map[int64]frontPull
 	found            bool
 	err              error
 }
 
-func automaticDependencyFrame(ctx context.Context, tx *sql.Tx, project, channel string) (frontFrame, bool, error) {
-	if memo, ok := ctx.Value(automaticFrameKey{}).(automaticFrameSnapshot); ok && memo.project == project && memo.channel == channel {
-		return memo.frame, memo.found, memo.err
+func indexAutomaticDependencyFrame(frame frontFrame) map[int64]frontPull {
+	byNumber := make(map[int64]frontPull, len(frame.prefix))
+	for _, p := range frame.prefix {
+		byNumber[p.Number] = p
 	}
-	return readFrontFrame(ctx, tx, project, channel)
+	return byNumber
+}
+
+func automaticDependencyFrame(ctx context.Context, tx *sql.Tx, project, channel string) (map[int64]frontPull, bool, error) {
+	if memo, ok := ctx.Value(automaticFrameKey{}).(automaticFrameSnapshot); ok && memo.project == project && memo.channel == channel {
+		return memo.byNumber, memo.found, memo.err
+	}
+	frame, found, err := readFrontFrame(ctx, tx, project, channel)
+	if err != nil || !found {
+		return nil, found, err
+	}
+	return indexAutomaticDependencyFrame(frame), true, nil
 }
 
 // Automatic planning reads local retained state, not GitHub. In particular,

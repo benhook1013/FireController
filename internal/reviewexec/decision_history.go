@@ -114,31 +114,24 @@ func (e *Engine) readSelectionDecisionHistoryAt(ctx context.Context, scope core.
 		return out, invalid()
 	}
 	err := e.store.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT sequence,CASE WHEN length(CAST(body AS BLOB))<=65536 THEN body END,first_seen_at,last_seen_at,occurrences FROM review_selection_decision_history WHERE project_id=? AND channel=? AND (?=0 OR sequence<?) AND `+decisionTimeKey+`>=(?,?) ORDER BY sequence DESC LIMIT ?`, scope.ProjectID, channel, before, before, cutoff.Unix(), cutoff.Nanosecond(), limit+1)
+		rows, err := tx.QueryContext(ctx, `SELECT sequence,phase,fingerprint,CASE WHEN length(CAST(body AS BLOB))<=65536 THEN body END,first_seen_at,last_seen_at,occurrences FROM review_selection_decision_history WHERE project_id=? AND channel=? AND (?=0 OR sequence<?) AND `+decisionTimeKey+`>=(?,?) ORDER BY sequence DESC LIMIT ?`, scope.ProjectID, channel, before, before, cutoff.Unix(), cutoff.Nanosecond(), limit+1)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var d SelectionDecision
-			var body string
+			var phase, fingerprint string
+			var body sql.NullString
 			var seq, count int64
 			var first, last string
-			if err = rows.Scan(&seq, &body, &first, &last, &count); err != nil {
+			if err = rows.Scan(&seq, &phase, &fingerprint, &body, &first, &last, &count); err != nil {
 				return err
 			}
-			if len(body) > 65536 || json.Unmarshal([]byte(body), &d) != nil || !validSelectionDecision(d) {
+			d, ok := validatedSelectionDecision(phase, fingerprint, body.String, first, last, count)
+			if !body.Valid || !ok {
 				return runUnavailable()
 			}
 			d.Sequence = seq
-			d.FirstSeenAt = first
-			d.LastSeenAt = last
-			d.Occurrences = count
-			firstTime, firstErr := time.Parse(time.RFC3339Nano, first)
-			lastTime, lastErr := time.Parse(time.RFC3339Nano, last)
-			if firstErr != nil || lastErr != nil || lastTime.Before(firstTime) || count < 1 {
-				return runUnavailable()
-			}
 			if len(out.Items) == limit {
 				out.HasMore = true
 				break
