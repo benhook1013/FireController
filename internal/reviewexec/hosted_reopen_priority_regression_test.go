@@ -29,6 +29,10 @@ func TestHostedAutomaticReopenedEarlierPRPrecedesRetainedLaterCooldown(t *testin
 	// An unchanged tick does not prefetch another round or another successor.
 	schedulingGenerate(t, f, false)
 	roundGrant(t, f, 2, "hosted", 1, 1, 2, "reopen-earlier")
+	// The later PR's stated cooldown is the account's: the reopened earlier
+	// PR waits for it to end, then takes priority.
+	schedulingGenerate(t, f, false)
+	f.e.schedulingNow = func() time.Time { return due.Add(time.Millisecond) }
 	schedulingGenerate(t, f, true)
 	selectionNext(t, f, &refreshTestReader{})
 	earlier := schedulingLatest(t, f)

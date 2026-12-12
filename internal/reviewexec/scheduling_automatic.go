@@ -630,6 +630,32 @@ func hostedStaleRunSQL(o string) string {
 	return `(` + o + `.channel='hosted' AND ` + o + `.state IN ('active','uncertain') AND substr(` + o + `.updated_at,1,19)<substr(?,1,19))`
 }
 
+// hostedConfirmedRunningSQL matches a Hosted attempt, by the given id
+// expression, that CodeRabbit has visibly started: its check run or progress
+// comment for this attempt's own trigger is retained as activity evidence.
+// CodeRabbit counts a review against the plan's limit when it is triggered
+// (FireMUD 11 Dec 2026: reviews 62 minutes apart, each an hour after the
+// previous trigger), so a confirmed run has already claimed its slot. Up to
+// that point Hosted dispatch stays strictly serial, so the front of the queue
+// gets the slot on a one-per-hour plan; after it, the next PR may ask whether
+// another review can start (Ben, 12 Dec 2026).
+func hostedConfirmedRunningSQL(attempt string) string {
+	return `EXISTS(SELECT 1 FROM review_execution_attempts ca JOIN review_activity_evidence ce ON ce.attempt_id=ca.id WHERE ca.id=` + attempt + ` AND ca.state IN ('active','uncertain') AND ca.external_id<>'' AND json_valid(ce.body_json) AND json_extract(ce.body_json,'$.kind') IN ('hosted_check_observed','hosted_processing_observed') AND json_extract(ce.body_json,'$.trigger_id')=ca.external_id)`
+}
+
+// hostedLaneFreeRunSQL matches a live Hosted run, aliased o, that no longer
+// holds the Hosted lane: stale (one ? parameter) or confirmed running.
+func hostedLaneFreeRunSQL(o string) string {
+	return `(` + hostedStaleRunSQL(o) + ` OR (` + o + `.channel='hosted' AND ` + o + `.state IN ('active','uncertain') AND ` + hostedConfirmedRunningSQL(o+`.attempt_id`) + `))`
+}
+
+// hostedCooldownFloorSQL reports a stated CodeRabbit cooldown still running on
+// any Hosted request of the project (two ? parameters: project, now). The
+// limit belongs to the account, not the PR: without this floor each other PR
+// in the queue asked again and was told to wait (FireMUD 11 Dec 2026: two to
+// four wasted query pairs after every review).
+const hostedCooldownFloorSQL = `SELECT EXISTS(SELECT 1 FROM review_operations o JOIN review_operation_waits w ON w.operation_id=o.id WHERE o.project_id=? AND o.channel='hosted' AND o.state='queued' AND w.retry_not_before<>'' AND julianday(w.retry_not_before)>julianday(?))`
+
 func (e *Engine) coordinateAutomaticHosted(ctx context.Context, readers map[string]TargetReader) (bool, error) {
 	e.automaticMu.Lock()
 	defer e.automaticMu.Unlock()
@@ -737,12 +763,22 @@ func (e *Engine) planAutomaticProject(ctx context.Context, tx *sql.Tx, project, 
 			return nil, nil
 		}
 		providerBusy = account == ""
-	} else if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations r JOIN projects p ON p.id=? WHERE r.provider=? AND r.account=? AND r.action_class=? AND r.execution_ended_at='' AND r.repository_id=p.github_repository_id)`, project, capability.Provider, capability.Account, channel).Scan(&providerBusy); err != nil {
+	} else if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations r JOIN projects p ON p.id=? WHERE r.provider=? AND r.account=? AND r.action_class=? AND r.execution_ended_at='' AND r.repository_id=p.github_repository_id AND NOT `+hostedConfirmedRunningSQL("r.attempt_id")+`)`, project, capability.Provider, capability.Account, channel).Scan(&providerBusy); err != nil {
 		return nil, err
 	}
 	if providerBusy {
 		traceReason(ctx, "provider_lane_busy")
 		return nil, nil
+	}
+	if channel == "hosted" {
+		var cooling bool
+		if err = tx.QueryRowContext(ctx, hostedCooldownFloorSQL, project, e.sampleExecutionTime().UTC().Format(time.RFC3339Nano)).Scan(&cooling); err != nil {
+			return nil, err
+		}
+		if cooling {
+			traceReason(ctx, "hosted_cooldown_wait")
+			return nil, nil
+		}
 	}
 	c.Queue, err = orderedConfiguredQueue(ctx, tx, project, c)
 	if err != nil {
@@ -779,8 +815,10 @@ func (e *Engine) planAutomaticProject(ctx context.Context, tx *sql.Tx, project, 
 	// with no state change for hostedLaneStaleAfter (CodeRabbit dropped the
 	// trigger, FireController #135 on 8 Dec 2026) holds only its own PR: the
 	// lane moves on and the stuck-review alert covers that PR (Ben's rule).
+	// A Hosted run CodeRabbit has visibly started holds only its own PR too
+	// (hostedConfirmedRunningSQL).
 	staleBefore := e.sampleExecutionTime().UTC().Add(-hostedLaneStaleAfter).Format(time.RFC3339Nano)
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections WHERE project_id=? AND channel=? AND state IN('queued','selecting')) OR ?<>'cli' AND EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel=? AND state IN('preparing','posting','active','uncertain') AND NOT `+hostedStaleRunSQL("review_operations")+`)`, project, channel, channel, project, channel, staleBefore).Scan(&busy); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections WHERE project_id=? AND channel=? AND state IN('queued','selecting')) OR ?<>'cli' AND EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel=? AND state IN('preparing','posting','active','uncertain') AND NOT `+hostedLaneFreeRunSQL("review_operations")+`)`, project, channel, channel, project, channel, staleBefore).Scan(&busy); err != nil {
 		return nil, err
 	}
 	if busy {

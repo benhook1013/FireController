@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
@@ -42,11 +43,10 @@ func TestReservationScopeHostedPerRepositoryAndPending(t *testing.T) {
 	if before != attemptState(t, f, first) || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 2 {
 		t.Fatal("original active reservation changed")
 	}
-	// Physical constraints independently enforce both scopes, not just the
-	// transaction's precheck. Failed writes preserve the full original rows.
+	// The physical constraint independently enforces the exact target, not just
+	// the transaction's precheck. A failed write preserves the original rows.
 	reservations := snapshotTable(t, f, "review_execution_reservations")
 	for _, statement := range []string{
-		`UPDATE review_execution_reservations SET repository_id=801,pull_number=4 WHERE attempt_id=?`,
 		`UPDATE review_execution_reservations SET repository_id=801,account='different-account' WHERE attempt_id=?`,
 	} {
 		if _, err := f.store.DB().Exec(statement, second.ID); err == nil {
@@ -176,7 +176,7 @@ func TestReservationScopeMigrationPreservesActiveAndQueued(t *testing.T) {
 	if err = EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
-	if err = f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_execution'`).Scan(&version); err != nil || version != "12" {
+	if err = f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_execution'`).Scan(&version); err != nil || version != "13" {
 		t.Fatal(version, err)
 	}
 	if !reflect.DeepEqual(before, snapshot()) {
@@ -199,4 +199,29 @@ func TestReservationScopeMigrationPreservesActiveAndQueued(t *testing.T) {
 	if before["review_execution_reservations"] == snapshotTable(t, f, "review_execution_reservations") {
 		t.Fatal("queued work did not acquire independent Hosted reservation")
 	}
+}
+
+// A Hosted run CodeRabbit has confirmed running no longer holds the account's
+// repository reservation: the next PR may start and ask for allowance.
+func TestReservationScopeHostedConfirmedRunReleasesAccount(t *testing.T) {
+	f := newAttemptFixture(t)
+	f.configure(t, attemptProject, "test-capability", 0, false)
+	first := hostedAdmissionAttempt(t, f, "hosted-confirmed-first", "hosted", 1, attemptAnchor(attemptProject, 2))
+	var err error
+	first, err = f.e.Advance(t.Context(), attemptProject, first.ID, first.Revision, "active", "posted", "101")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := f.enqueue(t, attemptProject, "hosted-confirmed-next", "hosted", 4, 1)
+	_, err = f.e.StartAttempt(t.Context(), attemptProject, next.ID)
+	attemptCode(t, err, "review_busy")
+	now := time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+	if err = f.e.RecordActivityEvidence(t.Context(), attemptProject, first.ID, ActivityEvidence{AttemptID: first.ID, HeadSHA: strings.Repeat("a", 40), Kind: "hosted_check_observed", ObservedAt: now, TriggerID: "101", CheckRunID: 7, CheckStartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := f.e.pending(t.Context())
+	if err != nil || len(pending) != 1 || pending[0].ID != next.ID {
+		t.Fatalf("confirmed running review still hides the next PR: %+v %v", pending, err)
+	}
+	f.start(t, attemptProject, next)
 }

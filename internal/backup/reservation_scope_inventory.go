@@ -8,8 +8,8 @@ import (
 )
 
 // These guards preserve the reservation policy through backup and inactive
-// restore. Uniqueness must remain account-wide for CLI and repository-scoped
-// for Hosted, alongside the exact-target and attempt identities.
+// restore: exact-target and attempt identities. Schema twelve drops the
+// one-live-CLI-run account guard and thirteen the one-Hosted-run guard.
 func validateReservationScopeSchema(ctx context.Context, db sqlReader, version int) error {
 	type index struct {
 		name, origin string
@@ -34,7 +34,7 @@ func validateReservationScopeSchema(ctx context.Context, db sqlReader, version i
 		return err
 	}
 	// Schema twelve drops the one-live-CLI-run account guard.
-	if want := 4 - min(1, max(0, version-11)); len(indexes) != want {
+	if want := 4 - min(1, max(0, version-11)) - min(1, max(0, version-12)); len(indexes) != want {
 		return invalid()
 	}
 	seen := map[string]bool{}
@@ -47,7 +47,7 @@ func validateReservationScopeSchema(ctx context.Context, db sqlReader, version i
 			want, identity = "attempt_id", "attempt"
 		case x.origin == "c" && x.partial == 1 && x.name == "review_reservations_cli_account" && version < 12:
 			want, identity = "provider account action_class", "cli"
-		case x.origin == "c" && x.partial == 1 && x.name == "review_reservations_hosted_account_repository":
+		case x.origin == "c" && x.partial == 1 && x.name == "review_reservations_hosted_account_repository" && version < 13:
 			want, identity = "provider account repository_id action_class", "hosted"
 		default:
 			return invalid()

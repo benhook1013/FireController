@@ -64,6 +64,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		// Parallel CLI runs are bounded by admission accounting, not one slot.
 		`DROP INDEX review_reservations_cli_account`,
 		`CREATE INDEX review_reservations_cli_live ON review_execution_reservations(provider,account) WHERE action_class='cli' AND execution_ended_at=''`,
+	}, {
+		// A Hosted run CodeRabbit has confirmed running no longer holds the
+		// account, so the next PR may start; admission checks that, not one slot.
+		`DROP INDEX review_reservations_hosted_account_repository`,
+		`CREATE INDEX review_reservations_hosted_live ON review_execution_reservations(provider,account,repository_id) WHERE action_class='hosted'`,
 	}}, backfillExecutionSchema); err != nil {
 		return err
 	}

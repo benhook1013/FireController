@@ -13,8 +13,9 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
-// ActivityEvidence is private diagnostic evidence, never review admission,
-// completion, current liveness or a Hosted execution start time.
+// ActivityEvidence is private evidence, never review admission, completion,
+// current liveness or a Hosted execution start time. A Hosted signal bound to
+// its own trigger does release the Hosted lane (hostedConfirmedRunningSQL).
 type ActivityEvidence struct {
 	AttemptID        string `json:"attempt_id"`
 	HeadSHA          string `json:"head_sha"`

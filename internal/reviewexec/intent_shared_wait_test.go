@@ -66,16 +66,24 @@ func TestAutomaticIntentSharedWaitAvoidsDiscoveryAndExpires(t *testing.T) {
 	}
 }
 
-func TestAutomaticIntentHostedPRCooldownDoesNotBlockLaterDiscovery(t *testing.T) {
+// A stated CodeRabbit cooldown is the account's, not the PR's: asking on a
+// later PR before it ends only gets the same answer (FireMUD 11 Dec 2026), so
+// discovery waits for it and then moves on to the later PR (Ben, 12 Dec 2026).
+func TestAutomaticIntentHostedCooldownHoldsLaterDiscoveryUntilDue(t *testing.T) {
 	f := schedulingFixture(t)
 	r := f.enqueue(t, attemptProject, "front-local-cooldown", "hosted", 2, 1)
-	priorityCooldown(t, f, r, 2, time.Hour)
+	due := priorityCooldown(t, f, r, 2, time.Hour)
 	schedulingEnable(t, f, 0, true)
 	reader := &refreshTestReader{}
 	readers := map[string]TargetReader{"test-capability": reader}
 	worked, err := f.e.generateAutomaticHosted(t.Context(), readers)
+	if err != nil || worked || reader.calls.Load() != 0 {
+		t.Fatal("discovery during a stated cooldown", worked, err, reader.calls.Load())
+	}
+	f.e.schedulingNow = func() time.Time { return due.Add(time.Millisecond) }
+	worked, err = f.e.generateAutomaticHosted(t.Context(), readers)
 	if err != nil || !worked {
-		t.Fatal("PR-local wait blocked discovery", worked, err)
+		t.Fatal("ended cooldown still blocked discovery", worked, err)
 	}
 	worked, err = f.e.runNext(t.Context(), readers)
 	if err != nil || !worked || reader.calls.Load() == 0 {

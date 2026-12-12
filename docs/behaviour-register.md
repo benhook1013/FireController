@@ -101,3 +101,10 @@ Add an entry when Ben decides how something should behave. Keep it to: what the 
 - **Why:** FireController is generic: each project decides which of its branches matter, and a derived list would watch branches nobody chose.
 - **Origin:** Ben, 12 Dec 2026, after FireMUD develop broke unnoticed.
 - **Pinned by:** `internal/instancehealth/branch_ci_test.go`: `TestWatchedBranchCIAlertsOperators`.
+
+### B14 Hosted dispatch is serial until CodeRabbit confirms the run, then moves on
+
+- **Rule:** automatic Hosted dispatch starts nothing else until CodeRabbit has visibly started the current review (its check run or progress comment for that review's trigger), so the front PR gets the slot on a one-per-hour plan. Once it is confirmed running, the next PR in queue order may ask whether another review can start. A stated CodeRabbit cooldown on any Hosted request of the project holds the whole lane until it ends.
+- **Why:** paid and trial plans allow more than one review at a time; serial one-at-a-time reviews waste them, while a one-per-hour plan must not spam allowance queries.
+- **Origin:** Ben, 12 Dec 2026.
+- **Pinned by:** `internal/reviewexec/hosted_confirmed_running_test.go`: `TestHostedLaneStaysSerialUntilFrontRunIsConfirmed`, `TestHostedCooldownHoldsTheWholeLane`; `internal/reviewexec/reservation_scope_test.go`: `TestReservationScopeHostedConfirmedRunReleasesAccount`.
