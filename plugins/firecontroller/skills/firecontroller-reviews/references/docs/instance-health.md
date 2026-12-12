@@ -6,11 +6,11 @@ Status: implemented. The controller records instance-level problems, tells the o
 
 `instance_health_issues` is the one store for alerts. A row records only that a problem is open and who was told; the facts stay in their own stores (managed backup status, offsite and restore-proof mirror files, review operations, the boot record). There is at most one open row per kind and subject. A repeat bumps `last_seen_at` and `occurrences`, written only on a change or at most hourly. Resolved rows are kept for 90 days. The domain `instance_health` is part of [backups](backups.md) like any other domain.
 
-`instance_boots` keeps the last 50 starts of each instance with a clean-shutdown flag. `instance_health_settings` holds `operations_home_project_id` and `instance_operators` its operator workers.
+`instance_boots` keeps the last 50 recorded starts with their instance identities and clean-shutdown flags. The daemon records each start after opening the guarded store and before daemon schema setup or managed-backup validation. It records the startup phase as a fixed label and keeps it with the boot record. Failures before the guarded store can open remain visible through process logs and external readiness monitoring. `instance_health_settings` holds `operations_home_project_id` and `instance_operators` its operator workers.
 
 ## Detectors
 
-One daemon goroutine checks 30 seconds after start and then every 5 minutes, with bounded reads only. Shutdown joins it before storage closes, then marks the boot clean.
+One daemon goroutine checks 30 seconds after start and then every 5 minutes, with bounded reads only. An orderly shutdown joins it and the other workers before marking the boot clean and closing storage. Once startup can use the health and inbox schemas, the daemon checks the previous boot. The restart issue includes the last recorded phase if the previous boot stopped during startup.
 
 | Kind | Opens | Severity | Resolves |
 | --- | --- | --- | --- |
