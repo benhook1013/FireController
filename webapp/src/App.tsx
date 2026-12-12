@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } fr
 import type { FormEvent } from 'react';
 import { Link, NavLink, Route, Routes, matchPath, useBlocker, useLocation, useMatch, useNavigate, useParams, useSearchParams } from 'react-router';
 import { useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
-import { Api, ApiError, withBrowserCookieLock, type BrowserCookieLease } from './api';
+import { Api, ApiError, withBrowserCookieLock, type BrowserCookieLease, type BrowserProjectOption } from './api';
 import { WorkspaceContext, useWorkspace, signalFor, usePaging, Pager, ReadState, errorText } from './workspace';
 import type { Session } from './workspace';
 import { PublicSiteRouter } from './public-site';
@@ -28,6 +28,15 @@ const discardActionWarning = 'An action is still pending or its result is unknow
 
 export function leavesActionProject(projectId: string, pathname: string): boolean {
   return matchPath('/projects/:projectId/*', pathname)?.params.projectId !== projectId;
+}
+
+export function projectOptionLabels(projects: readonly BrowserProjectOption[]): string[] {
+  const counts = new Map<string, number>();
+  for (const project of projects) counts.set(project.name, (counts.get(project.name) ?? 0) + 1);
+  const labels = projects.map(project => counts.get(project.name) === 1 ? project.name : `${project.name} (${project.handle})`);
+  // A name can itself look like a disambiguated label. In that case put
+  // verified unique IDs first, where display names cannot create a collision.
+  return new Set(labels).size === labels.length ? labels : projects.map(project => `${project.id}: ${project.name}`);
 }
 
 export default function App() {
@@ -312,11 +321,12 @@ function PrivateApp() {
   const connected = session && routeProject === session.project.id;
   const visibleAppearance = connected ? appearance : undefined;
   const projects = connected ? session.api.browserSession?.projects ?? [] : [];
+  const projectLabels = projectOptionLabels(projects);
   useLayoutEffect(() => { applyPresentationRoot(document.documentElement, document, visibleAppearance); }, [visibleAppearance]);
   return <PresentationContext.Provider value={visibleAppearance}>
     <header className="mast"><div className="mast-inner"><Link className="brand" to={connected ? `/projects/${encodeURIComponent(session.project.id)}` : '/'}><Flame />{visibleAppearance?.brand_name ?? 'FireController'}</Link><span className="mast-label">{visibleAppearance?.tagline ?? 'Project workspace'}</span>
       {connected && projects.length > 1 && <label>Project <select aria-label="Switch project" value={session.project.id} disabled={switchBusy || disconnectBusy} onChange={event => void switchProject(event.target.value)}>
-        {projects.map(project => <option key={project.id} value={project.id}>{projects.some(other => other.id !== project.id && other.name === project.name) ? `${project.name} · ${project.handle}` : project.name}</option>)}
+        {projects.map((project, index) => <option key={project.id} value={project.id}>{projectLabels[index]}</option>)}
       </select></label>}</div></header>
     {switchNotice && <p className="notice" role="alert">{switchNotice}</p>}
     {connected ? <div inert={switchBusy || disconnectBusy}><Workspace key={session.nonce} session={session} metadataStatus={metadataStatus} reconnectProjectUpdates={reconnectProjectUpdates} selectWorker={selectWorker} disconnect={() => void disconnectProject()} fail={error => { if (terminal(error)) clear(errorText(error)); }} /></div>

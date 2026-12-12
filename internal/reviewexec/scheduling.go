@@ -173,7 +173,7 @@ func schedulingBasisRevisions(ctx context.Context, tx *sql.Tx, s schedulingRecor
 		}
 		hosted, cli = s.Revision, s.Revision
 		if len(event.HostedBasis) != 0 || len(event.CLIBasis) != 0 {
-			if json.Unmarshal(event.HostedBasis, &hosted) != nil || json.Unmarshal(event.CLIBasis, &cli) != nil || string(event.HostedBasis) == "null" || string(event.CLIBasis) == "null" || hosted < 1 || cli < 1 || hosted > s.Revision || cli > s.Revision {
+			if event.CLI == nil || json.Unmarshal(event.HostedBasis, &hosted) != nil || json.Unmarshal(event.CLIBasis, &cli) != nil || string(event.HostedBasis) == "null" || string(event.CLIBasis) == "null" || hosted < 1 || cli < 1 || hosted > s.Revision || cli > s.Revision {
 				return 0, 0, &automaticProjectStateError{schedulingUnavailable()}
 			}
 		}
