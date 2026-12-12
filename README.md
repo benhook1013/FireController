@@ -1,3 +1,3 @@
 # FireController plugin
 
-Generated from FireController 32193ba3fa9f47441983b78bec9b53c9144e89e6 by tools/release/package-clients.py build-plugin. Do not edit; see [installing the plugin](https://github.com/benhook1013/FireController/blob/develop/docs/plugin.md).
+Generated from FireController ada6a3785abf66c9fa37e43f6e1e2ffbbd8ec78e by tools/release/package-clients.py build-plugin. Do not edit; see [installing the plugin](https://github.com/benhook1013/FireController/blob/develop/docs/plugin.md).
