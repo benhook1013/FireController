@@ -49,6 +49,9 @@ def inventory(text):
     assert re.search(r'^      - develop$', header, re.M)
     assert re.search(r'^      - main$', header, re.M)
     assert '  pull_request:\n' in header
+    # Every job is a block mapping; a flow-style job ("extra: {...}") would
+    # hide from the split below, so any other line at job level is refused.
+    assert all(re.fullmatch(r'[\w-]+:', line) for line in re.findall(r'^  (\S.*)$', body, re.M)), 'jobs must be block mappings'
     blocks = re.split(r'^  ([\w-]+):\n', body, flags=re.M)
     jobs = dict(zip(blocks[1::2], blocks[2::2]))
     assert set(jobs) == {'changes', 'static', 'linux', 'qualification', 'native-smoke', 'validate'}
@@ -146,6 +149,7 @@ class SchedulingTests(unittest.TestCase):
             self.text.replace('    runs-on: ubuntu-latest\n', '    concurrency : shared\n    runs-on: ubuntu-latest\n', 1),
             self.text.replace('    runs-on: ${{ matrix.os }}\n', '    # runs-on: ${{ matrix.os }}\n    runs-on: ubuntu-latest\n', 1),
             self.text.replace('        shard:', '        exclude :\n          - shard: 0\n        shard:', 1),
+            self.text.replace('\n  validate:\n', "\n  extra: {runs-on: ubuntu-latest, steps: [{run: 'echo ok'}], concurrency: shared}\n  validate:\n", 1),
         ]
         for changed in mutations:
             self.assertNotEqual(changed, self.text, 'a mutation must change the workflow')
