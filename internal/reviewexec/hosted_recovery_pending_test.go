@@ -225,19 +225,11 @@ func TestPendingHostedRecoverySeparatesProjectAccountChannelAndFingerprint(t *te
 }
 
 func TestPendingHostedRecoveryRejectsDuplicateAndMalformedRetainedCandidates(t *testing.T) {
-	for _, damage := range []string{"duplicate", "configuration", "attempt-revision"} {
+	for _, damage := range []string{"configuration", "attempt-revision"} {
 		t.Run(damage, func(t *testing.T) {
 			f, a, _ := hostedRecoveryFixture(t)
 			a = pendingRecoveryAdvance(t, f, a, "uncertain", "interrupted", "")
 			switch damage {
-			case "duplicate":
-				// Simulate missing reservation integrity only in disposable SQLite.
-				// A second matching attempt must fail closed, never choose by ID.
-				r := f.enqueue(t, attemptProject, "synthetic-duplicate", "hosted", 4, 1)
-				second := "review_attempt_" + strings.Repeat("f", 32)
-				admissionSQL(t, f, `INSERT INTO review_execution_attempts(id,operation_id,project_id,provider,account,state,revision,anchor_json,intent,external_id) SELECT ?,?,project_id,provider,account,state,revision,anchor_json,intent,external_id FROM review_execution_attempts WHERE id=?`, second, r.ID, a.ID)
-				admissionSQL(t, f, `UPDATE review_execution_attempts SET anchor_json=json_set(anchor_json,'$.pull_number',4) WHERE id=?`, second)
-				admissionSQL(t, f, `UPDATE review_operations SET state='uncertain',attempt_id=? WHERE id=?`, second, r.ID)
 			case "configuration":
 				admissionSQL(t, f, `UPDATE review_execution_config SET body_json=body_json||' ' WHERE project_id=? AND revision=1`, attemptProject)
 			case "attempt-revision":
@@ -310,5 +302,22 @@ func TestPendingHostedRecoveryUsesOperationStateIndex(t *testing.T) {
 	}
 	if rows.Err() != nil || !indexed {
 		t.Fatal("candidate selection must use existing state index", rows.Err())
+	}
+}
+
+// Two issued Hosted reviews on different PRs of one repository run side by
+// side (Ben, 12 Dec 2026) and both stay observed. Until 12 Dec this was a
+// corruption refusal that stopped Hosted observation for the capability.
+func TestPendingHostedRecoveryKeepsTwoPRsOfOneRepository(t *testing.T) {
+	f, a, _ := hostedRecoveryFixture(t)
+	a = pendingRecoveryAdvance(t, f, a, "uncertain", "interrupted", "")
+	r := f.enqueue(t, attemptProject, "second-pr-same-repository", "hosted", 4, 1)
+	second := "review_attempt_" + strings.Repeat("f", 32)
+	admissionSQL(t, f, `INSERT INTO review_execution_attempts(id,operation_id,project_id,provider,account,state,revision,anchor_json,intent,external_id) SELECT ?,?,project_id,provider,account,state,revision,anchor_json,intent,external_id FROM review_execution_attempts WHERE id=?`, second, r.ID, a.ID)
+	admissionSQL(t, f, `UPDATE review_execution_attempts SET anchor_json=json_set(anchor_json,'$.pull_number',4) WHERE id=?`, second)
+	admissionSQL(t, f, `UPDATE review_operations SET state='uncertain',attempt_id=? WHERE id=?`, second, r.ID)
+	targets, err := f.e.PendingHostedRecoveries(t.Context(), "test-capability")
+	if err != nil || len(targets) != 2 || targets[0].AttemptID != a.ID || targets[1].AttemptID != second {
+		t.Fatal("second PR of one repository dropped from Hosted observation", targets, err)
 	}
 }

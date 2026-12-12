@@ -44,8 +44,9 @@ func (e *Engine) PendingHostedRecoveries(ctx context.Context, capabilityID strin
 	var result []HostedRecoveryCandidate
 	err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		// Admission bounds all pending work to 256. Read one extra row rather
-		// than silently dropping issued targets; repository multiplicity remains
-		// a corruption refusal, while independent repositories share a capability.
+		// than silently dropping issued targets; two issued attempts on one PR
+		// remain a corruption refusal. Several PRs of one repository run side by
+		// side once CodeRabbit confirms each (hostedConfirmedRunningSQL).
 		rows, err := tx.QueryContext(ctx, pendingHostedRecoverySQL, capability.Provider, capability.Account, capability.Fingerprint, capabilityID)
 		if err != nil {
 			return err
@@ -74,7 +75,8 @@ func (e *Engine) PendingHostedRecoveries(ctx context.Context, capabilityID strin
 		if len(candidates) > maxHostedRecoveryCandidates {
 			return hostedRecoveryUnavailable()
 		}
-		repositories := map[int64]bool{}
+		type target struct{ repository, pull int64 }
+		targets := map[target]bool{}
 		for _, candidate := range candidates {
 			a, err := readAttempt(ctx, tx, candidate.ProjectID, candidate.AttemptID)
 			if err != nil {
@@ -94,10 +96,10 @@ func (e *Engine) PendingHostedRecoveries(ctx context.Context, capabilityID strin
 			}
 			// Full anchor, intent and final-evidence checks remain owned by the
 			// subsequent ReadHostedRecovery call, using this exact target identity.
-			if a.Anchor == nil || !validEvidenceAnchor(*a.Anchor) || a.Anchor.PullNumber != o.PullNumber || a.Anchor.CandidateSHA != o.HeadSHA || repositories[a.Anchor.RepositoryID] {
+			if a.Anchor == nil || !validEvidenceAnchor(*a.Anchor) || a.Anchor.PullNumber != o.PullNumber || a.Anchor.CandidateSHA != o.HeadSHA || targets[target{a.Anchor.RepositoryID, a.Anchor.PullNumber}] {
 				return hostedRecoveryUnavailable()
 			}
-			repositories[a.Anchor.RepositoryID] = true
+			targets[target{a.Anchor.RepositoryID, a.Anchor.PullNumber}] = true
 			result = append(result, HostedRecoveryCandidate{ProjectID: candidate.ProjectID, OperationID: o.ID, AttemptID: candidate.AttemptID})
 		}
 		slices.SortFunc(result, func(a, b HostedRecoveryCandidate) int { return strings.Compare(a.AttemptID, b.AttemptID) })
