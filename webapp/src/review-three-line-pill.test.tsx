@@ -1020,5 +1020,9 @@ describe('queue position, provider retry, and current decisions are independent'
     expect(old).toContain('1 review to adjudicate');
     expect(old).not.toContain('26 findings to adjudicate');
     expect(markup([run], [], { ...adjudicating, closed: true }, position)).not.toContain('Next review waits for');
+    // The pending review uses the last round: nothing comes next (#142 CLI, 12 Dec 2026).
+    const last = markup([run], [], { ...adjudicating, used: adjudicating.maximum - 1 }, position);
+    expect(last).toContain('No further reviews');
+    expect(last).not.toContain('Next review waits for');
   });
 });

@@ -1026,10 +1026,16 @@ describe('truthful stored review presentation', () => {
     };
     const html = markup(<ReviewQueueView />, queue([child]), undefined, { fronts: stackedFronts() });
     const row = html.match(/<li id="review-pr-3"[\s\S]*?<\/li>/u)![0];
-    expect(row).toMatch(/aria-label="hosted current review state">[\s\S]*?>Waiting · #1<\/span>/u);
+    expect(row).toMatch(
+      /aria-label="hosted current review state"><span data-lane-label-tone="alert">[\s\S]*?>Stale parent · #1<\/span>/u,
+    );
     expect(row).toContain('#1’s base changed. It needs a restack before this PR can be reviewed.');
-    expect(row).not.toMatch(/aria-label="cli current review state">[\s\S]*?>Waiting · #1<\/span>[\s\S]*?aria-label/u);
     expect(row).not.toContain('Parent changed');
+    // Holds that have never happened keep the plain wait wording.
+    const draft = { ...child, stack_waits: [{ channel: 'hosted' as const, pull_number: 1, reason: 'pull_draft' }] };
+    const other = markup(<ReviewQueueView />, queue([draft]), undefined, { fronts: stackedFronts() });
+    expect(other).toContain('>Waiting · #1</span>');
+    expect(other).not.toContain('Stale parent');
   });
   it('keeps old CI and merge-ready facts from reading as current proof after the parent moves', () => {
     const observation = {

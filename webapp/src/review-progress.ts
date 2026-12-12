@@ -396,6 +396,13 @@ export function roundProgressStop(c?: ReviewRoundProgress): 'tapered' | 'exhaust
   if (c.closed) return 'closed';
 }
 
+// Whether the lane can still take a review beyond those already pending.
+export function roundProgressHasMore(c?: ReviewRoundProgress): boolean {
+  if (!c?.configured) return true;
+  if (roundProgressStop(c)) return false;
+  return c.maximum_unbounded || c.maximum - c.used - c.pending > 0;
+}
+
 export function roundProgressStopReason(c: ReviewRoundProgress): string | undefined {
   switch (roundProgressStop(c)) {
     case 'tapered':

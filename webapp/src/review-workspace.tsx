@@ -59,6 +59,7 @@ import './review-history.css';
 import { useReviewProgress, ReviewProgressView, type ReviewLaneTone } from './review-progress-view';
 import {
   roundProgressStop,
+  roundProgressHasMore,
   type HostedLaneHold,
   type ReviewActivityEvidence,
   type ReviewProgressItem,
@@ -2296,13 +2297,17 @@ function ReviewLane({
   const notScheduled = badge?.text === 'Not scheduled' ? notScheduledReason(channel, attempt, runs, head) : undefined;
   const waitingOn = badge === candidateBadge || badge === positionHint ? badge?.waitingOn : undefined;
   const stackWaitOn = stackBadge && badge === stackBadge ? stackBadge.waitingOn : undefined;
+  // Ben (12 Dec 2026): a parent with a stale base reads "Stale parent · #N" in
+  // the alert colour, apart from amber queue waits; other stack holds keep
+  // "Waiting · #N".
+  const staleParent = !!stackWaitOn && stackWait?.reason === 'parent_moved';
   const queueDetails = !historical && badge?.text === 'Queued' ? reviewQueueDescription(progress?.queue) : undefined;
   // "Waiting #N" is one state with one colour (parked amber, build spec
   // section 2), whichever path names the PR it waits on: a Hosted hold, a
   // queue position or a dependency hold.
   const waitingOnPull =
     !!waitingOnHosted ||
-    !!stackWaitOn ||
+    (!!stackWaitOn && !staleParent) ||
     (!!badge &&
       !notScheduled &&
       laneLabelText(badge.text, { waitingOn, parent: parentPullNumber }).startsWith('Waiting · #'));
@@ -2383,7 +2388,8 @@ function ReviewLane({
       : undefined;
   const currentObligation = !!ownAdjudication || (fixesDue ?? 0) > 0;
   const nextStatus =
-    blockedBy && ownAdjudication && !roundStop
+    // No "next review" when the pending ones already use the last rounds.
+    blockedBy && ownAdjudication && roundProgressHasMore(progress)
       ? `Next review waits for #${blockedBy}${channelName && !waitingForParent && !stackWaitOn ? ` ${channelName}` : ''}`
       : undefined;
   const providerRetry =
@@ -2425,7 +2431,9 @@ function ReviewLane({
                   text:
                     notScheduled?.text ??
                     (stackWaitOn
-                      ? laneLabelText(badge.text, { waitingOn: stackWaitOn })
+                      ? staleParent
+                        ? `Stale parent · #${stackWaitOn}`
+                        : laneLabelText(badge.text, { waitingOn: stackWaitOn })
                       : waitingOn
                         ? waitingLabel(waitingOn)
                         : queued && badge.text === 'Queued'
