@@ -28,7 +28,7 @@ ORDINARY_BUDGET_TESTS := $(REVIEW_TRANSFER_BUDGET_TEST)|$(REVIEW_OBSERVATION_BUD
 COHORT_INTEGRATION_TESTS := TestLifecycleBatchedCohortDoesNotCreditLateWatch|TestLifecycleBatchedCohortStopsPartnerAfterProviderLimit|TestLifecycleCohortRealProviderPublication|TestLifecycleMetadataPairActualProviderPublication|TestLifecycleMetadataQualificationActualProvider|TestLifecycleRequiredCIBatchActualPublication|TestLifecycleSuiteQualificationLimitPreservesCooldownAndEvidence|TestLifecycleSuiteQualificationUsesActualCredentialAndReservation
 ACTIONLINT ?= $(GO) run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
-.PHONY: check check-steps check-predeploy check-predeploy-steps test-predeploy test-changed workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-types browser-check browser-build smoke browser-smoke legacyimport migration-smoke source-converter-check offsite-smoke
+.PHONY: check check-steps check-predeploy check-predeploy-steps test-predeploy test-changed workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-types browser-check browser-build smoke browser-smoke browser-snapshot legacyimport migration-smoke source-converter-check offsite-smoke
 
 # Heavy local gates queue behind one machine-wide lock; see tools/ci/README.md#machine-lock.
 MACHINE_LOCK := python3 tools/ci/machine_lock.py run --
@@ -36,7 +36,7 @@ MACHINE_LOCK := python3 tools/ci/machine_lock.py run --
 check:
 	$(MACHINE_LOCK) $(MAKE) check-steps
 
-check-steps: workflow-check ci-selection-check browser-check fmt-check test docs-check source-converter-check
+check-steps: workflow-check ci-selection-check browser-check browser-snapshot fmt-check test docs-check source-converter-check
 
 # Lighter local gate before a deploy, run once on the integrated tree: race on the
 # packages changed since RACE_BASE except their slow tests, every other test without
@@ -75,9 +75,11 @@ test-predeploy:
 	$(MAKE) test-budgets
 	$(MAKE) vet
 
-# Quick check while developing: plain, cached tests of the packages changed since RACE_BASE.
+# Quick check while developing: plain, cached tests of the packages changed since RACE_BASE,
+# plus the PR row snapshot when webapp/ changed (committed or not).
 test-changed:
 	$(GO_TESTS) run --no-race --cache --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --retry-failed --changed-since '$(RACE_BASE)' --skip '$(ORDINARY_BUDGET_TESTS)'
+	@if [ -n "$$(git diff --name-only '$(RACE_BASE)' -- webapp; git ls-files --others --exclude-standard -- webapp)" ]; then $(MAKE) browser-snapshot; fi
 
 # Loopback-only tagged provider/publication fixtures are absent from ordinary race discovery.
 test-cohort-integration:
@@ -132,6 +134,11 @@ browser-check:
 
 browser-build:
 	npm --prefix webapp run build
+
+# Deterministic PR queue row snapshot (webapp/snapshot/). Not part of check-predeploy,
+# so it never holds up a deploy. UPDATE=1 rewrites the snapshot after an intended change.
+browser-snapshot:
+	npm --prefix webapp run snapshot -- $(if $(UPDATE),-u)
 
 # Explicit opt-in: actual packaged operator commands and rclone over loopback S3.
 # The default fixture is disposable; FC_TEST_S3_ENDPOINT can select local MinIO.

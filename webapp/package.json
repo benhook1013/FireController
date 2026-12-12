@@ -7,8 +7,9 @@
   },
   "scripts": {
     "dev": "vite",
-    "check": "prettier --check \"src/**/*.{ts,tsx,css}\" && tsc --noEmit && vitest run",
-    "format": "prettier --write \"src/**/*.{ts,tsx,css}\"",
+    "check": "prettier --check \"src/**/*.{ts,tsx,css}\" \"snapshot/**/*.tsx\" && tsc --noEmit && vitest run",
+    "snapshot": "vitest run --config vitest.snapshot.config.ts",
+    "format": "prettier --write \"src/**/*.{ts,tsx,css}\" \"snapshot/**/*.tsx\"",
     "build": "vite build && node scripts/restore-embed-placeholder.mjs"
   },
   "dependencies": {

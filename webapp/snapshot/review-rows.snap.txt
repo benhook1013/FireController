@@ -1,0 +1,65 @@
+## Review front, priority, queued lanes
+  heading: +01 | #1 Change 1 | Priority
+  strip: Review front | Based on develop | Required CI: Success {ok} | Merge: Ready {ok}
+  Hosted CodeRabbit [muted]: 0 runs | 1st in Hosted queue · 14m | 1 to 3 further reviews · Clean streak 0/2
+  CLI CodeRabbit [muted]: 0 runs | 1st in CLI queue · 14m | 1 to 3 further reviews · Clean streak 0/2
+
+## Review queue, CI pending, merge hooks
+  heading: +01 | #2 Change 2
+  strip: Review queue | Based on develop | CI pending {working} | Merge: Hooks {waiting}
+  Hosted CodeRabbit [muted]: 0 runs | 3rd in Hosted queue · 14m | 1 to 3 further reviews · Clean streak 0/2
+  CLI CodeRabbit [muted]: 0 runs | 3rd in CLI queue · 14m | 1 to 3 further reviews · Clean streak 0/2
+
+## Review closed, closed manually, CI failed, conflicts
+  heading: +01 | #3 Change 3
+  strip: Review closed | Based on develop | Required CI: Failure {bad} | Merge: Conflicts {bad}
+  Hosted CodeRabbit [ok]: 0 runs | Closed manually
+  CLI CodeRabbit [ok]: 0 runs | Closed manually
+
+## Rounds used up, auto-merge ready
+  heading: +01 | #4 Change 4
+  strip: Review closed | Based on develop | Required CI: Success {ok} | Auto-merge: Ready {ok}
+  Hosted CodeRabbit [ok]: 0 runs | Rounds used up
+  CLI CodeRabbit [ok]: 0 runs | Rounds used up
+
+## Auto-merge blocked, CI not required
+  heading: +01 | #5 Change 5
+  strip: Review queue | Based on develop | Required CI: None {none} | Auto-merge: Blocked {bad}
+  Hosted CodeRabbit [waiting]: 0 runs | Waiting for #1 Hosted | 2 to 4 more reviews · Clean streak 0/2
+  CLI CodeRabbit [waiting]: 0 runs | Waiting for #1 CLI | 2 to 4 more reviews · Clean streak 0/2
+
+## To adjudicate, next review waits
+  heading: +01 | #6 Change 6
+  strip: Review queue | Based on develop | Required CI: Success {ok} | Merge: Ready {ok}
+  Hosted CodeRabbit [waiting]: 0 runs | Waiting for #1 Hosted | 2 to 4 more reviews · Clean streak 0/2
+  CLI CodeRabbit [waiting]: 0 runs | 1 review to adjudicate | Next review waits for #1 CLI | 1 to 3 further reviews · Clean streak 0/2
+
+## To adjudicate, last round pending
+  heading: +01 | #7 Change 7
+  strip: Review queue | Based on develop | Required CI: Success {ok} | Merge: Ready {ok}
+  Hosted CodeRabbit [waiting]: 0 runs | Waiting for #1 Hosted | 2 to 4 more reviews · Clean streak 0/2
+  CLI CodeRabbit [waiting]: 0 runs | 1 review to adjudicate | Queued | No further reviews
+
+## Stale parent and stack wait
+  heading: +01 | #8 Change 8
+  strip: Review queue | Based on PR #1 | Required CI: Success {ok} | Merge: Ready {ok}
+  Hosted CodeRabbit [waiting]: 0 runs | Stale parent · #1 {alert} | 2 to 4 more reviews · Clean streak 0/2
+  CLI CodeRabbit [waiting]: 0 runs | Waiting · #1 {alert} | 2 to 4 more reviews · Clean streak 0/2
+
+## Waiting for #N Hosted
+  heading: +01 | #9 Change 9
+  strip: Review queue | Based on develop | Required CI: Success {ok} | Merge: Ready {ok}
+  Hosted CodeRabbit [waiting]: 0 runs | Waiting for #11 Hosted | 2 to 4 more reviews · Clean streak 0/2
+  CLI CodeRabbit [waiting]: 0 runs | Waiting for #1 CLI | 2 to 4 more reviews · Clean streak 0/2
+
+## Rounds used up with incoming findings
+  heading: +01 | #10 Change 10
+  strip: 2 incoming findings | Based on develop | Required CI: Success {ok} | Merge: Ready {ok}
+  Hosted CodeRabbit [ok]: 0 runs | Rounds used up
+  CLI CodeRabbit [ok]: 0 runs | Rounds used up
+
+## Rounds used up while the fronts read fails
+  heading: +01 | #11 Change 11
+  strip: Review closed | Based on develop | Required CI: Success {ok} | Merge: Ready {ok}
+  Hosted CodeRabbit [ok]: 0 runs | Rounds used up
+  CLI CodeRabbit [ok]: 0 runs | Rounds used up

@@ -122,7 +122,7 @@ jobs:
       - run: npm --prefix webapp ci --ignore-scripts --no-audit --no-fund
       - name: Vet all Go packages
         run: make vet
-      - run: make workflow-check ci-selection-check fmt-check docs-check source-converter-check browser-check browser-build
+      - run: make workflow-check ci-selection-check fmt-check docs-check source-converter-check browser-check browser-snapshot browser-build
       - name: Check the embedded browser build and its untracked output
         env:
           FC_REQUIRE_BROWSER_BUILD: "1"

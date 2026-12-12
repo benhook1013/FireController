@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "resolveJsonModule": true
   },
-  "include": ["src", "vite.config.ts"]
+  "include": ["src", "snapshot", "vite.config.ts", "vitest.snapshot.config.ts"]
 }
