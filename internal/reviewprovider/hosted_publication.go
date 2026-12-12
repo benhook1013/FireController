@@ -183,6 +183,11 @@ func publicationVisibleLines(body string) []string {
 	return lines
 }
 
+// Since 12 Dec 2026 (FireController #168, CodeRabbit's per-review plan) a
+// single-batch review body can carry a second marker of the same provider
+// attempt with a different publication ID. Both name this one review, so the
+// first publication ID is kept. Any other repeat (an identical copy, another
+// attempt, or a multi-batch marker) stays conflicting.
 func publicationBatchMarker(body string) (publicationBatch, bool, bool) {
 	var batch publicationBatch
 	found := false
@@ -191,13 +196,19 @@ func publicationBatchMarker(body string) (publicationBatch, bool, bool) {
 			continue
 		}
 		match := publicationMarker.FindStringSubmatch(line)
-		if match == nil || found {
+		if match == nil {
 			return batch, false, true
 		}
 		ordinal, _ := strconv.Atoi(match[3])
 		total, _ := strconv.Atoi(match[4])
 		if ordinal > total || total > 200 {
 			return batch, false, true
+		}
+		if found {
+			if match[1] == batch.publication || match[2] != batch.attempt || batch.total != 1 || total != 1 {
+				return batch, false, true
+			}
+			continue
 		}
 		batch = publicationBatch{match[1], match[2], ordinal, total}
 		found = true

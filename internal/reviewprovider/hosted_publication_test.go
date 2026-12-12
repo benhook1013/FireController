@@ -117,6 +117,34 @@ func TestHostedPublicationMissingAndUnattributableEvidenceNeverCompletes(t *test
 	}
 }
 
+// 12 Dec 2026 (FireController #168): CodeRabbit's per-review plan wrote two
+// single-batch markers of one attempt with different publication IDs.
+func TestHostedPublicationSecondMarkerOfSameAttempt(t *testing.T) {
+	const otherID = "0e6e4872-f530-4902-bb9f-3616a325cea8"
+	other := strings.Replace(publicationTestMarker(1, 1), publicationTestID, otherID, 1)
+	for name, tc := range map[string]struct {
+		body  string
+		found bool
+	}{
+		"second publication, same attempt":  {publicationTestMarker(1, 1) + "\n\n" + other, true},
+		"identical copy":                    {publicationTestMarker(1, 1) + "\n" + publicationTestMarker(1, 1), false},
+		"other attempt":                     {publicationTestMarker(1, 1) + "\n" + strings.Replace(other, publicationAttemptID, otherID, 1), false},
+		"multi-batch with second marker":    {publicationTestMarker(1, 2) + "\n" + strings.Replace(publicationTestMarker(1, 2), publicationTestID, otherID, 1), false},
+		"single batch then multi-batch one": {publicationTestMarker(1, 1) + "\n" + strings.Replace(publicationTestMarker(1, 2), publicationTestID, otherID, 1), false},
+	} {
+		batch, found, bad := publicationBatchMarker(tc.body)
+		if found != tc.found || bad == tc.found || tc.found && batch.publication != publicationTestID {
+			t.Fatal(name, batch, found, bad)
+		}
+	}
+	s, intent, poster, bot, earliest := publicationFixture(t)
+	s.Reviews[0].Body += "\n\n" + other
+	got, err := ResolveHostedPublication(s, intent, poster, bot, earliest)
+	if err != nil || got.State != "attributed" || got.PublicationID != publicationTestID {
+		t.Fatal("second marker of the same attempt blocked attribution", got.State, got.Reason, err)
+	}
+}
+
 func TestHostedPublicationMarkersMustBeCanonicalAndVisible(t *testing.T) {
 	for _, wrapper := range []struct {
 		name string
