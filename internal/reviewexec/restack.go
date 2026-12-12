@@ -173,8 +173,17 @@ func RestackConflict(project string, pull int64, head string) string {
 	return fmt.Sprintf("Review blocked by conflict: FireController tried to restack this PR onto %s and it conflicts in %s. Rebase it yourself and push; nothing was pushed for you.", base, strings.Join(record.outcome.Conflicts, ", "))
 }
 
+// restacksPaused stops every automatic restack push.
+const restacksPaused = true
+
 // RunRestacks attempts restacks for blocked stacked PRs until ctx ends.
 func (e *Engine) RunRestacks(ctx context.Context, diagnostics io.Writer) {
+	// Paused 12 Dec 2026: a rebase restack dropped three published commits
+	// from #163. Restacks resume once they merge instead of rebasing.
+	if restacksPaused {
+		unreadDiagnostic(diagnostics, "Auto-restack is paused; no restack will push.")
+		return
+	}
 	restacks.mu.Lock()
 	restackRunning.Store(len(e.restackers) > 0)
 	restacks.mu.Unlock()
