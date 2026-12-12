@@ -155,7 +155,7 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 				if err != nil {
 					return err
 				}
-				_, err = reviews.PublishSourceStatus(ctx, tx, core.Scope{ProjectID: target.project, PrincipalID: "service-lifecycle-sync"}, target.repository, pins, []reviews.SourceStatus{{Pull: display, Mergeability: mergeability, MergeStateStatus: mergeState, AutoMerge: sourceAutoMerge(pull)}})
+				_, err = reviews.PublishSourceStatus(ctx, tx, core.Scope{ProjectID: target.project, PrincipalID: "service-lifecycle-sync"}, target.repository, pins, []reviews.SourceStatus{{Pull: display, Mergeability: mergeability, MergeStateStatus: mergeState, AutoMerge: sourceAutoMerge(pull), AutoMergeObserved: true}})
 				if err == nil && display.State == "open" {
 					retired, retireErr := e.retireMovedAutomatic(ctx, tx, target.project, target.number, pull.HeadSHA, observedAt)
 					if err = retireErr; retired > 0 {
@@ -289,7 +289,7 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 			if err != nil || !bound {
 				return err
 			}
-			_, err = reviews.PublishSourceStatus(ctx, tx, core.Scope{ProjectID: target.project, PrincipalID: "service-lifecycle-sync"}, target.repository, target.pins, []reviews.SourceStatus{{Pull: display, CIState: ciState, Mergeability: mergeability, MergeStateStatus: mergeState, AutoMerge: sourceAutoMerge(pull)}})
+			_, err = reviews.PublishSourceStatus(ctx, tx, core.Scope{ProjectID: target.project, PrincipalID: "service-lifecycle-sync"}, target.repository, target.pins, []reviews.SourceStatus{{Pull: display, CIState: ciState, Mergeability: mergeability, MergeStateStatus: mergeState, AutoMerge: sourceAutoMerge(pull), AutoMergeObserved: true}})
 			if err != nil {
 				return err
 			}

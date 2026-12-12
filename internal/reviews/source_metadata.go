@@ -169,7 +169,7 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 				pull.Mergeability = status.Mergeability
 			}
 			pull.MergeStateStatus = status.MergeStateStatus
-			pull.autoMerge, pull.autoMergeObserved = status.AutoMerge, true
+			pull.autoMerge, pull.autoMergeObserved = status.AutoMerge, status.AutoMergeObserved
 			if status.CIState != "" {
 				pull.CIState = status.CIState
 			}

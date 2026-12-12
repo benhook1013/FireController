@@ -86,7 +86,7 @@ func publishSourceRefreshStatus(ctx context.Context, tx *sql.Tx, scope core.Scop
 	if mergeState == "" {
 		mergeState = "UNKNOWN"
 	}
-	status := reviews.SourceStatus{Pull: sourceDisplayPull(plan), Mergeability: mergeability, MergeStateStatus: mergeState, AutoMerge: sourceAutoMerge(plan.Pull)}
+	status := reviews.SourceStatus{Pull: sourceDisplayPull(plan), Mergeability: mergeability, MergeStateStatus: mergeState, AutoMerge: sourceAutoMerge(plan.Pull), AutoMergeObserved: true}
 	if ci != nil {
 		status.CIState = sourceCIQueueState(ci.State)
 	}

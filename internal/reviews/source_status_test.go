@@ -107,7 +107,7 @@ func TestSourceStatusAutoMergeKeepsEnabledTimeAndClears(t *testing.T) {
 		t.Helper()
 		pins := sourcePins(t, f, 1)
 		err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-			_, err := PublishSourceStatus(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: "service-lifecycle-sync"}, 701, pins, []SourceStatus{{Pull: sourcePull(1, p.Title), MergeStateStatus: "BLOCKED", AutoMerge: auto}})
+			_, err := PublishSourceStatus(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: "service-lifecycle-sync"}, 701, pins, []SourceStatus{{Pull: sourcePull(1, p.Title), MergeStateStatus: "BLOCKED", AutoMerge: auto, AutoMergeObserved: true}})
 			return err
 		})
 		if err != nil {
@@ -136,6 +136,17 @@ func TestSourceStatusAutoMergeKeepsEnabledTimeAndClears(t *testing.T) {
 	}
 	if got := read(); got == nil || *got != graphQL {
 		t.Fatal("a publication without provider status cleared auto-merge", got)
+	}
+	// Selection publishes status without reading auto-merge; it must not clear it.
+	pins := sourcePins(t, f, 1)
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := PublishSourceStatus(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: "service-lifecycle-sync"}, 701, pins, []SourceStatus{{Pull: sourcePull(1, p.Title)}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got == nil || *got != graphQL {
+		t.Fatal("a status publication that did not read auto-merge cleared it", got)
 	}
 	publish(nil)
 	if got := read(); got != nil {

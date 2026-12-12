@@ -19,8 +19,11 @@ type SourceStatus struct {
 	Mergeability     string
 	MergeStateStatus string
 	// AutoMerge is the observed auto-merge request; nil means none is enabled.
-	// Every status publication comes from a provider read that reports it.
-	AutoMerge *PullAutoMerge
+	// It replaces the retained request only when AutoMergeObserved is set:
+	// selection publishes PR facts from reads that do not carry it, and
+	// clearing on those wiped armed PRs after a restart (12 Dec 2026).
+	AutoMerge         *PullAutoMerge
+	AutoMergeObserved bool
 }
 
 // PublishSourceStatus shares source metadata's pre-I/O CAS, evidence retention
