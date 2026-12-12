@@ -30,26 +30,23 @@ type BranchCIReader interface {
 	ActionsRunsForHead(ctx context.Context, repository string, repositoryID int64, head string) (reviewprovider.ActionsHeadInventory, error)
 }
 
-// withoutWorkflowRunSuites drops the check runs of Actions runs that are not
-// the branch's own CI. GitHub files every workflow_run run under the default
-// branch head whatever triggered it, so a PR's publish callback failing would
-// otherwise read as that branch being red. GitHub-managed "dynamic" runs
-// (Automatic Dependency Submission) fail on registry rate limits such as Maven
-// Central's 429 (FireMUD develop, 12 Dec 2026). Neither kind breaks a PR based
-// on the branch.
-func withoutWorkflowRunSuites(inv reviewprovider.CIResultInventory, runs reviewprovider.ActionsHeadInventory) reviewprovider.CIResultInventory {
-	callback := map[int64]bool{}
+// ownChecks keeps only the check runs of the branch's own CI: Actions runs
+// triggered by a push to it. Everything else GitHub files under the head is
+// left out by construction, whatever its kind: workflow_run callbacks of PRs
+// (filed under the default branch head), GitHub-managed dynamic runs such as
+// Automatic Dependency Submission failing on a registry 429 (FireMUD develop,
+// 12 Dec 2026), other apps' check runs and any kind GitHub adds later.
+// Commit statuses stay: a project posts them on purpose.
+func ownChecks(inv reviewprovider.CIResultInventory, runs reviewprovider.ActionsHeadInventory) reviewprovider.CIResultInventory {
+	push := map[int64]bool{}
 	for _, r := range runs.Runs {
-		if r.Event == "workflow_run" || r.Event == "dynamic" {
-			callback[r.CheckSuiteID] = true
+		if r.Event == "push" {
+			push[r.CheckSuiteID] = true
 		}
-	}
-	if len(callback) == 0 {
-		return inv
 	}
 	checks := make([]reviewprovider.CICheckRun, 0, len(inv.Checks))
 	for _, c := range inv.Checks {
-		if !callback[c.SuiteID] {
+		if push[c.SuiteID] {
 			checks = append(checks, c)
 		}
 	}
@@ -155,7 +152,7 @@ func (m *Monitor) branchCI(ctx context.Context, now time.Time) finding {
 					f.keep[subject] = true
 					continue
 				}
-				v = verdictOf(withoutWorkflowRunSuites(inv, runs))
+				v = verdictOf(ownChecks(inv, runs))
 			}
 			key := w.ProjectID + "\x00" + branch
 			switch {

@@ -36,7 +36,7 @@ func (f *fakeBranches) CIResults(_ context.Context, _, head string) (reviewprovi
 }
 
 func checkRun(id int64, name, status, conclusion string, at time.Time) reviewprovider.CICheckRun {
-	return reviewprovider.CICheckRun{ID: id, Name: name, Status: status, Conclusion: conclusion, StartedAt: at, CompletedAt: at}
+	return reviewprovider.CICheckRun{ID: id, SuiteID: 1, Name: name, Status: status, Conclusion: conclusion, StartedAt: at, CompletedAt: at}
 }
 
 // A watched branch whose head CI is red opens one branch_ci_failed issue for
@@ -68,7 +68,11 @@ func TestWatchedBranchCIAlertsOperators(t *testing.T) {
 		red: {Checks: []reviewprovider.CICheckRun{checkRun(3, "Validation", "completed", "failure", t0), checkRun(4, "Validation", "completed", "success", t0.Add(time.Minute)), checkRun(5, "Lint", "completed", "cancelled", t0)},
 			Statuses: []reviewprovider.CICommitStatus{{ID: 6, Context: "Smoke Gate", State: "failure", UpdatedAt: t0}}},
 		redder: {Checks: []reviewprovider.CICheckRun{checkRun(7, "Validation", "in_progress", "", t0), checkRun(8, "Compile", "completed", "failure", t0)}},
-	}}
+	}, runs: map[string]reviewprovider.ActionsHeadInventory{}}
+	// Suite 1 is the branch's own push CI.
+	for _, head := range []string{red, redder} {
+		reader.runs[head] = reviewprovider.ActionsHeadInventory{Runs: []reviewprovider.ActionsHeadRun{{CheckSuiteID: 1, Event: "push"}}}
+	}
 	now := time.Now().UTC()
 	m := instancehealth.New(f.store, instancehealth.Config{DataDir: f.dir, Now: func() time.Time { return now }, LocalBackup: func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error) {
 		return backuphealth.LocalRecord{}, nil
@@ -117,16 +121,21 @@ func TestWatchedBranchCIAlertsOperators(t *testing.T) {
 	if got := branchIssues(); len(got) != 1 || got[subject+"/resolved"].State != "resolved" {
 		t.Fatal("green head left it open", got)
 	}
-	// A PR's workflow_run callback is filed under the default branch head;
-	// failed or still running, it leaves that head green.
+	// Only the branch's own push CI counts. A PR's workflow_run callback is
+	// filed under the default branch head; GitHub's dynamic Automatic
+	// Dependency Submission fails on registry 429s; another app or a run kind
+	// GitHub adds later is not the branch's CI either. Failed or still
+	// running, none of them makes the head red.
 	callback := strings.Repeat("e", 40)
 	push, publish := checkRun(9, "Validation", "completed", "success", t0), checkRun(10, "Resolve Exact Runtime Publication Source", "completed", "failure", t0)
 	running := checkRun(11, "Build Runtime Images", "in_progress", "", t0)
 	// GitHub's Automatic Dependency Submission hit Maven Central's 429.
 	submission := checkRun(12, "submit-gradle", "completed", "failure", t0)
-	push.SuiteID, publish.SuiteID, running.SuiteID, submission.SuiteID = 20, 21, 22, 23
-	reader.results[callback] = reviewprovider.CIResultInventory{Checks: []reviewprovider.CICheckRun{push, publish, running, submission}}
-	reader.runs = map[string]reviewprovider.ActionsHeadInventory{callback: {Runs: []reviewprovider.ActionsHeadRun{{CheckSuiteID: 20, Event: "push"}, {CheckSuiteID: 21, Event: "workflow_run"}, {CheckSuiteID: 22, Event: "workflow_run"}, {CheckSuiteID: 23, Event: "dynamic"}}}}
+	future := checkRun(13, "Something new", "completed", "failure", t0)
+	app := checkRun(14, "Another app", "completed", "failure", t0)
+	push.SuiteID, publish.SuiteID, running.SuiteID, submission.SuiteID, future.SuiteID, app.SuiteID = 20, 21, 22, 23, 24, 25
+	reader.results[callback] = reviewprovider.CIResultInventory{Checks: []reviewprovider.CICheckRun{push, publish, running, submission, future, app}}
+	reader.runs[callback] = reviewprovider.ActionsHeadInventory{Runs: []reviewprovider.ActionsHeadRun{{CheckSuiteID: 20, Event: "push"}, {CheckSuiteID: 21, Event: "workflow_run"}, {CheckSuiteID: 22, Event: "workflow_run"}, {CheckSuiteID: 23, Event: "dynamic"}, {CheckSuiteID: 24, Event: "some_future_event"}}}
 	reader.heads["develop"] = callback
 	_ = m.Check(t.Context())
 	if got := branchIssues(); len(got) != 1 || got[subject+"/resolved"].State != "resolved" {
