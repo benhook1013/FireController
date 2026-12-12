@@ -1185,6 +1185,15 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		if err := validateRetainedReviewLayout(ctx, db, definitions, "review_scheduling", "review_pull_scheduling", "review_automatic_selections"); err != nil {
 			return nil, err
 		}
+	} else {
+		// These names belong to the optional scheduling migration even
+		// before it runs. Restore must not accept a foreign occupant.
+		var occupied bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name) IN (
+			'review_scheduling','review_pull_scheduling','review_automatic_selections',
+			'review_automatic_selections_settled','review_automatic_selections_pull'))`).Scan(&occupied); err != nil || occupied {
+			return nil, schemaInventoryError(ctx)
+		}
 	}
 	for _, item := range []struct {
 		domain      string
