@@ -48,13 +48,9 @@ npm --prefix webapp ci --ignore-scripts --no-audit --no-fund
 make check build
 ```
 
-Use Node.js 22.22 or newer for development. `make check` type-checks the app and runs focused API/SSE tests alongside Go race/vet and documentation checks. `make build` regenerates `internal/webui/assets` and embeds them in `fcd`. CI rebuilds the assets and rejects tracked differences or new untracked output.
+Use Node.js 22.22 or newer for development. `make check` type-checks the app and runs focused API/SSE tests alongside Go race/vet and documentation checks. `make build` runs `make browser-build` to generate `internal/webui/assets` before embedding the browser in `fcd`. The output is not committed: only an empty `.gitkeep` is tracked, and the build restores it. CI builds and checks the embedded browser from the locked sources and builds it before native packaging. Renovate changes to the webapp manifests need no generated asset commit. Source maps and package manifests are not served. Bundled notices are available at `/third-party-licenses.txt`.
 
-Renovate cannot run the build, so the [Renovate browser assets workflow](../.github/workflows/renovate-browser-assets.yml) rebuilds assets when same-repository Renovate PRs change the webapp manifests. GitHub loads the `pull_request` workflow definition from the PR merge ref. The read-only build job checks out the event’s exact PR head SHA. The write job checks out the PR head branch, verifies its tip matches that SHA and commits only regular generated files or removals within `internal/webui/assets/`. It pushes with `RENOVATE_ASSETS_TOKEN`, a fine-grained token limited to this repository with contents write, so CI starts on the regenerated head. With the `GITHUB_TOKEN` fallback, a maintainer with write access must select **Approve workflows to run** on the PR for the regenerated head. Renovate ignores the asset commit when deciding whether it may rebase.
-
-Commit the generated index, fingerprinted JavaScript/CSS and bundled third-party licenses with their source changes. Source maps and package manifests are not served. Bundled notices are available at `/third-party-licenses.txt`.
-
-Committed assets allow direct `go build ./cmd/fcd` or `go install` without Node; these commands use the checked-in browser build rather than regenerating it. The development Vite proxy targets `127.0.0.1:8080`; Vite results do not substitute for embedded-service browser proof.
+A direct `go build ./cmd/fcd` or `go install` can compile without Node, but a binary built without browser output returns `503 browser_unavailable` on browser routes. Run `make browser-build` before compiling to embed the browser. The development Vite proxy targets `127.0.0.1:8080`; Vite results do not substitute for embedded-service browser proof.
 
 ## Proof and limits
 
