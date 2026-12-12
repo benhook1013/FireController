@@ -5,9 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/benhook1013/FireController/internal/core"
 	"slices"
 	"strconv"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func (e *Engine) validateHostedContinuation(ctx context.Context, tx *sql.Tx, c *hostedContinuation) error {
@@ -76,7 +77,18 @@ func (e *Engine) validateHostedContinuationWithCooldownRetention(ctx context.Con
 	if err != nil {
 		return err
 	}
-	if config.Paused || revision != c.Configuration {
+	if retainCooldown {
+		// A pause stops admission, not retention of an already observed
+		// cooldown. Recheck the full retained history before ignoring its bit.
+		config.Paused = false
+		compatible, err := compatibleQueuedConfiguration(ctx, tx, o, config, revision, a.Anchor.ParentPullNumber)
+		if err != nil {
+			return err
+		}
+		if !compatible {
+			return sourceHold("configuration_changed")
+		}
+	} else if config.Paused || revision != c.Configuration {
 		return sourceHold("configuration_changed")
 	}
 	policy, err := readPolicy(ctx, tx, c.Project)
@@ -236,6 +248,15 @@ func (e *Engine) continuationOwnsPull(ctx context.Context, tx *sql.Tx, project s
 		if err != nil {
 			return false, err
 		}
+		if r.State == "held" && r.OperationID == "" && r.Reason == "hosted_continuation_unavailable" {
+			// This hold is not retryable. Reserve only this pull until an
+			// independent guarded request or retained evidence supersedes it.
+			occupied, err := hostedContinuationSuperseded(ctx, tx, c, pull)
+			if err != nil {
+				return false, err
+			}
+			return !occupied, nil
+		}
 		if r.State != "queued" && r.State != "selecting" && !continuationSelectionWait(r) {
 			return false, nil
 		}
@@ -260,10 +281,6 @@ func retainedContinuationUnavailable(err error) bool {
 }
 
 func validateConfirmedHostedSettlement(ctx context.Context, tx *sql.Tx, a Attempt, o Operation) error {
-	external, err := strconv.ParseInt(a.ExternalID, 10, 64)
-	if err != nil || external <= 0 || strconv.FormatInt(external, 10) != a.ExternalID {
-		return hostedSettlementUnavailable()
-	}
 	var body string
 	if err := tx.QueryRowContext(ctx, `SELECT body_json FROM review_execution_config WHERE project_id=? AND revision=?`, o.ProjectID, o.ConfigurationRevision).Scan(&body); errors.Is(err, sql.ErrNoRows) {
 		return hostedSettlementUnavailable()
@@ -274,27 +291,42 @@ func validateConfirmedHostedSettlement(ctx context.Context, tx *sql.Tx, a Attemp
 	if len(body) > 32<<10 || json.Unmarshal([]byte(body), &original) != nil || validateConfigurationShape(original) != nil || encoded(original) != body || *original.ExpectedRevision != o.ConfigurationRevision-1 || original.Paused || !slices.Contains(original.Channels, "hosted") || !slices.Contains(original.Queue, o.PullNumber) {
 		return hostedSettlementUnavailable()
 	}
+	return validateHostedContinuationTrigger(ctx, tx, a, o, a.Revision, o.UpdatedAt)
+}
+
+// Validate only immutable trigger/admission history, so a snapshot can verify
+// a retained release without consulting current automation authorization.
+func validateHostedContinuationTrigger(ctx context.Context, tx *sql.Tx, a Attempt, o Operation, throughRevision int64, throughAt string) error {
+	external, err := strconv.ParseInt(a.ExternalID, 10, 64)
+	if err != nil || external <= 0 || strconv.FormatInt(external, 10) != a.ExternalID {
+		return hostedSettlementUnavailable()
+	}
 	var revision int64
 	var reason, confirmedExternal, recorded string
 	var admittedAt sql.NullString
 	// The first active transition must confirm this exact trigger; a later
 	// arbitrary active transition cannot repair an earlier unconfirmed action.
-	err = tx.QueryRowContext(ctx, `SELECT revision,reason,external_id,created_at,(SELECT created_at FROM review_execution_transitions WHERE attempt_id=? AND revision=2) FROM review_execution_transitions WHERE attempt_id=? AND state='active' ORDER BY revision LIMIT 1`, a.ID, a.ID).Scan(&revision, &reason, &confirmedExternal, &recorded, &admittedAt)
+	err = tx.QueryRowContext(ctx, `SELECT revision,reason,external_id,created_at,
+		(SELECT created_at FROM review_execution_transitions
+		 WHERE attempt_id=? AND revision=2 AND state='posting' AND reason='admitted' AND external_id='')
+		FROM review_execution_transitions WHERE attempt_id=? AND revision<=? AND state='active'
+		ORDER BY revision LIMIT 1`, a.ID, a.ID, throughRevision).Scan(&revision, &reason, &confirmedExternal, &recorded, &admittedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return hostedSettlementUnavailable()
 	} else if err != nil {
 		return err
 	}
-	if revision < 3 || revision > a.Revision || reason != "trigger_recorded" && reason != "trigger_posted" && reason != "trigger_recovered" {
+	if revision < 3 || revision > throughRevision || reason != "trigger_recorded" && reason != "trigger_posted" && reason != "trigger_recovered" {
 		return hostedSettlementUnavailable()
 	}
 	if confirmedExternal != a.ExternalID {
 		return hostedSettlementUnavailable()
 	}
 	at, valid := attemptRecordedTime(recorded)
-	created, createdOK := attemptRecordedTime(admittedAt.String)
-	current, currentOK := attemptRecordedTime(o.UpdatedAt)
-	if !admittedAt.Valid || !valid || !createdOK || !currentOK || at.Before(created) || at.After(current) {
+	admitted, admittedOK := attemptRecordedTime(admittedAt.String)
+	created, createdOK := attemptRecordedTime(o.CreatedAt)
+	current, currentOK := attemptRecordedTime(throughAt)
+	if !admittedAt.Valid || !valid || !admittedOK || !createdOK || !currentOK || admitted.Before(created) || at.Before(admitted) || at.After(current) {
 		return hostedSettlementUnavailable()
 	}
 	return nil

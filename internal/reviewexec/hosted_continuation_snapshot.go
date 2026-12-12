@@ -110,13 +110,20 @@ func ValidateHostedContinuationsSnapshot(ctx context.Context, tx *sql.Tx) error 
 		if err := validateContinuationAudit(ctx, tx, c); err != nil {
 			return err
 		}
-		var state, reason, external string
+		var state, reason, external, releasedAt string
 		var n int
-		if err = tx.QueryRowContext(ctx, `SELECT state,reason,external_id FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, c.Root, c.Revision).Scan(&state, &reason, &external); err != nil {
-			return err
+		if err = tx.QueryRowContext(ctx, `SELECT state,reason,external_id,created_at FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, c.Root, c.Revision).Scan(&state, &reason, &external, &releasedAt); err != nil {
+			return waitDependencyError(err)
 		}
 		if state != "failed" || reason != HostedFinishedIncompleteReason || external != a.ExternalID {
 			return waitUnavailable()
+		}
+		if err = validateHostedContinuationTrigger(ctx, tx, a, o, c.Revision, releasedAt); err != nil {
+			var failure *core.Error
+			if errors.As(err, &failure) && failure.Code == "review_settlement_unavailable" {
+				return waitUnavailable()
+			}
+			return err
 		}
 		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_hosted_continuations WHERE child_operation=?`, c.Operation).Scan(&n); err != nil {
 			return err
