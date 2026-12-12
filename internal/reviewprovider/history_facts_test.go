@@ -207,6 +207,7 @@ func TestValidateHistoryFactsSemanticCorruption(t *testing.T) {
 				changes["number"] = func(o map[string]any) { o["Number"] = 0 }
 				changes["number-bound"] = func(o map[string]any) { o["Number"] = 2147483648 }
 				changes["repository"] = func(o map[string]any) { o["RepositoryID"] = 0 }
+				changes["negative-head-repository"] = func(o map[string]any) { o["HeadRepositoryID"] = -1 }
 				changes["title"] = func(o map[string]any) { o["Title"] = " " }
 				changes["title-bound"] = func(o map[string]any) { o["Title"] = strings.Repeat("x", 4097) }
 				changes["state"] = func(o map[string]any) { o["State"] = "unknown" }
