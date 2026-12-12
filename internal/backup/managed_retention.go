@@ -74,13 +74,14 @@ func (m *Manager) retain(ctx context.Context) error {
 }
 
 func (m *Manager) retainObserved(ctx context.Context, outcome *managedRetentionOutcome) (result error) {
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
 	started := time.Now()
 	defer func() {
 		outcome.elapsed, outcome.result, outcome.contextErr = time.Since(started), result, ctx.Err()
 	}()
+	if err := checkContext(ctx); err != nil {
+		outcome.phase = "admission"
+		return err
+	}
 	for range 8 {
 		err := m.retainPass(ctx, outcome)
 		var unusable *unusableManagedKeeper
