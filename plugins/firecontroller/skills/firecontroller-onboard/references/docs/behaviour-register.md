@@ -76,9 +76,9 @@ Add an entry when Ben decides how something should behave. Keep it to: what the 
 
 ### B10 Auto-restack is silent unless a conflict blocks review
 
-- **Rule:** only the PR next in line on its lane (first in the selection walk still owing a review that the lane could review next, skipping the one under review and PRs held on their own work such as results to adjudicate) is restacked; PRs further up wait until they reach the front, so CI is not re-run up the whole stack. When that front waits on a stale ancestor (an earlier PR whose own base moved, even one owing no review itself), the ancestor is restacked instead, or the lane would never move. Stacked PRs whose parent moved or merged are rebased and pushed with a lease (never merged, never over someone else's commits; PRs under review, with pending fixes or freshly pushed are skipped). A clean restack sends nothing. Only a conflict (or a restack failing for an hour) on a PR whose review is blocked reaches its owner, through that PR's one `review_blocked` notice worded as a conflict, on the B02 schedule. Never a health issue or banner entry.
+- **Rule:** every queued PR whose parent moved or merged is restacked, parents first, while it still owes a review or a PR owing a review waits behind it. Stacked PRs whose parent moved or merged are rebased and pushed with a lease (never merged, never over someone else's commits; PRs under review, with pending fixes or freshly pushed are skipped). A clean restack sends nothing. Only a conflict (or a restack failing for an hour) on a PR whose review is blocked reaches its owner, through that PR's one `review_blocked` notice worded as a conflict, on the B02 schedule. Never a health issue or banner entry.
 - **Why:** Ben: it is a notice that review is blocked, not stack staleness; a PR that keeps changing must not spam its owner.
-- **Origin:** auto-restack commit (12 Dec 2026); front-only 62bfccee; stale-ancestor case after #167/#142 stalled behind #140/#163 (12 Dec 2026).
+- **Origin:** auto-restack commit (12 Dec 2026). The next-in-line-only rule (62bfccee, to spare CI on the runners then shared with FireMUD) stranded #140, #163 and #143 three ways the same day; Ben approved replacing it with restack-all on 12 Dec 2026 now that FC has its own runner pool (one CI run per stale slice).
 - **Pinned by:** `internal/reviewexec/restack_test.go`: `TestRestackOnlyAConflictBlocksTheOwner`; `internal/reviewworkspace/restack_test.go`.
 
 ### B11 A stale review request is replaced or reported, never silently rebound
@@ -101,3 +101,10 @@ Add an entry when Ben decides how something should behave. Keep it to: what the 
 - **Why:** FireController is generic: each project decides which of its branches matter, and a derived list would watch branches nobody chose.
 - **Origin:** Ben, 12 Dec 2026, after FireMUD develop broke unnoticed.
 - **Pinned by:** `internal/instancehealth/branch_ci_test.go`: `TestWatchedBranchCIAlertsOperators`.
+
+### B14 Hosted dispatch is serial until CodeRabbit confirms the run, then moves on
+
+- **Rule:** automatic Hosted dispatch starts nothing else until CodeRabbit has visibly started the current review (its check run or progress comment for that review's trigger), so the front PR gets the slot on a one-per-hour plan. Once it is confirmed running, the next PR in queue order may ask whether another review can start. A stated CodeRabbit cooldown on any Hosted request of the project holds the whole lane until it ends.
+- **Why:** paid and trial plans allow more than one review at a time; serial one-at-a-time reviews waste them, while a one-per-hour plan must not spam allowance queries.
+- **Origin:** Ben, 12 Dec 2026.
+- **Pinned by:** `internal/reviewexec/hosted_confirmed_running_test.go`: `TestHostedLaneStaysSerialUntilFrontRunIsConfirmed`, `TestHostedCooldownHoldsTheWholeLane`; `internal/reviewexec/reservation_scope_test.go`: `TestReservationScopeHostedConfirmedRunReleasesAccount`.
