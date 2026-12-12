@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -200,6 +201,40 @@ func restoreBundle(t *testing.T, f *restoreFixture) Summary {
 	}
 	return s
 }
+
+// cloneSealedBackupFixture copies a canonical test bundle before a case
+// edits it. No two cases share writable files or reseal a common source.
+func cloneSealedBackupFixture(t *testing.T, template Summary) Summary {
+	t.Helper()
+	destination := filepath.Join(t.TempDir(), filepath.Base(template.Path))
+	err := filepath.WalkDir(template.Path, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		relative, err := filepath.Rel(template.Path, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(destination, relative)
+		if entry.IsDir() {
+			return os.Mkdir(target, 0o700)
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("unexpected test bundle entry type: %s", relative)
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, body, 0o600)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	template.Path = destination
+	return template
+}
+
 func restoreTree(t *testing.T, dir string) map[string]string {
 	t.Helper()
 	out := map[string]string{}

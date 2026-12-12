@@ -260,7 +260,7 @@ func makeCompleteCLICapture(t *testing.T, workspace reviewworkspace.Workspace, r
 		stdout.Write(encoded)
 		stdout.WriteByte('\n')
 	}
-	return reviewprocess.Capture{Stdout: []byte(stdout.String()), ExitCode: 0, Started: true}
+	return reviewprocess.Capture{Stdout: []byte(stdout.String()), ExitCode: 0, Started: true, Exited: true}
 }
 
 func makeIncompleteCLICapture(t *testing.T, workspace reviewworkspace.Workspace) reviewprocess.Capture {
@@ -269,7 +269,7 @@ func makeIncompleteCLICapture(t *testing.T, workspace reviewworkspace.Workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return reviewprocess.Capture{Stdout: append(encoded, '\n'), ExitCode: 0, Started: true}
+	return reviewprocess.Capture{Stdout: append(encoded, '\n'), ExitCode: 0, Started: true, Exited: true}
 }
 
 func mustChangedFiles(t *testing.T, manager *reviewworkspace.Manager, workspace reviewworkspace.Workspace) []string {
@@ -286,6 +286,38 @@ func assertCoreErrorCode(t *testing.T, err error, code string) {
 	var failure *core.Error
 	if !errors.As(err, &failure) || failure.Code != code {
 		t.Fatalf("expected error %q, got %v", code, err)
+	}
+}
+
+func TestRetainCLICompleteOrdinaryRenameCoverage(t *testing.T) {
+	f := newCLIEvidenceFixture(t)
+	source := filepath.Join(filepath.Dir(f.storeDir), "fixture-source")
+	gitTestRun(t, source, "checkout", "--detach", f.baseSHA)
+	gitTestRun(t, source, "mv", "reviewed.txt", "renamed.txt")
+	gitTestRun(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "rename")
+	f.headSHA = gitTestOutput(t, source, "rev-parse", "HEAD")
+	cache, err := f.manager.CachePath(901)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitTestRun(t, cache, "fetch", "--no-tags", source, f.headSHA)
+	attempt, workspace := f.startAdmitted(t, 2)
+	if raw := mustChangedFiles(t, f.manager, workspace); len(raw) != 2 || raw[0] != "renamed.txt" || raw[1] != "reviewed.txt" {
+		t.Fatal("original raw comparison did not preserve both rename paths", raw)
+	}
+	if count, err := f.manager.ReviewFileCount(t.Context(), workspace); err != nil || count != 1 {
+		t.Fatal("a rename must count as one logical review path", count, err)
+	}
+	capture := makeCompleteCLICapture(t, workspace, []string{"renamed.txt"})
+	started, finished := time.Now().Add(-time.Second).UTC(), time.Now().UTC()
+	result, err := RetainCLI(t.Context(), f.captures, f.engine, f.manager, attempt, workspace, capture, started, finished)
+	if err != nil || !result.Complete || result.Outcome != "completed" || result.Reason != "capture_retained" {
+		t.Fatalf("complete logical rename coverage was not retained: %+v %v", result, err)
+	}
+	stored, err := f.engine.ReadReviewEvidence(t.Context(), f.scopeWithAccess(t, f.reader, false, "read"), result.Receipt.ID)
+	if err != nil || stored.Anchor != *attempt.Anchor || !stored.Capture.Review.Complete ||
+		len(stored.Capture.Review.ReviewedFiles) != 1 || stored.Capture.Review.ReviewedFiles[0] != "renamed.txt" {
+		t.Fatalf("retained rename coverage lost exact identity: %+v %v", stored.Anchor, err)
 	}
 }
 
@@ -348,7 +380,7 @@ func TestRetainCLIWorkspaceCaptureAndImmutableEvidence(t *testing.T) {
 		}
 	}
 	loadedCapture, captureReference, err := f.captures.Read(context.Background(), attempt.ID)
-	if err != nil || captureReference.ID != stored.Capture.CaptureID || captureReference.SHA256 != stored.Capture.CaptureSHA256 || string(loadedCapture.Capture.Stdout) != string(capture.Stdout) {
+	if err != nil || captureReference.ID != stored.Capture.CaptureID || captureReference.SHA256 != stored.Capture.CaptureSHA256 || !loadedCapture.Capture.Exited || string(loadedCapture.Capture.Stdout) != string(capture.Stdout) {
 		t.Fatal("private artifact does not match its journal reference", err)
 	}
 
@@ -444,6 +476,65 @@ func TestRetainCLIWithholdsCompleteCoverageOnCaptureOrWorkspaceMismatch(t *testi
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestRetainCLIWithholdsCompletionWithoutExitProof(t *testing.T) {
+	f := newCLIEvidenceFixture(t)
+	attempt, workspace := f.startAdmitted(t, 2)
+	capture := makeCompleteCLICapture(t, workspace, mustChangedFiles(t, f.manager, workspace))
+	capture.Exited = false
+	started, finished := time.Now().Add(-time.Second).UTC(), time.Now().UTC()
+	result, err := RetainCLI(t.Context(), f.captures, f.engine, f.manager, attempt, workspace, capture, started, finished)
+	if err != nil || result.Outcome != "uncertain" || result.Complete || result.Reason != "process_exit_unproven" {
+		t.Fatal("complete output without exit proof earned coverage", result, err)
+	}
+	stored, err := f.engine.ReadReviewEvidence(t.Context(), f.scopeWithAccess(t, f.reader, false, "read"), result.Receipt.ID)
+	if err != nil || stored.Capture.Review.Complete || len(stored.Capture.Review.Findings) != 1 {
+		t.Fatal("uncredited evidence lost its finding or gained coverage", stored, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(f.captures.root, attempt.ID+".json"))
+	if err != nil || !bytes.Contains(raw, []byte(`"version":2`)) || bytes.Contains(raw, []byte(`"exited"`)) {
+		t.Fatal("unproven capture did not retain the compatible v2 shape", err)
+	}
+	retained, reference, err := f.captures.Read(t.Context(), attempt.ID)
+	if err != nil || retained.Capture.Exited || reference.ID != stored.Capture.CaptureID || !bytes.Equal(retained.Capture.Stdout, capture.Stdout) {
+		t.Fatal("retained predecessor-shaped capture gained exit proof or lost output", err)
+	}
+	replayed, err := RetainCLI(t.Context(), f.captures, f.engine, f.manager, attempt, workspace, retained.Capture, retained.StartedAt, retained.FinishedAt)
+	if err != nil || replayed != result {
+		t.Fatal("replaying unproven evidence changed the result", replayed, err)
+	}
+}
+
+func TestRetainCLIReplaysExistingLegacyV2Completion(t *testing.T) {
+	f := newCLIEvidenceFixture(t)
+	attempt, workspace := f.startAdmitted(t, 2)
+	capture := makeCompleteCLICapture(t, workspace, mustChangedFiles(t, f.manager, workspace))
+	capture.Exited = false
+	started, finished := time.Now().Add(-time.Second).UTC(), time.Now().UTC()
+	ref, err := f.captures.Save(t.Context(), attempt.ID, CaptureRecord{Capture: capture, StartedAt: started, FinishedAt: finished})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := reviewprovider.ParseCLIReview(capture.Stdout, capture.ExitCode, reviewprovider.CLIContext{BaseBranch: workspace.ComparisonRef, WorkingDirectory: workspace.Directory})
+	if err != nil || !parsed.Complete {
+		t.Fatal("fixture is not a completed predecessor projection", err)
+	}
+	old, err := f.engine.RecordReviewEvidence(t.Context(), attempt.ProjectID, attempt.ID, reviewexec.ReviewEvidenceInput{
+		CaptureID: ref.ID, CaptureSHA256: ref.SHA256, CaptureBytes: ref.Bytes,
+		StartedAt: started.Format(time.RFC3339Nano), FinishedAt: finished.Format(time.RFC3339Nano),
+		ExpectedAnchor: *attempt.Anchor, Review: parsed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := RetainCLI(t.Context(), f.captures, f.engine, f.manager, attempt, workspace, capture, started, finished)
+	if err != nil || got.Receipt != old || got.Outcome != "completed" || !got.Complete || got.Reason != "capture_retained" {
+		t.Fatalf("legacy receipt did not replay unchanged: %+v (%v)", got, err)
+	}
+	if count := cliCount(t, f.store, `SELECT count(*) FROM events WHERE event_type='review.captured'`); count != 1 {
+		t.Fatal("replay recorded another capture", count)
 	}
 }
 
@@ -720,5 +811,26 @@ func TestRetainCLIDoesNotMaskLedgerConflictOrStorageFailure(t *testing.T) {
 				t.Fatal("nonvalidation failure was masked or changed state", err)
 			}
 		})
+	}
+}
+
+func TestInterruptedCLIWithProvenExitStaysIncompleteOnReplay(t *testing.T) {
+	f := newCLIEvidenceFixture(t)
+	attempt, workspace := f.startAdmitted(t, 2)
+	capture := makeCompleteCLICapture(t, workspace, mustChangedFiles(t, f.manager, workspace))
+	capture.Exited = true
+	capture.Interrupted = true
+	started, finished := time.Now().Add(-time.Second).UTC(), time.Now().UTC()
+	first, err := RetainCLI(t.Context(), f.captures, f.engine, f.manager, attempt, workspace, capture, started, finished)
+	if err != nil || first.Outcome != "uncertain" || first.Complete || first.Reason != "execution_interrupted" {
+		t.Fatal("interrupted result earned completed coverage", first, err)
+	}
+	retained, _, err := f.captures.Read(t.Context(), attempt.ID)
+	if err != nil || !retained.Capture.Started || !retained.Capture.Exited || !retained.Capture.Interrupted || !bytes.Equal(retained.Capture.Stdout, capture.Stdout) {
+		t.Fatal("durable capture lost original output, process proof, or interruption", err)
+	}
+	replayed, err := RetainCLI(t.Context(), f.captures, f.engine, f.manager, attempt, workspace, retained.Capture, retained.StartedAt, retained.FinishedAt)
+	if err != nil || replayed != first {
+		t.Fatal("replay changed interrupted capture", replayed, err)
 	}
 }

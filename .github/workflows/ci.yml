@@ -200,10 +200,21 @@ jobs:
         env:
           FC_ADMIN_PARENT_FIXTURE: ${{ runner.temp }}/admin-parent-fixture
         run: make smoke
+      - name: Install browser system dependencies
+        working-directory: webapp
+        timeout-minutes: 10
+        run: |
+          test -f /etc/apt/apt-mirrors.txt
+          printf '%s\tpriority:%s\n' \
+            'https://archive.ubuntu.com/ubuntu/' 1 \
+            'http://azure.archive.ubuntu.com/ubuntu/' 2 \
+            'https://security.ubuntu.com/ubuntu/' 3 \
+            | sudo tee /etc/apt/apt-mirrors.txt > /dev/null
+          npx --no-install playwright install-deps chromium
       - name: Install pinned Chromium
         working-directory: webapp
         timeout-minutes: 5
-        run: npx --no-install playwright install --with-deps chromium
+        run: npx --no-install playwright install chromium
       - name: Smoke embedded browser lifecycle
         timeout-minutes: 2
         run: make browser-smoke
@@ -286,6 +297,16 @@ jobs:
         env:
           FC_SMOKE_BIN_DIR: ${{ runner.temp }}/firecontroller-native-bin
         run: go test -v -tags=packaged_smoke -run '^TestPackagedSmoke$' -count=1 -timeout=60s ./tools/packagedsmoke
+      - name: Verify native sealed Git fetch
+        timeout-minutes: 2
+        run: |
+          git --version
+          go test -v -run '^TestVerifiedFetchScratchPublishesOnlyExactSealedClosure$/^closed$' -count=1 -timeout=60s ./internal/reviewworkspace
+          go test -v -run '^TestFetchScratchLeaseExcludesOtherManagersAndRetainsIdentity$' -count=1 -timeout=30s ./internal/reviewworkspace
+      - name: Verify native shared login lease
+        if: runner.os == 'macOS'
+        timeout-minutes: 2
+        run: go test -v -run '^TestSharedLoginLeaseReusableUnderRestrictiveUmask$' -count=1 -timeout=30s ./internal/reviewprocess
       - name: Smoke native upgrade binaries
         timeout-minutes: 2
         env:

@@ -207,9 +207,13 @@ func resolveReviewSource(ctx context.Context, engine *reviewexec.Engine, reads *
 // reading provider metadata or obtaining any channel's allowance.
 func prepareReviewWorkspace(ctx context.Context, fetch func(context.Context, int64, string, string, string, string) error, verify func(context.Context, reviewworkspace.Workspace) error, manager *reviewworkspace.Manager, credential string, current reviewexec.ExecutionContext, plan reviewexec.SourcePlan, attemptID string) (reviewworkspace.Workspace, int64, error) {
 	if err := fetch(ctx, current.RepositoryID, plan.Repository.FullName, plan.Pull.HeadSHA, plan.Pull.BaseSHA, credential); err != nil {
-		return reviewworkspace.Workspace{}, 0, reviewHold("source_unavailable")
+		reason := "source_unavailable"
+		if reviewworkspace.IsRetainedUnindexedPackLimit(err) {
+			reason = "source_cache_pack_limit"
+		}
+		return reviewworkspace.Workspace{}, 0, reviewHold(reason)
 	}
-	workspace, err := manager.Prepare(ctx, current.RepositoryID, attemptID, plan.Pull.HeadSHA, plan.Pull.BaseSHA)
+	workspace, err := manager.PrepareJournalAttempt(ctx, current.RepositoryID, attemptID, plan.Pull.HeadSHA, plan.Pull.BaseSHA)
 	if err != nil {
 		return reviewworkspace.Workspace{}, 0, reviewHold("workspace_unavailable")
 	}
@@ -220,11 +224,10 @@ func prepareReviewWorkspace(ctx context.Context, fetch func(context.Context, int
 	if err := verify(ctx, workspace); err != nil {
 		return reviewworkspace.Workspace{}, 0, reviewHold("workspace_changed")
 	}
-	paths, err := manager.ChangedFiles(ctx, workspace)
-	if err != nil || len(paths) == 0 {
+	count, err := manager.ReviewFileCount(ctx, workspace)
+	if err != nil || count <= 0 {
 		return reviewworkspace.Workspace{}, 0, reviewHold("comparison_unavailable")
 	}
-	count := int64(len(paths))
 	if ceiling := current.Policy.Policy.MaxReviewFiles; ceiling > 0 && count > ceiling {
 		return reviewworkspace.Workspace{}, 0, reviewHold("project_file_limit")
 	}

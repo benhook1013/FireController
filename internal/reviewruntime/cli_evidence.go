@@ -3,7 +3,6 @@ package reviewruntime
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -50,24 +49,45 @@ func RetainCLI(ctx context.Context, captures *CaptureStore, engine *reviewexec.E
 	}
 	if !capture.Started {
 		review.Outcome, review.Complete, reason = "failed", false, "process_not_started"
+	} else if capture.Interrupted {
+		review.Outcome, review.Complete, reason = "uncertain", false, "execution_interrupted"
 	}
+	exitUnproven := capture.Started && review.Outcome == "completed" && !capture.Exited
 	anchor := *attempt.Anchor
 	sourceMatches := anchor.CandidateSHA == workspace.CandidateSHA && anchor.BaseSHA == workspace.BaseSHA && anchor.MergeBaseSHA == workspace.MergeBaseSHA && anchor.PatchSHA256 == workspace.PatchSHA256 && anchor.Repository == workspace.RepositoryCanonical
 	if !sourceMatches {
 		review.Outcome, review.Complete, reason = "uncertain", false, "source_changed"
 	} else {
-		paths, sourceErr := manager.ChangedFiles(ctx, workspace)
+		var covered bool
+		var sourceErr error
+		if review.Complete {
+			covered, sourceErr = manager.CoversChangedFiles(ctx, workspace, review.ReviewedFiles)
+		} else {
+			_, sourceErr = manager.ChangedFiles(ctx, workspace)
+		}
 		if sourceErr != nil {
 			review.Outcome, review.Complete, reason = "uncertain", false, "source_unavailable"
-		} else if review.Complete {
-			reviewed := append([]string(nil), review.ReviewedFiles...)
-			slices.Sort(reviewed)
-			if len(paths) == 0 || !slices.Equal(paths, reviewed) {
-				review.Outcome, review.Complete, reason = "uncertain", false, "coverage_incomplete"
-			}
+		} else if review.Complete && !covered && !exitUnproven {
+			review.Outcome, review.Complete, reason = "uncertain", false, "coverage_incomplete"
 		}
 	}
 	input := reviewexec.ReviewEvidenceInput{CaptureID: reference.ID, CaptureSHA256: reference.SHA256, CaptureBytes: reference.Bytes, StartedAt: retained.StartedAt.Format(time.RFC3339Nano), FinishedAt: retained.FinishedAt.Format(time.RFC3339Nano), ExpectedAnchor: anchor, Review: review}
+	if exitUnproven && reason == "capture_retained" {
+		if review.Complete {
+			// Only the exact old projection may retrieve an already-retained
+			// receipt. Never admit a v2 completion as newly proven.
+			receipt, found, err := engine.ReplayCLIReviewEvidence(ctx, attempt.ProjectID, attempt.ID, input)
+			var failure *core.Error
+			if err != nil && (!errors.As(err, &failure) || failure.Code != "validation_failed") {
+				return CapturedCLI{}, err
+			}
+			if found {
+				return CapturedCLI{Receipt: receipt, Outcome: review.Outcome, Complete: true, Reason: reason}, nil
+			}
+		}
+		review.Outcome, review.Complete, reason = "uncertain", false, "process_exit_unproven"
+		input.Review = review
+	}
 	receipt, err := engine.RecordReviewEvidence(ctx, attempt.ProjectID, attempt.ID, input)
 	var failure *core.Error
 	if errors.As(err, &failure) && failure.Code == "validation_failed" {

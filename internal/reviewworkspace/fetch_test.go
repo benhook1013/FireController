@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -31,7 +33,10 @@ func TestFetchRetriesEmptyCacheWithoutDiscoveringParentRepository(t *testing.T) 
 	if err != nil {
 		t.Skip("controlled Git wrapper requires Python")
 	}
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	git := func(directory string, args ...string) string {
 		t.Helper()
 		command := exec.Command(executable, args...)
@@ -66,6 +71,7 @@ from pathlib import Path
 a=sys.argv[1:]
 with open(%q,'a') as log: log.write(json.dumps(a)+'\n')
 if 'init' in a and not Path(%q).exists():
+ Path(a[-1], 'setup-progress').touch()
  Path(%q).touch()
  sys.exit(91)
 if 'fetch' in a:
@@ -87,6 +93,9 @@ os.execv(%q,[%q]+a)
 	cache, _ := manager.CachePath(77)
 	if err := manager.Fetch(context.Background(), 77, "owner/repo", candidate, base, ""); !errors.Is(err, errMaterialize) {
 		t.Fatalf("injected initialization failure: %v", err)
+	}
+	if _, err := os.Stat(flag); err != nil {
+		t.Fatal("controlled init did not write its partial state")
 	}
 	entries, err := os.ReadDir(cache)
 	if err != nil || len(entries) != 0 {
@@ -116,16 +125,27 @@ os.execv(%q,[%q]+a)
 		if json.Unmarshal([]byte(line), &args) != nil {
 			t.Fatal("invalid controlled Git log")
 		}
-		if suffixAfter(args, "init") == nil && !containsSequence(args, []string{"--git-dir=" + cache}) {
-			t.Fatalf("cache command allowed parent discovery: %q", args)
+		root := filepath.Dir(filepath.Dir(cache))
+		dirs, command := fetchTestGitDirOptions(t, args)
+		if command[0] == "init" {
+			assertFetchOwnedInit(t, args, dirs, command, root, cache)
+		} else {
+			assertFetchOwnedGitDir(t, args, root, cache)
 		}
 	}
 }
 
+const syntheticFetchToken = "operator-private-token"
+
 type fetchFixture struct {
-	manager           *Manager
-	root, log, envlog string
-	candidate, base   string
+	manager         *Manager
+	root, log       string
+	candidate, base string
+}
+
+// shellQuoteFetchFixture preserves the stock executable's path as one shell word.
+func shellQuoteFetchFixture(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'"'"'`) + "'"
 }
 
 func newFetchFixture(t *testing.T, behavior string) fetchFixture {
@@ -133,55 +153,134 @@ func newFetchFixture(t *testing.T, behavior string) fetchFixture {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake Git scripts require a Unix shell")
 	}
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	gitPath := filepath.Join(dir, "fake-git")
 	log := filepath.Join(dir, "args.log")
-	envlog := filepath.Join(dir, "environment.log")
-	script := fmt.Sprintf(`printf 'CALL' >> %q
-for arg do printf '|%%s' "$arg" >> %q; done
-printf '\n' >> %q
-printf '%%s|%%s|%%s\n' "${GIT_CONFIG_COUNT-unset}" "${GIT_CONFIG_KEY_0-unset}" "${GIT_CONFIG_VALUE_0-unset}" >> %q
-case "$*" in
-  *"init --bare"*) for cache do :; done; mkdir -p "$cache/objects" ;;
-  *"rev-parse --is-bare-repository"*) printf 'true\n' ;;
-  *"rev-parse --verify %s^{commit}"*) printf '%%s\n' %q ;;
-  *"rev-parse --verify %s^{commit}"*) printf '%%s\n' %q ;;
-  *"fetch --no-tags"*) %s ;;
-esac
-`, log, log, log, envlog, fetchCandidate, fetchCandidate, fetchBase, fetchBase, behavior)
+	stock, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("stock Git unavailable")
+	}
+	source := filepath.Join(dir, "source")
+	fetchFixtureGit(t, dir, "init", "--quiet", "--template=", source)
+	file := filepath.Join(source, "content.txt")
+	if err := os.WriteFile(file, []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fetchFixtureGit(t, source, "add", "content.txt")
+	fetchFixtureGit(t, source, "commit", "--quiet", "-m", "base")
+	base := fetchFixtureGit(t, source, "rev-parse", "HEAD")
+	if err := os.WriteFile(file, []byte("candidate\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fetchFixtureGit(t, source, "commit", "--quiet", "-am", "candidate")
+	candidate := fetchFixtureGit(t, source, "rev-parse", "HEAD")
+	encodedFixture := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + syntheticFetchToken))
+	wantAuth := "Authorization: Basic " + encodedFixture
+	fetchedCandidate, fetchPrefix, fetchSuffix := candidate, "exec ", ""
+	if behavior == "base-only" {
+		fetchedCandidate, behavior, fetchPrefix = base, "", ""
+		fetchSuffix = "\n  : > " + shellQuoteFetchFixture(filepath.Join(dir, "base-only-transferred"))
+	}
+	script := fmt.Sprintf(`auth=unexpected
+if [ "${GIT_CONFIG_COUNT-unset}|${GIT_CONFIG_KEY_0-unset}|${GIT_CONFIG_VALUE_0-unset}" = "unset|unset|unset" ]; then
+  auth=absent
+elif [ "${GIT_CONFIG_COUNT-unset}" = 1 ] && [ "${GIT_CONFIG_KEY_0-unset}" = http.extraHeader ] && [ "${GIT_CONFIG_VALUE_0-unset}" = %q ]; then
+  auth=synthetic
+fi
+(
+  argc=$#
+  for arg do
+    case "$arg" in *%q*|*%q*|"Authorization:"*|http.extraHeader=Authorization:*) set -- "$@" '[redacted]' ;; *) set -- "$@" "$arg" ;; esac
+  done
+  shift "$argc"
+  printf '%%s\000' CALL "$auth" "$(pwd -P)" "$argc" "$@"
+) >> %s
+argc=$#
+i=0
+found_fetch=false
+for arg do
+  if [ "$arg" = fetch ]; then
+    found_fetch=true
+    break
+  fi
+  set -- "$@" "$arg"
+  i=$((i+1))
+done
+if "$found_fetch"; then
+  [ "$((argc-i))" -eq 8 ] || exit 92
+  (
+    shift "$i"
+    [ "$1" = fetch ] && [ "$2" = --no-tags ] && [ "$3" = --no-recurse-submodules ] &&
+    [ "$4" = --no-write-fetch-head ] && [ "$5" = -- ] &&
+    { [ "$6" = https://github.com/owner/repo.git ] || [ "$6" = https://github.com/org_name/re.po.git ]; } &&
+    [ "$7" = %q ] && [ "$8" = %q ]
+  ) || exit 92
+  %s
+  shift "$argc"
+  %s%s -c protocol.file.allow=always -c fetch.unpackLimit=1 -c pack.writeReverseIndex=false "$@" fetch --no-tags --no-recurse-submodules --no-write-fetch-head -- %s %q %q%s
+  exit 0
+fi
+shift "$argc"
+for arg do
+  case "$arg" in *://*) exit 93 ;; esac
+done
+exec %s "$@"
+`, wantAuth, syntheticFetchToken, encodedFixture, shellQuoteFetchFixture(log), candidate, base, behavior, fetchPrefix, shellQuoteFetchFixture(stock), shellQuoteFetchFixture(source), fetchedCandidate, base, fetchSuffix, shellQuoteFetchFixture(stock))
 	if err := os.WriteFile(gitPath, []byte("#!/bin/sh\nset -eu\n"+script+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	root := filepath.Join(dir, "private-data")
+	root := filepath.Join(dir, "private-data|Authorization-fixture")
 	manager, err := New(root, gitPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return fetchFixture{manager: manager, root: root, log: log, envlog: envlog, candidate: fetchCandidate, base: fetchBase}
+	return fetchFixture{manager: manager, root: root, log: log, candidate: candidate, base: base}
 }
 
 func (f fetchFixture) fetch(ctx context.Context, repositoryID int64, repo, candidate, base, token string) error {
 	return f.manager.Fetch(ctx, repositoryID, repo, candidate, base, token)
 }
 
-func (f fetchFixture) calls(t *testing.T) [][]string {
+type fetchCallRecord struct {
+	auth string
+	dir  string
+	args []string
+}
+
+func (f fetchFixture) callRecords(t *testing.T) []fetchCallRecord {
 	t.Helper()
 	raw, err := os.ReadFile(f.log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var result [][]string
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		if line == "" {
-			continue
+	if len(raw) == 0 || raw[len(raw)-1] != 0 {
+		t.Fatal("truncated private fake-git record")
+	}
+	var result []fetchCallRecord
+	for fields := strings.Split(string(raw[:len(raw)-1]), "\x00"); len(fields) != 0; {
+		if len(fields) < 4 || fields[0] != "CALL" {
+			t.Fatal("bad private fake-git record")
 		}
-		fields := strings.Split(line, "|")
-		if len(fields) < 1 || fields[0] != "CALL" {
-			t.Fatalf("bad private fake-git record %q", line)
+		argc, err := strconv.Atoi(fields[3])
+		if err != nil || argc < 0 || argc > len(fields)-4 {
+			t.Fatal("bad private fake-git argument count")
 		}
-		result = append(result, fields[1:])
+		result = append(result, fetchCallRecord{auth: fields[1], dir: fields[2], args: fields[4 : 4+argc : 4+argc]})
+		fields = fields[4+argc:]
 	}
 	return result
+}
+
+func (f fetchFixture) calls(t *testing.T) [][]string {
+	t.Helper()
+	var args [][]string
+	for _, call := range f.callRecords(t) {
+		args = append(args, call.args)
+	}
+	return args
 }
 
 func TestFetchUsesFixedURLPinnedObjectsAndPrivateTokenEnvironment(t *testing.T) {
@@ -189,58 +288,71 @@ func TestFetchUsesFixedURLPinnedObjectsAndPrivateTokenEnvironment(t *testing.T) 
 	t.Setenv("GIT_CONFIG_KEY_0", "ambient.key")
 	t.Setenv("GIT_CONFIG_VALUE_0", "ambient-secret")
 	f := newFetchFixture(t, ":")
-	const token = "operator-private-token"
+	const token = syntheticFetchToken
 	if err := f.fetch(context.Background(), 41, "owner/repo", f.candidate, f.base, token); err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	calls := f.calls(t)
-	var initCall, fetchCall []string
-	for _, call := range calls {
-		joined := strings.Join(call, " ")
-		if strings.Contains(joined, " init ") {
-			initCall = call
-		}
-		if strings.Contains(joined, " fetch ") {
-			fetchCall = call
-		}
-	}
-	if len(initCall) == 0 || len(fetchCall) == 0 {
-		t.Fatalf("missing init/fetch commands: %#v", calls)
-	}
+	records := f.callRecords(t)
+	cache := filepath.Join(f.root, "repositories", "41.git")
+	var fetchCall []string
+	var fetchRecord fetchCallRecord
+	var scratch string
+	initTargets := make(map[string]int)
 	configPrefix := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "credential.helper=", "-c", "http.followRedirects=false"}
-	for _, call := range calls {
+	for _, record := range records {
+		call := record.args
 		if !hasPrefix(call, configPrefix) {
 			t.Fatalf("Git command omitted fixed isolation config: %q", call)
 		}
-		if suffixAfter(call, "init") == nil && !containsSequence(call, []string{"--git-dir=" + filepath.Join(f.root, "repositories", "41.git")}) {
-			t.Fatalf("cache command omitted exact Git directory: %q", call)
+		dirs, command := fetchTestGitDirOptions(t, call)
+		if command[0] == "init" {
+			initTargets[assertFetchOwnedInit(t, call, dirs, command, f.root, cache)]++
+			continue
+		}
+		dir := assertFetchOwnedGitDir(t, call, f.root, cache)
+		if command[0] == "fetch" {
+			if fetchCall != nil {
+				t.Fatalf("unexpected second fetch: %q", call)
+			}
+			fetchCall, scratch, fetchRecord = command, dir, record
 		}
 	}
-	if !equalStrings(suffixAfter(initCall, "init"), []string{"init", "--bare", "--template=", "--", filepath.Join(f.root, "repositories", "41.git")}) {
-		t.Fatalf("unexpected cache init args: %q", initCall)
+	if fetchCall == nil || len(initTargets) != 2 || initTargets[cache] != 0 || initTargets[scratch] != 1 {
+		t.Fatalf("expected a staged cache init and a separate fetched scratch init: %v, fetch=%q", initTargets, fetchCall)
 	}
 	want := []string{"fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", "https://github.com/owner/repo.git", f.candidate, f.base}
-	if !equalStrings(suffixAfter(fetchCall, "fetch"), want) {
+	if !equalStrings(fetchCall, want) {
 		t.Fatalf("fetch vector omitted or changed pinned inputs: %q", fetchCall)
 	}
-	for _, call := range calls {
-		if strings.Contains(strings.Join(call, " "), token) || strings.Contains(strings.Join(call, " "), "Authorization") {
+	for _, record := range records {
+		call := record.args
+		if containsSequence(call, []string{"[redacted]"}) {
 			t.Fatal("token or authorization was passed in argv")
 		}
 	}
-	if len(calls) < 5 {
-		t.Fatalf("expected init, bare check, fetch and two object checks; got %d", len(calls))
+	if len(records) < 5 {
+		t.Fatalf("expected init, bare check, fetch and two object checks; got %d", len(records))
 	}
-	env, err := os.ReadFile(f.envlog)
-	if err != nil {
-		t.Fatal(err)
+	// Fetch has already removed its scratch child; resolve its surviving root.
+	rootDir, err := filepath.EvalSymlinks(f.root)
+	scratchRelative, relErr := filepath.Rel(f.root, scratch)
+	if err != nil || relErr != nil || fetchRecord.dir != filepath.Join(rootDir, scratchRelative) || fetchRecord.auth != "synthetic" {
+		t.Fatal("the pinned scratch fetch did not receive its isolated synthetic authorization configuration")
 	}
-	wantValue := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
-	if !strings.Contains(string(env), "1|http.extraHeader|"+wantValue) || strings.Contains(string(env), "ambient-secret") {
-		t.Fatalf("token environment not isolated: %q", env)
+	for _, record := range records {
+		_, command := fetchTestGitDirOptions(t, record.args)
+		wantAuth := "absent"
+		if command[0] == "fetch" {
+			wantAuth = "synthetic"
+		}
+		if record.auth != wantAuth {
+			t.Fatalf("unexpected authorization class for %s: %s", command[0], record.auth)
+		}
 	}
-	if _, err := os.Stat(filepath.Join(f.root, "repositories", "41.git", "config")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("fake test unexpectedly wrote a Git config file: %v", err)
+	encodedToken := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	if data, err := os.ReadFile(filepath.Join(f.root, "repositories", "41.git", "config")); err != nil ||
+		strings.Contains(string(data), token) || strings.Contains(string(data), encodedToken) || strings.Contains(string(data), "github.com") {
+		t.Fatalf("stock Git persisted credentials or a remote: %v", err)
 	}
 	info, err := os.Stat(filepath.Join(f.root, "repositories", "41.git"))
 	if err != nil || runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
@@ -267,16 +379,9 @@ func TestFetchPublicModeNoTokenAndExistingCacheReuse(t *testing.T) {
 			t.Fatalf("existing bare cache reinitialized: %q", call)
 		}
 	}
-	env, err := os.ReadFile(f.envlog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, line := range strings.Split(strings.TrimSpace(string(env)), "\n") {
-		if line == "" {
-			continue
-		}
-		if line != "unset|unset|unset" {
-			t.Fatalf("public fetch received token config: %q", line)
+	for _, record := range f.callRecords(t) {
+		if record.auth != "absent" {
+			t.Fatal("public fetch received authorization configuration")
 		}
 	}
 }
@@ -316,7 +421,7 @@ func TestFetchValidationDoesNotTouchCacheOrRunGit(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := f.fetch(canceled, 70, "owner/repo", f.candidate, f.base, ""); !errors.Is(err, errMaterialize) {
+	if err := f.fetch(canceled, 70, "owner/repo", f.candidate, f.base, ""); !errors.Is(err, errMaterialize) || !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-canceled fetch result: %v", err)
 	}
 	entries, err = os.ReadDir(filepath.Join(f.root, "repositories"))
@@ -400,43 +505,197 @@ func TestFetchRejectsNonBareAndSymlinkCacheWithoutReplacing(t *testing.T) {
 	}
 }
 
-func TestFetchVerifiesExactFetchedCommitsWithoutFallback(t *testing.T) {
-	f := newFetchFixture(t, ":")
-	// The fake Git reports the right cache state but an unexpected object for the
-	// candidate verification. Fetch must fail instead of looking up mutable refs.
-	badScript := fmt.Sprintf(`printf 'CALL' >> %q
-for arg do printf '|%%s' "$arg" >> %q; done; printf '\n' >> %q
-case "$*" in *"rev-parse --is-bare-repository"*) echo true;; *"rev-parse --verify %s^{commit}"*) echo %s;; *"rev-parse --verify %s^{commit}"*) echo %s;; esac`, f.log, f.log, f.log, f.candidate, f.base, f.base, f.base)
-	path := filepath.Join(f.root, "fake-replacement")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\nset -eu\n"+badScript+"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	manager, err := New(f.root, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.manager = manager
-	if err := f.fetch(context.Background(), 45, "owner/repo", f.candidate, f.base, ""); !errors.Is(err, errMaterialize) {
-		t.Fatalf("unexpected object accepted: %v", err)
-	}
-	for _, call := range f.calls(t) {
-		joined := strings.Join(call, " ")
-		if strings.Contains(joined, "refs/heads") || strings.Contains(joined, "origin/") {
-			t.Fatalf("mutable ref fallback used: %q", call)
+func TestFetchFixtureForwardsBothGitDirectoryForms(t *testing.T) {
+	f := newFetchFixture(t, "")
+	for _, split := range []bool{false, true} {
+		bare := filepath.Join(t.TempDir(), "fixture.git")
+		fetchFixtureGit(t, filepath.Dir(bare), "init", "--quiet", "--bare", "--template=", "--", bare)
+		args := []string{"--git-dir=" + bare}
+		if split {
+			args = []string{"--git-dir", bare}
+		}
+		args = append(args, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", "https://github.com/owner/repo.git", f.candidate, f.base)
+		// The wrapper substitutes its local fixture source: no network call.
+		if _, err := f.manager.fetchOutput(t.Context(), filepath.Dir(bare), "", args...); err != nil {
+			t.Fatalf("wrapper refused split=%v: %v", split, err)
+		}
+		if got := fetchFixtureGit(t, filepath.Dir(bare), "--git-dir="+bare, "rev-parse", f.candidate+"^{commit}"); got != f.candidate {
+			t.Fatal("fixture fetch used the wrong destination")
 		}
 	}
 }
 
-func TestFetchCancellationBoundsAndCooperativeSerialization(t *testing.T) {
-	f := newFetchFixture(t, "sleep 30")
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	started := time.Now()
-	if err := f.fetch(ctx, 51, "owner/repo", f.candidate, f.base, ""); !errors.Is(err, errMaterialize) {
-		t.Fatalf("canceled fetch result: %v", err)
+func TestFetchRejectsSuccessfulTransferOfOnlyTheBase(t *testing.T) {
+	f := newFetchFixture(t, "base-only")
+	if f.candidate == f.base {
+		t.Fatal("fixture must select distinct commits")
 	}
-	if time.Since(started) > 3*time.Second {
-		t.Fatalf("canceled fetch exceeded bound: %s", time.Since(started))
+	if err := f.fetch(t.Context(), 77, "owner/repo", f.candidate, f.base, ""); !errors.Is(err, errMaterialize) {
+		t.Fatalf("Fetch accepted a transfer missing its candidate: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(f.root), "base-only-transferred")); err != nil {
+		t.Fatal("controlled base-only transfer did not succeed", err)
+	}
+	cache, err := f.manager.CachePath(77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := os.ReadDir(filepath.Join(cache, "objects", "pack"))
+	if err != nil || len(published) != 0 {
+		t.Fatalf("unqualified pack reached the shared cache: %v %v", published, err)
+	}
+}
+
+func TestFetchVerifiesExactFetchedCommitsWithoutFallback(t *testing.T) {
+	executable, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("stock Git unavailable")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := New(filepath.Join(root, "manager"), executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, checkout := filepath.Join(root, "source"), filepath.Join(root, "bare")
+	fetchFixtureGit(t, root, "init", "--quiet", "--template=", "--", source)
+	fetchFixtureGit(t, source, "commit", "--quiet", "--allow-empty", "-m", "base fixture")
+	base := fetchFixtureGit(t, source, "rev-parse", "HEAD")
+	fetchFixtureGit(t, source, "commit", "--quiet", "--allow-empty", "-m", "next fixture")
+	candidate := fetchFixtureGit(t, source, "rev-parse", "HEAD")
+	fetchFixtureGit(t, root, "init", "--quiet", "--bare", "--template=", "--", checkout)
+	gitDir := "--git-dir=" + checkout
+	fetch := func(sha string) {
+		t.Helper()
+		fetchFixtureGit(t, root, "-c", "protocol.file.allow=always", gitDir, "fetch",
+			"--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", source, sha)
+	}
+	// A valid local fetch for an earlier selection is not evidence for a
+	// later comparison. Use stock Git for both and invoke the same
+	// post-fetch closure validator used by the production scratch sequence.
+	fetch(base)
+	if got := fetchFixtureGit(t, root, gitDir, "rev-parse", "--verify", base+"^{commit}"); got != base || candidate == base {
+		t.Fatal("fixture requires two distinct source commits and one exact retained commit")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var observed [][]string
+	output := func(args ...string) (string, error) {
+		observed = append(observed, append([]string(nil), args...))
+		return m.fetchOutput(ctx, checkout, "", args...)
+	}
+	if err := checkFetchObjectClosure(output, checkout, candidate, base); !errors.Is(err, errMaterialize) {
+		t.Fatalf("post-fetch validator accepted an unobserved candidate: %v", err)
+	}
+	want := [][]string{
+		{gitDir, "rev-parse", "--is-bare-repository"},
+		{gitDir, "rev-parse", "--is-shallow-repository"},
+		{gitDir, "rev-parse", "--verify", candidate + "^{commit}"},
+	}
+	if !reflect.DeepEqual(observed, want) {
+		t.Fatalf("expected exact candidate verification after successful setup and fetch, got %v", observed)
+	}
+	wrongCandidate := func(args ...string) (string, error) {
+		if reflect.DeepEqual(args, want[2]) {
+			return base, nil
+		}
+		return output(args...)
+	}
+	if err := checkFetchObjectClosure(wrongCandidate, checkout, candidate, base); !errors.Is(err, errMaterialize) {
+		t.Fatalf("post-fetch validator accepted a different successful rev-parse result: %v", err)
+	}
+	fetch(candidate)
+	fresh, stopFresh := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopFresh()
+	ctx = fresh
+	observed = nil
+	if err := checkFetchObjectClosure(output, checkout, candidate, base); err != nil {
+		t.Fatalf("post-fetch validator refused the exact valid pair: %v", err)
+	}
+	want = append(want, []string{gitDir, "rev-parse", "--verify", base + "^{commit}"},
+		[]string{gitDir, "rev-list", "--objects", "--missing=error", "--quiet", candidate, base})
+	if !reflect.DeepEqual(observed, want) {
+		t.Fatalf("exact closure used a fallback or skipped a required check: %v", observed)
+	}
+	observed = nil
+	closureFailure := func(args ...string) (string, error) {
+		if reflect.DeepEqual(args, want[len(want)-1]) {
+			observed = append(observed, args)
+			return "", fmt.Errorf("%w: decoding closure failed", errMaterialize)
+		}
+		return output(args...)
+	}
+	if err := checkFetchObjectClosure(closureFailure, checkout, candidate, base); !errors.Is(err, errMaterialize) || !reflect.DeepEqual(observed, want) {
+		t.Fatalf("a failed closure walk must refuse the otherwise exact pair: %v, %v", err, observed)
+	}
+}
+
+func TestFetchCancellationBoundsAndCooperativeSerialization(t *testing.T) {
+	entered := filepath.Join(t.TempDir(), "fetch-entered")
+	f := newFetchFixture(t, ": > "+shellQuoteFetchFixture(entered)+"; exec sleep 30")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-exited:
+		case <-time.After(3 * time.Second):
+			t.Error("cancelled fixture fetch did not exit before fixture cleanup")
+		}
+	})
+	go func() { defer close(exited); done <- f.fetch(ctx, 51, "owner/repo", f.candidate, f.base, "") }()
+	startLimit := time.NewTimer(5 * time.Second)
+	defer startLimit.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("fetch exited before entering wrapper: %v", err)
+		case <-startLimit.C:
+			t.Fatal("fetch wrapper was not entered")
+		case <-ticker.C:
+		}
+	}
+	// The earlier transfer remains held inside the local fixture until
+	// canceled. A caller waiting on the same cache cannot report it ready.
+	waiting, stopWaiting := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	waitErr := f.fetch(waiting, 51, "owner/repo", f.candidate, f.base, "")
+	stopWaiting()
+	if !errors.Is(waitErr, context.DeadlineExceeded) || !errors.Is(waitErr, errMaterialize) {
+		t.Fatalf("waiting fetch returned before the cache was usable: %v", waitErr)
+	}
+	waitingFetches := 0
+	for _, call := range f.calls(t) {
+		if containsSequence(call, []string{"fetch", "--no-tags"}) {
+			waitingFetches++
+		}
+	}
+	if waitingFetches != 1 {
+		t.Fatalf("a waiting caller started a transfer: got %d fetch invocations", waitingFetches)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("first fetch stopped before its explicit cancellation: %v", err)
+	default:
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errMaterialize) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled fetch result: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("entered fetch did not stop after cancellation")
 	}
 
 	f2 := newFetchFixture(t, "sleep 0.1")
@@ -458,14 +717,14 @@ func TestFetchCancellationBoundsAndCooperativeSerialization(t *testing.T) {
 	var initCount, fetchCount int
 	for _, call := range f2.calls(t) {
 		joined := strings.Join(call, " ")
-		if strings.Contains(joined, " init --bare") {
+		if strings.Contains(joined, " init --bare") && filepath.Base(call[len(call)-1]) == ".fetch-cache" {
 			initCount++
 		}
 		if strings.Contains(joined, " fetch --no-tags") {
 			fetchCount++
 		}
 	}
-	if initCount != 1 || fetchCount != 2 {
+	if initCount != 1 || fetchCount != 1 {
 		t.Fatalf("serialized shared cache operations init=%d fetch=%d calls=%q", initCount, fetchCount, f2.calls(t))
 	}
 }
@@ -535,4 +794,87 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// Inspect only global options, before the generated Git subcommand.
+func fetchTestGitDirOptions(t *testing.T, args []string) ([]string, []string) {
+	t.Helper()
+	var dirs []string
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "-c" || args[i] == "--git-dir":
+			if i+1 >= len(args) {
+				t.Fatalf("truncated global option: %q", args)
+			}
+			if args[i] == "--git-dir" {
+				dirs = append(dirs, args[i+1])
+			}
+			i++
+		case strings.HasPrefix(args[i], "--git-dir="):
+			dirs = append(dirs, strings.TrimPrefix(args[i], "--git-dir="))
+		case strings.HasPrefix(args[i], "-"):
+			t.Fatalf("unexpected global option in captured command: %q", args)
+		default:
+			return dirs, args[i:]
+		}
+	}
+	t.Fatalf("missing Git subcommand: %q", args)
+	return nil, nil
+}
+
+func fetchTestScratchChild(root, path string) bool {
+	rel, err := filepath.Rel(filepath.Join(root, "fetch-scratch"), path)
+	parent, child, found := strings.Cut(rel, string(filepath.Separator))
+	return err == nil && found && strings.HasPrefix(parent, "fetch-") &&
+		strings.HasPrefix(child, ".fetch-") && !strings.ContainsRune(child, filepath.Separator)
+}
+
+func assertFetchOwnedInit(t *testing.T, args, dirs, command []string, root, cache string) string {
+	t.Helper()
+	if len(dirs) != 0 || len(command) != 5 ||
+		!equalStrings(command[:4], []string{"init", "--bare", "--template=", "--"}) {
+		t.Fatalf("init must name a single positional directory and no Git-dir override: %q", args)
+	}
+	dir := command[4]
+	if dir != cache && !fetchTestScratchChild(root, dir) {
+		t.Fatalf("init did not target the stable cache or an owned scratch child: %q", args)
+	}
+	return dir
+}
+
+func assertFetchOwnedGitDir(t *testing.T, args []string, root, cache string) string {
+	t.Helper()
+	dirs, command := fetchTestGitDirOptions(t, args)
+	if len(dirs) != 1 {
+		t.Fatalf("expected one effective Git directory before the subcommand: %q", args)
+	}
+	dir := dirs[0]
+	if dir == cache {
+		if command[0] == "fetch" {
+			t.Fatal("network fetch targeted stable cache")
+		}
+		return dir
+	}
+	if fetchTestScratchChild(root, dir) {
+		return dir
+	}
+	// Verification uses a sealed sibling, not the fetch repository.
+	sealedParent := filepath.Dir(dir)
+	rel, err := filepath.Rel(filepath.Join(root, "fetch-scratch"), sealedParent)
+	parent, sealed, found := strings.Cut(rel, string(filepath.Separator))
+	if err == nil && found && strings.HasPrefix(parent, "fetch-") &&
+		strings.HasPrefix(sealed, ".sealed-fetch-") && !strings.ContainsRune(sealed, filepath.Separator) {
+		switch command[0] {
+		case "index-pack":
+			if filepath.Base(dir) == ".no-object-database" {
+				return dir
+			}
+		case "rev-parse", "rev-list":
+			if filepath.Base(dir) == "sealed.git" {
+				return dir
+			}
+		}
+	}
+	t.Fatalf("Git directory is outside the owned scratch layout: %q", args)
+	return ""
 }

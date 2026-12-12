@@ -155,6 +155,19 @@ func TestRoutePolicyInventoryRehashedFactAndInvalidationDamageRefused(t *testing
 	if retain == "" {
 		t.Fatal("canonical retention trigger missing")
 	}
+	type pristine struct {
+		source   *restoreFixture
+		rows     map[string]string
+		template Summary
+		entries  map[string]restoreTreeEntry
+	}
+	templates := make(map[bool]pristine, 2)
+	for _, resolved := range []bool{false, true} {
+		source, _ := routePolicyInventoryFixture(t, resolved)
+		rows := backupRows(t, source.store.DB())
+		template := restoreBundle(t, source)
+		templates[resolved] = pristine{source, rows, template, restoreTreeEntries(t, template.Path)}
+	}
 	for _, tc := range []struct {
 		name, sql string
 		resolved  bool
@@ -173,13 +186,13 @@ func TestRoutePolicyInventoryRehashedFactAndInvalidationDamageRefused(t *testing
 		{"repeated-retag-invalidations", `UPDATE review_finding_routes SET target_pull_number=9; UPDATE review_finding_routes SET target_pull_number=10`, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, _ := routePolicyInventoryFixture(t, tc.resolved)
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			base := templates[tc.resolved]
+			bundle := cloneSealedBackupFixture(t, base.template)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, !tc.orphan)
-			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
-				t.Fatal("damaged bundle changed source route authority")
+			if !reflect.DeepEqual(base.rows, backupRows(t, base.source.store.DB())) ||
+				!reflect.DeepEqual(base.entries, restoreTreeEntries(t, base.template.Path)) {
+				t.Fatal("damaged bundle changed source route authority or pristine bundle")
 			}
 		})
 	}
