@@ -36,6 +36,8 @@ Apart from that same-base repair, the Controller does not mutate GitHub during s
 
 ### Auto-restack
 
+**Paused since 12 Dec 2026** (`restacksPaused` in `internal/reviewexec/restack.go`): a rebase restack dropped three published commits from #163. Restacks now merge (below), but stay paused until a live off switch exists that needs no deploy; a moved parent reaches the owner as before auto-restack.
+
 Outside source reads, a background pass every 3 minutes restacks stacked PRs whose automatic review lane is held on `parent_moved` (the child really is not on its parent's head) or `parent_unavailable` (the parent merged) and either still owes the PR a review or has a PR stacked on it that owes one and waits behind it. Every such queued PR is restacked, parents first (queue order); each push re-runs that PR's CI. An earlier next-in-line-only rule saved CI but stranded stacks, and Ben replaced it on 12 Dec 2026. It runs with the capability's GitHub credential and review workspace, for every project with a review capability.
 
 - **Moved parent.** The parent's current head is merged into the PR's branch.
