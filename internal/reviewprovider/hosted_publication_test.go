@@ -122,20 +122,30 @@ func TestHostedPublicationMissingAndUnattributableEvidenceNeverCompletes(t *test
 func TestHostedPublicationSecondMarkerOfSameAttempt(t *testing.T) {
 	const otherID = "0e6e4872-f530-4902-bb9f-3616a325cea8"
 	other := strings.Replace(publicationTestMarker(1, 1), publicationTestID, otherID, 1)
+	multi := func(ordinal int) string {
+		return strings.Replace(publicationTestMarker(ordinal, 2), publicationTestID, otherID, 1)
+	}
 	for name, tc := range map[string]struct {
 		body  string
 		found bool
+		want  string
 	}{
-		"second publication, same attempt":  {publicationTestMarker(1, 1) + "\n\n" + other, true},
-		"identical copy":                    {publicationTestMarker(1, 1) + "\n" + publicationTestMarker(1, 1), false},
-		"other attempt":                     {publicationTestMarker(1, 1) + "\n" + strings.Replace(other, publicationAttemptID, otherID, 1), false},
-		"multi-batch with second marker":    {publicationTestMarker(1, 2) + "\n" + strings.Replace(publicationTestMarker(1, 2), publicationTestID, otherID, 1), false},
-		"single batch then multi-batch one": {publicationTestMarker(1, 1) + "\n" + strings.Replace(publicationTestMarker(1, 2), publicationTestID, otherID, 1), false},
+		"second publication, same attempt":   {publicationTestMarker(1, 1) + "\n\n" + other, true, publicationTestID},
+		"identical copy":                     {publicationTestMarker(1, 1) + "\n" + publicationTestMarker(1, 1), false, ""},
+		"other attempt":                      {publicationTestMarker(1, 1) + "\n" + strings.Replace(other, publicationAttemptID, otherID, 1), false, ""},
+		"two multi-batch markers":            {publicationTestMarker(1, 2) + "\n" + multi(1), false, ""},
+		"multi-batch then per-review marker": {multi(2) + "\n\n" + publicationTestMarker(1, 1), true, otherID},
+		"per-review marker then multi-batch": {publicationTestMarker(1, 1) + "\n" + multi(1), true, otherID},
+		"third marker":                       {multi(1) + "\n" + publicationTestMarker(1, 1) + "\n" + strings.Replace(publicationTestMarker(1, 1), publicationTestID, "5b1f0c2e-8d0e-4c43-9a51-2f0f6f7f4e11", 1), false, ""},
 	} {
 		batch, found, bad := publicationBatchMarker(tc.body)
-		if found != tc.found || bad == tc.found || tc.found && batch.publication != publicationTestID {
+		if found != tc.found || bad == tc.found || tc.found && batch.publication != tc.want {
 			t.Fatal(name, batch, found, bad)
 		}
+	}
+	// #143: batch 2/2 of a split publication keeps its ordinal beside the extra marker.
+	if batch, found, _ := publicationBatchMarker(multi(2) + "\n" + publicationTestMarker(1, 1)); !found || batch.ordinal != 2 || batch.total != 2 {
+		t.Fatal("split publication lost its batch", batch)
 	}
 	s, intent, poster, bot, earliest := publicationFixture(t)
 	s.Reviews[0].Body += "\n\n" + other

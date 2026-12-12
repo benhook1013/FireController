@@ -190,7 +190,7 @@ func publicationVisibleLines(body string) []string {
 // attempt, or a multi-batch marker) stays conflicting.
 func publicationBatchMarker(body string) (publicationBatch, bool, bool) {
 	var batch publicationBatch
-	found := false
+	found, extra := false, false
 	for _, line := range publicationVisibleLines(body) {
 		if !strings.Contains(strings.ToLower(line), "coderabbit-review-publication") {
 			continue
@@ -204,13 +204,21 @@ func publicationBatchMarker(body string) (publicationBatch, bool, bool) {
 		if ordinal > total || total > 200 {
 			return batch, false, true
 		}
+		next := publicationBatch{match[1], match[2], ordinal, total}
 		if found {
-			if match[1] == batch.publication || match[2] != batch.attempt || batch.total != 1 || total != 1 {
+			// The per-review plan adds its own single-batch marker of the same
+			// attempt beside the publication's marker, which may span batches.
+			// Keep the marker that carries the batching; more is a conflict.
+			if extra || next.publication == batch.publication || next.attempt != batch.attempt || (batch.total != 1 && next.total != 1) {
 				return batch, false, true
 			}
+			if next.total != 1 {
+				batch = next
+			}
+			extra = true
 			continue
 		}
-		batch = publicationBatch{match[1], match[2], ordinal, total}
+		batch = next
 		found = true
 	}
 	return batch, found, false
